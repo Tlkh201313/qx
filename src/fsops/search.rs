@@ -2434,6 +2434,39 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_git_lists_for_its_contents_alone_is_asked_about_again_when_its_files_change() {
+        let dir = tmp("ignored-contents");
+        if !git_init(&dir) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let store = tmp("ignored-contents-store");
+        fs::create_dir_all(dir.join("d")).unwrap();
+        fs::create_dir_all(dir.join("e")).unwrap();
+        fs::write(dir.join(".gitignore"), "*.gen.rs\n").unwrap();
+        fs::write(dir.join("d/x.gen.rs"), "x\n").unwrap();
+        fs::write(dir.join("e/keep.rs"), "x\n").unwrap();
+        fs::write(dir.join("e/y.gen.rs"), "x\n").unwrap();
+        let ask = || {
+            let mut v: Vec<String> = ignored_dirs_cached(&dir, Some(&store)).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ask(), ["d"]);
+        fs::write(dir.join("d/real.rs"), "x\n").unwrap();
+        assert!(ask().is_empty());
+        fs::remove_file(dir.join("e/keep.rs")).unwrap();
+        assert_eq!(ask(), ["e"]);
+        let rules = dir.join(".gitignore");
+        let at = fs::metadata(&rules).unwrap().modified().unwrap();
+        fs::write(&rules, "d/\n*.ge*\n").unwrap();
+        fs::File::options().write(true).open(&rules).unwrap().set_modified(at).unwrap();
+        assert_eq!(ask(), ["d", "e"]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
     fn outside_a_repository_no_ignored_folders_are_asked_for_or_saved() {
         let dir = tmp("ignored-no-repo");
         let store = tmp("ignored-no-repo-store");
