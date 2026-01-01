@@ -1223,7 +1223,6 @@ where
     walk_pruned(root, all, ignored, starts, limit, init, visit)
 }
 
-/// `walk_from` once `starts` are checked, leaving out the folders `ignored` names.
 fn walk_pruned<S, I, F>(root: &Path, all: bool, ignored: IgnoredDirs, starts: Vec<(PathBuf, usize)>, limit: usize, init: I, visit: F) -> (Vec<S>, Vec<String>, bool)
 where
     S: Send,
@@ -1490,9 +1489,8 @@ pub(crate) fn git_ignores_dir(root: &Path, rel: &str) -> Option<bool> {
 
 /// Folders below `root` that git ignores (`scratch`, `.worktrees`, `a/out`: `/`-separated, relative to
 /// `root`), so a search does not read old copies and build output that `skip_dir` has no name for.
-/// In memory git is asked once per root per half minute; past that the copy saved on disk is reused while
-/// `ignore_stamp` holds. Empty when git is missing, `root` is no repository, `root` is itself ignored (it
-/// was asked for by name), or git takes over three seconds.
+/// Empty when git is missing, `root` is no repository, `root` is itself ignored (it was asked for by
+/// name), or git takes over three seconds.
 pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
     const FRESH: std::time::Duration = std::time::Duration::from_secs(30);
     if let Ok(cache) = IGNORED_CACHE.lock() {
@@ -1564,15 +1562,10 @@ fn ask_git_for_ignored_dirs(root: &Path) -> std::collections::HashSet<String> {
     dirs
 }
 
-/// Where `git_ignored_dirs` keeps git's answer between processes: `%LOCALAPPDATA%\qx\ignored` (else
-/// `%TEMP%`). None in tests, so the suite never writes into the user's profile.
 fn ignored_cache_dir() -> Option<PathBuf> {
     (!cfg!(test)).then(|| std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("qx").join("ignored"))
 }
 
-/// git's ignored folders for `root`, reused from the copy saved in `store` while `ignore_stamp` still
-/// matches, so a fresh process does not start git for a tree that has not changed. Outside a repository
-/// git has no answer to give.
 fn ignored_dirs_cached(root: &Path, store: Option<&Path>) -> std::collections::HashSet<String> {
     if std::env::var_os("GIT_DIR").is_some() {
         return ask_git_for_ignored_dirs(root);
@@ -1611,18 +1604,11 @@ fn write_ignored(file: &Path, stamp: &str, dirs: &std::collections::HashSet<Stri
         text.push_str(d);
         text.push('\n');
     }
-    // Written aside and renamed over it, so a process reading the file never sees half of one.
-    let part = file.with_extension(format!("{}.part", std::process::id()));
-    let saved = file.parent().is_some_and(|d| fs::create_dir_all(d).is_ok()) && fs::write(&part, text).is_ok() && fs::rename(&part, file).is_ok();
-    if !saved {
-        let _ = fs::remove_file(&part);
+    if file.parent().is_some_and(|d| fs::create_dir_all(d).is_ok()) {
+        let _ = crate::exec::write_atomic(file, &text);
     }
 }
 
-/// A hash of what git's ignored-folder answer for `root` rests on: each folder holding a file that a
-/// walk reaches (leaving out `ignored` and the generated ones), the `.gitignore` files on the way and
-/// above `root` up to the repository at `top`, and git's own exclude and config files. None when the walk
-/// could not see every file, so a partial tree is never taken for an unchanged one.
 fn ignore_stamp(root: &Path, top: &Path, ignored: &std::collections::HashSet<String>) -> Option<String> {
     #[derive(Default)]
     struct Seen {
@@ -1680,9 +1666,6 @@ fn ignore_stamp(root: &Path, top: &Path, ignored: &std::collections::HashSet<Str
     Some(format!("v1:{}", h.hex()))
 }
 
-/// The files besides `.gitignore` that git takes ignore rules, or where to find them, from: the
-/// repository's `info/exclude` and config (a worktree's own too), the user's config and ignore file,
-/// Git for Windows' system config, and every `core.excludesFile` those name.
 fn git_rule_files(top: &Path) -> Vec<PathBuf> {
     let dot_git = top.join(".git");
     // A worktree's `.git` is a file naming its git folder, and that folder names the shared one.
@@ -1696,8 +1679,9 @@ fn git_rule_files(top: &Path) -> Vec<PathBuf> {
     let mut files = vec![common.join("info").join("exclude"), common.join("config"), git_dir.join("config.worktree")];
     files.extend(home.as_ref().map(|h| h.join(".gitconfig")));
     files.extend(config_home.iter().flat_map(|c| [c.join("git").join("config"), c.join("git").join("ignore")]));
-    if let Some(git) = crate::resolve::find_on_path("git").as_deref().and_then(Path::parent).and_then(Path::parent) {
-        files.extend([git.join("etc").join("gitconfig"), git.join("mingw64").join("etc").join("gitconfig")]);
+    files.extend(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"].iter().filter_map(std::env::var_os).map(PathBuf::from));
+    if let Some(git_for_windows) = crate::resolve::find_on_path("git").as_deref().and_then(Path::parent).and_then(Path::parent) {
+        files.extend([git_for_windows.join("etc").join("gitconfig"), git_for_windows.join("mingw64").join("etc").join("gitconfig")]);
     }
     let mut named = Vec::new();
     for config in files.iter().filter_map(|f| fs::read_to_string(f).ok()) {
@@ -2419,7 +2403,7 @@ mod tests {
         let dir = tmp("ignored-cache");
         if !git_init(&dir) {
             let _ = fs::remove_dir_all(&dir);
-            return; // no git on this machine: nothing to check
+            return;
         }
         let store = tmp("ignored-cache-store");
         fs::create_dir_all(dir.join("out")).unwrap();
@@ -2433,16 +2417,13 @@ mod tests {
             v
         };
         assert_eq!(ask(), ["out"]);
-        // An unchanged tree is answered from the saved copy: a name planted in it comes back.
         let saved = fs::read_dir(&store).unwrap().next().unwrap().unwrap().path();
         let text = fs::read_to_string(&saved).unwrap();
         fs::write(&saved, format!("{text}planted\n")).unwrap();
         assert_eq!(ask(), ["out", "planted"]);
-        // Saving a file the way editors do (write a copy, rename it over) changes nothing git answers.
         fs::write(dir.join("src/a.rs.tmp"), "y\n").unwrap();
         fs::rename(dir.join("src/a.rs.tmp"), dir.join("src/a.rs")).unwrap();
         assert_eq!(ask(), ["out", "planted"]);
-        // A new folder git ignores is seen, and so is a new rule for a folder already there.
         fs::create_dir_all(dir.join("gen")).unwrap();
         fs::write(dir.join("gen/g.rs"), "x\n").unwrap();
         assert_eq!(ask(), ["gen", "out"]);

@@ -313,7 +313,7 @@ fn ensure_python_stub(dir: &Path, certs: &str) -> std::io::Result<()> {
 }
 
 /// Two qx processes starting together must never import a half-written stub.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
