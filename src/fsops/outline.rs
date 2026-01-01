@@ -926,6 +926,14 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
     } else {
         fs_threads().min(files.len())
     };
+    // Every whole-word ASCII match is one of a file's ASCII identifier runs: one pass over those runs finds
+    // the identifier needles a file holds, however many an impact walk seeds.
+    let by_token: HashMap<&[u8], usize> = needles
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .map(|(i, n)| (n.as_bytes(), i))
+        .collect();
 
     let scan_one = |path: &Path| -> (usize, Vec<RefHit>) {
         let Some(lang) = lang_for(path) else {
@@ -945,9 +953,7 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
         if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
             return (0, Vec::new());
         }
-        // Fast exact-byte pre-filter skips >95% of non-matching files before symbol parsing.
-        let found: Vec<usize> =
-            (0..needles.len()).filter(|&i| is_utf16 || contains_exact_bytes(&bytes, needles[i].as_bytes())).collect();
+        let found: Vec<usize> = if is_utf16 { (0..needles.len()).collect() } else { needles_in(&bytes, needles, &by_token) };
         if found.is_empty() {
             return (raw_len, Vec::new());
         }
@@ -1059,6 +1065,22 @@ fn contains_exact_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+/// Indices of `needles` in `bytes`, ascending: those in `by_token` as an ASCII identifier run, the rest
+/// as a substring.
+fn needles_in(bytes: &[u8], needles: &[&str], by_token: &HashMap<&[u8], usize>) -> Vec<usize> {
+    let mut hit = vec![false; needles.len()];
+    if !by_token.is_empty() {
+        for token in bytes.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+            if let Some(&i) = by_token.get(token) {
+                hit[i] = true;
+            }
+        }
+    }
+    (0..needles.len())
+        .filter(|&i| hit[i] || (!by_token.contains_key(needles[i].as_bytes()) && contains_exact_bytes(bytes, needles[i].as_bytes())))
+        .collect()
 }
 
 fn is_ident_char(c: char) -> bool {
