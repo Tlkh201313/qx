@@ -356,13 +356,11 @@ fn parse_ps_src_dst(args: &[String], kind: PsKind) -> Option<PsSrcDst> {
     })
 }
 
-/// `src`'s metadata, or the reply when it cannot be read: `missing()` when it does not exist (nothing
-/// under `-ErrorAction SilentlyContinue`), and real PowerShell under it for any other error.
-fn ps_src_metadata(cmdlet: &str, src: &Path, ignore_missing: bool, missing: impl FnOnce() -> String) -> Result<fs::Metadata, Option<BuiltinOut>> {
+fn ps_src_metadata(cmdlet: &str, src: &Path, silent: bool, missing: impl FnOnce() -> String) -> Result<fs::Metadata, Option<BuiltinOut>> {
     match fs::symlink_metadata(src) {
         Ok(m) => Ok(m),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Some(if ignore_missing { ok(String::new()) } else { fail(missing()) })),
-        Err(e) => Err((!ignore_missing).then(|| fail(format!("{cmdlet}: {}: {e}", src.display())))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Some(if silent { ok(String::new()) } else { fail(missing()) })),
+        Err(e) => Err((!silent).then(|| fail(format!("{cmdlet}: {}: {e}", src.display())))),
     }
 }
 
