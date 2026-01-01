@@ -1072,7 +1072,11 @@ fn contains_exact_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 fn needles_in(bytes: &[u8], needles: &[&str], by_token: &HashMap<&[u8], usize>) -> Vec<usize> {
     let mut hit = vec![false; needles.len()];
     if !by_token.is_empty() {
+        let lens = by_token.keys().fold(0u64, |m, k| m | 1 << k.len().min(63));
         for token in bytes.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+            if (lens >> token.len().min(63)) & 1 == 0 {
+                continue;
+            }
             if let Some(&i) = by_token.get(token) {
                 hit[i] = true;
             }
