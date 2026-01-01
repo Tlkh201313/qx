@@ -2506,6 +2506,8 @@ mod tests {
         assert_eq!(ask(), ["gen", "out"]);
         fs::write(dir.join(".gitignore"), "out/\ngen/\nsrc/\n").unwrap();
         assert_eq!(ask(), ["gen", "out", "src"]);
+        fs::remove_dir_all(dir.join("gen")).unwrap();
+        assert_eq!(ask(), ["out", "src"]);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&store);
     }
@@ -2539,6 +2541,58 @@ mod tests {
         fs::write(&rules, "d/\n*.ge*\n").unwrap();
         fs::File::options().write(true).open(&rules).unwrap().set_modified(at).unwrap();
         assert_eq!(ask(), ["d", "e"]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn a_change_to_the_index_alone_asks_git_again() {
+        let dir = tmp("ignored-index");
+        if !git_init(&dir) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let store = tmp("ignored-index-store");
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        fs::write(dir.join(".gitignore"), "*.gen.rs\n").unwrap();
+        fs::write(dir.join("logs/a.gen.rs"), "x\n").unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().is_ok_and(|o| o.status.success());
+        let ask = || {
+            let mut v: Vec<String> = ignored_dirs_cached(&dir, Some(&store)).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert!(git(&["add", "-f", "logs/a.gen.rs"]));
+        assert!(ask().is_empty());
+        assert!(git(&["rm", "-q", "--cached", "logs/a.gen.rs"]));
+        assert_eq!(ask(), ["logs"]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn a_dot_git_folder_git_passes_over_leaves_the_rules_of_the_repository_above_in_force() {
+        let dir = tmp("ignored-bogus-git");
+        if !git_init(&dir) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let store = tmp("ignored-bogus-git-store");
+        let inner = dir.join("inner");
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        fs::create_dir_all(inner.join("x")).unwrap();
+        fs::create_dir_all(inner.join("y")).unwrap();
+        fs::write(inner.join("x/x.rs"), "x\n").unwrap();
+        fs::write(inner.join("y/y.rs"), "x\n").unwrap();
+        fs::write(dir.join(".gitignore"), "inner/x/\n").unwrap();
+        let ask = || {
+            let mut v: Vec<String> = ignored_dirs_cached(&inner, Some(&store)).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ask(), ["x"]);
+        fs::write(dir.join(".gitignore"), "inner/y/\n").unwrap();
+        assert_eq!(ask(), ["y"]);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&store);
     }
