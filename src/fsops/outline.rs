@@ -926,14 +926,13 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
     } else {
         fs_threads().min(files.len())
     };
-    // Every whole-word ASCII match is one of a file's ASCII identifier runs: one pass over those runs finds
-    // the identifier needles a file holds, however many an impact walk seeds.
-    let by_token: HashMap<&[u8], usize> = needles
+    let ascii_idents: HashMap<&[u8], usize> = needles
         .iter()
         .enumerate()
-        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(is_ascii_ident))
         .map(|(i, n)| (n.as_bytes(), i))
         .collect();
+    let ident_lens = ascii_idents.keys().fold(0u64, |m, k| m | 1 << k.len().min(63));
 
     let scan_one = |path: &Path| -> (usize, Vec<RefHit>) {
         let Some(lang) = lang_for(path) else {
@@ -953,7 +952,8 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
         if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
             return (0, Vec::new());
         }
-        let found: Vec<usize> = if is_utf16 { (0..needles.len()).collect() } else { needles_in(&bytes, needles, &by_token) };
+        let found: Vec<usize> =
+            if is_utf16 { (0..needles.len()).collect() } else { needles_in(&bytes, needles, &ascii_idents, ident_lens) };
         if found.is_empty() {
             return (raw_len, Vec::new());
         }
@@ -1067,23 +1067,24 @@ fn contains_exact_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Indices of `needles` in `bytes`, ascending: those in `by_token` as an ASCII identifier run, the rest
-/// as a substring.
-fn needles_in(bytes: &[u8], needles: &[&str], by_token: &HashMap<&[u8], usize>) -> Vec<usize> {
+fn is_ascii_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn needles_in(bytes: &[u8], needles: &[&str], ascii_idents: &HashMap<&[u8], usize>, ident_lens: u64) -> Vec<usize> {
     let mut hit = vec![false; needles.len()];
-    if !by_token.is_empty() {
-        let lens = by_token.keys().fold(0u64, |m, k| m | 1 << k.len().min(63));
-        for token in bytes.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
-            if (lens >> token.len().min(63)) & 1 == 0 {
+    if !ascii_idents.is_empty() {
+        for token in bytes.split(|&b| !is_ascii_ident(b)) {
+            if (ident_lens >> token.len().min(63)) & 1 == 0 {
                 continue;
             }
-            if let Some(&i) = by_token.get(token) {
+            if let Some(&i) = ascii_idents.get(token) {
                 hit[i] = true;
             }
         }
     }
     (0..needles.len())
-        .filter(|&i| hit[i] || (!by_token.contains_key(needles[i].as_bytes()) && contains_exact_bytes(bytes, needles[i].as_bytes())))
+        .filter(|&i| hit[i] || (!ascii_idents.contains_key(needles[i].as_bytes()) && contains_exact_bytes(bytes, needles[i].as_bytes())))
         .collect()
 }
 
