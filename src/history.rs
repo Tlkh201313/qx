@@ -186,6 +186,9 @@ impl Fnv {
     pub(crate) fn hex(&self) -> String {
         format!("{:016x}", self.0)
     }
+    pub(crate) fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 fn log_file(dir: &Path, root: &Path) -> PathBuf {

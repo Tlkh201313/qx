@@ -1490,7 +1490,8 @@ pub(crate) fn git_ignores_dir(root: &Path, rel: &str) -> Option<bool> {
 /// Folders below `root` that git ignores (`scratch`, `.worktrees`, `a/out`: `/`-separated, relative to
 /// `root`), so a search does not read old copies and build output that `skip_dir` has no name for.
 /// Empty when git is missing, `root` is no repository, `root` is itself ignored (it was asked for by
-/// name), or git takes over three seconds.
+/// name), or git takes over three seconds. A fresh process reuses the answer saved on disk while nothing
+/// it rests on has changed (`ignored_dirs_cached`).
 pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
     const FRESH: std::time::Duration = std::time::Duration::from_secs(30);
     if let Ok(cache) = IGNORED_CACHE.lock() {
@@ -1509,15 +1510,15 @@ pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
     found
 }
 
-fn ask_git_for_ignored_dirs(root: &Path) -> std::collections::HashSet<String> {
+/// stdout of `git -C root <args>`, or None when git is missing, fails, or runs over three seconds.
+fn git_output(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let none = std::collections::HashSet::new();
     let mut cmd = Command::new("git");
     // `core.fsmonitor` is a command the searched repo names in its own config: not one to run for a search.
     cmd.args(["-c", "core.fsmonitor=false", "-C"])
         .arg(root)
-        .args(["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"])
+        .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1527,12 +1528,8 @@ fn ask_git_for_ignored_dirs(root: &Path) -> std::collections::HashSet<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let Ok(mut child) = cmd.spawn() else {
-        return none;
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        return none;
-    };
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -1542,24 +1539,44 @@ fn ask_git_for_ignored_dirs(root: &Path) -> std::collections::HashSet<String> {
     let Ok(bytes) = rx.recv_timeout(std::time::Duration::from_secs(3)) else {
         let _ = child.kill();
         let _ = child.wait();
-        return none;
+        return None;
     };
-    if !child.wait().is_ok_and(|s| s.success()) {
-        return none;
-    }
+    child.wait().is_ok_and(|s| s.success()).then_some(bytes)
+}
+
+fn ask_git_for_ignored_dirs(root: &Path) -> Option<std::collections::HashSet<String>> {
+    let bytes = git_output(root, &["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"])?;
     let mut dirs = std::collections::HashSet::new();
     for entry in bytes.split(|b| *b == 0) {
         let entry = String::from_utf8_lossy(entry);
         // Only a folder git ignores whole is listed with a trailing slash; `./` is `root` itself.
         match entry.strip_suffix('/') {
-            Some(".") => return none,
+            Some(".") => return Some(std::collections::HashSet::new()),
             Some(dir) if !dir.is_empty() => {
                 dirs.insert(dir.to_string());
             }
             _ => {}
         }
     }
-    dirs
+    Some(dirs)
+}
+
+/// The folders below `root` that a rule names itself; one listed only because all it holds is ignored
+/// is not among them, so files that appear inside it still reach `ignore_stamp`.
+fn ask_git_for_rule_dirs(root: &Path, top: &Path) -> Option<std::collections::HashSet<String>> {
+    let bytes = git_output(root, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal", "--", "."])?;
+    // Porcelain paths are relative to the repository, not to `root`.
+    let prefix = root.strip_prefix(top).ok()?.to_string_lossy().replace('\\', "/");
+    let mut dirs = std::collections::HashSet::new();
+    for entry in bytes.split(|b| *b == 0).filter_map(|e| e.strip_prefix(b"!! ")) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some(dir) = entry.strip_suffix('/') else { continue };
+        let rel = if prefix.is_empty() { Some(dir) } else { dir.strip_prefix(prefix.as_str()).and_then(|d| d.strip_prefix('/')) };
+        if let Some(rel) = rel.filter(|r| !r.is_empty()) {
+            dirs.insert(rel.to_string());
+        }
+    }
+    Some(dirs)
 }
 
 fn ignored_cache_dir() -> Option<PathBuf> {
@@ -1567,41 +1584,94 @@ fn ignored_cache_dir() -> Option<PathBuf> {
 }
 
 fn ignored_dirs_cached(root: &Path, store: Option<&Path>) -> std::collections::HashSet<String> {
-    if std::env::var_os("GIT_DIR").is_some() {
-        return ask_git_for_ignored_dirs(root);
+    let ask = || ask_git_for_ignored_dirs(root).unwrap_or_default();
+    // These point git at another repository, index or config, which the stamp does not cover.
+    const MOVED: [&str; 8] = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ];
+    if MOVED.iter().any(|v| std::env::var_os(v).is_some()) {
+        return ask();
     }
     let Some(top) = root.ancestors().find(|d| d.join(".git").exists()) else {
         return std::collections::HashSet::new();
     };
-    let saved = store.map(|s| {
-        let mut key = crate::history::Fnv::new();
-        key.write(root.to_string_lossy().to_lowercase().as_bytes());
-        s.join(format!("{}.txt", key.hex()))
-    });
-    if let Some((stamp, dirs)) = saved.as_deref().and_then(read_ignored) {
-        if ignore_stamp(root, top, &dirs).is_some_and(|now| now == stamp) {
-            return dirs;
+    let Some(store) = store else {
+        return ask();
+    };
+    let mut key = crate::history::Fnv::new();
+    key.write(root.to_string_lossy().to_lowercase().as_bytes());
+    let file = store.join(format!("{}.txt", key.hex()));
+    let mut prior = None;
+    if let Some((stamp, dirs, rules)) = read_ignored(&file) {
+        match ignore_stamp(root, top, &rules) {
+            Some(now) if now == stamp => return dirs,
+            now => prior = now.map(|now| (rule_part(&stamp) == rule_part(&now), dirs, rules, now)),
         }
     }
-    let dirs = ask_git_for_ignored_dirs(root);
-    if let (Some(file), Some(stamp)) = (saved, ignore_stamp(root, top, &dirs)) {
-        write_ignored(&file, &stamp, &dirs);
+    let (dirs, rules) = match &prior {
+        // Under the same rules a folder is named by one or not as before, so the same folders need no second question.
+        Some((true, old_dirs, old_rules, _)) => {
+            let dirs = ask_git_for_ignored_dirs(root);
+            let rules = match &dirs {
+                Some(d) if d == old_dirs => Some(old_rules.clone()),
+                Some(_) => ask_git_for_rule_dirs(root, top),
+                None => None,
+            };
+            (dirs, rules)
+        }
+        _ => std::thread::scope(|s| {
+            let rules = s.spawn(|| ask_git_for_rule_dirs(root, top));
+            (ask_git_for_ignored_dirs(root), rules.join().ok().flatten())
+        }),
+    };
+    let Some(dirs) = dirs else {
+        return std::collections::HashSet::new();
+    };
+    if let Some(rules) = rules {
+        // Taken before git looked, a stamp cannot hide a change made while git ran.
+        let stamp = match prior {
+            Some((_, _, old, before)) if old == rules => Some(before),
+            _ => ignore_stamp(root, top, &rules),
+        };
+        if let Some(stamp) = stamp {
+            write_ignored(&file, &stamp, &dirs, &rules);
+        }
     }
     dirs
 }
 
-fn read_ignored(file: &Path) -> Option<(String, std::collections::HashSet<String>)> {
+/// The stamp, git's ignored folders, and (each led by `/`) the folders a rule names itself.
+fn read_ignored(file: &Path) -> Option<(String, std::collections::HashSet<String>, std::collections::HashSet<String>)> {
     let text = fs::read_to_string(file).ok()?;
     let mut lines = text.lines();
     let stamp = lines.next()?.to_string();
-    Some((stamp, lines.map(str::to_string).collect()))
+    let (mut dirs, mut rules) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    for line in lines {
+        match line.strip_prefix('/') {
+            Some(rule) => rules.insert(rule.to_string()),
+            None => dirs.insert(line.to_string()),
+        };
+    }
+    Some((stamp, dirs, rules))
 }
 
 // shortcut: one small file per walked root, never pruned; add an age sweep if the folder grows past a few thousand files.
-fn write_ignored(file: &Path, stamp: &str, dirs: &std::collections::HashSet<String>) {
+fn write_ignored(file: &Path, stamp: &str, dirs: &std::collections::HashSet<String>, rules: &std::collections::HashSet<String>) {
     let mut text = format!("{stamp}\n");
     for d in dirs {
         text.push_str(d);
+        text.push('\n');
+    }
+    for r in rules {
+        text.push('/');
+        text.push_str(r);
         text.push('\n');
     }
     if file.parent().is_some_and(|d| fs::create_dir_all(d).is_ok()) {
@@ -1609,61 +1679,63 @@ fn write_ignored(file: &Path, stamp: &str, dirs: &std::collections::HashSet<Stri
     }
 }
 
-fn ignore_stamp(root: &Path, top: &Path, ignored: &std::collections::HashSet<String>) -> Option<String> {
+fn ignore_stamp(root: &Path, top: &Path, rules: &std::collections::HashSet<String>) -> Option<String> {
     #[derive(Default)]
     struct Seen {
-        last: PathBuf,
-        dirs: Vec<PathBuf>,
-        rules: Vec<PathBuf>,
+        names: u64,
         files: usize,
+        ignore_files: Vec<PathBuf>,
     }
     let (parts, _, complete) = walk_pruned(
         root,
         false,
-        std::sync::Arc::new(ignored.clone()),
+        std::sync::Arc::new(rules.clone()),
         vec![(root.to_path_buf(), 0)],
         MAX_WALK_DEPTH,
         Seen::default,
         |seen: &mut Seen, path: &Path, _: &FileMeta| {
+            let mut name = crate::history::Fnv::new();
+            name.write(path.as_os_str().as_encoded_bytes());
+            // Summed, so the order the walk threads see files in does not matter.
+            seen.names = seen.names.wrapping_add(name.finish());
             seen.files += 1;
-            if let Some(dir) = path.parent().filter(|d| *d != seen.last.as_path()) {
-                seen.last = dir.to_path_buf();
-                seen.dirs.push(dir.to_path_buf());
-            }
             if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".gitignore")) {
-                seen.rules.push(path.to_path_buf());
+                seen.ignore_files.push(path.to_path_buf());
             }
         },
     );
-    let (mut dirs, mut rules, mut files) = (Vec::new(), Vec::new(), 0);
+    let (mut names, mut files, mut ignore_files) = (0u64, 0usize, Vec::new());
     for seen in parts {
-        dirs.extend(seen.dirs);
-        rules.extend(seen.rules);
+        names = names.wrapping_add(seen.names);
         files += seen.files;
+        ignore_files.extend(seen.ignore_files);
     }
     if !complete || files >= MAX_WALK_FILES {
         return None;
     }
-    dirs.sort();
-    rules.extend(root.ancestors().skip(1).take_while(|d| d.starts_with(top)).map(|d| d.join(".gitignore")));
-    rules.sort();
-    rules.extend(git_rule_files(top));
+    ignore_files.sort();
+    ignore_files.extend(root.ancestors().skip(1).take_while(|d| d.starts_with(top)).map(|d| d.join(".gitignore")));
+    ignore_files.extend(git_rule_files(top));
+    let mut tree = crate::history::Fnv::new();
+    tree.write(&names.to_le_bytes());
+    tree.write(&files.to_le_bytes());
     let mut h = crate::history::Fnv::new();
-    for d in &dirs {
-        h.write(d.as_os_str().as_encoded_bytes());
-    }
-    for f in &rules {
+    for f in &ignore_files {
         h.write(f.as_os_str().as_encoded_bytes());
-        match fs::metadata(f) {
-            Ok(m) => {
-                let at = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-                h.write(&m.len().to_le_bytes());
-                h.write(&at.to_le_bytes());
-            }
+        match fs::read(f) {
+            Ok(bytes) => h.write(&bytes),
             Err(_) => h.write(b"-"),
         }
     }
-    Some(format!("v1:{}", h.hex()))
+    for v in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] {
+        h.write(std::env::var_os(v).unwrap_or_default().as_encoded_bytes());
+    }
+    Some(format!("v3:{}:{}", h.hex(), tree.hex()))
+}
+
+/// The part of an `ignore_stamp` that the rules alone decide.
+fn rule_part(stamp: &str) -> &str {
+    stamp.rsplit_once(':').map_or(stamp, |(rules, _)| rules)
 }
 
 fn git_rule_files(top: &Path) -> Vec<PathBuf> {
@@ -1674,12 +1746,17 @@ fn git_rule_files(top: &Path) -> Vec<PathBuf> {
         .and_then(|s| s.trim().strip_prefix("gitdir:").map(|g| top.join(g.trim())))
         .unwrap_or(dot_git);
     let common = fs::read_to_string(git_dir.join("commondir")).map_or_else(|_| git_dir.clone(), |c| git_dir.join(c.trim()));
-    let home = crate::resolve::home_dir();
-    let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".config")));
+    // Git for Windows takes HOME when it is set, else the profile folder.
+    let homes: Vec<PathBuf> = std::env::var_os("HOME").map(PathBuf::from).into_iter().chain(crate::resolve::home_dir()).collect();
+    let config_homes: Vec<PathBuf> = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(x) => vec![PathBuf::from(x)],
+        None => homes.iter().map(|h| h.join(".config")).collect(),
+    };
     let mut files = vec![common.join("info").join("exclude"), common.join("config"), git_dir.join("config.worktree")];
-    files.extend(home.as_ref().map(|h| h.join(".gitconfig")));
-    files.extend(config_home.iter().flat_map(|c| [c.join("git").join("config"), c.join("git").join("ignore")]));
+    files.extend(homes.iter().map(|h| h.join(".gitconfig")));
+    files.extend(config_homes.iter().flat_map(|c| [c.join("git").join("config"), c.join("git").join("ignore")]));
     files.extend(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"].iter().filter_map(std::env::var_os).map(PathBuf::from));
+    files.extend(std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("Git").join("config")));
     if let Some(git_for_windows) = crate::resolve::find_on_path("git").as_deref().and_then(Path::parent).and_then(Path::parent) {
         files.extend([git_for_windows.join("etc").join("gitconfig"), git_for_windows.join("mingw64").join("etc").join("gitconfig")]);
     }
@@ -1688,7 +1765,7 @@ fn git_rule_files(top: &Path) -> Vec<PathBuf> {
         for (key, value) in config.lines().filter_map(|line| line.split_once('=')) {
             if key.trim().eq_ignore_ascii_case("excludesfile") {
                 let value = value.trim().trim_matches('"');
-                named.push(match (value.strip_prefix("~/"), &home) {
+                named.push(match (value.strip_prefix("~/"), homes.first()) {
                     (Some(rest), Some(h)) => h.join(rest),
                     _ => PathBuf::from(value),
                 });
