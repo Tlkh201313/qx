@@ -1570,7 +1570,7 @@ fn ask_git_for_ignored_dirs(root: &Path) -> Option<std::collections::HashSet<Str
 
 /// The folders in `dirs` that a rule names itself. One git listed only because all it holds is ignored is
 /// left out, so files that appear inside it still reach `ignore_stamp`. `--no-index` keeps git off the
-/// index, which `git status` re-reads file by file after timestamps change.
+/// index, which on a large repo can take seconds to check after timestamps change.
 fn ask_git_for_rule_dirs(root: &Path, dirs: &std::collections::HashSet<String>) -> Option<std::collections::HashSet<String>> {
     if dirs.is_empty() {
         return Some(std::collections::HashSet::new());
