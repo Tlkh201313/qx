@@ -163,6 +163,20 @@ const JSON: (&str, Takes) = ("--json", Takes::Nothing);
 const ALL: (&str, Takes) = ("--all", Takes::Nothing);
 const SCAN_FLAGS: [(&str, Takes); 5] = [("--include|-i", Takes::Text("a glob pattern")), ("--limit|-n", Takes::Num), CWD, ALL, JSON];
 
+/// The subcommands `parse_line` reads, in `qx --help` order: name, usage, and what it does.
+const SUBCOMMAND_HELP: [(&str, &str, &str); 10] = [
+    ("outline", "<path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]", "code skeleton (functions, types, methods, headings) with start-end line spans"),
+    ("slice", "<file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]", "slice only the named symbol's exact line span (also `<file>:<symbol>`)"),
+    ("orient", "[dir] [--json] [--cwd DIR] [--all]", "one-shot repo orientation (stack, git, commands, dirs, entries, hotspots)"),
+    ("symbols", "[query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]", "workspace-wide jump-to-definition search (ranked, skips callsites)"),
+    ("refs", "<symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]", "workspace-wide caller/reference finder with enclosing symbol (skips comments/strings)"),
+    ("patch", "<file> <symbol> (--text STR | --file PATH | --stdin) [--dry-run] [--cwd DIR]", "atomically replace one symbol definition without old_string (also `<file>:<symbol>`)"),
+    ("verify", "[dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR] [--timeout SECS]", "auto-detect and run project check/lint/test steps with digest, redaction, and git-tree replay"),
+    ("diff-symbols", "[rev] [--staged] [--json] [--cwd DIR]", "semantic git diff mapping changed hunks to exact touched symbols and line deltas"),
+    ("context", "[query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]", "one-shot token-budgeted AI context bundle (definitions, slices, callers, outline/orient)"),
+    ("impact", "<symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]", "transitive caller blast-radius and affected test finder across workspace hops"),
+];
+
 enum Val {
     On,
     Text(String),
@@ -206,11 +220,12 @@ impl Line {
 /// Reads `qx NAME` flags against `flags` (`("--limit|-n", Takes::Num)`) and at most `max_pos` positionals.
 /// `-h`/`--help` prints `usage: qx NAME USAGE` and stops with exit 0; a bad line prints `qx NAME: why` and
 /// stops with exit 2. `Err` holds that exit code.
-fn parse_line(name: &str, usage: &str, flags: &[(&'static str, Takes)], max_pos: usize, rest: &[String]) -> Result<Line, i32> {
+fn parse_line(name: &str, flags: &[(&'static str, Takes)], max_pos: usize, rest: &[String]) -> Result<Line, i32> {
     let mut line = Line { pos: Vec::new(), set: BTreeMap::new() };
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         if a == "-h" || a == "--help" {
+            let (_, usage, _) = SUBCOMMAND_HELP.iter().find(|row| row.0 == name).expect("a help row for every subcommand");
             println!("usage: qx {name} {usage}");
             return Err(0);
         }
@@ -966,11 +981,9 @@ fn squeeze_cmd(rest: &[String]) -> i32 {
     0
 }
 
-/// `qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]`: emit structural
-/// symbols with line spans (`start-end: signature`) so agents navigate code without reading full files.
 fn outline_cmd(rest: &[String]) -> i32 {
     let flags = [("--filter|-f", Takes::Text("a filter string")), ("--limit|-n", Takes::Num), CWD, JSON];
-    let l = match parse_line("outline", "<path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]", &flags, usize::MAX, rest) {
+    let l = match parse_line("outline", &flags, usize::MAX, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -978,11 +991,9 @@ fn outline_cmd(rest: &[String]) -> i32 {
     finish("outline", || fsops::outline_cli(&l.pos, l.cwd(), l.text("--filter"), limit, l.on("--json")))
 }
 
-/// `qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]` (or `<file>:<symbol>`):
-/// slice only the exact line span of the named symbol so agents skip full-file reads.
 fn slice_cmd(rest: &[String]) -> i32 {
     let flags = [("--context|-C", Takes::Num), ("--limit|-n", Takes::Num), CWD, JSON];
-    let l = match parse_line("slice", "<file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]", &flags, usize::MAX, rest) {
+    let l = match parse_line("slice", &flags, usize::MAX, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -991,10 +1002,8 @@ fn slice_cmd(rest: &[String]) -> i32 {
     finish("slice", || fsops::slice_cli(file, symbol, l.cwd(), context, limit, l.on("--json")))
 }
 
-/// `qx orient [dir] [--json] [--cwd DIR] [--all]`: one-shot in-process repository orientation
-/// (stack, git branch/SHA, build/test commands, languages, directory clusters, entries, hotspots).
 fn orient_cmd(rest: &[String]) -> i32 {
-    let l = match parse_line("orient", "[dir] [--json] [--cwd DIR] [--all]", &[CWD, JSON, ALL], 1, rest) {
+    let l = match parse_line("orient", &[CWD, JSON, ALL], 1, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -1002,11 +1011,8 @@ fn orient_cmd(rest: &[String]) -> i32 {
     finish("orient", || fsops::cli("orient", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out)))
 }
 
-/// `qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`:
-/// workspace-wide parallel symbol definition search (ranks exact definitions first, skips callsites).
 fn symbols_cmd(rest: &[String]) -> i32 {
-    let usage = "[query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]";
-    let l = match parse_line("symbols", usage, &SCAN_FLAGS, usize::MAX, rest) {
+    let l = match parse_line("symbols", &SCAN_FLAGS, usize::MAX, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -1020,11 +1026,8 @@ fn symbols_cmd(rest: &[String]) -> i32 {
     })
 }
 
-/// `qx refs <symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`:
-/// workspace-wide whole-word reference/caller finder with enclosing symbol attribution.
 fn refs_cmd(rest: &[String]) -> i32 {
-    let usage = "<symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]";
-    let l = match parse_line("refs", usage, &SCAN_FLAGS, usize::MAX, rest) {
+    let l = match parse_line("refs", &SCAN_FLAGS, usize::MAX, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -1041,8 +1044,6 @@ fn refs_cmd(rest: &[String]) -> i32 {
     })
 }
 
-/// `qx patch <file> <symbol> [--text STR | --file PATH | --stdin] [--dry-run] [--cwd DIR]`:
-/// atomically replace one uniquely matched symbol definition without passing `old_string`.
 fn patch_cmd(rest: &[String]) -> i32 {
     let flags = [
         ("--text|-t", Takes::Text("replacement text")),
@@ -1051,8 +1052,7 @@ fn patch_cmd(rest: &[String]) -> i32 {
         ("--dry-run", Takes::Nothing),
         CWD,
     ];
-    let usage = "<file> <symbol> (--text STR | --file PATH | --stdin) [--dry-run] [--cwd DIR]";
-    let l = match parse_line("patch", usage, &flags, usize::MAX, rest) {
+    let l = match parse_line("patch", &flags, usize::MAX, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -1081,9 +1081,6 @@ fn patch_cmd(rest: &[String]) -> i32 {
     finish("patch", || fsops::patch_cli(file, symbol, &replacement, l.cwd(), l.on("--dry-run")).map(|(out, before, _)| (before, out)))
 }
 
-/// `qx verify [dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR] [--timeout SECS]`:
-/// auto-detect project verification commands, guard + run them through qx's digest/redaction/replay pipeline,
-/// and return one structured pass/fail report with `file:line` diagnostics on failure.
 fn verify_cmd(rest: &[String]) -> i32 {
     let flags = [
         ("--fast", Takes::Nothing),
@@ -1094,8 +1091,7 @@ fn verify_cmd(rest: &[String]) -> i32 {
         CWD,
         ("--timeout", Takes::Secs),
     ];
-    let usage = "[dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR] [--timeout SECS]";
-    let l = match parse_line("verify", usage, &flags, 1, rest) {
+    let l = match parse_line("verify", &flags, 1, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -1303,11 +1299,9 @@ fn verify_cmd(rest: &[String]) -> i32 {
     if all_ok { 0 } else { first_fail_code }
 }
 
-/// `qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]`: semantic git diff mapping changed hunks
-/// to exact touched symbols and line deltas so agents review diffs at symbol granularity.
 fn diff_symbols_cmd(rest: &[String]) -> i32 {
     let flags = [("--staged|--cached", Takes::Nothing), CWD, JSON];
-    let l = match parse_line("diff-symbols", "[rev] [--staged] [--json] [--cwd DIR]", &flags, 1, rest) {
+    let l = match parse_line("diff-symbols", &flags, 1, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -1317,12 +1311,9 @@ fn diff_symbols_cmd(rest: &[String]) -> i32 {
     })
 }
 
-/// `qx context [query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]`:
-/// one-shot token-budgeted AI context packer combining definitions, slices, callers, and outline/orient.
 fn context_cmd(rest: &[String]) -> i32 {
     let flags = [("--budget|--limit", Takes::Size("a byte budget (512..65536)")), ("--include", Takes::Text("a glob")), CWD, ALL, JSON];
-    let usage = "[query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]";
-    let l = match parse_line("context", usage, &flags, 1, rest) {
+    let l = match parse_line("context", &flags, 1, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -1333,8 +1324,6 @@ fn context_cmd(rest: &[String]) -> i32 {
     })
 }
 
-/// `qx impact <symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]`:
-/// transitive caller blast-radius and affected test finder across workspace hops.
 fn impact_cmd(rest: &[String]) -> i32 {
     let flags = [
         ("--depth", Takes::Size("a hop depth (1..5)")),
@@ -1344,8 +1333,7 @@ fn impact_cmd(rest: &[String]) -> i32 {
         ALL,
         JSON,
     ];
-    let usage = "<symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]";
-    let l = match parse_line("impact", usage, &flags, 1, rest) {
+    let l = match parse_line("impact", &flags, 1, rest) {
         Ok(l) => l,
         Err(code) => return code,
     };
@@ -1392,7 +1380,7 @@ fn squeeze(label: &str, text: &str, ratio: u64, code: i32) -> Option<String> {
 }
 
 fn print_help() {
-    println!(
+    print!(
         r#"qx {VERSION} — fast local command executor
 
 USAGE
@@ -1407,27 +1395,13 @@ USAGE
   qx which <command>...              show the real binary that will run
   qx squeeze --label "<cmd line>" [--code N] [--cwd DIR] [--max-ratio PCT]
                                      digest stdin as the output of that command, which exited N (a search, path list, test or build run shrinks, cuts name the full text); else stdin with secrets redacted and colour stripped. Counted in `qx gain`; --cwd DIR also lists the command in `qx history`
-  qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]
-                                     code skeleton (functions, types, methods, headings) with start-end line spans
-  qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]
-                                     slice only the named symbol's exact line span (also `<file>:<symbol>`)
-  qx orient [dir] [--json] [--cwd DIR] [--all]
-                                     one-shot repo orientation (stack, git, commands, dirs, entries, hotspots)
-  qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR]
-                                     workspace-wide jump-to-definition search (ranked, skips callsites)
-  qx refs <symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR]
-                                     workspace-wide caller/reference finder with enclosing symbol (skips comments/strings)
-  qx patch <file> <symbol> (--text STR | --file PATH | --stdin) [--dry-run] [--cwd DIR]
-                                     atomically replace one symbol definition without old_string (also `<file>:<symbol>`)
-  qx verify [dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR]
-                                     auto-detect and run project check/lint/test steps with digest, redaction, and git-tree replay
-  qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]
-                                     semantic git diff mapping changed hunks to exact touched symbols and line deltas
-  qx context [query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]
-                                     one-shot token-budgeted AI context bundle (definitions, slices, callers, outline/orient)
-  qx impact <symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]
-                                     transitive caller blast-radius and affected test finder across workspace hops
-  qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
+"#
+    );
+    for (name, usage, about) in SUBCOMMAND_HELP {
+        println!("  qx {name} {usage}\n{:37}{about}", "");
+    }
+    println!(
+        r#"  qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
   qx check <program|command>         dry-run the safety gate
