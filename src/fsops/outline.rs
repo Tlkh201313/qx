@@ -74,7 +74,7 @@ fn outline_dir(
     max_files: usize,
     all: bool,
 ) -> Result<Reply, FsError> {
-    let files = source_files(root, dir, all);
+    let files = outlinable_files(root, dir, all);
     let mut out = String::new();
     let mut file_objs = Vec::new();
     let mut total_symbols = 0usize;
@@ -130,8 +130,7 @@ fn outline_dir(
     })
 }
 
-/// Files under `dir` that have an outline grammar, in display order.
-fn source_files(root: &Root, dir: &Path, all: bool) -> Vec<PathBuf> {
+fn outlinable_files(root: &Root, dir: &Path, all: bool) -> Vec<PathBuf> {
     let (buckets, _, _) = walk_live(dir, all, Vec::new, |acc, p, _| {
         if lang_for(p).is_some() {
             acc.push(p.to_path_buf());
@@ -164,7 +163,7 @@ pub fn outline_cli(
         let resolved = root.resolve_read(raw).map_err(|e| e.message)?;
         let md = fs::metadata(&resolved).map_err(|e| format!("cannot read \"{raw}\": {e}"))?;
         if md.is_dir() {
-            for p in source_files(&root, &resolved, false).into_iter().take(MAX_OUTLINE_FILES) {
+            for p in outlinable_files(&root, &resolved, false).into_iter().take(MAX_OUTLINE_FILES) {
                 let disp = root.display(&p);
                 if let Some(fo) = outline_single_file(&root, &p, &disp, filter, limit)
                     .ok()
