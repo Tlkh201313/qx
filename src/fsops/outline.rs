@@ -1072,6 +1072,14 @@ fn is_ascii_ident(b: u8) -> bool {
 }
 
 fn needles_in(bytes: &[u8], needles: &[&str], ascii_idents: &HashMap<&[u8], usize>, ident_lens: u64) -> Vec<usize> {
+    // `decode_text` drops NULs (one can sit past the binary sniff), so the scan sees a word they split.
+    let joined: Vec<u8>;
+    let bytes = if bytes.contains(&0) {
+        joined = bytes.iter().copied().filter(|&b| b != 0).collect();
+        &joined[..]
+    } else {
+        bytes
+    };
     let mut hit = vec![false; needles.len()];
     if !ascii_idents.is_empty() {
         for token in bytes.split(|&b| !is_ascii_ident(b)) {
