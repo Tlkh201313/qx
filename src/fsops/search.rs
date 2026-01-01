@@ -1510,9 +1510,10 @@ pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
     found
 }
 
-/// stdout of `git -C root <args>`, or None when git is missing, fails, or runs over three seconds.
-fn git_output(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    use std::io::Read;
+/// stdout of `git -C root <args>` fed `input`, or None when git is missing, exits with a code not in
+/// `answers`, or runs over three seconds.
+fn git_output(root: &Path, args: &[&str], input: Vec<u8>, answers: &[i32]) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     let mut cmd = Command::new("git");
     // `core.fsmonitor` is a command the searched repo names in its own config: not one to run for a search.
@@ -1520,7 +1521,7 @@ fn git_output(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .arg(root)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
+        .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(windows)]
@@ -1529,6 +1530,12 @@ fn git_output(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Written aside, so git filling its output pipe cannot leave both sides waiting.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1541,11 +1548,11 @@ fn git_output(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
         let _ = child.wait();
         return None;
     };
-    child.wait().is_ok_and(|s| s.success()).then_some(bytes)
+    child.wait().ok().and_then(|s| s.code()).is_some_and(|c| answers.contains(&c)).then_some(bytes)
 }
 
 fn ask_git_for_ignored_dirs(root: &Path) -> Option<std::collections::HashSet<String>> {
-    let bytes = git_output(root, &["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"])?;
+    let bytes = git_output(root, &["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"], Vec::new(), &[0])?;
     let mut dirs = std::collections::HashSet::new();
     for entry in bytes.split(|b| *b == 0) {
         let entry = String::from_utf8_lossy(entry);
@@ -1561,22 +1568,23 @@ fn ask_git_for_ignored_dirs(root: &Path) -> Option<std::collections::HashSet<Str
     Some(dirs)
 }
 
-/// The folders below `root` that a rule names itself; one listed only because all it holds is ignored
-/// is not among them, so files that appear inside it still reach `ignore_stamp`.
-fn ask_git_for_rule_dirs(root: &Path, top: &Path) -> Option<std::collections::HashSet<String>> {
-    let bytes = git_output(root, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal", "--", "."])?;
-    // Porcelain paths are relative to the repository, not to `root`.
-    let prefix = root.strip_prefix(top).ok()?.to_string_lossy().replace('\\', "/");
-    let mut dirs = std::collections::HashSet::new();
-    for entry in bytes.split(|b| *b == 0).filter_map(|e| e.strip_prefix(b"!! ")) {
-        let entry = String::from_utf8_lossy(entry);
-        let Some(dir) = entry.strip_suffix('/') else { continue };
-        let rel = if prefix.is_empty() { Some(dir) } else { dir.strip_prefix(prefix.as_str()).and_then(|d| d.strip_prefix('/')) };
-        if let Some(rel) = rel.filter(|r| !r.is_empty()) {
-            dirs.insert(rel.to_string());
-        }
+/// The folders in `dirs` that a rule names itself. One git listed only because all it holds is ignored is
+/// left out, so files that appear inside it still reach `ignore_stamp`. `--no-index` keeps git off the
+/// index, which `git status` re-reads file by file after timestamps change.
+fn ask_git_for_rule_dirs(root: &Path, dirs: &std::collections::HashSet<String>) -> Option<std::collections::HashSet<String>> {
+    if dirs.is_empty() {
+        return Some(std::collections::HashSet::new());
     }
-    Some(dirs)
+    // No trailing slash: `b2/` would match a rule for what the folder holds (`b2/*`). Git looks the folder up
+    // on disk to match a folder-only rule (`out/`).
+    let mut input = Vec::new();
+    for d in dirs {
+        input.extend_from_slice(d.as_bytes());
+        input.push(0);
+    }
+    // Exit 1 means no folder matched.
+    let bytes = git_output(root, &["check-ignore", "--no-index", "--stdin", "-z"], input, &[0, 1])?;
+    Some(bytes.split(|b| *b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
 }
 
 fn ignored_cache_dir() -> Option<PathBuf> {
@@ -1599,7 +1607,7 @@ fn ignored_dirs_cached(root: &Path, store: Option<&Path>) -> std::collections::H
     if MOVED.iter().any(|v| std::env::var_os(v).is_some()) {
         return ask();
     }
-    let Some(top) = root.ancestors().find(|d| d.join(".git").exists()) else {
+    let Some(top) = root.ancestors().find(|d| is_repo_top(d)) else {
         return std::collections::HashSet::new();
     };
     let Some(store) = store else {
@@ -1615,36 +1623,35 @@ fn ignored_dirs_cached(root: &Path, store: Option<&Path>) -> std::collections::H
             now => prior = now.map(|now| (rule_part(&stamp) == rule_part(&now), dirs, rules, now)),
         }
     }
-    let (dirs, rules) = match &prior {
-        // Under the same rules a folder is named by one or not as before, so the same folders need no second question.
-        Some((true, old_dirs, old_rules, _)) => {
-            let dirs = ask_git_for_ignored_dirs(root);
-            let rules = match &dirs {
-                Some(d) if d == old_dirs => Some(old_rules.clone()),
-                Some(_) => ask_git_for_rule_dirs(root, top),
-                None => None,
-            };
-            (dirs, rules)
-        }
-        _ => std::thread::scope(|s| {
-            let rules = s.spawn(|| ask_git_for_rule_dirs(root, top));
-            (ask_git_for_ignored_dirs(root), rules.join().ok().flatten())
-        }),
-    };
-    let Some(dirs) = dirs else {
+    let Some(dirs) = ask_git_for_ignored_dirs(root) else {
         return std::collections::HashSet::new();
+    };
+    let (rules, before) = match prior {
+        // Under the same rules a folder is named by one or not as before, so the same folders keep theirs.
+        Some((true, old_dirs, old_rules, now)) if old_dirs == dirs => (Some(old_rules), Some(now)),
+        Some((_, _, old_rules, now)) => {
+            let rules = ask_git_for_rule_dirs(root, &dirs);
+            let before = (rules.as_ref() == Some(&old_rules)).then_some(now);
+            (rules, before)
+        }
+        None => (ask_git_for_rule_dirs(root, &dirs), None),
     };
     if let Some(rules) = rules {
         // Taken before git looked, a stamp cannot hide a change made while git ran.
-        let stamp = match prior {
-            Some((_, _, old, before)) if old == rules => Some(before),
-            _ => ignore_stamp(root, top, &rules),
-        };
-        if let Some(stamp) = stamp {
+        if let Some(stamp) = before.or_else(|| ignore_stamp(root, top, &rules)) {
             write_ignored(&file, &stamp, &dirs, &rules);
         }
     }
     dirs
+}
+
+/// Whether git takes `dir/.git`: a folder holding `HEAD`, or a file naming the git folder.
+fn is_repo_top(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return dot_git.join("HEAD").is_file();
+    }
+    fs::read(&dot_git).is_ok_and(|b| b.starts_with(b"gitdir:"))
 }
 
 /// The stamp, git's ignored folders, and (each led by `/`) the folders a rule names itself.
@@ -1715,10 +1722,27 @@ fn ignore_stamp(root: &Path, top: &Path, rules: &std::collections::HashSet<Strin
     }
     ignore_files.sort();
     ignore_files.extend(root.ancestors().skip(1).take_while(|d| d.starts_with(top)).map(|d| d.join(".gitignore")));
-    ignore_files.extend(git_rule_files(top));
+    let (git_dir, rule_files) = git_rule_files(top);
+    ignore_files.extend(rule_files);
     let mut tree = crate::history::Fnv::new();
     tree.write(&names.to_le_bytes());
     tree.write(&files.to_le_bytes());
+    // What git tracks decides what it lists too.
+    match fs::metadata(git_dir.join("index")) {
+        Ok(m) => {
+            let at = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            tree.write(&m.len().to_le_bytes());
+            tree.write(&at.to_le_bytes());
+        }
+        Err(_) => tree.write(b"-"),
+    }
+    // The walk skips the folders a rule names, so their coming and going is stamped here.
+    let present = rules.iter().filter(|r| root.join(r).is_dir()).fold(0u64, |sum, r| {
+        let mut h = crate::history::Fnv::new();
+        h.write(r.as_bytes());
+        sum.wrapping_add(h.finish())
+    });
+    tree.write(&present.to_le_bytes());
     let mut h = crate::history::Fnv::new();
     for f in &ignore_files {
         h.write(f.as_os_str().as_encoded_bytes());
@@ -1738,7 +1762,8 @@ fn rule_part(stamp: &str) -> &str {
     stamp.rsplit_once(':').map_or(stamp, |(rules, _)| rules)
 }
 
-fn git_rule_files(top: &Path) -> Vec<PathBuf> {
+/// The git folder of the repository at `top`, and the files besides `.gitignore` that hold its ignore rules.
+fn git_rule_files(top: &Path) -> (PathBuf, Vec<PathBuf>) {
     let dot_git = top.join(".git");
     // A worktree's `.git` is a file naming its git folder, and that folder names the shared one.
     let git_dir = fs::read_to_string(&dot_git)
@@ -1773,7 +1798,7 @@ fn git_rule_files(top: &Path) -> Vec<PathBuf> {
         }
     }
     files.extend(named);
-    files
+    (git_dir, files)
 }
 
 /// Whether the folder part of a pattern lies in or under a folder git ignores: it is asked for by name.
@@ -2593,6 +2618,30 @@ mod tests {
         assert_eq!(ask(), ["x"]);
         fs::write(dir.join(".gitignore"), "inner/y/\n").unwrap();
         assert_eq!(ask(), ["y"]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn a_rule_for_what_a_folder_holds_leaves_the_folder_itself_stamped() {
+        let dir = tmp("ignored-holds");
+        if !git_init(&dir) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let store = tmp("ignored-holds-store");
+        fs::create_dir_all(dir.join("b2/other")).unwrap();
+        fs::write(dir.join(".gitignore"), "b2/*\n!b2/keep/\n").unwrap();
+        fs::write(dir.join("b2/other/o.rs"), "x\n").unwrap();
+        let ask = || {
+            let mut v: Vec<String> = ignored_dirs_cached(&dir, Some(&store)).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ask(), ["b2", "b2/other"]);
+        fs::create_dir_all(dir.join("b2/keep")).unwrap();
+        fs::write(dir.join("b2/keep/k.rs"), "x\n").unwrap();
+        assert_eq!(ask(), ["b2/other"]);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&store);
     }
