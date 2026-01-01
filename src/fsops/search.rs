@@ -2252,6 +2252,56 @@ mod tests {
     }
 
     #[test]
+    fn git_ignored_dirs_come_from_disk_until_a_folder_or_an_ignore_rule_changes() {
+        let dir = tmp("ignored-cache");
+        if !git_init(&dir) {
+            let _ = fs::remove_dir_all(&dir);
+            return; // no git on this machine: nothing to check
+        }
+        let store = tmp("ignored-cache-store");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join(".gitignore"), "out/\ngen/\n").unwrap();
+        fs::write(dir.join("out/o.rs"), "x\n").unwrap();
+        fs::write(dir.join("src/a.rs"), "x\n").unwrap();
+        let ask = || {
+            let mut v: Vec<String> = ignored_dirs_cached(&dir, Some(&store)).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ask(), ["out"]);
+        // An unchanged tree is answered from the saved copy: a name planted in it comes back.
+        let saved = fs::read_dir(&store).unwrap().next().unwrap().unwrap().path();
+        let text = fs::read_to_string(&saved).unwrap();
+        fs::write(&saved, format!("{text}planted\n")).unwrap();
+        assert_eq!(ask(), ["out", "planted"]);
+        // Saving a file the way editors do (write a copy, rename it over) changes nothing git answers.
+        fs::write(dir.join("src/a.rs.tmp"), "y\n").unwrap();
+        fs::rename(dir.join("src/a.rs.tmp"), dir.join("src/a.rs")).unwrap();
+        assert_eq!(ask(), ["out", "planted"]);
+        // A new folder git ignores is seen, and so is a new rule for a folder already there.
+        fs::create_dir_all(dir.join("gen")).unwrap();
+        fs::write(dir.join("gen/g.rs"), "x\n").unwrap();
+        assert_eq!(ask(), ["gen", "out"]);
+        fs::write(dir.join(".gitignore"), "out/\ngen/\nsrc/\n").unwrap();
+        assert_eq!(ask(), ["gen", "out", "src"]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn outside_a_repository_no_ignored_folders_are_asked_for_or_saved() {
+        let dir = tmp("ignored-no-repo");
+        let store = tmp("ignored-no-repo-store");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join(".gitignore"), "out/\n").unwrap();
+        assert!(ignored_dirs_cached(&dir, Some(&store)).is_empty());
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
     fn glob_and_grep_visit_every_file_of_a_wide_tree_once() {
         let dir = tmp("wide-tree");
         for a in 0..6 {
