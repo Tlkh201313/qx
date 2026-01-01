@@ -170,20 +170,20 @@ fn locate(cwd: &Path) -> Option<(PathBuf, String)> {
 }
 
 /// FNV-1a: unlike `DefaultHasher` its output is fixed forever, and these hashes live on disk.
-struct Fnv(u64);
+pub(crate) struct Fnv(u64);
 
 impl Fnv {
-    fn new() -> Fnv {
+    pub(crate) fn new() -> Fnv {
         Fnv(0xcbf2_9ce4_8422_2325)
     }
     /// Each call is one field: the trailing 0xff keeps ("ab","c") and ("a","bc") apart.
-    fn write(&mut self, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
         for &b in bytes.iter().chain(&[0xff]) {
             self.0 ^= u64::from(b);
             self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
         }
     }
-    fn hex(&self) -> String {
+    pub(crate) fn hex(&self) -> String {
         format!("{:016x}", self.0)
     }
 }

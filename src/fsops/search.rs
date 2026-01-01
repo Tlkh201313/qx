@@ -1219,11 +1219,22 @@ where
     if starts.is_empty() {
         return (vec![init()], Vec::new(), true);
     }
+    let ignored = if all { IgnoredDirs::default() } else { git_ignored_dirs(root) };
+    walk_pruned(root, all, ignored, starts, limit, init, visit)
+}
+
+/// `walk_from` once `starts` are checked, leaving out the folders `ignored` names.
+fn walk_pruned<S, I, F>(root: &Path, all: bool, ignored: IgnoredDirs, starts: Vec<(PathBuf, usize)>, limit: usize, init: I, visit: F) -> (Vec<S>, Vec<String>, bool)
+where
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(&mut S, &Path, &FileMeta) + Sync,
+{
     let walk = Walk {
         root,
         all,
         limit,
-        ignored: if all { IgnoredDirs::default() } else { git_ignored_dirs(root) },
+        ignored,
         skipped: Mutex::new(std::collections::BTreeSet::new()),
         state: Mutex::new(WalkState {
             pending: starts.len(),
@@ -1479,8 +1490,9 @@ pub(crate) fn git_ignores_dir(root: &Path, rel: &str) -> Option<bool> {
 
 /// Folders below `root` that git ignores (`scratch`, `.worktrees`, `a/out`: `/`-separated, relative to
 /// `root`), so a search does not read old copies and build output that `skip_dir` has no name for.
-/// Git is asked once per root per half minute. Empty when git is missing, `root` is no repository,
-/// `root` is itself ignored (it was asked for by name), or git takes over three seconds.
+/// In memory git is asked once per root per half minute; past that the copy saved on disk is reused while
+/// `ignore_stamp` holds. Empty when git is missing, `root` is no repository, `root` is itself ignored (it
+/// was asked for by name), or git takes over three seconds.
 pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
     const FRESH: std::time::Duration = std::time::Duration::from_secs(30);
     if let Ok(cache) = IGNORED_CACHE.lock() {
@@ -1488,7 +1500,7 @@ pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
             return hit.clone();
         }
     }
-    let found: IgnoredDirs = std::sync::Arc::new(ask_git_for_ignored_dirs(root));
+    let found: IgnoredDirs = std::sync::Arc::new(ignored_dirs_cached(root, ignored_cache_dir().as_deref()));
     if let Ok(mut cache) = IGNORED_CACHE.lock() {
         cache.retain(|(p, at, _)| p != root && at.elapsed() < FRESH);
         if cache.len() >= 8 {
@@ -1550,6 +1562,157 @@ fn ask_git_for_ignored_dirs(root: &Path) -> std::collections::HashSet<String> {
         }
     }
     dirs
+}
+
+/// Where `git_ignored_dirs` keeps git's answer between processes: `%LOCALAPPDATA%\qx\ignored` (else
+/// `%TEMP%`). None in tests, so the suite never writes into the user's profile.
+fn ignored_cache_dir() -> Option<PathBuf> {
+    (!cfg!(test)).then(|| std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("qx").join("ignored"))
+}
+
+/// git's ignored folders for `root`, reused from the copy saved in `store` while `ignore_stamp` still
+/// matches, so a fresh process does not start git for a tree that has not changed. Outside a repository
+/// git has no answer to give.
+fn ignored_dirs_cached(root: &Path, store: Option<&Path>) -> std::collections::HashSet<String> {
+    if std::env::var_os("GIT_DIR").is_some() {
+        return ask_git_for_ignored_dirs(root);
+    }
+    let Some(top) = root.ancestors().find(|d| d.join(".git").exists()) else {
+        return std::collections::HashSet::new();
+    };
+    let saved = store.map(|s| {
+        let mut key = crate::history::Fnv::new();
+        key.write(root.to_string_lossy().to_lowercase().as_bytes());
+        s.join(format!("{}.txt", key.hex()))
+    });
+    if let Some((stamp, dirs)) = saved.as_deref().and_then(read_ignored) {
+        if ignore_stamp(root, top, &dirs).is_some_and(|now| now == stamp) {
+            return dirs;
+        }
+    }
+    let dirs = ask_git_for_ignored_dirs(root);
+    if let (Some(file), Some(stamp)) = (saved, ignore_stamp(root, top, &dirs)) {
+        write_ignored(&file, &stamp, &dirs);
+    }
+    dirs
+}
+
+fn read_ignored(file: &Path) -> Option<(String, std::collections::HashSet<String>)> {
+    let text = fs::read_to_string(file).ok()?;
+    let mut lines = text.lines();
+    let stamp = lines.next()?.to_string();
+    Some((stamp, lines.map(str::to_string).collect()))
+}
+
+// shortcut: one small file per walked root, never pruned; add an age sweep if the folder grows past a few thousand files.
+fn write_ignored(file: &Path, stamp: &str, dirs: &std::collections::HashSet<String>) {
+    let mut text = format!("{stamp}\n");
+    for d in dirs {
+        text.push_str(d);
+        text.push('\n');
+    }
+    // Written aside and renamed over it, so a process reading the file never sees half of one.
+    let part = file.with_extension(format!("{}.part", std::process::id()));
+    let saved = file.parent().is_some_and(|d| fs::create_dir_all(d).is_ok()) && fs::write(&part, text).is_ok() && fs::rename(&part, file).is_ok();
+    if !saved {
+        let _ = fs::remove_file(&part);
+    }
+}
+
+/// A hash of what git's ignored-folder answer for `root` rests on: each folder holding a file that a
+/// walk reaches (leaving out `ignored` and the generated ones), the `.gitignore` files on the way and
+/// above `root` up to the repository at `top`, and git's own exclude and config files. None when the walk
+/// could not see every file, so a partial tree is never taken for an unchanged one.
+fn ignore_stamp(root: &Path, top: &Path, ignored: &std::collections::HashSet<String>) -> Option<String> {
+    #[derive(Default)]
+    struct Seen {
+        last: PathBuf,
+        dirs: Vec<PathBuf>,
+        rules: Vec<PathBuf>,
+        files: usize,
+    }
+    let (parts, _, complete) = walk_pruned(
+        root,
+        false,
+        std::sync::Arc::new(ignored.clone()),
+        vec![(root.to_path_buf(), 0)],
+        MAX_WALK_DEPTH,
+        Seen::default,
+        |seen: &mut Seen, path: &Path, _: &FileMeta| {
+            seen.files += 1;
+            if let Some(dir) = path.parent().filter(|d| *d != seen.last.as_path()) {
+                seen.last = dir.to_path_buf();
+                seen.dirs.push(dir.to_path_buf());
+            }
+            if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".gitignore")) {
+                seen.rules.push(path.to_path_buf());
+            }
+        },
+    );
+    let (mut dirs, mut rules, mut files) = (Vec::new(), Vec::new(), 0);
+    for seen in parts {
+        dirs.extend(seen.dirs);
+        rules.extend(seen.rules);
+        files += seen.files;
+    }
+    if !complete || files >= MAX_WALK_FILES {
+        return None;
+    }
+    dirs.sort();
+    rules.extend(root.ancestors().skip(1).take_while(|d| d.starts_with(top)).map(|d| d.join(".gitignore")));
+    rules.sort();
+    rules.extend(git_rule_files(top));
+    let mut h = crate::history::Fnv::new();
+    for d in &dirs {
+        h.write(d.as_os_str().as_encoded_bytes());
+    }
+    for f in &rules {
+        h.write(f.as_os_str().as_encoded_bytes());
+        match fs::metadata(f) {
+            Ok(m) => {
+                let at = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                h.write(&m.len().to_le_bytes());
+                h.write(&at.to_le_bytes());
+            }
+            Err(_) => h.write(b"-"),
+        }
+    }
+    Some(format!("v1:{}", h.hex()))
+}
+
+/// The files besides `.gitignore` that git takes ignore rules, or where to find them, from: the
+/// repository's `info/exclude` and config (a worktree's own too), the user's config and ignore file,
+/// Git for Windows' system config, and every `core.excludesFile` those name.
+fn git_rule_files(top: &Path) -> Vec<PathBuf> {
+    let dot_git = top.join(".git");
+    // A worktree's `.git` is a file naming its git folder, and that folder names the shared one.
+    let git_dir = fs::read_to_string(&dot_git)
+        .ok()
+        .and_then(|s| s.trim().strip_prefix("gitdir:").map(|g| top.join(g.trim())))
+        .unwrap_or(dot_git);
+    let common = fs::read_to_string(git_dir.join("commondir")).map_or_else(|_| git_dir.clone(), |c| git_dir.join(c.trim()));
+    let home = crate::resolve::home_dir();
+    let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let mut files = vec![common.join("info").join("exclude"), common.join("config"), git_dir.join("config.worktree")];
+    files.extend(home.as_ref().map(|h| h.join(".gitconfig")));
+    files.extend(config_home.iter().flat_map(|c| [c.join("git").join("config"), c.join("git").join("ignore")]));
+    if let Some(git) = crate::resolve::find_on_path("git").as_deref().and_then(Path::parent).and_then(Path::parent) {
+        files.extend([git.join("etc").join("gitconfig"), git.join("mingw64").join("etc").join("gitconfig")]);
+    }
+    let mut named = Vec::new();
+    for config in files.iter().filter_map(|f| fs::read_to_string(f).ok()) {
+        for (key, value) in config.lines().filter_map(|line| line.split_once('=')) {
+            if key.trim().eq_ignore_ascii_case("excludesfile") {
+                let value = value.trim().trim_matches('"');
+                named.push(match (value.strip_prefix("~/"), &home) {
+                    (Some(rest), Some(h)) => h.join(rest),
+                    _ => PathBuf::from(value),
+                });
+            }
+        }
+    }
+    files.extend(named);
+    files
 }
 
 /// Whether the folder part of a pattern lies in or under a folder git ignores: it is asked for by name.
