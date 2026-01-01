@@ -356,28 +356,27 @@ fn parse_ps_src_dst(args: &[String], kind: PsKind) -> Option<PsSrcDst> {
     })
 }
 
+/// `src`'s metadata, or the reply when it cannot be read: `missing()` when it does not exist (nothing
+/// under `-ErrorAction SilentlyContinue`), and real PowerShell under it for any other error.
+fn ps_src_metadata(cmdlet: &str, src: &Path, ignore_missing: bool, missing: impl FnOnce() -> String) -> Result<fs::Metadata, Option<BuiltinOut>> {
+    match fs::symlink_metadata(src) {
+        Ok(m) => Ok(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Some(if ignore_missing { ok(String::new()) } else { fail(missing()) })),
+        Err(e) => Err((!ignore_missing).then(|| fail(format!("{cmdlet}: {}: {e}", src.display())))),
+    }
+}
+
 /// `Copy-Item` / `cpi` for single files and recursive directory trees. Declines wildcards,
 /// provider paths, non-recursive directory copies, and unsupported flags to real PowerShell.
 fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     let p = parse_ps_src_dst(args, PsKind::Copy)?;
     let src = path_of(cwd, &p.src);
     let dst = path_of(cwd, &p.dst);
-    let md = match fs::symlink_metadata(&src) {
+    let md = match ps_src_metadata("Copy-Item", &src, p.ignore_missing, || {
+        format!("Copy-Item: Cannot find path '{}' because it does not exist.", src.display())
+    }) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Some(if p.ignore_missing {
-                ok(String::new())
-            } else {
-                fail(format!("Copy-Item: Cannot find path '{}' because it does not exist.", src.display()))
-            });
-        }
-        Err(e) => {
-            return if p.ignore_missing {
-                None
-            } else {
-                Some(fail(format!("Copy-Item: {}: {e}", src.display())))
-            };
-        }
+        Err(out) => return out,
     };
     if md.file_type().is_symlink() || (md.is_dir() && (!p.recursive || has_link(&src, 0))) {
         return None;
@@ -416,22 +415,11 @@ fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     let p = parse_ps_src_dst(args, PsKind::Move)?;
     let src = path_of(cwd, &p.src);
     let dst = path_of(cwd, &p.dst);
-    let md = match fs::symlink_metadata(&src) {
+    let md = match ps_src_metadata("Move-Item", &src, p.ignore_missing, || {
+        format!("Move-Item: Cannot find path '{}' because it does not exist.", src.display())
+    }) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Some(if p.ignore_missing {
-                ok(String::new())
-            } else {
-                fail(format!("Move-Item: Cannot find path '{}' because it does not exist.", src.display()))
-            });
-        }
-        Err(e) => {
-            return if p.ignore_missing {
-                None
-            } else {
-                Some(fail(format!("Move-Item: {}: {e}", src.display())))
-            };
-        }
+        Err(out) => return out,
     };
     if md.file_type().is_symlink() {
         return None;
@@ -454,14 +442,8 @@ fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             .is_some_and(|s| fs::canonicalize(&target).ok().as_ref() == Some(&s));
         if !same {
             if !p.force {
-                return if p.ignore_missing {
-                    None
-                } else {
-                    Some(fail(format!(
-                        "Move-Item: Cannot create a file when that file already exists: {}",
-                        target.display()
-                    )))
-                };
+                return (!p.ignore_missing)
+                    .then(|| fail(format!("Move-Item: Cannot create a file when that file already exists: {}", target.display())));
             }
             if md.is_dir() || tmd.is_dir() || tmd.file_type().is_symlink() {
                 return None;
@@ -473,11 +455,7 @@ fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         Ok(()) => Some(ok(String::new())),
         Err(e) if matches!(e.raw_os_error(), Some(17 | 18)) => {
             if let Err(e2) = move_across(&src, &target) {
-                return if p.ignore_missing {
-                    None
-                } else {
-                    Some(fail(format!("Move-Item: {} -> {}: {e}; {e2}", src.display(), target.display())))
-                };
+                return (!p.ignore_missing).then(|| fail(format!("Move-Item: {} -> {}: {e}; {e2}", src.display(), target.display())));
             }
             let gone = if md.is_dir() {
                 remove_tree(&src, p.force)
@@ -494,13 +472,7 @@ fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                 Err(e) => Some(fail(format!("Move-Item: {}: copied, but removing the source failed: {e}", src.display()))),
             }
         }
-        Err(e) => {
-            if p.ignore_missing {
-                None
-            } else {
-                Some(fail(format!("Move-Item: {} -> {}: {e}", src.display(), target.display())))
-            }
-        }
+        Err(e) => (!p.ignore_missing).then(|| fail(format!("Move-Item: {} -> {}: {e}", src.display(), target.display()))),
     }
 }
 
@@ -509,33 +481,17 @@ fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 fn cmd_rename_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     let p = parse_ps_src_dst(args, PsKind::Rename)?;
     if p.dst.contains(['/', '\\', ':']) || matches!(p.dst.as_str(), "." | "..") {
-        return if p.ignore_missing {
-            None
-        } else {
-            Some(fail(format!(
-                "Rename-Item: Cannot rename the specified target '{}', because it represents a path or device name.",
-                p.dst
-            )))
-        };
+        return (!p.ignore_missing).then(|| {
+            fail(format!("Rename-Item: Cannot rename the specified target '{}', because it represents a path or device name.", p.dst))
+        });
     }
     let src = path_of(cwd, &p.src);
     src.file_name()?;
-    let md = match fs::symlink_metadata(&src) {
+    let md = match ps_src_metadata("Rename-Item", &src, p.ignore_missing, || {
+        format!("Rename-Item: Cannot rename because item at '{}' does not exist.", src.display())
+    }) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Some(if p.ignore_missing {
-                ok(String::new())
-            } else {
-                fail(format!("Rename-Item: Cannot rename because item at '{}' does not exist.", src.display()))
-            });
-        }
-        Err(e) => {
-            return if p.ignore_missing {
-                None
-            } else {
-                Some(fail(format!("Rename-Item: {}: {e}", src.display())))
-            };
-        }
+        Err(out) => return out,
     };
     if md.file_type().is_symlink() {
         return None;
@@ -546,25 +502,13 @@ fn cmd_rename_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             .ok()
             .is_some_and(|s| fs::canonicalize(&target).ok().as_ref() == Some(&s));
         if !same {
-            return if p.ignore_missing {
-                None
-            } else {
-                Some(fail(format!(
-                    "Rename-Item: Cannot create a file when that file already exists: {}",
-                    target.display()
-                )))
-            };
+            return (!p.ignore_missing)
+                .then(|| fail(format!("Rename-Item: Cannot create a file when that file already exists: {}", target.display())));
         }
     }
     match fs::rename(&src, &target) {
         Ok(()) => Some(ok(String::new())),
-        Err(e) => {
-            if p.ignore_missing {
-                None
-            } else {
-                Some(fail(format!("Rename-Item: {} -> {}: {e}", src.display(), target.display())))
-            }
-        }
+        Err(e) => (!p.ignore_missing).then(|| fail(format!("Rename-Item: {} -> {}: {e}", src.display(), target.display()))),
     }
 }
 
@@ -2826,18 +2770,11 @@ fn cmd_which(args: &[String]) -> Option<BuiltinOut> {
 
 fn cmd_basename(args: &[String]) -> Option<BuiltinOut> {
     // A second operand is a suffix to strip.
-    if args.len() != 1 || args.iter().any(|a| a.starts_with('-')) {
+    let [a] = args else { return None };
+    if a.starts_with('-') {
         return None;
     }
-    let mut out = String::new();
-    for a in args {
-        let p = Path::new(a);
-        out.push_str(&format!(
-            "{}\n",
-            p.file_name().unwrap_or_default().to_string_lossy()
-        ));
-    }
-    Some(ok(out))
+    Some(ok(format!("{}\n", Path::new(a).file_name().unwrap_or_default().to_string_lossy())))
 }
 
 fn cmd_dirname(args: &[String]) -> Option<BuiltinOut> {
