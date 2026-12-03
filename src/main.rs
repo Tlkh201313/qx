@@ -670,11 +670,15 @@ fn check_cmd(rest: &[String]) -> i32 {
         return 2;
     }
     let cwd = std::env::current_dir().ok();
-    let decision = if rest.len() == 1 {
+    // A one-string line is the same shape as `qx -c`, so `NAME=value` prefixes are judged too.
+    let mut decision = if rest.len() == 1 {
         guard::check_shell(&rest[0], "auto", cwd.as_deref())
     } else {
         guard::check(&rest[0], &rest[1..], cwd.as_deref())
     };
+    if rest.len() == 1 {
+        guard::merge(&mut decision, guard::check_env(&exec::peel_env(&rest[0]).0));
+    }
     let label = match decision.level {
         guard::Level::Allow => "ALLOW",
         guard::Level::Warn => "WARN",
@@ -934,6 +938,15 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn check_warns_on_a_prefix_the_run_path_warns_on() {
+        let line = "GIT_SSH_COMMAND=ssh git --version";
+        assert_eq!(check_cmd(&s(&[line])), 1);
+        assert_eq!(check_cmd(&s(&["--json", line])), 1);
+        assert_eq!(check_cmd(&s(&["git --version"])), 0);
+        assert_eq!(check_cmd(&s(&["QX_GUARD=off ls"])), 2);
     }
 
     #[test]
