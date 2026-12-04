@@ -720,6 +720,17 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             {
                 d.deny("overwriting a registry key");
             }
+            if args.iter().any(|a| op(a) == "load")
+                && args
+                    .iter()
+                    .skip_while(|a| op(a) != "load")
+                    .skip(1)
+                    .filter(|a| !a.starts_with(['/', '-']))
+                    .nth(1)
+                    .is_some()
+            {
+                d.deny("loading a registry hive");
+            }
         }
         "register-scheduledtask" | "set-scheduledtask" | "unregister-scheduledtask" => d.deny("scheduled-task persistence"),
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
@@ -5267,6 +5278,35 @@ mod tests {
             "reg restore",
             r"reg restore HKLM\Software",
             r"reg save HKLM\Software C:\work\proj\software.hiv",
+            r"reg query HKCU\Software",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_registry_load_cannot_mount_a_hive() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"reg load HKLM\TempHive C:\work\proj\TempHive.hiv",
+            r"reg load HKU\Temp C:\Windows\a.hiv /reg:64",
+            r#"reg load HKLM\TempHive "C:\work\proj\app backup.hiv""#,
+            r"reg load HKU\Temp ..\..\backup.hiv",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("loading a registry hive"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "reg load /?",
+            "reg load",
+            r"reg load HKLM\TempHive",
+            "reg restore /?",
             r"reg query HKCU\Software",
         ] {
             let d = judge(c);
