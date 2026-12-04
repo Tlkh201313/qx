@@ -429,11 +429,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         }
         "set-acl" => d.warn("changing file permissions"),
         "docker" => {
-            let j = joined().to_ascii_lowercase();
-            if j.contains("system prune")
-                || j.contains("volume rm")
-                || j.contains(" volume prune")
-                || j.split_whitespace().any(|w| w == "rmi")
+            let pair = |a: &str, b: &str| {
+                args.windows(2).any(|p| p[0].eq_ignore_ascii_case(a) && p[1].eq_ignore_ascii_case(b))
+            };
+            if pair("system", "prune")
+                || pair("volume", "rm")
+                || pair("volume", "prune")
+                || args.iter().any(|a| a.eq_ignore_ascii_case("rmi"))
             {
                 d.warn("removes containers, images, or volumes");
             }
@@ -4337,6 +4339,30 @@ mod tests {
         }
         for c in [r"reg delete HKCU\Software\X /f", "bcdedit /? /delete {current}", "at /? 10:00 calc.exe"] {
             assert!(denied(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn removal_words_are_adjacent_subcommands() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "docker volume rm data",
+            "docker volume prune -f",
+            "docker system prune",
+            "docker rmi app:latest",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("removes containers"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "docker run --name myvolume rm",
+            "docker run --name myvolume busybox",
+            "docker volume ls",
+            "docker images",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
