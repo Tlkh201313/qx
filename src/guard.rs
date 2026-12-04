@@ -953,45 +953,18 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             }
         }
         "fsutil"
-            if args.iter().any(|a| op(a) == "repair") && args.iter().any(|a| op(a) == "set") =>
+            if args.iter().any(|a| op(a) == "repair")
+                && args.iter().any(|a| op(a) == "set")
+                && repair_volume_and_number(args, "set") =>
         {
-            let volume = args.iter().any(|a| {
-                let t = a.trim_matches('"');
-                let name = op(t);
-                !matches!(name.as_str(), "repair" | "set") && (t.contains(':') || t.starts_with(r"\\"))
-            });
-            let flag = args.iter().any(|a| {
-                let name = op(a.trim_matches('"'));
-                let digits = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
-                let hex = name
-                    .strip_prefix("0x")
-                    .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()));
-                digits || hex
-            });
-            if volume && flag {
-                d.deny("setting repair state");
-            }
+            d.deny("setting repair state");
         }
         "fsutil"
-            if args.iter().any(|a| op(a) == "repair") && args.iter().any(|a| op(a) == "initiate") =>
+            if args.iter().any(|a| op(a) == "repair")
+                && args.iter().any(|a| op(a) == "initiate")
+                && repair_volume_and_number(args, "initiate") =>
         {
-            let volume = args.iter().any(|a| {
-                let t = a.trim_matches('"');
-                let name = op(t);
-                !matches!(name.as_str(), "repair" | "initiate")
-                    && (t.contains(':') || t.starts_with(r"\\"))
-            });
-            let reference = args.iter().any(|a| {
-                let name = op(a.trim_matches('"'));
-                let digits = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
-                let hex = name
-                    .strip_prefix("0x")
-                    .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()));
-                digits || hex
-            });
-            if volume && reference {
-                d.deny("initiating a file repair");
-            }
+            d.deny("initiating a file repair");
         }
         "takeown" => {
             let mut named = false;
@@ -2102,6 +2075,23 @@ fn file_and_length(args: &[String], verb: &str) -> bool {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
     };
     args.iter().filter(|a| extra(a)).count() >= 2 && args.iter().any(|a| extra(a) && digits(a))
+}
+
+fn repair_volume_and_number(args: &[String], verb: &str) -> bool {
+    let volume = args.iter().any(|a| {
+        let t = a.trim_matches('"');
+        let name = op(t);
+        name != "repair" && name != verb && (t.contains(':') || t.starts_with(r"\\"))
+    });
+    let number = args.iter().any(|a| {
+        let name = op(a.trim_matches('"'));
+        let digits = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
+        let hex = name
+            .strip_prefix("0x")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()));
+        digits || hex
+    });
+    volume && number
 }
 
 /// `-Name:lsass` is one token. The value is the part after the colon; anything else is the whole word.
