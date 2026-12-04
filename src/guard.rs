@@ -590,12 +590,16 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 "explorer.exe",
                 "csrss.exe",
                 "winlogon.exe",
+                "wininit.exe",
                 "lsass.exe",
                 "services.exe",
+                "smss.exe",
                 "svchost.exe",
             ];
-            if args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "/f" | "-f"))
-                && CRITICAL.iter().any(|p| j.contains(p)) {
+            let force = args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "/f" | "-f"));
+            let listed = CRITICAL.iter().any(|p| j.contains(p));
+            let system = args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "system" | "system.exe"));
+            if force && (listed || system) {
                 d.deny("force-killing a critical Windows process");
             }
         }
@@ -4408,6 +4412,19 @@ mod tests {
             r"taskkill /FO TABLE /IM lsass.exe",
             r"taskkill /F /IM notepad.exe",
         ] {
+            let d = judge(c);
+            assert!(d.allowed(), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn session_images_are_critical() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [r"taskkill /F /IM wininit.exe", r"taskkill /F /IM smss.exe", r"taskkill /F /IM System"] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("force-killing"), "{c}: {}", d.summary());
+        }
+        for c in [r"taskkill /IM wininit.exe", r"taskkill /F /IM system32.exe", r"taskkill /F /IM notepad.exe"] {
             let d = judge(c);
             assert!(d.allowed(), "{c}: {}", d.summary());
         }
