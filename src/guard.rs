@@ -616,18 +616,17 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.warn("changing file permissions");
             }
         }
-        "wmic" => {
-            let creates = args.windows(2).enumerate().any(|(i, w)| {
-                w[0].eq_ignore_ascii_case("call")
-                    && w[1].eq_ignore_ascii_case("create")
-                    && !args.get(i.wrapping_sub(1)).is_some_and(|p| p.eq_ignore_ascii_case("get"))
-            });
-            if creates {
+        "wmic" => match wmic_verb_at(args) {
+            Some(i)
+                if args[i].eq_ignore_ascii_case("call")
+                    && args.get(i + 1).is_some_and(|a| a.eq_ignore_ascii_case("create")) =>
+            {
                 d.deny("wmic process creation");
-            } else {
-                d.warn("wmic can modify the system");
             }
-        }
+            Some(i) if matches!(args[i].to_ascii_lowercase().as_str(), "get" | "list" | "assoc") => {}
+            None => {}
+            _ => d.warn("wmic can modify the system"),
+        },
         "mshta" | "rundll32" | "regsvr32" => {
             d.warn("LOLBin commonly abused for download/execution")
         }
@@ -1547,6 +1546,33 @@ fn base_name(program: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or(program)
         .to_ascii_lowercase()
+}
+
+/// Index of the wmic verb. Leading switches, the alias, and a where clause are not the verb.
+/// `path` and `class` take the next word as the class name.
+fn wmic_verb_at(args: &[String]) -> Option<usize> {
+    const VERBS: &[&str] = &["get", "list", "call", "set", "create", "delete", "assoc"];
+    let is_verb = |s: &str| VERBS.iter().any(|v| s.eq_ignore_ascii_case(v));
+    let mut i = 0;
+    while args.get(i).is_some_and(|a| a.starts_with('/') || a.starts_with('-')) {
+        i += 1;
+    }
+    if let Some(a) = args.get(i) {
+        if !is_verb(a) {
+            let meta = a.eq_ignore_ascii_case("path") || a.eq_ignore_ascii_case("class");
+            i += 1;
+            if meta {
+                i += 1;
+            }
+        }
+    }
+    if args.get(i).is_some_and(|a| a.eq_ignore_ascii_case("where")) {
+        i += 1;
+        while args.get(i).is_some_and(|a| !is_verb(a) && !a.starts_with('/') && !a.starts_with('-')) {
+            i += 1;
+        }
+    }
+    args.get(i).filter(|a| is_verb(a)).map(|_| i)
 }
 
 /// Subcommand after global options, skipping option values (`git -C dir push`, `kubectl -n ns delete`).
@@ -4656,8 +4682,42 @@ mod tests {
         }
         for c in ["wmic os get call create", "wmic bios get serialnumber"] {
             let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_wmic_query_is_not_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in ["wmic process call create notepad.exe", "wmic path Win32_Process call create cmd"] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("process creation"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "wmic process call terminate",
+            "wmic service where name=\"bits\" call stopservice",
+            "wmic process set priority=64",
+            "wmic environment create name=\"x\",variablevalue=\"y\"",
+            "wmic process delete",
+        ] {
+            let d = judge(c);
             assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
             assert!(d.summary().contains("wmic can modify"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "wmic process get name",
+            "wmic process list brief",
+            "wmic bios get serialnumber",
+            "wmic os get call create",
+            "wmic process where name=\"notepad.exe\" get processid",
+            "wmic /node:localhost process get name",
+            "wmic path Win32_Process get name",
+            "wmic /?",
+            "wmic process",
+            "wmic process assoc",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
