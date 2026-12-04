@@ -931,6 +931,19 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("setting a short file name");
             }
         }
+        "fsutil" if args.iter().any(|a| op(a) == "createnew") => {
+            let extra = |a: &String| {
+                let name = op(a.trim_matches('"'));
+                !matches!(name.as_str(), "file" | "createnew")
+            };
+            let digits = |a: &String| {
+                let name = op(a.trim_matches('"'));
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
+            };
+            if args.iter().filter(|a| extra(a)).count() >= 2 && args.iter().any(|a| extra(a) && digits(a)) {
+                d.deny("creating a file");
+            }
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -5853,6 +5866,37 @@ mod tests {
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_new_file_of_a_length_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil file createNew C:\work\proj\sample.txt 1000",
+            "fsutil file createnew sample.txt 0",
+            "fsutil file createNew 1000 sample.txt",
+            "fsutil file createNew \"C:\\work\\proj\\a file.txt\" \"1000\"",
+            "fsutil file createNew 1000 2000",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("creating a file"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil file createNew",
+            "fsutil file createNew sample.txt",
+            "fsutil file createNew 1000",
+            r"fsutil file queryFileID C:\work\proj\sample.txt",
+            r"fsutil file setShortName C:\work\proj\sample.txt testfile",
+        ] {
+            let d = judge(c);
+            if c.contains("setShortName") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting a short file name"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
         }
     }
 
