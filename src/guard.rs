@@ -1607,20 +1607,30 @@ fn named_execution_policy(args: &[String]) -> Option<String> {
     None
 }
 
-/// A bitsadmin command that only lists or queries jobs, or prints help.
-/// A job name may follow the query. A transfer, create, or other switch still warns.
+/// A bitsadmin command that only lists, monitors, or queries jobs, or prints help.
+/// A job name may follow the query. A transfer, a setter, or a service repair still warns.
 fn bitsadmin_reports(args: &[String]) -> bool {
     let mut saw = false;
-    for a in args {
-        let s = a.trim_matches('"');
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].trim_matches('"');
         let lower = s.to_ascii_lowercase();
         match lower.as_str() {
-            "/?" | "-?" | "/help" | "-help" | "/list" | "/listfiles" | "/info" | "-info" => saw = true,
-            "/allusers" | "/verbose" => {}
+            "/?" | "-?" | "/help" | "-help" | "/list" | "/listfiles" | "/info" | "-info" | "/monitor"
+            | "-monitor" => saw = true,
+            "/allusers" | "/verbose" | "/refresh" => {}
+            "/util" | "-util" => match args.get(i + 1).map(|a| a.trim_matches('"').to_ascii_lowercase()).as_deref() {
+                Some("/version" | "-version" | "/getieproxy" | "-getieproxy" | "/help" | "-help") => {
+                    saw = true;
+                    i += 1;
+                }
+                _ => return false,
+            },
             other if other.starts_with("/get") || other.starts_with("-get") => saw = true,
             _ if saw && !s.starts_with('/') && !s.starts_with('-') => {}
             _ => return false,
         }
+        i += 1;
     }
     saw
 }
@@ -4783,6 +4793,31 @@ mod tests {
             assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
         }
         for c in ["bitsadmin /getstate myjob", "bitsadmin /GetErrorCount myjob", "bitsadmin /getnotifycmdline myjob"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_job_monitor_is_not_a_download() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"bitsadmin /transfer job http://example/a C:\work\a",
+            "bitsadmin /util /setieproxy myjob AUTODETECT",
+            "bitsadmin /util /repairservice",
+            "bitsadmin /refresh 15",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "bitsadmin /monitor",
+            "bitsadmin /monitor /allusers",
+            "bitsadmin /monitor /refresh 15",
+            "bitsadmin /util /version",
+            "bitsadmin /util /getieproxy",
+        ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
