@@ -412,10 +412,9 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             d.warn("changing a Windows service")
         }
         "netsh" => {
-            let j = joined().to_ascii_lowercase();
-            if j.contains("advfirewall")
-                && (j.contains("set") || j.contains("off") || j.contains("disable"))
-            {
+            let firewall = args.iter().any(|a| a.eq_ignore_ascii_case("advfirewall"));
+            let changes = args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "set" | "off" | "disable" | "reset"));
+            if firewall && changes {
                 d.deny("changing the Windows firewall");
             } else {
                 d.warn("netsh changes network/system configuration");
@@ -4495,6 +4494,28 @@ mod tests {
         for c in [r"net use Z: \\server\users /add", "net user bob", "net user bob /active:yes"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn firewall_change_is_its_own_word() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "netsh advfirewall set allprofiles state off",
+            "netsh advfirewall set currentprofile state off",
+            "netsh advfirewall reset",
+        ] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("changing the Windows firewall"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "netsh advfirewall firewall show rule name=Office",
+            "netsh advfirewall firewall show rule name=disabled",
+            "netsh interface show interface",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("netsh changes"), "{c}: {}", d.summary());
         }
     }
 
