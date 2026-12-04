@@ -574,11 +574,16 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         }
         "stop-process" | "spps" => {
             const CRITICAL: &[&str] = &["explorer", "csrss", "winlogon", "wininit", "lsass", "services", "smss", "svchost", "system"];
-            let names = args.iter().flat_map(|a| a.split(',')).map(str::to_ascii_lowercase);
+            let names = args.iter().flat_map(|a| switch_value(a).split(',')).map(str::to_ascii_lowercase);
             let by_name = names.clone().any(|n| CRITICAL.contains(&n.trim_end_matches(".exe")));
             // System, Idle and the kernel's own pids: stopping them takes the machine down.
             let by_id = args.windows(2).any(|w| {
                 matches!(w[0].to_ascii_lowercase().as_str(), "-id" | "-processid") && w[1].parse::<u32>().is_ok_and(|n| n <= 4)
+            }) || args.iter().any(|a| {
+                let t = a.trim_matches('"');
+                let Some((name, val)) = t.strip_prefix('-').and_then(|s| s.split_once(':')) else { return false };
+                matches!(name.to_ascii_lowercase().as_str(), "id" | "processid")
+                    && val.trim_matches('"').parse::<u32>().is_ok_and(|n| n <= 4)
             });
             if by_name || by_id {
                 d.deny("stopping a critical Windows process");
@@ -1502,6 +1507,15 @@ fn first_word(args: &[String]) -> Option<String> {
 /// A switch word without its one leading `/` or `-`, lowercased: `/Create` is `create`.
 fn op(a: &str) -> String {
     a.strip_prefix(['/', '-']).unwrap_or(a).to_ascii_lowercase()
+}
+
+/// `-Name:lsass` is one token. The value is the part after the colon; anything else is the whole word.
+fn switch_value(a: &str) -> &str {
+    let a = a.trim_matches('"');
+    match a.strip_prefix('-').and_then(|s| s.split_once(':')) {
+        Some((_, v)) => v.trim_matches('"'),
+        None => a,
+    }
 }
 
 /// The operation word of `reg`, `schtasks` and `sc`: the first argument that is not a `\\server`
@@ -3728,6 +3742,32 @@ mod tests {
             assert!(denied(bad), "{bad}");
         }
         assert!(!denied("Stop-Process -Name notepad") && !denied("Stop-Process -Id 4242"));
+    }
+
+    #[test]
+    fn colon_switch_still_names_the_process() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "Stop-Process -Name lsass",
+            "Stop-Process -Name:lsass",
+            "Stop-Process -Name:lsass.exe",
+            "Stop-Process -Name:explorer,csrss",
+            "spps -Id 4",
+            "Stop-Process -Id:4",
+            "Stop-Process -ProcessId:0",
+        ] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("stopping a critical"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "Stop-Process -Name notepad",
+            "Stop-Process -Name:notepad",
+            "Stop-Process -Id 1000",
+            "Stop-Process -Id:1000",
+        ] {
+            let d = judge(c);
+            assert!(d.allowed(), "{c}: {}", d.summary());
+        }
     }
 
     #[test]
