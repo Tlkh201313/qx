@@ -687,6 +687,17 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             {
                 d.deny("registry autostart persistence");
             }
+            if args.iter().any(|a| op(a) == "export") {
+                let file = args
+                    .iter()
+                    .skip_while(|a| op(a) != "export")
+                    .skip(1)
+                    .filter(|a| !a.starts_with(['/', '-']))
+                    .nth(1);
+                if let Some(file) = file {
+                    deny_if_protected(file.trim_matches('"'), cwd, &mut d);
+                }
+            }
         }
         "register-scheduledtask" | "set-scheduledtask" | "unregister-scheduledtask" => d.deny("scheduled-task persistence"),
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
@@ -5147,6 +5158,36 @@ mod tests {
             "wevtutil al /?",
             "wevtutil al",
             "wevtutil gli System",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_registry_export_cannot_land_in_a_protected_path() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"reg export HKLM\Software\Microsoft\Windows\CurrentVersion C:\Windows\backup.reg /y",
+            r"reg export HKCU\Software C:\Windows\Temp\app.reg",
+            r#"reg export HKCU\Software "C:\Windows\app backup.reg""#,
+            r"reg export HKLM\Software ..\..\Windows\backup.reg",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("refusing to write into the Windows directory"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            r"reg export HKCU\Software C:\work\proj\app.reg",
+            r"reg export HKCU\Software app.reg",
+            "reg export /?",
+            "reg export",
+            r"reg query HKCU\Software",
+            r"reg add HKCU\Software\Vendor\Runtime /v x /d y",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
