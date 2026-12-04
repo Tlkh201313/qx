@@ -453,6 +453,9 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 }
             }
         }
+        "powercfg" if powercfg_changes(args) => {
+            d.warn("changing the power configuration");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -1575,6 +1578,18 @@ fn base_name(program: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or(program)
         .to_ascii_lowercase()
+}
+
+/// A powercfg switch that changes a scheme, hibernation, wake, or writes a power report.
+/// A list, a query, and help do not.
+fn powercfg_changes(args: &[String]) -> bool {
+    const CHANGE: &[&str] = &[
+        "change", "x", "changename", "duplicatescheme", "delete", "d", "deletesetting", "setactive", "s",
+        "setacvalueindex", "setdcvalueindex", "import", "export", "setsecuritydescriptor", "hibernate", "h",
+        "deviceenablewake", "devicedisablewake", "requestsoverride", "energy", "batteryreport", "sleepstudy",
+        "srumutil", "systemsleepdiagnostics", "systempowerreport", "powerthrottling", "provisioningxml", "pxml",
+    ];
+    args.iter().any(|a| CHANGE.iter().any(|c| op(a) == *c))
 }
 
 /// Index of the wmic verb. Leading switches, the alias, and a where clause are not the verb.
@@ -4532,6 +4547,39 @@ mod tests {
         for c in ["restart-computer", "stop-computer"] {
             let d = judge(c);
             assert!(!d.allowed(), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_hibernate_switch_changes_power() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "powercfg /hibernate off",
+            "powercfg /h off",
+            "powercfg /hibernate on",
+            "powercfg /hibernate /size 100",
+            "powercfg /hibernate /type reduced",
+            "powercfg /setactive scheme",
+            "powercfg /change monitor-timeout-ac 0",
+            "powercfg /delete scheme",
+            "powercfg /energy",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing the power configuration"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "powercfg /a",
+            "powercfg /q",
+            "powercfg /list",
+            "powercfg /getactivescheme",
+            "powercfg /?",
+            "powercfg",
+            "powercfg /aliases",
+            "powercfg /availablesleepstates",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
