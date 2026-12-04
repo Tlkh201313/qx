@@ -844,6 +844,19 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("wiping free disk space");
         }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "deletejournal")
+                && args.iter().any(|a| {
+                    let t = a.trim_matches('"');
+                    (t.starts_with('/') || t.starts_with('-')) && matches!(op(a).as_str(), "d" | "n")
+                })
+                && args.iter().any(|a| {
+                    let t = a.trim_matches('"');
+                    !t.starts_with(['/', '-']) && !matches!(op(a).as_str(), "usn" | "deletejournal")
+                }) =>
+        {
+            d.deny("deleting a usn journal");
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -5736,6 +5749,36 @@ mod tests {
         for c in ["cipher D:/work", "cipher /s:D:/work", "cipher notes/wip.txt", "cipher C:\\folder"] {
             let d = judge(c);
             assert!(d.allowed(), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_usn_journal_delete_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil usn deletejournal /D C:",
+            r"fsutil usn deletejournal /N C:",
+            r"fsutil usn deleteJournal /d /n D:",
+            "fsutil usn deletejournal \"/D\" \"C:\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("deleting a usn journal"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "fsutil usn deletejournal",
+            "fsutil usn deletejournal /D",
+            "fsutil usn deletejournal /N",
+            r"fsutil usn queryjournal C:",
+            r"fsutil usn readjournal C:",
+            "fsutil fsinfo drives",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
