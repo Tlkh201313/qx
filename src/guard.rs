@@ -549,6 +549,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.warn("changing an event log");
         }
+        "dism"
+            if args
+                .iter()
+                .any(|a| matches!(op(a).as_str(), "disable-feature" | "enable-feature")) =>
+        {
+            d.warn("changing a Windows feature");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4879,6 +4886,29 @@ mod tests {
             "Limit-EventLog -WhatIf:$true -MaximumSize 1028KB System",
             "Limit-EventLog",
             "Get-EventLog -LogName System -Newest 1",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_feature_change_is_warned() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "dism /online /Disable-Feature /FeatureName:TelnetClient",
+            "dism /online /Enable-Feature /FeatureName:TelnetClient",
+            r"dism /Image:C:\test\offline /Disable-Feature /FeatureName:Calc",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing a Windows feature"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "dism /online /Get-Features",
+            "dism /online /Get-FeatureInfo /FeatureName:TelnetClient",
+            "dism /?",
+            "dism",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
