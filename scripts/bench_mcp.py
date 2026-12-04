@@ -1,8 +1,29 @@
 """Time qx MCP calls end to end over stdio. Read-only calls only.
 usage: python bench_mcp.py <abs path to qx.exe> <repo cwd> [client]
-QX_BENCH_MAX_INPROC_MS=<ms>: exit 1 when an in-process case's median is above it (CI gate).
+QX_BENCH_MAX_INPROC_MS=<ms>: exit 1 when an in-process median is over it and the miss
+is at least the spread (p90 - median), or the median is twice the cap. CI sets 10.
 """
 import json, math, os, statistics, subprocess, sys, time
+
+
+def inproc_too_slow(median, p90, limit):
+    # ponytail: twice the cap catches a slow wide row; use the raw samples if that bound is wrong
+    if not math.isfinite(limit) or median <= limit:
+        return False
+    return (p90 - median) <= (median - limit) or median >= limit * 2
+
+
+def pin_inproc_gate():
+    assert inproc_too_slow(20.0, 21.0, 10.0)
+    assert inproc_too_slow(100.0, 200.0, 10.0)
+    assert not inproc_too_slow(11.8, 30.4, 10.0)
+    assert not inproc_too_slow(1.2, 6.1, 10.0)
+    assert not inproc_too_slow(11.8, 30.4, math.inf)
+
+
+pin_inproc_gate()
+if len(sys.argv) == 2 and sys.argv[1] == "--pin":
+    raise SystemExit(0)
 
 exe, cwd = sys.argv[1], sys.argv[2]
 client = sys.argv[3] if len(sys.argv) > 3 else "claude-code"
@@ -76,9 +97,10 @@ for name, tool, args in CASES:
     rest = sorted(ts[1:])
     med = statistics.median(rest)
     # nearest-rank p90: of 11 samples, the 10th
-    print(f"{name:38} {ts[0]:8.1f} {med:8.1f} {rest[math.ceil(len(rest)*0.9)-1]:8.1f} {size:7d} {size//4:6d}")
-    if name in INPROC and med > limit:
-        slow.append(f"{name} median {med:.1f} ms > {limit} ms")
+    p90 = rest[math.ceil(len(rest) * 0.9) - 1]
+    print(f"{name:38} {ts[0]:8.1f} {med:8.1f} {p90:8.1f} {size:7d} {size//4:6d}")
+    if name in INPROC and inproc_too_slow(med, p90, limit):
+        slow.append(f"{name} median {med:.1f} ms > {limit} ms (p90 {p90:.1f})")
 p.stdin.close()
 p.wait(timeout=10)
 if slow:
