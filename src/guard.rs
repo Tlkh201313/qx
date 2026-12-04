@@ -1003,6 +1003,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
                 && args.iter().any(|a| op(a) == "set")
+                && sets_option_bit(args, "allowextchar") =>
+        {
+            d.deny("setting extended short names");
+        }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
                 && sets_symlink_evaluation(args) =>
         {
             d.deny("setting symlink evaluation");
@@ -6360,6 +6367,37 @@ mod tests {
             if c.contains("disableCompression ") {
                 assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
                 assert!(d.summary().contains("setting file compression"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn an_extended_short_name_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set allowExtChar 1",
+            "fsutil behavior set allowExtChar 0",
+            "fsutil behavior set \"allowExtChar\" \"1\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting extended short names"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set allowExtChar",
+            "fsutil behavior set allowExtChar 2",
+            "fsutil behavior set allowExtChar hello",
+            "fsutil behavior set 1 allowExtChar",
+            "fsutil behavior query allowExtChar",
+            "fsutil behavior set disableCompressionLimit 1",
+        ] {
+            let d = judge(c);
+            if c.contains("disableCompressionLimit") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting the compression limit"), "{c}: {}", d.summary());
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
