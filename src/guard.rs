@@ -565,6 +565,14 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.warn("refreshing group policy");
         }
+        "dism"
+            if args
+                .iter()
+                .any(|a| matches!(op(a).as_str(), "add-package" | "remove-package"))
+                && !args.iter().any(|a| matches!(op(a).as_str(), "?" | "help")) =>
+        {
+            d.warn("changing an installed package");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4943,6 +4951,32 @@ mod tests {
             assert!(d.summary().contains("refreshing group policy"), "{c}: {}", d.summary());
         }
         for c in ["gpupdate /?", "gpupdate -?", "gpupdate /help"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_package_change_is_warned() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"dism /online /Add-Package /PackagePath:C:\temp\a.cab",
+            "dism /online /Remove-Package /PackageName:Package_for_KB1",
+            r"dism /Image:C:\test\offline /Add-Package /PackagePath:C:\temp\a.msu",
+            "dism /online /REMOVE-PACKAGE /PackageName:Package_for_KB1",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing an installed package"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "dism /online /Get-Packages",
+            "dism /online /Get-PackageInfo /PackageName:Package_for_KB1",
+            r"dism /online /Add-Package /?",
+            "dism /online /Cleanup-Image /RestoreHealth",
+            "dism /?",
+            "dism",
+        ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
