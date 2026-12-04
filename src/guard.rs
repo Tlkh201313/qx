@@ -534,13 +534,31 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             d.deny("wiping free disk space");
         }
         "takeown" => {
-            let help = args.iter().all(|a| matches!(op(a).as_str(), "?" | "help"));
-            if !help {
-                let target = args.windows(2).find(|w| op(&w[0]) == "f").map(|w| w[1].as_str());
-                match target.and_then(|t| protected(&absolutize(t, cwd), cwd)) {
-                    Some(r) => d.deny(format!("refusing to take ownership of {r}")),
-                    None => d.warn("changing file ownership"),
+            let mut named = false;
+            let mut blocked = false;
+            for (i, a) in args.iter().enumerate() {
+                let raw = a.trim_matches('"');
+                let body = raw.strip_prefix(['/', '-']).unwrap_or(raw);
+                let (key, inline) = match body.split_once(':') {
+                    Some((k, v)) => (k, Some(v.trim_matches('"'))),
+                    None => (body, None),
+                };
+                if !key.eq_ignore_ascii_case("f") {
+                    continue;
                 }
+                named = true;
+                let file = match inline {
+                    Some(v) if !v.is_empty() => Some(v),
+                    Some(_) => None,
+                    None => args.get(i + 1).map(|s| s.trim_matches('"')),
+                };
+                if let Some(r) = file.and_then(|t| protected(&absolutize(t, cwd), cwd)) {
+                    d.deny(format!("refusing to take ownership of {r}"));
+                    blocked = true;
+                }
+            }
+            if named && !blocked {
+                d.warn("changing file ownership");
             }
         }
         // `dd of=\\.\PhysicalDrive0` overwrites a disk; `of=` a system file overwrites it.
@@ -4405,11 +4423,9 @@ mod tests {
             assert!(!d.allowed(), "{c}: {}", d.summary());
             assert!(d.summary().contains("refusing to take ownership"), "{c}: {}", d.summary());
         }
-        for c in [r"takeown /f C:\work\notes.txt", "takeown /a"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing file ownership"), "{c}: {}", d.summary());
-        }
+        let file = judge(r"takeown /f C:\work\notes.txt");
+        assert_eq!(file.level, Level::Warn, "{}", file.summary());
+        assert!(file.summary().contains("changing file ownership"), "{}", file.summary());
         for c in ["takeown /?", "takeown -?"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
@@ -4421,12 +4437,29 @@ mod tests {
         let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
         let win = judge(r"takeown /f C:\Windows /r /d y");
         assert!(!win.allowed() && win.summary().contains("refusing to take ownership"), "{}", win.summary());
-        for c in [r"takeown /f C:\work\notes.txt", "takeown /a"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-        }
+        let file = judge(r"takeown /f C:\work\notes.txt");
+        assert_eq!(file.level, Level::Warn, "{}", file.summary());
         let bare = judge("takeown");
         assert_eq!(bare.level, Level::Allow, "{}", bare.summary());
+    }
+
+    #[test]
+    fn an_admin_switch_without_a_file_is_not_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [r"takeown /f C:\Windows /a", r"takeown /a /f C:\Windows /r", r"takeown /F:C:\Windows"] {
+            let d = judge(c);
+            assert!(!d.allowed(), "{c}: {}", d.summary());
+            assert!(d.summary().contains("refusing to take ownership"), "{c}: {}", d.summary());
+        }
+        for c in [r"takeown /f C:\work\notes.txt /a", r"takeown /a /f C:\work\notes.txt", "takeown /f", r"takeown /F:C:\work\notes.txt"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing file ownership"), "{c}: {}", d.summary());
+        }
+        for c in ["takeown /a", "takeown /A", "takeown -a", "takeown /a /r", r"takeown /FC:\work\notes.txt"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
     }
 
     #[test]
