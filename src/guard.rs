@@ -972,6 +972,27 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("setting repair state");
             }
         }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "repair") && args.iter().any(|a| op(a) == "initiate") =>
+        {
+            let volume = args.iter().any(|a| {
+                let t = a.trim_matches('"');
+                let name = op(t);
+                !matches!(name.as_str(), "repair" | "initiate")
+                    && (t.contains(':') || t.starts_with(r"\\"))
+            });
+            let reference = args.iter().any(|a| {
+                let name = op(a.trim_matches('"'));
+                let digits = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
+                let hex = name
+                    .strip_prefix("0x")
+                    .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()));
+                digits || hex
+            });
+            if volume && reference {
+                d.deny("initiating a file repair");
+            }
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -6052,10 +6073,40 @@ mod tests {
             "fsutil repair set 0",
             "fsutil repair query C:",
             "fsutil repair state",
-            "fsutil repair initiate C: 0x001600000000123D",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_repair_initiate_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil repair initiate C: 0x001600000000123D",
+            "fsutil repair initiate C: 123",
+            "fsutil repair initiate 0x001600000000123D C:",
+            "fsutil repair initiate \"D:\" \"0x10\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("initiating a file repair"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil repair initiate",
+            "fsutil repair initiate C:",
+            "fsutil repair initiate 0x001600000000123D",
+            "fsutil repair initiate C: hello",
+            "fsutil repair query C:",
+            "fsutil repair set C: 0",
+        ] {
+            let d = judge(c);
+            if c.contains("repair set") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting repair state"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
         }
     }
 
