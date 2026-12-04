@@ -573,6 +573,20 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.warn("changing an installed package");
         }
+        "dism"
+            if args.iter().any(|a| {
+                matches!(
+                    op(a).as_str(),
+                    "revertpendingactions"
+                        | "spsuperseded"
+                        | "startcomponentcleanup"
+                        | "resetbase"
+                        | "restorehealth"
+                )
+            }) && !args.iter().any(|a| matches!(op(a).as_str(), "?" | "help")) =>
+        {
+            d.warn("changing the component store");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4973,9 +4987,36 @@ mod tests {
             "dism /online /Get-Packages",
             "dism /online /Get-PackageInfo /PackageName:Package_for_KB1",
             r"dism /online /Add-Package /?",
-            "dism /online /Cleanup-Image /RestoreHealth",
             "dism /?",
             "dism",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn an_image_cleanup_is_warned() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "dism /online /Cleanup-Image /RestoreHealth",
+            r"dism /online /Cleanup-Image /RestoreHealth /Source:C:\test\mount\Windows",
+            "dism /online /Cleanup-Image /StartComponentCleanup",
+            "dism /online /Cleanup-Image /StartComponentCleanup /ResetBase",
+            r"dism /Image:C:\test\offline /Cleanup-Image /RevertPendingActions",
+            r"dism /Image:C:\test\offline /Cleanup-Image /SPSuperseded",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing the component store"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "dism /online /Cleanup-Image /ScanHealth",
+            "dism /online /Cleanup-Image /CheckHealth",
+            "dism /online /Cleanup-Image /AnalyzeComponentStore",
+            "dism /online /Cleanup-Image",
+            "dism /online /Cleanup-Image /?",
+            "dism /online /Get-Packages",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
