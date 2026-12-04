@@ -973,6 +973,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("setting a corrupt-volume bugcheck");
         }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
+                && sets_symlink_evaluation(args) =>
+        {
+            d.deny("setting symlink evaluation");
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -2104,6 +2111,14 @@ fn repair_volume_and_number(args: &[String], verb: &str) -> bool {
 fn sets_bugcheck_on_corrupt(args: &[String]) -> bool {
     let names: Vec<String> = args.iter().map(|a| op(a.trim_matches('"'))).collect();
     names.windows(2).any(|w| w[0] == "bugcheckoncorrupt" && (w[1] == "0" || w[1] == "1"))
+}
+
+fn sets_symlink_evaluation(args: &[String]) -> bool {
+    args.iter().any(|a| op(a.trim_matches('"')) == "symlinkevaluation")
+        && args.iter().any(|a| {
+            let name = op(a.trim_matches('"'));
+            !matches!(name.as_str(), "behavior" | "set" | "symlinkevaluation")
+        })
 }
 
 /// `-Name:lsass` is one token. The value is the part after the colon; anything else is the whole word.
@@ -6134,6 +6149,38 @@ mod tests {
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_symlink_evaluation_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set symlinkEvaluation L2L:1",
+            "fsutil behavior set symlinkEvaluation L2L:1 L2R:0",
+            "fsutil behavior set symlinkEvaluation L2L:0",
+            "fsutil behavior set symlinkEvaluation hello",
+            "fsutil behavior set symlinkEvaluation L2L:2",
+            "fsutil behavior set \"symlinkEvaluation\" \"R2L:1\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting symlink evaluation"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set symlinkEvaluation",
+            "fsutil behavior set L2L:1",
+            "fsutil behavior query symlinkEvaluation",
+            "fsutil behavior set bugcheckOnCorrupt 1",
+        ] {
+            let d = judge(c);
+            if c.contains("bugcheckOnCorrupt") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
         }
     }
 
