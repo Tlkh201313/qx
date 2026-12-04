@@ -896,31 +896,15 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("zeroing file data");
         }
-        "fsutil" if args.iter().any(|a| op(a) == "seteof") => {
-            let extra = |a: &String| {
-                let name = op(a.trim_matches('"'));
-                !matches!(name.as_str(), "file" | "seteof")
-            };
-            let digits = |a: &String| {
-                let name = op(a.trim_matches('"'));
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
-            };
-            if args.iter().filter(|a| extra(a)).count() >= 2 && args.iter().any(|a| extra(a) && digits(a)) {
-                d.deny("setting a file end");
-            }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "seteof") && file_and_length(args, "seteof") =>
+        {
+            d.deny("setting a file end");
         }
-        "fsutil" if args.iter().any(|a| op(a) == "setvaliddata") => {
-            let extra = |a: &String| {
-                let name = op(a.trim_matches('"'));
-                !matches!(name.as_str(), "file" | "setvaliddata")
-            };
-            let digits = |a: &String| {
-                let name = op(a.trim_matches('"'));
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
-            };
-            if args.iter().filter(|a| extra(a)).count() >= 2 && args.iter().any(|a| extra(a) && digits(a)) {
-                d.deny("setting valid file data");
-            }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "setvaliddata") && file_and_length(args, "setvaliddata") =>
+        {
+            d.deny("setting valid file data");
         }
         "fsutil" if args.iter().any(|a| op(a) == "setshortname") => {
             let extras = args.iter().filter(|a| {
@@ -931,18 +915,10 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("setting a short file name");
             }
         }
-        "fsutil" if args.iter().any(|a| op(a) == "createnew") => {
-            let extra = |a: &String| {
-                let name = op(a.trim_matches('"'));
-                !matches!(name.as_str(), "file" | "createnew")
-            };
-            let digits = |a: &String| {
-                let name = op(a.trim_matches('"'));
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
-            };
-            if args.iter().filter(|a| extra(a)).count() >= 2 && args.iter().any(|a| extra(a) && digits(a)) {
-                d.deny("creating a file");
-            }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "createnew") && file_and_length(args, "createnew") =>
+        {
+            d.deny("creating a file");
         }
         "fsutil" if args.iter().any(|a| op(a) == "setcasesensitiveinfo") => {
             let extras = args.iter().filter(|a| {
@@ -2073,6 +2049,18 @@ fn first_word(args: &[String]) -> Option<String> {
 /// A switch word without its one leading `/` or `-`, lowercased: `/Create` is `create`.
 fn op(a: &str) -> String {
     a.strip_prefix(['/', '-']).unwrap_or(a).to_ascii_lowercase()
+}
+
+fn file_and_length(args: &[String], verb: &str) -> bool {
+    let extra = |a: &String| {
+        let name = op(a.trim_matches('"'));
+        name.as_str() != "file" && name != verb
+    };
+    let digits = |a: &String| {
+        let name = op(a.trim_matches('"'));
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
+    };
+    args.iter().filter(|a| extra(a)).count() >= 2 && args.iter().any(|a| extra(a) && digits(a))
 }
 
 /// `-Name:lsass` is one token. The value is the part after the colon; anything else is the whole word.
