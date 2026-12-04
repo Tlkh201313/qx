@@ -342,8 +342,8 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             if let Some(dst) = paths.get(1) {
                 deny_if_protected(dst, cwd, &mut d);
             }
-            let j = joined().to_ascii_lowercase();
-            if j.contains("/mir") || j.contains("/purge") {
+            let wipe = args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "/mir" | "/purge"));
+            if wipe {
                 match paths.get(1).and_then(|dst| protected(&absolutize(dst, cwd), cwd)) {
                     Some(r) => d.deny(format!("robocopy /mir or /purge would empty {r}")),
                     None => d.warn("robocopy /mir or /purge deletes files in the destination"),
@@ -4328,6 +4328,22 @@ mod tests {
         // bash runs a program named `1=x`; `rm` is only its argument.
         assert_eq!(level("1=x rm -rf /"), Level::Allow);
         assert!(denied("X1=x rm -rf /"));
+    }
+
+    #[test]
+    fn mirror_switch_is_its_own_token() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [r"robocopy C:\src D:\dst /MIR", r"robocopy C:\src D:\dst /PURGE", r"xcopy C:\src D:\dst /purge"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("deletes files in the destination"), "{c}: {}", d.summary());
+        }
+        for c in [r"robocopy C:\src D:/mirror", r"xcopy C:\a D:/mirror", r"robocopy C:\src D:\dst"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+        let d = judge(r"robocopy C:\src C:\Windows /MIR");
+        assert!(!d.allowed() && d.summary().contains("would empty"), "{}", d.summary());
     }
 
     #[test]
