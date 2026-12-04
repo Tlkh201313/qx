@@ -607,8 +607,11 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.warn("wmic can modify the system");
             }
         }
-        "mshta" | "rundll32" | "regsvr32" | "bitsadmin" => {
+        "mshta" | "rundll32" | "regsvr32" => {
             d.warn("LOLBin commonly abused for download/execution")
+        }
+        "bitsadmin" if !bitsadmin_reports(args) => {
+            d.warn("LOLBin commonly abused for download/execution");
         }
         "net" => {
             let sub = args.iter().find(|a| !a.starts_with('/') && !a.starts_with('-'));
@@ -1602,6 +1605,19 @@ fn named_execution_policy(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// A bitsadmin command that only lists jobs or prints help. A transfer, create, or any other word still warns.
+fn bitsadmin_reports(args: &[String]) -> bool {
+    let mut saw = false;
+    for a in args {
+        match a.trim_matches('"').to_ascii_lowercase().as_str() {
+            "/?" | "-?" | "/help" | "-help" | "/list" | "/listfiles" => saw = true,
+            "/allusers" | "/verbose" => {}
+            _ => return false,
+        }
+    }
+    saw
 }
 
 /// The operation word of `reg`, `schtasks` and `sc`: the first argument that is not a `\\server`
@@ -4703,6 +4719,27 @@ mod tests {
             assert!(d.summary().contains("changing file permissions"), "{c}: {}", d.summary());
         }
         for c in [r"icacls C:\work\proj", "icacls /?", r"icacls C:\work\proj /T", r"icacls C:\grant\notes", r"icacls C:\work\proj /verify"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_job_listing_is_not_a_download() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"bitsadmin /transfer job http://example/a C:\work\a",
+            "bitsadmin /create myjob",
+            r"bitsadmin /addfile myjob http://example/a C:\work\a",
+            "mshta /?",
+            "rundll32 /?",
+            "regsvr32 /?",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
+        }
+        for c in ["bitsadmin /list", "bitsadmin /?", "bitsadmin /list /allusers", "bitsadmin /list /verbose"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
