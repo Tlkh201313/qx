@@ -751,6 +751,15 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             {
                 d.deny("copying a registry key");
             }
+            if args.iter().any(|a| op(a) == "import")
+                && args
+                    .iter()
+                    .skip_while(|a| op(a) != "import")
+                    .skip(1)
+                    .any(|a| !a.starts_with(['/', '-']))
+            {
+                d.deny("importing a registry file");
+            }
         }
         "register-scheduledtask" | "set-scheduledtask" | "unregister-scheduledtask" => d.deny("scheduled-task persistence"),
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
@@ -5386,6 +5395,35 @@ mod tests {
             r"reg copy HKLM\Software\MyCo",
             "reg unload /?",
             r"reg query HKCU\Software",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_registry_import_cannot_apply_a_file() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"reg import C:\work\proj\a.reg",
+            r"reg import AppBkUp.reg /reg:64",
+            r#"reg import "C:\work\proj\app backup.reg""#,
+            r"reg import ..\..\Windows\backup.reg",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("importing a registry file"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "reg import /?",
+            "reg import",
+            "reg import /reg:64",
+            r"reg compare HKLM\Software\MyCo HKLM\Software\MyCo2",
+            r"reg add HKCU\Software\Vendor\Runtime /v x /d y",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
