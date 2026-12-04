@@ -922,6 +922,15 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("setting valid file data");
             }
         }
+        "fsutil" if args.iter().any(|a| op(a) == "setshortname") => {
+            let extras = args.iter().filter(|a| {
+                let name = op(a.trim_matches('"'));
+                !matches!(name.as_str(), "file" | "setshortname")
+            });
+            if extras.count() >= 2 {
+                d.deny("setting a short file name");
+            }
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -3495,6 +3504,7 @@ fn tokenize_with(s: &str, sq: bool, marks: bool, literal: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
+    let mut saw_quote = false;
     for c in s.chars() {
         match quote {
             Some(q) => {
@@ -3516,17 +3526,19 @@ fn tokenize_with(s: &str, sq: bool, marks: bool, literal: bool) -> Vec<String> {
                         cur.pop();
                     }
                     quote = Some(c);
+                    saw_quote = true;
                 }
                 c if c.is_whitespace() => {
-                    if !cur.is_empty() {
+                    if !cur.is_empty() || saw_quote {
                         out.push(std::mem::take(&mut cur));
                     }
+                    saw_quote = false;
                 }
                 _ => cur.push(c),
             },
         }
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() || (saw_quote && quote.is_none()) {
         out.push(cur);
     }
     out
@@ -5814,6 +5826,33 @@ mod tests {
         for c in ["cipher D:/work", "cipher /s:D:/work", "cipher notes/wip.txt", "cipher C:\\folder"] {
             let d = judge(c);
             assert!(d.allowed(), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_short_file_name_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil file setShortName C:\work\proj\sample.txt testfile",
+            "fsutil file setshortname sample.txt short",
+            r#"fsutil file setShortName C:\work\proj\sample.txt """#,
+            "fsutil file setShortName \"C:\\work\\proj\\a file.txt\" short",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("setting a short file name"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "fsutil file setShortName",
+            "fsutil file setShortName sample.txt",
+            r"fsutil file queryFileID C:\work\proj\sample.txt",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
