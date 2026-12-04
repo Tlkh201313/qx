@@ -424,7 +424,9 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.warn("changing Defender preferences");
             }
         }
-        "set-executionpolicy" => d.warn("widening the PowerShell execution policy"),
+        "set-executionpolicy" if named_execution_policy(args).as_deref() != Some("restricted") => {
+            d.warn("widening the PowerShell execution policy");
+        }
         "stop-service" | "set-service" | "restart-service" => {
             d.warn("changing a Windows service")
         }
@@ -1551,6 +1553,30 @@ fn defender_keeps_protection(v: &str) -> bool {
     let v = v.trim_matches(|c: char| c == '"' || c == '\'');
     let v = v.trim_start_matches('$');
     matches!(v.to_ascii_lowercase().as_str(), "false" | "0")
+}
+
+/// The policy `Set-ExecutionPolicy` names: a colon value, the argument after `-ExecutionPolicy`, or a bare policy word.
+fn named_execution_policy(args: &[String]) -> Option<String> {
+    let known = |s: &str| {
+        matches!(s, "restricted" | "allsigned" | "remotesigned" | "unrestricted" | "bypass" | "default" | "undefined")
+    };
+    for (i, a) in args.iter().enumerate() {
+        let t = a.trim_matches('"');
+        if let Some(body) = t.strip_prefix('-') {
+            if let Some((name, val)) = body.split_once(':') {
+                if name.eq_ignore_ascii_case("executionpolicy") {
+                    return Some(val.trim_matches('"').to_ascii_lowercase());
+                }
+            } else if body.eq_ignore_ascii_case("executionpolicy") {
+                if let Some(v) = args.get(i + 1) {
+                    return Some(v.trim_matches('"').to_ascii_lowercase());
+                }
+            }
+        } else if known(&t.to_ascii_lowercase()) {
+            return Some(t.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 /// The operation word of `reg`, `schtasks` and `sc`: the first argument that is not a `\\server`
@@ -4572,6 +4598,30 @@ mod tests {
             let d = judge(c);
             assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
             assert!(d.summary().contains("changing Defender preferences"), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_restricted_policy_is_not_a_widening() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "Set-ExecutionPolicy Bypass",
+            "Set-ExecutionPolicy Unrestricted",
+            "Set-ExecutionPolicy AllSigned",
+            "Set-ExecutionPolicy -ExecutionPolicy RemoteSigned",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("widening"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "Set-ExecutionPolicy Restricted",
+            "Set-ExecutionPolicy -ExecutionPolicy Restricted",
+            "Set-ExecutionPolicy -ExecutionPolicy:Restricted -Scope Process",
+            "Set-ExecutionPolicy -Scope LocalMachine Restricted",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
