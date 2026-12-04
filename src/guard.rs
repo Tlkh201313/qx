@@ -883,6 +883,19 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("changing usn range tracking");
         }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "setzerodata")
+                && args.iter().any(|a| op(a.trim_matches('"')).starts_with("offset="))
+                && args.iter().any(|a| op(a.trim_matches('"')).starts_with("length="))
+                && args.iter().any(|a| {
+                    let name = op(a.trim_matches('"'));
+                    !matches!(name.as_str(), "file" | "setzerodata")
+                        && !name.starts_with("offset=")
+                        && !name.starts_with("length=")
+                }) =>
+        {
+            d.deny("zeroing file data");
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -5775,6 +5788,34 @@ mod tests {
         for c in ["cipher D:/work", "cipher /s:D:/work", "cipher notes/wip.txt", "cipher C:\\folder"] {
             let d = judge(c);
             assert!(d.allowed(), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_file_zero_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil file setZeroData offset=100 length=150 C:\work\proj\sample.txt",
+            r"fsutil file setzerodata offset=0 length=10 sample.txt",
+            r"fsutil file setZeroData sample.txt offset=100 length=150",
+            "fsutil file setZeroData offset=100 length=150 \"C:\\work\\proj\\a file.txt\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("zeroing file data"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil file setZeroData",
+            "fsutil file setZeroData offset=100",
+            "fsutil file setZeroData offset=100 length=150",
+            "fsutil file setZeroData length=150",
+            "fsutil file setZeroData sample.txt",
+            "fsutil file setZeroData offset=100 sample.txt",
+            "fsutil file setZeroData length=150 sample.txt",
+            r"fsutil file queryFileID C:\work\proj\sample.txt",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
