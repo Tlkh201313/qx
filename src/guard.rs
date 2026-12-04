@@ -531,6 +531,24 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("clearing an event log");
         }
+        "limit-eventlog"
+            if args
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| a.eq_ignore_ascii_case("-whatif") || a.eq_ignore_ascii_case("-whatif:$true")) => {}
+        "limit-eventlog"
+            if args.iter().any(|a| {
+                let body = op(a);
+                body == "maximumsize"
+                    || body.starts_with("maximumsize:")
+                    || body == "overflowaction"
+                    || body.starts_with("overflowaction:")
+                    || body == "retentiondays"
+                    || body.starts_with("retentiondays:")
+            }) =>
+        {
+            d.warn("changing an event log");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4837,6 +4855,31 @@ mod tests {
         let cleared = judge("wevtutil cl System");
         assert_eq!(cleared.level, Level::Deny, "{}", cleared.summary());
         for c in ["wevtutil sl /?", "wevtutil gl System", "wevtutil el"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_log_size_limit_is_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "Limit-EventLog -LogName System -MaximumSize 1028KB",
+            "Limit-EventLog System -OverflowAction DoNotOverwrite",
+            "Limit-EventLog -LogName System -RetentionDays 7",
+            "Limit-EventLog -MaximumSize:1028KB System",
+            "Limit-EventLog -LogName System -MaximumSize 1028KB -WhatIf:$false",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing an event log"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "Limit-EventLog -LogName System -MaximumSize 1028KB -WhatIf",
+            "Limit-EventLog -WhatIf:$true -MaximumSize 1028KB System",
+            "Limit-EventLog",
+            "Get-EventLog -LogName System -Newest 1",
+        ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
