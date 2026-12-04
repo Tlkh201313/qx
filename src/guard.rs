@@ -469,15 +469,14 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.warn("destroys infrastructure");
             }
         "aws" => {
-            let j = joined().to_ascii_lowercase();
-            let rb = args
+            let op = args
                 .windows(2)
                 .find(|w| w[0].eq_ignore_ascii_case("s3"))
-                .is_some_and(|w| w[1].eq_ignore_ascii_case("rb"));
-            if rb && args.iter().any(|a| a.eq_ignore_ascii_case("--force")) {
+                .map(|w| w[1].to_ascii_lowercase());
+            if op.as_deref() == Some("rb") && args.iter().any(|a| a.eq_ignore_ascii_case("--force")) {
                 d.warn("deletes an S3 bucket and its contents");
             }
-            if j.contains("s3 rm") && j.contains("--recursive") {
+            if op.as_deref() == Some("rm") && args.iter().any(|a| a.eq_ignore_ascii_case("--recursive")) {
                 d.warn("recursively deletes S3 objects");
             }
         }
@@ -4644,6 +4643,23 @@ mod tests {
         let rm = judge("aws s3 rm s3://bucket/file --recursive");
         assert_eq!(rm.level, Level::Warn, "{}", rm.summary());
         assert!(rm.summary().contains("recursively deletes"), "{}", rm.summary());
+    }
+
+    #[test]
+    fn recursive_delete_is_the_s3_operation() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "aws s3 rm s3://bucket/file --recursive",
+            "aws --profile dev s3 rm s3://bucket/file --recursive",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("recursively deletes"), "{c}: {}", d.summary());
+        }
+        for c in ["aws s3 cp ./notes s3 rm --recursive", "aws s3 ls --recursive", "aws s3 rm s3://bucket/file"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
     }
 
     #[test]
