@@ -641,7 +641,20 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             if adds && sub.is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "user" | "localgroup")) {
                 d.deny("creating a local account or elevating one");
             }
-            if sub.is_some_and(|a| a.eq_ignore_ascii_case("share")) {
+            if sub.is_some_and(|a| a.eq_ignore_ascii_case("share"))
+                && args.iter().any(|a| {
+                    let l = a.to_ascii_lowercase();
+                    l.contains('=')
+                        || l.strip_prefix(['/', '-']).is_some_and(|b| {
+                            b == "delete"
+                                || b.starts_with("grant")
+                                || b.starts_with("users")
+                                || b.starts_with("unlimited")
+                                || b.starts_with("remark")
+                                || b.starts_with("cache")
+                        })
+                })
+            {
                 d.warn("creating or removing a network share");
             }
         }
@@ -4672,7 +4685,7 @@ mod tests {
     #[test]
     fn share_is_the_subcommand() {
         let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in ["net share", r"net share docs=C:\docs", "net share sharename /delete"] {
+        for c in [r"net share docs=C:\docs", "net share sharename /delete"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
             assert!(d.summary().contains("network share"), "{c}: {}", d.summary());
@@ -4686,6 +4699,29 @@ mod tests {
         let named = judge("net user share /add");
         assert!(!named.allowed() && named.summary().contains("creating a local account"), "{}", named.summary());
         assert!(!named.summary().contains("network share"), "{}", named.summary());
+    }
+
+    #[test]
+    fn a_share_listing_is_not_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"net share docs=C:\docs",
+            "net share sharename /delete",
+            r"net share docs /grant:everyone,full",
+            "net share docs /users:5",
+            "net share docs /unlimited",
+            "net share docs /remark:\"hi\"",
+            "net share docs /cache:manual",
+            r"net share sharename \\computer /delete",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("network share"), "{c}: {}", d.summary());
+        }
+        for c in ["net share", "net share /?", "net share C$", "net share Users"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
     }
 
     #[test]
