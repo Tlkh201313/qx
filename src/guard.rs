@@ -531,6 +531,19 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.warn("changing an event manifest");
         }
+        "wevtutil"
+            if args.iter().any(|a| matches!(op(a).as_str(), "epl" | "export-log")) =>
+        {
+            let dest = args
+                .iter()
+                .skip_while(|a| !matches!(op(a).as_str(), "epl" | "export-log"))
+                .skip(1)
+                .filter(|n| !n.trim_matches('"').starts_with(['/', '-']))
+                .nth(1);
+            if let Some(dest) = dest {
+                deny_if_protected(dest.trim_matches('"'), cwd, &mut d);
+            }
+        }
         "clear-eventlog"
             if args
                 .iter()
@@ -5058,9 +5071,40 @@ mod tests {
             "wevtutil im",
             "wevtutil um /?",
             r"wevtutil im /rf:C:\Windows\System32\wevtutil.exe",
-            r"wevtutil epl System C:\Windows\Temp\system.evtx",
+            r"wevtutil epl System C:\work\proj\export.evtx",
             "wevtutil gli System",
             "wevtutil el",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn an_exported_log_cannot_land_in_a_protected_path() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"wevtutil epl System C:\Windows\system.evtx",
+            r"wevtutil export-log Security C:\Windows\Temp\security.evtx",
+            r"wevtutil epl System C:\Windows\system.evtx /ow:true",
+            r"wevtutil epl /lf:true C:\work\proj\in.evtx C:\Windows\out.evtx",
+            r"wevtutil epl System ..\..\Windows\system.evtx",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("refusing to write into the Windows directory"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            r"wevtutil epl System C:\work\proj\system.evtx",
+            r"wevtutil epl System system.evtx",
+            "wevtutil epl /?",
+            "wevtutil epl System",
+            "wevtutil epl",
+            "wevtutil gli System",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
