@@ -516,6 +516,21 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.warn("changing an event log");
         }
+        "wevtutil"
+            if args.iter().enumerate().any(|(i, a)| {
+                let verb = op(a);
+                (verb == "im"
+                    || verb == "install-manifest"
+                    || verb == "um"
+                    || verb == "uninstall-manifest")
+                    && args
+                        .iter()
+                        .skip(i + 1)
+                        .any(|n| !n.trim_matches('"').starts_with(['/', '-']))
+            }) =>
+        {
+            d.warn("changing an event manifest");
+        }
         "clear-eventlog"
             if args
                 .iter()
@@ -5017,6 +5032,35 @@ mod tests {
             "dism /online /Cleanup-Image",
             "dism /online /Cleanup-Image /?",
             "dism /online /Get-Packages",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn an_event_manifest_change_is_warned() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"wevtutil im C:\Windows\Temp\events.man",
+            r"wevtutil install-manifest C:\Windows\Temp\events.man",
+            r#"wevtutil im "C:\Windows\Temp\my manifest.man" /rf:C:\Windows\System32\wevtutil.exe"#,
+            "wevtutil IM events.man",
+            r"wevtutil um C:\Windows\Temp\events.man",
+            r"wevtutil uninstall-manifest C:\Windows\Temp\events.man",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing an event manifest"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "wevtutil im /?",
+            "wevtutil im",
+            "wevtutil um /?",
+            r"wevtutil im /rf:C:\Windows\System32\wevtutil.exe",
+            r"wevtutil epl System C:\Windows\Temp\system.evtx",
+            "wevtutil gli System",
+            "wevtutil el",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
