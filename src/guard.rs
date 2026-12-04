@@ -422,9 +422,11 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             }
         }
         "chmod" => {
-            let j = joined().to_ascii_lowercase();
-            if j.contains("777") || j.contains("a+rwx") {
-                d.warn("world-writable permissions");
+            if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
+                let mode = mode.to_ascii_lowercase();
+                if mode.contains("777") || mode.contains("a+rwx") {
+                    d.warn("world-writable permissions");
+                }
             }
         }
         "set-acl" => d.warn("changing file permissions"),
@@ -4337,6 +4339,20 @@ mod tests {
         }
         for c in [r"reg delete HKCU\Software\X /f", "bcdedit /? /delete {current}", "at /? 10:00 calc.exe"] {
             assert!(denied(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn mode_is_the_first_operand() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in ["chmod 777 dir", "chmod -R 0777 dir", "chmod a+rwx file", "chmod 1777 dir"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("world-writable"), "{c}: {}", d.summary());
+        }
+        for c in ["chmod 644 file777", "chmod 755 a+rwx", "chmod 644 file"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
