@@ -944,6 +944,15 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("creating a file");
             }
         }
+        "fsutil" if args.iter().any(|a| op(a) == "setcasesensitiveinfo") => {
+            let extras = args.iter().filter(|a| {
+                let name = op(a.trim_matches('"'));
+                !matches!(name.as_str(), "file" | "setcasesensitiveinfo")
+            });
+            if extras.count() >= 1 {
+                d.deny("setting case sensitivity");
+            }
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -5897,6 +5906,33 @@ mod tests {
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
+        }
+    }
+
+    #[test]
+    fn a_case_sensitive_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil file setCaseSensitiveInfo C:\work\proj",
+            r"fsutil file setCaseSensitiveInfo C:\work\proj enable",
+            r"fsutil file setCaseSensitiveInfo C:\work\proj disable",
+            "fsutil file setcasesensitiveinfo sample enable recursive",
+            "fsutil file setCaseSensitiveInfo \"C:\\work\\proj\\a dir\" enable recursive 2",
+            "fsutil file setCaseSensitiveInfo enable",
+            "fsutil file setCaseSensitiveInfo /?",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting case sensitivity"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil file setCaseSensitiveInfo",
+            r"fsutil file queryCaseSensitiveInfo C:\work\proj",
+            r"fsutil file queryCaseSensitiveInfo C:\work\proj recursive",
+            r"fsutil file queryFileID C:\work\proj\sample.txt",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
