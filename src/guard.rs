@@ -1618,7 +1618,8 @@ fn bitsadmin_reports(args: &[String]) -> bool {
         match lower.as_str() {
             "/?" | "-?" | "/help" | "-help" | "/list" | "/listfiles" | "/info" | "-info" | "/monitor"
             | "-monitor" => saw = true,
-            "/allusers" | "/verbose" | "/refresh" => {}
+            "/allusers" | "/verbose" | "/refresh" | "/rawreturn" | "-rawreturn" | "/wrap" | "-wrap" | "/nowrap"
+            | "-nowrap" => {}
             "/util" | "-util" => match args.get(i + 1).map(|a| a.trim_matches('"').to_ascii_lowercase()).as_deref() {
                 Some("/version" | "-version" | "/getieproxy" | "-getieproxy" | "/help" | "-help") => {
                     saw = true;
@@ -4817,6 +4818,32 @@ mod tests {
             "bitsadmin /monitor /refresh 15",
             "bitsadmin /util /version",
             "bitsadmin /util /getieproxy",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_raw_report_is_not_a_download() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"bitsadmin /transfer job http://example/a C:\work\a",
+            "bitsadmin /cancel myjob",
+            r"bitsadmin /rawreturn /transfer job http://example/a C:\work\a",
+            "bitsadmin /rawreturn /cancel myjob",
+            "bitsadmin /rawreturn",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "bitsadmin /rawreturn /list",
+            "bitsadmin /nowrap /list",
+            "bitsadmin /rawreturn /getstate myjob",
+            "bitsadmin /wrap /info myjob",
+            "bitsadmin /rawreturn /util /version",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
