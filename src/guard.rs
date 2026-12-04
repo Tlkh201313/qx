@@ -572,7 +572,29 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 merge(&mut d, check_payload(m, v, cwd, false));
             }
         }
-        "icacls" => d.warn("changing file permissions"),
+        "icacls" => {
+            let changes = args.iter().any(|a| {
+                let s = a.trim_matches('"');
+                let Some(body) = s.strip_prefix('/').or_else(|| s.strip_prefix('-')) else {
+                    return false;
+                };
+                let name = body.split(':').next().unwrap_or(body);
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "grant"
+                        | "deny"
+                        | "remove"
+                        | "setowner"
+                        | "reset"
+                        | "restore"
+                        | "inheritance"
+                        | "setintegritylevel"
+                )
+            });
+            if changes {
+                d.warn("changing file permissions");
+            }
+        }
         "wmic" => {
             let creates = args.windows(2).enumerate().any(|(i, w)| {
                 w[0].eq_ignore_ascii_case("call")
@@ -4657,6 +4679,30 @@ mod tests {
             assert!(d.summary().contains("recursively deletes"), "{c}: {}", d.summary());
         }
         for c in ["aws s3 cp ./notes s3 rm --recursive", "aws s3 ls --recursive", "aws s3 rm s3://bucket/file"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_permission_display_is_not_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"icacls C:\work\proj /grant Everyone:F",
+            r"icacls C:\work\proj /deny Everyone:F",
+            r"icacls C:\work\proj /remove Everyone",
+            r"icacls C:\work\proj /grant:r Everyone:F",
+            r"icacls C:\work\proj /reset",
+            r"icacls C:\work\proj /restore acl.txt",
+            r"icacls C:\work\proj /setowner Administrators",
+            r"icacls C:\work\proj /inheritance:r",
+            r"icacls C:\work\proj /setintegritylevel L",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing file permissions"), "{c}: {}", d.summary());
+        }
+        for c in [r"icacls C:\work\proj", "icacls /?", r"icacls C:\work\proj /T", r"icacls C:\grant\notes", r"icacls C:\work\proj /verify"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
