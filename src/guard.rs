@@ -1020,6 +1020,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
                 && args.iter().any(|a| op(a) == "set")
+                && sets_last_access(args) =>
+        {
+            d.deny("setting last access updates");
+        }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
                 && sets_symlink_evaluation(args) =>
         {
             d.deny("setting symlink evaluation");
@@ -2177,6 +2184,14 @@ fn sets_short_name_creation(args: &[String]) -> bool {
             .windows(4)
             .any(|w| w[0] == "8dot3name" && w[1] == "set" && volume(&w[2]) && bit(&w[3]));
     behavior || direct
+}
+
+fn sets_last_access(args: &[String]) -> bool {
+    let names: Vec<String> = args.iter().map(|a| op(a.trim_matches('"'))).collect();
+    names.windows(2).any(|w| {
+        w[0] == "disablelastaccess"
+            && matches!(w[1].as_str(), "0" | "1" | "2" | "3" | "0x0" | "0x1" | "0x2" | "0x3")
+    })
 }
 
 fn sets_symlink_evaluation(args: &[String]) -> bool {
@@ -6510,6 +6525,42 @@ mod tests {
             if c.contains("disableDeleteNotify") {
                 assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
                 assert!(d.summary().contains("setting delete notification"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn a_last_access_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set disableLastAccess 0",
+            "fsutil behavior set disableLastAccess 1",
+            "fsutil behavior set disableLastAccess 2",
+            "fsutil behavior set disableLastAccess 3",
+            "fsutil behavior set disableLastAccess 0x0",
+            "fsutil behavior set disableLastAccess 0x3",
+            "fsutil behavior set \"disableLastAccess\" \"0x1\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting last access updates"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set disableLastAccess",
+            "fsutil behavior set disableLastAccess 4",
+            "fsutil behavior set disableLastAccess 0x4",
+            "fsutil behavior set disableLastAccess hello",
+            "fsutil behavior set 1 disableLastAccess",
+            "fsutil behavior query disableLastAccess",
+            "fsutil behavior set disable8dot3 1",
+        ] {
+            let d = judge(c);
+            if c.contains("disable8dot3") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting 8.3 name creation"), "{c}: {}", d.summary());
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
