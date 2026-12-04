@@ -556,6 +556,15 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.warn("changing a Windows feature");
         }
+        "gpupdate"
+            if args.is_empty()
+                || args.iter().any(|a| {
+                    let body = op(a);
+                    body != "?" && body != "help"
+                }) =>
+        {
+            d.warn("refreshing group policy");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4910,6 +4919,30 @@ mod tests {
             "dism /?",
             "dism",
         ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_policy_refresh_is_warned() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "gpupdate /force",
+            "gpupdate",
+            "gpupdate /target:user",
+            "gpupdate /target:computer /force",
+            "gpupdate /wait:0",
+            "gpupdate /logoff",
+            "gpupdate /boot",
+            "gpupdate /sync",
+            "gpupdate /FORCE",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("refreshing group policy"), "{c}: {}", d.summary());
+        }
+        for c in ["gpupdate /?", "gpupdate -?", "gpupdate /help"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
