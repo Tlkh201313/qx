@@ -953,6 +953,15 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("setting case sensitivity");
             }
         }
+        "fsutil" if args.iter().any(|a| op(a) == "setstrictlysequential") => {
+            let extras = args.iter().filter(|a| {
+                let name = op(a.trim_matches('"'));
+                !matches!(name.as_str(), "file" | "setstrictlysequential")
+            });
+            if extras.count() >= 1 {
+                d.deny("marking a file strictly sequential");
+            }
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -5934,6 +5943,34 @@ mod tests {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
+    }
+
+    #[test]
+    fn a_strictly_sequential_file_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil file setStrictlySequential C:\work\proj\sample.txt",
+            "fsutil file setstrictlysequential sample.txt",
+            "fsutil file setStrictlySequential \"C:\\work\\proj\\a file.txt\"",
+            "fsutil file setStrictlySequential /?",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("marking a file strictly sequential"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "fsutil file setStrictlySequential",
+            r"fsutil file queryFileID C:\work\proj\sample.txt",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+        let kept = judge(r"fsutil file setCaseSensitiveInfo C:\work\proj enable");
+        assert!(kept.summary().contains("setting case sensitivity"), "{}", kept.summary());
     }
 
     #[test]
