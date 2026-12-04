@@ -698,6 +698,17 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                     deny_if_protected(file.trim_matches('"'), cwd, &mut d);
                 }
             }
+            if args.iter().any(|a| op(a) == "save") {
+                let file = args
+                    .iter()
+                    .skip_while(|a| op(a) != "save")
+                    .skip(1)
+                    .filter(|a| !a.starts_with(['/', '-']))
+                    .nth(1);
+                if let Some(file) = file {
+                    deny_if_protected(file.trim_matches('"'), cwd, &mut d);
+                }
+            }
         }
         "register-scheduledtask" | "set-scheduledtask" | "unregister-scheduledtask" => d.deny("scheduled-task persistence"),
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
@@ -5188,6 +5199,35 @@ mod tests {
             "reg export",
             r"reg query HKCU\Software",
             r"reg add HKCU\Software\Vendor\Runtime /v x /d y",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_saved_hive_cannot_land_in_a_protected_path() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"reg save HKLM\Software C:\Windows\software.hiv",
+            r"reg save HKLM\Software C:\Windows\Temp\software.hiv /y",
+            r#"reg save HKLM\Software "C:\Windows\software.hiv""#,
+            r"reg save HKLM\Software ..\..\Windows\software.hiv",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("refusing to write into the Windows directory"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            r"reg save HKLM\Software C:\work\proj\software.hiv",
+            r"reg save HKLM\Software software.hiv",
+            "reg save /?",
+            "reg save",
+            r"reg export HKCU\Software C:\work\proj\app.reg",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
