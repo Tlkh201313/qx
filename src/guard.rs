@@ -544,6 +544,18 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 deny_if_protected(dest.trim_matches('"'), cwd, &mut d);
             }
         }
+        "wevtutil"
+            if args.iter().any(|a| matches!(op(a).as_str(), "al" | "archive-log")) =>
+        {
+            let file = args
+                .iter()
+                .skip_while(|a| !matches!(op(a).as_str(), "al" | "archive-log"))
+                .skip(1)
+                .find(|n| !n.trim_matches('"').starts_with(['/', '-']));
+            if let Some(file) = file {
+                deny_if_protected(file.trim_matches('"'), cwd, &mut d);
+            }
+        }
         "clear-eventlog"
             if args
                 .iter()
@@ -5104,6 +5116,36 @@ mod tests {
             "wevtutil epl /?",
             "wevtutil epl System",
             "wevtutil epl",
+            "wevtutil gli System",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn an_archived_log_cannot_land_in_a_protected_path() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"wevtutil al C:\Windows\system.evtx",
+            r"wevtutil archive-log C:\Windows\Temp\security.evtx",
+            r"wevtutil al C:\Windows\system.evtx /l:en-US",
+            r#"wevtutil al "C:\Windows\system log.evtx""#,
+            r"wevtutil al ..\..\Windows\system.evtx",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("refusing to write into the Windows directory"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            r"wevtutil al C:\work\proj\system.evtx",
+            r"wevtutil al system.evtx",
+            "wevtutil al /?",
+            "wevtutil al",
             "wevtutil gli System",
         ] {
             let d = judge(c);
