@@ -503,6 +503,21 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("clearing an event log");
         }
+        "clear-eventlog"
+            if args
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| a.eq_ignore_ascii_case("-whatif") || a.eq_ignore_ascii_case("-whatif:$true")) => {}
+        "clear-eventlog"
+            if args.iter().any(|a| {
+                if a == "--" || a.starts_with(['-', '/']) {
+                    return op(a).strip_prefix("logname:").is_some_and(|v| !v.is_empty());
+                }
+                true
+            }) =>
+        {
+            d.deny("clearing an event log");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4763,6 +4778,31 @@ mod tests {
             "wevtutil qe System /c:1",
             "wevtutil /?",
             "wevtutil",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_powershell_log_clear_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "Clear-EventLog -LogName System",
+            "Clear-EventLog System",
+            "Clear-EventLog -LogName:System",
+            "Clear-EventLog -LogName System -WhatIf:$false",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(!d.allowed(), "{c}");
+            assert!(d.summary().contains("clearing an event log"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "Clear-EventLog -LogName System -WhatIf",
+            "Clear-EventLog -WhatIf:$true System",
+            "Get-EventLog -LogName System -Newest 1",
+            "Clear-EventLog",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
