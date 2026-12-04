@@ -4,7 +4,7 @@
 Everything at ultra speed, highest quality, fewer LLM tokens by clearing only noise, never losing content or importance.
 
 ## Success measures (agreed by the user, 2026-11-09)
-Measured with `python scripts/bench_mcp.py <abs path to qx.exe> <repo> [client]` (read-only calls over stdio, client `claude-code`). CI prints the table on every run; it does not fail on timings, because shared runners are noisy.
+Measured with `python scripts/bench_mcp.py <abs path to qx.exe> <repo> [client]` (read-only calls over stdio, client `claude-code`). CI prints the table on every run. An in-process median over 10 ms fails the job only when that miss is at least the row's spread (p90 minus median), or the median is at least twice the cap. A wider tail does not fail the job.
 
 | Measure | Target | Baseline 2026-11-09 (release exe, this PC) |
 |---|---|---|
