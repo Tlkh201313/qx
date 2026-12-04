@@ -969,9 +969,16 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
                 && args.iter().any(|a| op(a) == "set")
-                && sets_bugcheck_on_corrupt(args) =>
+                && sets_option_bit(args, "bugcheckoncorrupt") =>
         {
             d.deny("setting a corrupt-volume bugcheck");
+        }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
+                && sets_option_bit(args, "encryptpagingfile") =>
+        {
+            d.deny("setting paging-file encryption");
         }
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
@@ -2108,9 +2115,9 @@ fn repair_volume_and_number(args: &[String], verb: &str) -> bool {
     volume && number
 }
 
-fn sets_bugcheck_on_corrupt(args: &[String]) -> bool {
+fn sets_option_bit(args: &[String], option: &str) -> bool {
     let names: Vec<String> = args.iter().map(|a| op(a.trim_matches('"'))).collect();
-    names.windows(2).any(|w| w[0] == "bugcheckoncorrupt" && (w[1] == "0" || w[1] == "1"))
+    names.windows(2).any(|w| w[0] == option && (w[1] == "0" || w[1] == "1"))
 }
 
 fn sets_symlink_evaluation(args: &[String]) -> bool {
@@ -6178,6 +6185,41 @@ mod tests {
             if c.contains("bugcheckOnCorrupt") {
                 assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
                 assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn a_paging_file_encryption_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set encryptPagingFile 1",
+            "fsutil behavior set encryptPagingFile 0",
+            "fsutil behavior set \"encryptPagingFile\" \"1\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting paging-file encryption"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set encryptPagingFile",
+            "fsutil behavior set encryptPagingFile 2",
+            "fsutil behavior set encryptPagingFile hello",
+            "fsutil behavior set 1 encryptPagingFile",
+            "fsutil behavior query encryptPagingFile",
+            "fsutil behavior set bugcheckOnCorrupt 1",
+            "fsutil behavior set symlinkEvaluation L2L:1",
+        ] {
+            let d = judge(c);
+            if c.contains("bugcheckOnCorrupt") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
+            } else if c.contains("symlinkEvaluation") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting symlink evaluation"), "{c}: {}", d.summary());
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
