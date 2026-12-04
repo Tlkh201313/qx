@@ -594,7 +594,8 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 "services.exe",
                 "svchost.exe",
             ];
-            if j.contains("/f") && CRITICAL.iter().any(|p| j.contains(p)) {
+            if args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "/f" | "-f"))
+                && CRITICAL.iter().any(|p| j.contains(p)) {
                 d.deny("force-killing a critical Windows process");
             }
         }
@@ -4389,6 +4390,27 @@ mod tests {
         }
         let d = judge(r"robocopy C:\src C:\Windows /MIR");
         assert!(!d.allowed() && d.summary().contains("would empty"), "{}", d.summary());
+    }
+
+    #[test]
+    fn force_switch_is_a_whole_token() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"taskkill /F /IM explorer.exe",
+            r"taskkill /f /im lsass.exe",
+            r#"taskkill /F /FI "IMAGENAME eq svchost.exe""#,
+        ] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("force-killing"), "{c}: {}", d.summary());
+        }
+        for c in [
+            r#"taskkill /FI "IMAGENAME eq explorer.exe""#,
+            r"taskkill /FO TABLE /IM lsass.exe",
+            r"taskkill /F /IM notepad.exe",
+        ] {
+            let d = judge(c);
+            assert!(d.allowed(), "{c}: {}", d.summary());
+        }
     }
 
     #[test]
