@@ -534,7 +534,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             d.deny("wiping free disk space");
         }
         "takeown" => {
-            let help = !args.is_empty() && args.iter().all(|a| matches!(op(a).as_str(), "?" | "help"));
+            let help = args.iter().all(|a| matches!(op(a).as_str(), "?" | "help"));
             if !help {
                 let target = args.windows(2).find(|w| op(&w[0]) == "f").map(|w| w[1].as_str());
                 match target.and_then(|t| protected(&absolutize(t, cwd), cwd)) {
@@ -4414,6 +4414,19 @@ mod tests {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
+    }
+
+    #[test]
+    fn a_bare_takeown_only_prints_usage() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        let win = judge(r"takeown /f C:\Windows /r /d y");
+        assert!(!win.allowed() && win.summary().contains("refusing to take ownership"), "{}", win.summary());
+        for c in [r"takeown /f C:\work\notes.txt", "takeown /a"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+        }
+        let bare = judge("takeown");
+        assert_eq!(bare.level, Level::Allow, "{}", bare.summary());
     }
 
     #[test]
