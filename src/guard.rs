@@ -396,12 +396,29 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             d.deny(format!("{name} changes local accounts or remote access"));
         }
         "set-mppreference" => {
-            let j = joined().to_ascii_lowercase();
-            if j.contains("disablerealtimemonitoring")
-                || j.contains("disableioavprotection")
-                || j.contains("disablebehaviormonitoring")
-                || j.contains("-disablerealtime")
-            {
+            let mut deny = false;
+            let mut i = 0;
+            while i < args.len() {
+                let trimmed = args[i].trim_matches('"');
+                if let Some(body) = trimmed.strip_prefix('-') {
+                    let (name, inline) = match body.split_once(':') {
+                        Some((n, v)) => (n, Some(v)),
+                        None => (body, None),
+                    };
+                    if defender_disable_name(&name.to_ascii_lowercase()) {
+                        let value = inline.or_else(|| args.get(i + 1).map(|s| s.as_str()));
+                        if !value.is_some_and(defender_keeps_protection) {
+                            deny = true;
+                            break;
+                        }
+                        if inline.is_none() {
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if deny {
                 d.deny("disabling Windows Defender protection");
             } else {
                 d.warn("changing Defender preferences");
@@ -1520,6 +1537,20 @@ fn switch_value(a: &str) -> &str {
         Some((_, v)) => v.trim_matches('"'),
         None => a,
     }
+}
+
+fn defender_disable_name(name: &str) -> bool {
+    matches!(
+        name,
+        "disablerealtimemonitoring" | "disableioavprotection" | "disablebehaviormonitoring" | "disablerealtime"
+    )
+}
+
+/// `$false` and `0` leave protection on. Any other value, or none, is treated as turning it off.
+fn defender_keeps_protection(v: &str) -> bool {
+    let v = v.trim_matches(|c: char| c == '"' || c == '\'');
+    let v = v.trim_start_matches('$');
+    matches!(v.to_ascii_lowercase().as_str(), "false" | "0")
 }
 
 /// The operation word of `reg`, `schtasks` and `sc`: the first argument that is not a `\\server`
@@ -4516,6 +4547,31 @@ mod tests {
             let d = judge(c);
             assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
             assert!(d.summary().contains("netsh changes"), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn defender_disable_follows_the_value() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "Set-MpPreference -DisableRealtimeMonitoring $true",
+            "Set-MpPreference -DisableRealtimeMonitoring:$true",
+            "Set-MpPreference -DisableIOAVProtection $true",
+            "Set-MpPreference -DisableBehaviorMonitoring $true",
+            "Set-MpPreference -DisableRealtimeMonitoring",
+        ] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("disabling Windows Defender"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "Set-MpPreference -DisableRealtimeMonitoring $false",
+            "Set-MpPreference -DisableRealtimeMonitoring:$false",
+            "Set-MpPreference -DisableIOAVProtection 0",
+            "Set-MpPreference -ScanScheduleDay 0",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing Defender preferences"), "{c}: {}", d.summary());
         }
     }
 
