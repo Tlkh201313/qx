@@ -909,6 +909,19 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("setting a file end");
             }
         }
+        "fsutil" if args.iter().any(|a| op(a) == "setvaliddata") => {
+            let extra = |a: &String| {
+                let name = op(a.trim_matches('"'));
+                !matches!(name.as_str(), "file" | "setvaliddata")
+            };
+            let digits = |a: &String| {
+                let name = op(a.trim_matches('"'));
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
+            };
+            if args.iter().filter(|a| extra(a)).count() >= 2 && args.iter().any(|a| extra(a) && digits(a)) {
+                d.deny("setting valid file data");
+            }
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -5802,6 +5815,41 @@ mod tests {
             let d = judge(c);
             assert!(d.allowed(), "{c}: {}", d.summary());
         }
+    }
+
+    #[test]
+    fn a_valid_file_length_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil file setValidData C:\work\proj\sample.txt 4096",
+            "fsutil file setvaliddata sample.txt 0",
+            "fsutil file setValidData 4096 sample.txt",
+            "fsutil file setValidData \"C:\\work\\proj\\a file.txt\" \"4096\"",
+            "fsutil file setValidData 1000 2000",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("setting valid file data"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "fsutil file setValidData",
+            "fsutil file setValidData sample.txt",
+            "fsutil file setValidData 4096",
+            r"fsutil file queryFileID C:\work\proj\sample.txt",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+        let ended = judge(r"fsutil file setEOF C:\work\proj\sample.txt 1000");
+        assert!(
+            ended.summary().contains("setting a file end"),
+            "{}",
+            ended.summary()
+        );
     }
 
     #[test]
