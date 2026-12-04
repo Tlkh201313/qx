@@ -1010,6 +1010,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
                 && args.iter().any(|a| op(a) == "set")
+                && sets_delete_notify(args) =>
+        {
+            d.deny("setting delete notification");
+        }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
                 && sets_symlink_evaluation(args) =>
         {
             d.deny("setting symlink evaluation");
@@ -2145,6 +2152,14 @@ fn repair_volume_and_number(args: &[String], verb: &str) -> bool {
 fn sets_option_bit(args: &[String], option: &str) -> bool {
     let names: Vec<String> = args.iter().map(|a| op(a.trim_matches('"'))).collect();
     names.windows(2).any(|w| w[0] == option && (w[1] == "0" || w[1] == "1"))
+}
+
+fn sets_delete_notify(args: &[String]) -> bool {
+    let names: Vec<String> = args.iter().map(|a| op(a.trim_matches('"'))).collect();
+    let bit = |name: &str| name == "0" || name == "1";
+    let fs = |name: &str| name == "ntfs" || name == "refs";
+    names.windows(2).any(|w| w[0] == "disabledeletenotify" && bit(&w[1]))
+        || names.windows(3).any(|w| w[0] == "disabledeletenotify" && fs(&w[1]) && bit(&w[2]))
 }
 
 fn sets_symlink_evaluation(args: &[String]) -> bool {
@@ -6398,6 +6413,44 @@ mod tests {
             if c.contains("disableCompressionLimit") {
                 assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
                 assert!(d.summary().contains("setting the compression limit"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn a_delete_notify_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set disableDeleteNotify 1",
+            "fsutil behavior set disableDeleteNotify 0",
+            "fsutil behavior set \"disableDeleteNotify\" \"1\"",
+            "fsutil behavior set disableDeleteNotify NTFS 1",
+            "fsutil behavior set disableDeleteNotify ReFS 0",
+            "fsutil behavior set disableDeleteNotify \"NTFS\" \"1\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting delete notification"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set disableDeleteNotify",
+            "fsutil behavior set disableDeleteNotify 2",
+            "fsutil behavior set disableDeleteNotify hello",
+            "fsutil behavior set disableDeleteNotify hello 1",
+            "fsutil behavior set 1 disableDeleteNotify",
+            "fsutil behavior set disableDeleteNotify NTFS",
+            "fsutil behavior set disableDeleteNotify NTFS 2",
+            "fsutil behavior set disableDeleteNotify ReFS",
+            "fsutil behavior query disableDeleteNotify",
+            "fsutil behavior set allowExtChar 1",
+        ] {
+            let d = judge(c);
+            if c.contains("allowExtChar") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting extended short names"), "{c}: {}", d.summary());
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
