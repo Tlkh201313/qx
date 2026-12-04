@@ -1613,9 +1613,11 @@ fn bitsadmin_reports(args: &[String]) -> bool {
     let mut saw = false;
     for a in args {
         let s = a.trim_matches('"');
-        match s.to_ascii_lowercase().as_str() {
+        let lower = s.to_ascii_lowercase();
+        match lower.as_str() {
             "/?" | "-?" | "/help" | "-help" | "/list" | "/listfiles" | "/info" | "-info" => saw = true,
             "/allusers" | "/verbose" => {}
+            other if other.starts_with("/get") || other.starts_with("-get") => saw = true,
             _ if saw && !s.starts_with('/') && !s.starts_with('-') => {}
             _ => return false,
         }
@@ -4762,6 +4764,25 @@ mod tests {
             assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
         }
         for c in ["bitsadmin /info myjob", "bitsadmin /info myjob /verbose", "bitsadmin /listfiles myjob"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_job_getter_is_not_a_download() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"bitsadmin /transfer job http://example/a C:\work\a",
+            r"bitsadmin /setnotifycmdline myjob cmd.exe /c calc.exe",
+            "bitsadmin /setpriority myjob HIGH",
+            "bitsadmin /resume myjob",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
+        }
+        for c in ["bitsadmin /getstate myjob", "bitsadmin /GetErrorCount myjob", "bitsadmin /getnotifycmdline myjob"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
