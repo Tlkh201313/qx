@@ -456,6 +456,16 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "powercfg" if powercfg_changes(args) => {
             d.warn("changing the power configuration");
         }
+        "reagentc"
+            if args.iter().any(|a| {
+                matches!(
+                    op(a).as_str(),
+                    "disable" | "enable" | "boottore" | "setreimage" | "setosimage" | "setbootshelllink"
+                )
+            }) =>
+        {
+            d.warn("changing Windows recovery");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4578,6 +4588,27 @@ mod tests {
             "powercfg /aliases",
             "powercfg /availablesleepstates",
         ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_recovery_disable_is_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "reagentc /disable",
+            "reagentc /enable",
+            "reagentc /boottore",
+            r"reagentc /setreimage /path C:\Recovery",
+            r"reagentc /setosimage /path C:\Recovery",
+            r"reagentc /setbootshelllink /configfile C:\Recovery\menu.xml",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing Windows recovery"), "{c}: {}", d.summary());
+        }
+        for c in ["reagentc /info", "reagentc /?", "reagentc"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
