@@ -378,7 +378,6 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "format"
         | "diskpart"
         | "mkfs"
-        | "mkfs.ext4"
         | "fdisk"
         | "parted"
         | "clear-disk"
@@ -3310,6 +3309,29 @@ mod tests {
 
     fn denied(cmd: &str) -> bool {
         !check_shell_mode(Mode::Safe, cmd, Some(Path::new(r"C:\work\proj"))).allowed()
+    }
+
+    #[test]
+    fn disk_tools_deny_on_the_stemmed_name() {
+        // `base_name` stems `mkfs.ext4` to `mkfs` before the match, so a dotted arm never ran.
+        for c in [
+            "diskpart",
+            "mkfs /dev/sda",
+            "mkfs.ext4 /dev/sda",
+            "fdisk -l",
+            "parted /dev/sda",
+            "format-volume -DriveLetter D",
+            "initialize-disk 1",
+            "remove-partition -DiskNumber 1",
+            "format D:",
+        ] {
+            let d = check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+            assert!(
+                !d.allowed() && d.summary().contains("destroy disks"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
     }
 
     fn level(cmd: &str) -> Level {
