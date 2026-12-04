@@ -857,6 +857,19 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("deleting a usn journal");
         }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "createjournal")
+                && args.iter().any(|a| {
+                    let t = a.trim_matches('"');
+                    let name = op(t);
+                    !matches!(name.as_str(), "usn" | "createjournal")
+                        && !name.starts_with("m=")
+                        && !name.starts_with("a=")
+                        && (t.contains(':') || t.starts_with(r"\\"))
+                }) =>
+        {
+            d.deny("creating a usn journal");
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -5749,6 +5762,36 @@ mod tests {
         for c in ["cipher D:/work", "cipher /s:D:/work", "cipher notes/wip.txt", "cipher C:\\folder"] {
             let d = judge(c);
             assert!(d.allowed(), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_usn_journal_create_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil usn createjournal C:",
+            r"fsutil usn createJournal C: m=1000",
+            r"fsutil usn createjournal C: m=1000 a=100",
+            r"fsutil usn createjournal m=1000 a=100 D:",
+            "fsutil usn createjournal \"C:\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("creating a usn journal"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "fsutil usn createjournal",
+            "fsutil usn createjournal m=1000",
+            "fsutil usn createjournal a=100",
+            "fsutil usn createjournal m=1000 a=100",
+            r"fsutil usn queryjournal C:",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
