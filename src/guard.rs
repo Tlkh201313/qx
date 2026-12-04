@@ -502,9 +502,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("deleting volume shadow copies");
             }
         "cipher"
-            if joined().to_ascii_lowercase().contains("/w") => {
-                d.deny("wiping free disk space");
-            }
+            if args.iter().any(|a| {
+                let l = a.to_ascii_lowercase();
+                l == "/w" || l.starts_with("/w:")
+            }) =>
+        {
+            d.deny("wiping free disk space");
+        }
         "takeown" => {
             let target = args.windows(2).find(|w| op(&w[0]) == "f").map(|w| w[1].as_str());
             match target.and_then(|t| protected(&absolutize(t, cwd), cwd)) {
@@ -4354,6 +4358,19 @@ mod tests {
             (r#"cmd /c "rd /s /q %QX_UNSET_VAR:~0,3%""#, "powershell"),
         ] {
             assert_eq!(check_shell(line, shell, None).level, Level::Warn, "{line} ({shell})");
+        }
+    }
+
+    #[test]
+    fn wipe_switch_is_its_own_token() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in ["cipher /w:C:\\temp", "cipher /W:D:\\empty", "cipher /W"] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("wiping free disk space"), "{c}: {}", d.summary());
+        }
+        for c in ["cipher D:/work", "cipher /s:D:/work", "cipher notes/wip.txt", "cipher C:\\folder"] {
+            let d = judge(c);
+            assert!(d.allowed(), "{c}: {}", d.summary());
         }
     }
 }
