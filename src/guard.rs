@@ -824,6 +824,18 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "vssadmin" if args.iter().any(|a| a.eq_ignore_ascii_case("delete")) => {
             d.deny("deleting volume shadow copies");
         }
+        "vssadmin" if args.iter().any(|a| a.eq_ignore_ascii_case("resize")) => {
+            let named = |key: &str| {
+                args.iter().any(|a| {
+                    let trimmed = a.trim_matches('"');
+                    let body = trimmed.strip_prefix(['/', '-']).unwrap_or(trimmed);
+                    body.split('=').next().unwrap_or(body).eq_ignore_ascii_case(key)
+                })
+            };
+            if named("for") && named("on") && named("maxsize") {
+                d.deny("resizing volume shadow storage");
+            }
+        }
         "cipher"
             if args.iter().any(|a| {
                 let l = a.to_ascii_lowercase();
@@ -5724,6 +5736,34 @@ mod tests {
         for c in ["cipher D:/work", "cipher /s:D:/work", "cipher notes/wip.txt", "cipher C:\\folder"] {
             let d = judge(c);
             assert!(d.allowed(), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_shadow_storage_resize_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "vssadmin Resize ShadowStorage /For=C: /On=D: /MaxSize=900MB",
+            "vssadmin resize shadowstorage /for=C: /on=C: /maxsize=20%",
+            "vssadmin Resize ShadowStorage /For=C: /On=D: /MaxSize=UNBOUNDED",
+            "vssadmin Resize ShadowStorage /For=C: /On=D: \"/MaxSize=900MB\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("resizing volume shadow storage"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "vssadmin Resize ShadowStorage",
+            "vssadmin Resize ShadowStorage /For=C: /On=D:",
+            "vssadmin list shadows",
+            "vssadmin List ShadowStorage",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
