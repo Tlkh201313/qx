@@ -553,7 +553,12 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         }
         "icacls" => d.warn("changing file permissions"),
         "wmic" => {
-            if joined().to_ascii_lowercase().contains("call create") {
+            let creates = args.windows(2).enumerate().any(|(i, w)| {
+                w[0].eq_ignore_ascii_case("call")
+                    && w[1].eq_ignore_ascii_case("create")
+                    && !args.get(i.wrapping_sub(1)).is_some_and(|p| p.eq_ignore_ascii_case("get"))
+            });
+            if creates {
                 d.deny("wmic process creation");
             } else {
                 d.warn("wmic can modify the system");
@@ -4454,6 +4459,25 @@ mod tests {
         let named = judge("net user share /add");
         assert!(!named.allowed() && named.summary().contains("creating a local account"), "{}", named.summary());
         assert!(!named.summary().contains("network share"), "{}", named.summary());
+    }
+
+    #[test]
+    fn call_create_is_the_verb() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "wmic process call create notepad.exe",
+            "wmic process call Create notepad",
+            "wmic path Win32_Process call create cmd",
+            "wmic call create notepad",
+        ] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("process creation"), "{c}: {}", d.summary());
+        }
+        for c in ["wmic os get call create", "wmic bios get serialnumber"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("wmic can modify"), "{c}: {}", d.summary());
+        }
     }
 
     #[test]
