@@ -476,6 +476,9 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.warn("changing the audit policy");
         }
+        "secedit" if args.iter().any(|a| op(a) == "configure") => {
+            d.warn("configuring system security");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4644,6 +4647,31 @@ mod tests {
             "auditpol /list /category",
             "auditpol /?",
             "auditpol",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_security_configure_is_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"secedit /configure /db C:\work\a.sdb",
+            r"secedit /configure /db C:\work\a.sdb /cfg C:\work\a.inf",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("configuring system security"), "{c}: {}", d.summary());
+        }
+        for c in [
+            r"secedit /analyze /db C:\work\a.sdb",
+            r"secedit /export /cfg C:\work\a.inf",
+            r"secedit /import /db C:\work\a.sdb /cfg C:\work\a.inf",
+            r"secedit /validate C:\work\a.inf",
+            r"secedit /generaterollback /cfg C:\work\a.inf /rbk C:\work\rbk.inf",
+            "secedit /?",
+            "secedit",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
