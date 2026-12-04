@@ -966,6 +966,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("initiating a file repair");
         }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
+                && sets_bugcheck_on_corrupt(args) =>
+        {
+            d.deny("setting a corrupt-volume bugcheck");
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -2092,6 +2099,11 @@ fn repair_volume_and_number(args: &[String], verb: &str) -> bool {
         digits || hex
     });
     volume && number
+}
+
+fn sets_bugcheck_on_corrupt(args: &[String]) -> bool {
+    let names: Vec<String> = args.iter().map(|a| op(a.trim_matches('"'))).collect();
+    names.windows(2).any(|w| w[0] == "bugcheckoncorrupt" && (w[1] == "0" || w[1] == "1"))
 }
 
 /// `-Name:lsass` is one token. The value is the part after the colon; anything else is the whole word.
@@ -6097,6 +6109,31 @@ mod tests {
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
+        }
+    }
+
+    #[test]
+    fn a_corrupt_bugcheck_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set bugcheckOnCorrupt 1",
+            "fsutil behavior set bugcheckOnCorrupt 0",
+            "fsutil behavior set \"bugcheckOnCorrupt\" \"1\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set bugcheckOnCorrupt",
+            "fsutil behavior set bugcheckOnCorrupt 2",
+            "fsutil behavior set 1 bugcheckOnCorrupt",
+            "fsutil behavior query bugcheckOnCorrupt",
+            "fsutil repair query C:",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
