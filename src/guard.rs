@@ -492,6 +492,17 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("copying critical boot files");
         }
+        "wevtutil"
+            if args.iter().enumerate().any(|(i, a)| {
+                (op(a) == "cl" || op(a) == "clear-log")
+                    && args.iter().skip(i + 1).any(|n| {
+                        let raw = n.trim_matches('"');
+                        !raw.starts_with(['/', '-'])
+                    })
+            }) =>
+        {
+            d.deny("clearing an event log");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4727,6 +4738,32 @@ mod tests {
             assert!(d.summary().contains("copying critical boot files"), "{c}: {}", d.summary());
         }
         for c in ["bcdboot", "bcdboot /?", "bcdboot /v"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_log_clear_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "wevtutil cl System",
+            "wevtutil clear-log Application",
+            r"wevtutil cl Application /bu:C:\work\a.evtx",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(!d.allowed(), "{c}");
+            assert!(d.summary().contains("clearing an event log"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "wevtutil cl /?",
+            "wevtutil el",
+            "wevtutil gli System",
+            "wevtutil qe System /c:1",
+            "wevtutil /?",
+            "wevtutil",
+        ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
