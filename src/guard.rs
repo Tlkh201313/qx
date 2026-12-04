@@ -780,6 +780,20 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("importing a registry file");
         }
+        "regedit"
+            if args.iter().any(|a| {
+                let t = a.trim_matches('"');
+                (t.starts_with('/') || t.starts_with('-')) && matches!(op(a).as_str(), "e" | "a")
+            }) =>
+        {
+            let file = args.iter().find(|a| {
+                let t = a.trim_matches('"');
+                !t.starts_with(['/', '-'])
+            });
+            if let Some(file) = file {
+                deny_if_protected(file.trim_matches('"'), cwd, &mut d);
+            }
+        }
         "register-scheduledtask" | "set-scheduledtask" | "unregister-scheduledtask" => d.deny("scheduled-task persistence"),
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
         "set-itemproperty" | "new-itemproperty" | "sp" => {
@@ -5504,6 +5518,37 @@ mod tests {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
+    }
+
+    #[test]
+    fn a_regedit_export_cannot_land_in_a_protected_path() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"regedit /e C:\Windows\out.reg HKCU\Software",
+            r"regedit /e C:\Windows\Temp\out.reg",
+            r"regedit /a C:\Windows\out.reg HKCU\Software",
+            r#"regedit /e "C:\Windows\out file.reg" HKCU\Software"#,
+            r"regedit /e ..\..\Windows\out.reg HKCU\Software",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("refusing to write into the Windows directory"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            r"regedit /e C:\work\proj\out.reg HKCU\Software",
+            r"regedit /a C:\work\proj\out.reg HKCU\Software",
+            "regedit /e",
+            "regedit",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+        let merged = judge(r"regedit C:\work\proj\a.reg");
+        assert_eq!(merged.level, Level::Deny, "{}", merged.summary());
     }
 
     #[test]
