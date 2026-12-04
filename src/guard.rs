@@ -501,10 +501,9 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("service create/delete/config");
             }
         }
-        "vssadmin"
-            if joined().to_ascii_lowercase().contains("delete") => {
-                d.deny("deleting volume shadow copies");
-            }
+        "vssadmin" if args.iter().any(|a| a.eq_ignore_ascii_case("delete")) => {
+            d.deny("deleting volume shadow copies");
+        }
         "cipher"
             if args.iter().any(|a| {
                 let l = a.to_ascii_lowercase();
@@ -4415,6 +4414,23 @@ mod tests {
             assert!(!d.allowed() && d.summary().contains("wiping free disk space"), "{c}: {}", d.summary());
         }
         for c in ["cipher D:/work", "cipher /s:D:/work", "cipher notes/wip.txt", "cipher C:\\folder"] {
+            let d = judge(c);
+            assert!(d.allowed(), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn shadow_delete_is_its_own_word() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "vssadmin delete shadows",
+            "vssadmin Delete ShadowStorage",
+            "vssadmin delete shadows /for=C: /all",
+        ] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("deleting volume shadow copies"), "{c}: {}", d.summary());
+        }
+        for c in ["vssadmin list shadows", r"vssadmin list C:\delete\shadows", r"vssadmin list C:\deleted"] {
             let d = judge(c);
             assert!(d.allowed(), "{c}: {}", d.summary());
         }
