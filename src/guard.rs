@@ -466,6 +466,16 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.warn("changing Windows recovery");
         }
+        "auditpol"
+            if args.iter().any(|a| {
+                matches!(
+                    op(a).as_str(),
+                    "set" | "backup" | "restore" | "clear" | "remove" | "resourcesacl"
+                )
+            }) =>
+        {
+            d.warn("changing the audit policy");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4609,6 +4619,32 @@ mod tests {
             assert!(d.summary().contains("changing Windows recovery"), "{c}: {}", d.summary());
         }
         for c in ["reagentc /info", "reagentc /?", "reagentc"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn an_audit_policy_set_is_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "auditpol /set /category:Logon /success:enable",
+            r"auditpol /restore /file:C:\work\policy.csv",
+            "auditpol /clear",
+            "auditpol /remove /user:bob",
+            r"auditpol /backup /file:C:\work\policy.csv",
+            "auditpol /resourceSACL /type:File /success:enable",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing the audit policy"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "auditpol /get /category:*",
+            "auditpol /list /category",
+            "auditpol /?",
+            "auditpol",
+        ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
