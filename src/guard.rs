@@ -870,6 +870,19 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("creating a usn journal");
         }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "enablerangetracking")
+                && args.iter().any(|a| {
+                    let t = a.trim_matches('"');
+                    let name = op(t);
+                    !matches!(name.as_str(), "usn" | "enablerangetracking")
+                        && !name.starts_with("c=")
+                        && !name.starts_with("s=")
+                        && (t.contains(':') || t.starts_with(r"\\"))
+                }) =>
+        {
+            d.deny("changing usn range tracking");
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -5763,6 +5776,40 @@ mod tests {
             let d = judge(c);
             assert!(d.allowed(), "{c}: {}", d.summary());
         }
+    }
+
+    #[test]
+    fn a_usn_range_tracking_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil usn enablerangetracking C:",
+            r"fsutil usn enableRangeTracking c=16384 s=67108864 C:",
+            r"fsutil usn enablerangetracking c=0 s=0 C:",
+            "fsutil usn enablerangetracking \"D:\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("changing usn range tracking"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "fsutil usn enablerangetracking",
+            "fsutil usn enablerangetracking c=16384",
+            "fsutil usn enablerangetracking c=0 s=0",
+            r"fsutil usn queryjournal C:",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+        let created = judge(r"fsutil usn createjournal C:");
+        assert!(
+            created.summary().contains("creating a usn journal"),
+            "{}",
+            created.summary()
+        );
     }
 
     #[test]
