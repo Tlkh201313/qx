@@ -709,6 +709,17 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                     deny_if_protected(file.trim_matches('"'), cwd, &mut d);
                 }
             }
+            if args.iter().any(|a| op(a) == "restore")
+                && args
+                    .iter()
+                    .skip_while(|a| op(a) != "restore")
+                    .skip(1)
+                    .filter(|a| !a.starts_with(['/', '-']))
+                    .nth(1)
+                    .is_some()
+            {
+                d.deny("overwriting a registry key");
+            }
         }
         "register-scheduledtask" | "set-scheduledtask" | "unregister-scheduledtask" => d.deny("scheduled-task persistence"),
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
@@ -5228,6 +5239,35 @@ mod tests {
             "reg save /?",
             "reg save",
             r"reg export HKCU\Software C:\work\proj\app.reg",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_registry_restore_cannot_overwrite_a_key() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"reg restore HKLM\Software\Microsoft\ResKit C:\work\proj\NTRKBkUp.hiv",
+            r"reg restore HKCU\Software C:\Windows\a.hiv /reg:64",
+            r#"reg restore HKLM\Software "C:\work\proj\app backup.hiv""#,
+            r"reg restore HKLM\Software ..\..\backup.hiv",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("overwriting a registry key"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "reg restore /?",
+            "reg restore",
+            r"reg restore HKLM\Software",
+            r"reg save HKLM\Software C:\work\proj\software.hiv",
+            r"reg query HKCU\Software",
         ] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
