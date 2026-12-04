@@ -586,7 +586,8 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 "services.exe",
                 "svchost.exe",
             ];
-            if j.contains("/f") && CRITICAL.iter().any(|p| j.contains(p)) {
+            let force = args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "/f" | "-f"));
+            if force && CRITICAL.iter().any(|p| j.contains(p)) {
                 d.deny("force-killing a critical Windows process");
             }
         }
@@ -3310,6 +3311,27 @@ mod tests {
 
     fn denied(cmd: &str) -> bool {
         !check_shell_mode(Mode::Safe, cmd, Some(Path::new(r"C:\work\proj"))).allowed()
+    }
+
+    #[test]
+    fn force_switch_is_a_whole_token() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "taskkill /F /IM explorer.exe",
+            "taskkill /f /im lsass.exe",
+            "taskkill /F /FI \"IMAGENAME eq svchost.exe\"",
+        ] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("force-killing"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "taskkill /FI \"IMAGENAME eq explorer.exe\"",
+            "taskkill /FO TABLE /IM lsass.exe",
+            "taskkill /F /IM notepad.exe",
+        ] {
+            let d = judge(c);
+            assert!(d.allowed(), "{c}: {}", d.summary());
+        }
     }
 
     fn level(cmd: &str) -> Level {
