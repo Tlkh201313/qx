@@ -989,6 +989,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
                 && args.iter().any(|a| op(a) == "set")
+                && sets_option_bit(args, "disablecompression") =>
+        {
+            d.deny("setting file compression");
+        }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
                 && sets_symlink_evaluation(args) =>
         {
             d.deny("setting symlink evaluation");
@@ -6284,6 +6291,37 @@ mod tests {
             } else if c.contains("bugcheckOnCorrupt") {
                 assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
                 assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_compression_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set disableCompression 1",
+            "fsutil behavior set disableCompression 0",
+            "fsutil behavior set \"disableCompression\" \"1\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting file compression"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set disableCompression",
+            "fsutil behavior set disableCompression 2",
+            "fsutil behavior set disableCompression hello",
+            "fsutil behavior set 1 disableCompression",
+            "fsutil behavior query disableCompression",
+            "fsutil behavior set disableEncryption 1",
+        ] {
+            let d = judge(c);
+            if c.contains("disableEncryption") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting file encryption"), "{c}: {}", d.summary());
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
