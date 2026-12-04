@@ -760,6 +760,9 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             {
                 d.deny("importing a registry file");
             }
+            if args.iter().any(|a| op(a) == "flags") && args.iter().any(|a| op(a) == "set") {
+                d.deny("changing registry flags");
+            }
         }
         "regedit"
             if args.iter().any(|a| {
@@ -5549,6 +5552,35 @@ mod tests {
         }
         let merged = judge(r"regedit C:\work\proj\a.reg");
         assert_eq!(merged.level, Level::Deny, "{}", merged.summary());
+    }
+
+    #[test]
+    fn a_registry_flag_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"reg flags HKLM\Software\MyCo SET DONT_VIRTUALIZE",
+            r"reg flags HKLM\Software\MyCo\MyApp SET DONT_VIRTUALIZE /s",
+            r"reg flags HKLM\Software\MyCo set DONT_SILENT_FAIL",
+            r"reg flags HKLM\Software\MyCo SET",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("changing registry flags"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            r"reg flags HKLM\Software\MyCo QUERY",
+            "reg flags /?",
+            "reg flags",
+            r"reg add HKCU\Software\Vendor\Runtime /v x /d set",
+            r"reg query HKCU\Software",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
     }
 
     #[test]
