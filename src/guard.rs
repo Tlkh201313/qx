@@ -432,11 +432,25 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         }
         "netsh" => {
             let firewall = args.iter().any(|a| a.eq_ignore_ascii_case("advfirewall"));
-            let changes = args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "set" | "off" | "disable" | "reset"));
-            if firewall && changes {
+            let word = |name: &str| args.iter().any(|a| a.eq_ignore_ascii_case(name));
+            if firewall && ["set", "off", "disable", "reset"].iter().any(|w| word(w)) {
                 d.deny("changing the Windows firewall");
             } else {
-                d.warn("netsh changes network/system configuration");
+                let changes = [
+                    "set", "add", "delete", "reset", "enable", "disable", "off", "install", "uninstall", "exec", "start", "stop",
+                ]
+                .iter()
+                .any(|w| word(w));
+                let script = args.iter().any(|a| {
+                    let l = a.to_ascii_lowercase();
+                    l == "-f" || l == "/f" || l.starts_with("-f:") || l.starts_with("/f:")
+                });
+                let display = args.iter().any(|a| {
+                    a.eq_ignore_ascii_case("show") || a.eq_ignore_ascii_case("dump") || matches!(op(a).as_str(), "?" | "help")
+                });
+                if !display || changes || script {
+                    d.warn("netsh changes network/system configuration");
+                }
             }
         }
         "chmod" => {
@@ -4812,8 +4826,41 @@ mod tests {
             "netsh interface show interface",
         ] {
             let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_netsh_display_is_not_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in ["netsh advfirewall set allprofiles state off", "netsh advfirewall reset"] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("changing the Windows firewall"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "netsh interface ipv4 set address name=\"Ethernet\" source=dhcp",
+            "netsh interface ipv4 add address \"Ethernet\" 10.0.0.2",
+            "netsh interface ipv4 delete arpcache",
+            r"netsh -f C:\work\script.txt",
+            r"netsh exec C:\work\script.txt",
+            "netsh winsock reset",
+        ] {
+            let d = judge(c);
             assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
             assert!(d.summary().contains("netsh changes"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "netsh interface show interface",
+            "netsh advfirewall show allprofiles",
+            "netsh advfirewall firewall show rule name=disabled",
+            "netsh /?",
+            "netsh help",
+            "netsh interface /?",
+            "netsh dump",
+            "netsh wlan show profiles",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
