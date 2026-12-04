@@ -481,7 +481,9 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             }
         }
         // `shutdown /a` aborts one; `/a` next to `/s /r ..` (or inside a `/c` comment) is still a shutdown.
+        // No arguments, or only `/?`, displays help. The tool says those are the same.
         "shutdown" if args.iter().all(|a| a.eq_ignore_ascii_case("/a") || a.eq_ignore_ascii_case("-a")) && !args.is_empty() => {}
+        "shutdown" if args.iter().all(|a| matches!(op(a).as_str(), "?" | "help")) => {}
         "shutdown" | "restart-computer" | "stop-computer" => {
             d.deny("system shutdown/restart is not an agent action");
         }
@@ -4485,6 +4487,24 @@ mod tests {
         for c in ["takeown /a", "takeown /A", "takeown -a", "takeown /a /r", r"takeown /FC:\work\notes.txt"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_shutdown_help_request_is_not_a_shutdown() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in ["shutdown /s", "shutdown /s /t 0", "shutdown /r /a", "shutdown /? /s", "shutdown /s /?", "shutdown /a /?"] {
+            let d = judge(c);
+            assert!(!d.allowed(), "{c}: {}", d.summary());
+            assert!(d.summary().contains("system shutdown"), "{c}: {}", d.summary());
+        }
+        for c in ["shutdown /?", "shutdown -?", "shutdown /help", "shutdown", "shutdown /a"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+        for c in ["restart-computer", "stop-computer"] {
+            let d = judge(c);
+            assert!(!d.allowed(), "{c}: {}", d.summary());
         }
     }
 
