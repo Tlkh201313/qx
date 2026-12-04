@@ -772,6 +772,14 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("silently importing a registry file");
         }
+        "regedit"
+            if args.iter().any(|a| {
+                let t = a.trim_matches('"');
+                !t.starts_with(['/', '-'])
+            }) && !args.iter().any(|a| matches!(op(a).as_str(), "e" | "a" | "d")) =>
+        {
+            d.deny("importing a registry file");
+        }
         "register-scheduledtask" | "set-scheduledtask" | "unregister-scheduledtask" => d.deny("scheduled-task persistence"),
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
         "set-itemproperty" | "new-itemproperty" | "sp" => {
@@ -5462,7 +5470,35 @@ mod tests {
             "regedit",
             "regedit /s",
             r"regedit /e C:\work\proj\out.reg HKCU\Software",
+            "reg import /?",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_regedit_file_merge_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
             r"regedit C:\work\proj\a.reg",
+            "regedit AppBkUp.reg",
+            r#"regedit "C:\work\proj\app backup.reg""#,
+            r"regedit ..\..\backup.reg",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("importing a registry file"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "regedit",
+            "regedit /m",
+            r"regedit /e C:\work\proj\out.reg HKCU\Software",
+            r"regedit /a C:\work\proj\out.reg HKCU\Software",
             "reg import /?",
         ] {
             let d = judge(c);
