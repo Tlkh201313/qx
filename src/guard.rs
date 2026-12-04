@@ -740,6 +740,17 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             {
                 d.deny("unloading a registry hive");
             }
+            if args.iter().any(|a| op(a) == "copy")
+                && args
+                    .iter()
+                    .skip_while(|a| op(a) != "copy")
+                    .skip(1)
+                    .filter(|a| !a.starts_with(['/', '-']))
+                    .nth(1)
+                    .is_some()
+            {
+                d.deny("copying a registry key");
+            }
         }
         "register-scheduledtask" | "set-scheduledtask" | "unregister-scheduledtask" => d.deny("scheduled-task persistence"),
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
@@ -5345,6 +5356,35 @@ mod tests {
             "reg unload",
             "reg unload /reg:64",
             r"reg load HKLM\TempHive",
+            r"reg query HKCU\Software",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_registry_copy_cannot_write_another_key() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"reg copy HKLM\Software\MyCo HKLM\Software\MyCo2 /s /f",
+            r"reg copy HKLM\Software\MyCo\MyApp HKLM\Software\MyCo\SaveMyApp /s",
+            r#"reg copy HKLM\Software\MyCo "HKLM\Software\My Co""#,
+            r"reg copy \\ZODIAC\HKLM\Software\MyCo HKLM\Software\MyCo1",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("copying a registry key"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "reg copy /?",
+            "reg copy",
+            r"reg copy HKLM\Software\MyCo",
+            "reg unload /?",
             r"reg query HKCU\Software",
         ] {
             let d = judge(c);
