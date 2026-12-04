@@ -962,6 +962,20 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 d.deny("marking a file strictly sequential");
             }
         }
+        "fsutil" if args.iter().any(|a| op(a) == "optimizemetadata") => {
+            let display = args.iter().any(|a| {
+                let t = a.trim_matches('"');
+                (t.starts_with('/') || t.starts_with('-')) && op(a) == "a"
+            });
+            let file = args.iter().any(|a| {
+                let t = a.trim_matches('"');
+                let name = op(t);
+                !matches!(name.as_str(), "file" | "optimizemetadata") && !t.starts_with(['/', '-'])
+            });
+            if file && !display {
+                d.deny("optimizing file metadata");
+            }
+        }
         "takeown" => {
             let mut named = false;
             let mut blocked = false;
@@ -5971,6 +5985,42 @@ mod tests {
         }
         let kept = judge(r"fsutil file setCaseSensitiveInfo C:\work\proj enable");
         assert!(kept.summary().contains("setting case sensitivity"), "{}", kept.summary());
+    }
+
+    #[test]
+    fn a_metadata_optimize_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"fsutil file optimizeMetadata C:\work\proj\sample.txt",
+            "fsutil file optimizemetadata sample.txt",
+            "fsutil file optimizeMetadata \"C:\\work\\proj\\a file.txt\"",
+            r"fsutil file optimizeMetadata C:\largefragmentedfile.txt",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("optimizing file metadata"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil file optimizeMetadata",
+            "fsutil file optimizeMetadata /A",
+            "fsutil file optimizeMetadata /?",
+            r"fsutil file optimizeMetadata /A C:\work\proj\sample.txt",
+            "fsutil file optimizeMetadata sample.txt /a",
+            r"fsutil file queryFileID C:\work\proj\sample.txt",
+            r"fsutil file setStrictlySequential C:\work\proj\sample.txt",
+        ] {
+            let d = judge(c);
+            if c.contains("setStrictlySequential") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(
+                    d.summary().contains("marking a file strictly sequential"),
+                    "{c}: {}",
+                    d.summary()
+                );
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
     }
 
     #[test]
