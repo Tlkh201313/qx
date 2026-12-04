@@ -534,10 +534,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             d.deny("wiping free disk space");
         }
         "takeown" => {
-            let target = args.windows(2).find(|w| op(&w[0]) == "f").map(|w| w[1].as_str());
-            match target.and_then(|t| protected(&absolutize(t, cwd), cwd)) {
-                Some(r) => d.deny(format!("refusing to take ownership of {r}")),
-                None => d.warn("changing file ownership"),
+            let help = !args.is_empty() && args.iter().all(|a| matches!(op(a).as_str(), "?" | "help"));
+            if !help {
+                let target = args.windows(2).find(|w| op(&w[0]) == "f").map(|w| w[1].as_str());
+                match target.and_then(|t| protected(&absolutize(t, cwd), cwd)) {
+                    Some(r) => d.deny(format!("refusing to take ownership of {r}")),
+                    None => d.warn("changing file ownership"),
+                }
             }
         }
         // `dd of=\\.\PhysicalDrive0` overwrites a disk; `of=` a system file overwrites it.
@@ -4392,6 +4395,25 @@ mod tests {
     fn takeown_of_a_protected_path_is_denied() {
         assert!(denied(r"takeown /f C:\Windows /r /d y"));
         assert_eq!(level(r"takeown /f build\x.txt"), Level::Warn);
+    }
+
+    #[test]
+    fn an_ownership_help_request_is_not_a_change() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [r"takeown /f C:\Windows /r /d y", r"takeown /? /f C:\Windows"] {
+            let d = judge(c);
+            assert!(!d.allowed(), "{c}: {}", d.summary());
+            assert!(d.summary().contains("refusing to take ownership"), "{c}: {}", d.summary());
+        }
+        for c in [r"takeown /f C:\work\notes.txt", "takeown /a"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing file ownership"), "{c}: {}", d.summary());
+        }
+        for c in ["takeown /?", "takeown -?"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
     }
 
     #[test]
