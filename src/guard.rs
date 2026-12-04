@@ -568,11 +568,11 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             d.warn("LOLBin commonly abused for download/execution")
         }
         "net" => {
-            let j = joined().to_ascii_lowercase();
-            if (j.contains("user") || j.contains("localgroup")) && j.contains("/add") {
+            let sub = args.iter().find(|a| !a.starts_with('/') && !a.starts_with('-'));
+            let adds = args.iter().any(|a| a.eq_ignore_ascii_case("/add"));
+            if adds && sub.is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "user" | "localgroup")) {
                 d.deny("creating a local account or elevating one");
             }
-            let sub = args.iter().find(|a| !a.starts_with('/') && !a.starts_with('-'));
             if sub.is_some_and(|a| a.eq_ignore_ascii_case("share")) {
                 d.warn("creating or removing a network share");
             }
@@ -4477,6 +4477,24 @@ mod tests {
             let d = judge(c);
             assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
             assert!(d.summary().contains("wmic can modify"), "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn account_add_is_the_subcommand() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "net user bob /add",
+            "net user bob /ADD",
+            "net localgroup administrators bob /add",
+            "net /domain user bob /add",
+        ] {
+            let d = judge(c);
+            assert!(!d.allowed() && d.summary().contains("creating a local account"), "{c}: {}", d.summary());
+        }
+        for c in [r"net use Z: \\server\users /add", "net user bob", "net user bob /active:yes"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
     }
 
