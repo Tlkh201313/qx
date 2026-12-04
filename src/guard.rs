@@ -484,6 +484,14 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("rewriting the boot record");
         }
+        "bcdboot"
+            if args.iter().any(|a| {
+                let raw = a.trim_matches('"');
+                !raw.starts_with(['/', '-']) || op(a) == "bcdclean"
+            }) =>
+        {
+            d.deny("copying critical boot files");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4698,6 +4706,27 @@ mod tests {
             assert!(d.summary().contains("rewriting the boot record"), "{c}: {}", d.summary());
         }
         for c in ["bootrec /scanos", "bootrec /?", "bootrec"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_boot_file_copy_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"bcdboot C:\Windows",
+            r"bcdboot c:\windows /s h:",
+            r"bcdboot c:\windows /l en-us",
+            "bcdboot /bcdclean",
+            "bcdboot /bcdclean full",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(!d.allowed(), "{c}");
+            assert!(d.summary().contains("copying critical boot files"), "{c}: {}", d.summary());
+        }
+        for c in ["bcdboot", "bcdboot /?", "bcdboot /v"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
