@@ -731,6 +731,15 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             {
                 d.deny("loading a registry hive");
             }
+            if args.iter().any(|a| op(a) == "unload")
+                && args
+                    .iter()
+                    .skip_while(|a| op(a) != "unload")
+                    .skip(1)
+                    .any(|a| !a.starts_with(['/', '-']))
+            {
+                d.deny("unloading a registry hive");
+            }
         }
         "register-scheduledtask" | "set-scheduledtask" | "unregister-scheduledtask" => d.deny("scheduled-task persistence"),
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
@@ -5307,6 +5316,35 @@ mod tests {
             "reg load",
             r"reg load HKLM\TempHive",
             "reg restore /?",
+            r"reg query HKCU\Software",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_registry_unload_cannot_detach_a_hive() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            r"reg unload HKLM\TempHive",
+            r"reg unload HKU\Temp",
+            r#"reg unload "HKLM\Temp Hive""#,
+            r"reg unload HKLM\TempHive /reg:64",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("unloading a registry hive"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "reg unload /?",
+            "reg unload",
+            "reg unload /reg:64",
+            r"reg load HKLM\TempHive",
             r"reg query HKCU\Software",
         ] {
             let d = judge(c);
