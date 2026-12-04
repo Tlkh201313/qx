@@ -1014,6 +1014,9 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("setting delete notification");
         }
+        "fsutil" if sets_short_name_creation(args) => {
+            d.deny("setting 8.3 name creation");
+        }
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
                 && args.iter().any(|a| op(a) == "set")
@@ -2160,6 +2163,20 @@ fn sets_delete_notify(args: &[String]) -> bool {
     let fs = |name: &str| name == "ntfs" || name == "refs";
     names.windows(2).any(|w| w[0] == "disabledeletenotify" && bit(&w[1]))
         || names.windows(3).any(|w| w[0] == "disabledeletenotify" && fs(&w[1]) && bit(&w[2]))
+}
+
+fn sets_short_name_creation(args: &[String]) -> bool {
+    let names: Vec<String> = args.iter().map(|a| op(a.trim_matches('"'))).collect();
+    let state = |name: &str| matches!(name, "0" | "1" | "2" | "3");
+    let bit = |name: &str| name == "0" || name == "1";
+    let volume = |name: &str| name.contains(':') || name.starts_with(r"\\");
+    let behavior = names.windows(2).any(|w| w[0] == "disable8dot3" && state(&w[1]))
+        || names.windows(3).any(|w| w[0] == "disable8dot3" && volume(&w[1]) && bit(&w[2]));
+    let direct = names.windows(3).any(|w| w[0] == "8dot3name" && w[1] == "set" && state(&w[2]))
+        || names
+            .windows(4)
+            .any(|w| w[0] == "8dot3name" && w[1] == "set" && volume(&w[2]) && bit(&w[3]));
+    behavior || direct
 }
 
 fn sets_symlink_evaluation(args: &[String]) -> bool {
@@ -6451,6 +6468,48 @@ mod tests {
             if c.contains("allowExtChar") {
                 assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
                 assert!(d.summary().contains("setting extended short names"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_name_creation_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set disable8dot3 0",
+            "fsutil behavior set disable8dot3 1",
+            "fsutil behavior set disable8dot3 2",
+            "fsutil behavior set disable8dot3 3",
+            "fsutil behavior set disable8dot3 C: 1",
+            "fsutil behavior set disable8dot3 \"D:\" \"0\"",
+            "fsutil 8dot3name set 1",
+            "fsutil 8dot3name set 3",
+            "fsutil 8dot3name set C: 0",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting 8.3 name creation"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil behavior set disable8dot3",
+            "fsutil behavior set disable8dot3 4",
+            "fsutil behavior set disable8dot3 hello",
+            "fsutil behavior set disable8dot3 C:",
+            "fsutil behavior set disable8dot3 C: 2",
+            "fsutil behavior set 1 disable8dot3",
+            "fsutil behavior query disable8dot3",
+            "fsutil 8dot3name set",
+            "fsutil 8dot3name set 4",
+            "fsutil 8dot3name set C:",
+            "fsutil 8dot3name query C:",
+            "fsutil behavior set disableDeleteNotify 1",
+        ] {
+            let d = judge(c);
+            if c.contains("disableDeleteNotify") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting delete notification"), "{c}: {}", d.summary());
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
