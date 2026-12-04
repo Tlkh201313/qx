@@ -470,7 +470,11 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             }
         "aws" => {
             let j = joined().to_ascii_lowercase();
-            if j.contains("s3 rb") && j.contains("--force") {
+            let rb = args
+                .windows(2)
+                .find(|w| w[0].eq_ignore_ascii_case("s3"))
+                .is_some_and(|w| w[1].eq_ignore_ascii_case("rb"));
+            if rb && args.iter().any(|a| a.eq_ignore_ascii_case("--force")) {
                 d.warn("deletes an S3 bucket and its contents");
             }
             if j.contains("s3 rm") && j.contains("--recursive") {
@@ -4623,6 +4627,23 @@ mod tests {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
+    }
+
+    #[test]
+    fn bucket_delete_is_the_s3_operation() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in ["aws s3 rb s3://bucket --force", "aws --profile dev s3 rb s3://bucket --force"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("deletes an S3 bucket"), "{c}: {}", d.summary());
+        }
+        for c in ["aws s3 cp ./notes s3 rb --force", "aws s3 ls --recursive", "aws s3 rb s3://bucket"] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+        let rm = judge("aws s3 rm s3://bucket/file --recursive");
+        assert_eq!(rm.level, Level::Warn, "{}", rm.summary());
+        assert!(rm.summary().contains("recursively deletes"), "{}", rm.summary());
     }
 
     #[test]
