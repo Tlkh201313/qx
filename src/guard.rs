@@ -479,6 +479,11 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "secedit" if args.iter().any(|a| op(a) == "configure") => {
             d.warn("configuring system security");
         }
+        "bootrec"
+            if args.iter().any(|a| matches!(op(a).as_str(), "fixmbr" | "fixboot" | "rebuildbcd")) =>
+        {
+            d.deny("rewriting the boot record");
+        }
         "chmod" => {
             if let Some(mode) = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/')) {
                 let mode = mode.to_ascii_lowercase();
@@ -4673,6 +4678,26 @@ mod tests {
             "secedit /?",
             "secedit",
         ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_boot_record_rewrite_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "bootrec /fixmbr",
+            "bootrec /fixboot",
+            "bootrec /rebuildbcd",
+            "bootrec /scanos /fixmbr",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(!d.allowed(), "{c}");
+            assert!(d.summary().contains("rewriting the boot record"), "{c}: {}", d.summary());
+        }
+        for c in ["bootrec /scanos", "bootrec /?", "bootrec"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
