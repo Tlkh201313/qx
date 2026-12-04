@@ -982,6 +982,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
                 && args.iter().any(|a| op(a) == "set")
+                && sets_option_bit(args, "disableencryption") =>
+        {
+            d.deny("setting file encryption");
+        }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
                 && sets_symlink_evaluation(args) =>
         {
             d.deny("setting symlink evaluation");
@@ -6242,6 +6249,41 @@ mod tests {
             } else if c.contains("symlinkEvaluation") {
                 assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
                 assert!(d.summary().contains("setting symlink evaluation"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_encryption_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set disableEncryption 1",
+            "fsutil behavior set disableEncryption 0",
+            "fsutil behavior set \"disableEncryption\" \"1\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(d.summary().contains("setting file encryption"), "{c}: {}", d.summary());
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set disableEncryption",
+            "fsutil behavior set disableEncryption 2",
+            "fsutil behavior set disableEncryption hello",
+            "fsutil behavior set 1 disableEncryption",
+            "fsutil behavior query disableEncryption",
+            "fsutil behavior set encryptPagingFile 1",
+            "fsutil behavior set bugcheckOnCorrupt 1",
+        ] {
+            let d = judge(c);
+            if c.contains("encryptPagingFile") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting paging-file encryption"), "{c}: {}", d.summary());
+            } else if c.contains("bugcheckOnCorrupt") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
