@@ -503,6 +503,19 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         {
             d.deny("clearing an event log");
         }
+        "wevtutil"
+            if args.iter().enumerate().any(|(i, a)| {
+                let set = op(a) == "sl" || op(a) == "set-log";
+                let named = args.iter().skip(i + 1).any(|n| !n.trim_matches('"').starts_with(['/', '-']));
+                let config = args.iter().any(|n| {
+                    let body = op(n);
+                    body == "c" || body == "config" || body.starts_with("c:") || body.starts_with("config:")
+                });
+                set && (named || config)
+            }) =>
+        {
+            d.warn("changing an event log");
+        }
         "clear-eventlog"
             if args
                 .iter()
@@ -4804,6 +4817,26 @@ mod tests {
             "Get-EventLog -LogName System -Newest 1",
             "Clear-EventLog",
         ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn a_log_configuration_change_is_warned() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "wevtutil sl System /rt:false",
+            "wevtutil set-log Application /e:false",
+            "wevtutil sl /c:config.xml",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
+            assert!(d.summary().contains("changing an event log"), "{c}: {}", d.summary());
+        }
+        let cleared = judge("wevtutil cl System");
+        assert_eq!(cleared.level, Level::Deny, "{}", cleared.summary());
+        for c in ["wevtutil sl /?", "wevtutil gl System", "wevtutil el"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
         }
