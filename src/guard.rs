@@ -1020,9 +1020,16 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
                 && args.iter().any(|a| op(a) == "set")
-                && sets_last_access(args) =>
+                && sets_state_nibble(args, "disablelastaccess") =>
         {
             d.deny("setting last access updates");
+        }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
+                && sets_state_nibble(args, "disablefilemetadataoptimization") =>
+        {
+            d.deny("setting file metadata optimization");
         }
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
@@ -2186,10 +2193,10 @@ fn sets_short_name_creation(args: &[String]) -> bool {
     behavior || direct
 }
 
-fn sets_last_access(args: &[String]) -> bool {
+fn sets_state_nibble(args: &[String], option: &str) -> bool {
     let names: Vec<String> = args.iter().map(|a| op(a.trim_matches('"'))).collect();
     names.windows(2).any(|w| {
-        w[0] == "disablelastaccess"
+        w[0] == option
             && matches!(w[1].as_str(), "0" | "1" | "2" | "3" | "0x0" | "0x1" | "0x2" | "0x3")
     })
 }
@@ -6561,6 +6568,46 @@ mod tests {
             if c.contains("disable8dot3") {
                 assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
                 assert!(d.summary().contains("setting 8.3 name creation"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn a_metadata_optimization_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set disableFileMetadataOptimization 0",
+            "fsutil behavior set disableFileMetadataOptimization 1",
+            "fsutil behavior set disableFileMetadataOptimization 2",
+            "fsutil behavior set disableFileMetadataOptimization 3",
+            "fsutil behavior set disableFileMetadataOptimization 0x0",
+            "fsutil behavior set disableFileMetadataOptimization 0x3",
+            "fsutil behavior set \"disableFileMetadataOptimization\" \"0x1\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("setting file metadata optimization"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set disableFileMetadataOptimization",
+            "fsutil behavior set disableFileMetadataOptimization 4",
+            "fsutil behavior set disableFileMetadataOptimization 0x4",
+            "fsutil behavior set disableFileMetadataOptimization hello",
+            "fsutil behavior set 1 disableFileMetadataOptimization",
+            "fsutil behavior query disableFileMetadataOptimization",
+            "fsutil behavior set disableLastAccess 1",
+        ] {
+            let d = judge(c);
+            if c.contains("disableLastAccess") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(d.summary().contains("setting last access updates"), "{c}: {}", d.summary());
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
