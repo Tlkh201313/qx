@@ -1034,6 +1034,13 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "fsutil"
             if args.iter().any(|a| op(a) == "behavior")
                 && args.iter().any(|a| op(a) == "set")
+                && sets_spot_corruption(args) =>
+        {
+            d.deny("setting spot corruption handling");
+        }
+        "fsutil"
+            if args.iter().any(|a| op(a) == "behavior")
+                && args.iter().any(|a| op(a) == "set")
                 && sets_symlink_evaluation(args) =>
         {
             d.deny("setting symlink evaluation");
@@ -2199,6 +2206,25 @@ fn sets_state_nibble(args: &[String], option: &str) -> bool {
         w[0] == option
             && matches!(w[1].as_str(), "0" | "1" | "2" | "3" | "0x0" | "0x1" | "0x2" | "0x3")
     })
+}
+
+fn sets_spot_corruption(args: &[String]) -> bool {
+    let names: Vec<String> = args.iter().map(|a| op(a.trim_matches('"'))).collect();
+    names.windows(2).any(|w| w[0] == "disablespotcorruptionhandling" && spot_mask(&w[1]))
+}
+
+fn spot_mask(name: &str) -> bool {
+    let value = if let Some(rest) = name.strip_prefix("0x") {
+        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        u32::from_str_radix(rest, 16).ok()
+    } else if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+        name.parse().ok()
+    } else {
+        None
+    };
+    value.is_some_and(|n| n <= 15)
 }
 
 fn sets_symlink_evaluation(args: &[String]) -> bool {
@@ -6608,6 +6634,52 @@ mod tests {
             if c.contains("disableLastAccess") {
                 assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
                 assert!(d.summary().contains("setting last access updates"), "{c}: {}", d.summary());
+            } else {
+                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+            }
+        }
+    }
+
+    #[test]
+    fn a_spot_corruption_change_is_denied() {
+        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        for c in [
+            "fsutil behavior set disableSpotCorruptionHandling 0",
+            "fsutil behavior set disableSpotCorruptionHandling 1",
+            "fsutil behavior set disableSpotCorruptionHandling 2",
+            "fsutil behavior set disableSpotCorruptionHandling 4",
+            "fsutil behavior set disableSpotCorruptionHandling 8",
+            "fsutil behavior set disableSpotCorruptionHandling 15",
+            "fsutil behavior set disableSpotCorruptionHandling 0x0",
+            "fsutil behavior set disableSpotCorruptionHandling 0xf",
+            "fsutil behavior set \"disableSpotCorruptionHandling\" \"6\"",
+        ] {
+            let d = judge(c);
+            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+            assert!(
+                d.summary().contains("setting spot corruption handling"),
+                "{c}: {}",
+                d.summary()
+            );
+        }
+        for c in [
+            "fsutil behavior set",
+            "fsutil behavior set disableSpotCorruptionHandling",
+            "fsutil behavior set disableSpotCorruptionHandling 16",
+            "fsutil behavior set disableSpotCorruptionHandling 0x10",
+            "fsutil behavior set disableSpotCorruptionHandling hello",
+            "fsutil behavior set 1 disableSpotCorruptionHandling",
+            "fsutil behavior query disableSpotCorruptionHandling",
+            "fsutil behavior set disableFileMetadataOptimization 1",
+        ] {
+            let d = judge(c);
+            if c.contains("disableFileMetadataOptimization") {
+                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
+                assert!(
+                    d.summary().contains("setting file metadata optimization"),
+                    "{c}: {}",
+                    d.summary()
+                );
             } else {
                 assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
             }
