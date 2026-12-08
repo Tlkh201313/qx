@@ -94,6 +94,7 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "copy-item" | "cpi" => cmd_copy_item(args, cwd),
         "move-item" | "mi" => cmd_move_item(args, cwd),
         "rename-item" | "rni" => cmd_rename_item(args, cwd),
+        "new-item" | "ni" => cmd_new_item(args, cwd),
         "write-output" | "write-host" => {
             if args.iter().any(|a| a.starts_with('-')) {
                 None
@@ -113,7 +114,8 @@ pub const NAMES: &[&str] = &[
     "pwd", "echo", "true", "false", "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm",
     "del", "erase", "cp", "copy", "mv", "move", "touch", "which", "basename", "dirname", "realpath",
     "whoami", "hostname", "seq", "sleep", "clear", "cls", "grep", "sed", "start-sleep", "get-content", "gc",
-    "test-path", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi", "rename-item", "rni", "write-output", "write-host",
+    "test-path", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi", "rename-item", "rni", "new-item", "ni",
+    "write-output", "write-host",
 ];
 
 /// `Start-Sleep` and `Get-Content` spelled as the built-in that does the same. Any parameter that is
@@ -564,12 +566,129 @@ fn cmd_rename_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 }
 
+/// `New-Item` / `ni` for directories and files (`-ItemType Directory|File`, `-Path`, `-Name`,
+/// `-Value`, `-Force`). Declines link item types, non-ASCII values, wildcards, provider paths,
+/// type conflicts, and unsupported flags to real PowerShell.
+fn cmd_new_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+    let (mut path, mut name, mut is_dir, mut force, mut value) = (None, None, None, false, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (flag, val) = if a.starts_with('-') {
+            match a.split_once(':') {
+                Some((f, v)) if !v.is_empty() => (f.to_ascii_lowercase(), Some(v.to_string())),
+                Some(_) => return None,
+                None => (a.to_ascii_lowercase(), None),
+            }
+        } else {
+            (String::new(), None)
+        };
+        match flag.as_str() {
+            "-path" if path.is_none() => path = Some(val.or_else(|| it.next().cloned())?),
+            "-name" if name.is_none() => name = Some(val.or_else(|| it.next().cloned())?),
+            "-itemtype" | "-type" if is_dir.is_none() => {
+                let kind = val.or_else(|| it.next().cloned())?.to_ascii_lowercase();
+                is_dir = Some(match kind.as_str() {
+                    "directory" | "dir" => true,
+                    "file" => false,
+                    _ => return None,
+                });
+            }
+            "-value" if value.is_none() => value = Some(val.or_else(|| it.next().cloned())?),
+            "-force" if val.is_none() => force = true,
+            "" if path.is_none() => path = Some(a.clone()),
+            _ => return None,
+        }
+    }
+    let is_dir = is_dir.unwrap_or(false);
+    if is_dir && value.is_some() || value.as_deref().is_some_and(|v| !v.is_ascii()) {
+        return None;
+    }
+    let bad = |s: &str| {
+        s.is_empty()
+            || s.starts_with('/')
+            || wildcard(s)
+            || s.contains(['[', ','])
+            || s.find(':').is_some_and(|i| i >= 2)
+    };
+    if path.as_deref().is_some_and(bad) || name.as_deref().is_some_and(bad) {
+        return None;
+    }
+    let target = match (&path, &name) {
+        (Some(p), Some(n)) => {
+            if Path::new(n).is_absolute() || n.starts_with(['/', '\\']) || n.as_bytes().get(1) == Some(&b':') {
+                return None;
+            }
+            path_of(cwd, p).join(n)
+        }
+        (Some(p), None) => path_of(cwd, p),
+        (None, Some(n)) => path_of(cwd, n),
+        (None, None) => return None,
+    };
+    let raw_leaf = name.as_deref().or(path.as_deref())?;
+    let dot = matches!(raw_leaf.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next(), Some("." | ".."));
+    if dot || target.file_name().is_none() {
+        return None;
+    }
+    let write_file = |truncate: bool| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        if truncate {
+            opts.create(true).truncate(true);
+        } else {
+            opts.create_new(true);
+        }
+        let mut f = opts.open(&target)?;
+        if let Some(v) = &value {
+            std::io::Write::write_all(&mut f, v.as_bytes())?;
+        }
+        Ok(())
+    };
+    match fs::symlink_metadata(&target) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || md.is_dir() != is_dir {
+                return None;
+            }
+            if !force {
+                return Some(if is_dir {
+                    fail(format!("New-Item: An item with the specified name {} already exists.", target.display()))
+                } else {
+                    fail(format!("New-Item: The file '{}' already exists.", target.display()))
+                });
+            }
+            if !is_dir {
+                // Intentionally keep read-only attributes intact: PowerShell 5.1 denies `-Force` on read-only files.
+                if let Err(e) = write_file(true) {
+                    return Some(fail(format!("New-Item: {}: {e}", target.display())));
+                }
+            }
+            Some(ok(format!("{}\n", target.display())))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let res = if is_dir {
+                fs::create_dir_all(&target)
+            } else {
+                if let Some(parent) = target.parent().filter(|p| force && !p.as_os_str().is_empty()) {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        return Some(fail(format!("New-Item: {}: {e}", target.display())));
+                    }
+                }
+                write_file(false)
+            };
+            match res {
+                Ok(()) => Some(ok(format!("{}\n", target.display()))),
+                Err(e) => Some(fail(format!("New-Item: {}: {e}", target.display()))),
+            }
+        }
+        Err(e) => Some(fail(format!("New-Item: {}: {e}", target.display()))),
+    }
+}
+
 /// Names that take file paths. A `/x` argument is a cmd.exe switch (`dir /b`) or an MSYS path
 /// (`/tmp/x`); neither is a Windows path, so the real tool gets it.
 const PATHY: &[&str] = &[
     "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm", "del", "erase", "cp", "copy", "mv", "move",
     "touch", "realpath", "sed", "grep", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi",
-    "rename-item", "rni",
+    "rename-item", "rni", "new-item", "ni",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -4251,6 +4370,117 @@ mod tests {
         }
 
         clear_readonly(&d.join("ro2.txt"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn new_item_cmdlet_matches_powershell_semantics_in_process() {
+        let d = scratch("ps-new-item");
+        let run_ni = |prog: &str, args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            try_exec(prog, &a, Some(&d), &[])
+        };
+
+        // Directory creation, including missing parents without -Force.
+        let o = run_ni("New-Item", &["-ItemType", "Directory", "d1"]).expect("d1");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(d.join("d1").is_dir());
+        assert!(o.stdout.contains("d1"), "stdout={:?}", o.stdout);
+
+        let o = run_ni("New-Item", &["-ItemType", "Directory", r"a\b\c"]).expect("nested");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(d.join("a").join("b").join("c").is_dir());
+
+        // Existing directory fails without -Force and succeeds idempotently with -Force.
+        let dup_dir = run_ni("New-Item", &["-ItemType", "Directory", "d1"]).expect("dup dir");
+        assert_ne!(dup_dir.code, 0);
+        let force_dir = run_ni("New-Item", &["-ItemType", "Directory", "-Force", "d1"]).expect("force dir");
+        assert_eq!(force_dir.code, 0, "{}", force_dir.stderr);
+        assert!(d.join("d1").is_dir());
+
+        // Short alias, -Type Dir, and -Path + -Name join.
+        let o = run_ni("ni", &["-Type", "Dir", "-Path", "d1", "-Name", "child"]).expect("ni dir");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(d.join("d1").join("child").is_dir());
+
+        // -Name alone creates in cwd; omitted -ItemType defaults to File.
+        let o = run_ni("New-Item", &["-Name", "only_file.txt", "-ItemType", "File"]).expect("only_file");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(d.join("only_file.txt").is_file());
+
+        let o = run_ni("New-Item", &["f_default.txt"]).expect("f_default");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("f_default.txt")).unwrap(), b"");
+
+        // File with -Value, existing file without/with -Force.
+        let o = run_ni("New-Item", &["-ItemType", "File", "-Path", "f_val.txt", "-Value", "hello"]).expect("f_val");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("f_val.txt")).unwrap(), b"hello");
+
+        let dup_file = run_ni("New-Item", &["-ItemType", "File", "f_val.txt"]).expect("dup file");
+        assert_ne!(dup_file.code, 0);
+        assert_eq!(fs::read(d.join("f_val.txt")).unwrap(), b"hello");
+
+        let ov = run_ni("New-Item", &["-ItemType", "File", "-Force", "f_val.txt", "-Value", "xy"]).expect("ov");
+        assert_eq!(ov.code, 0, "{}", ov.stderr);
+        assert_eq!(fs::read(d.join("f_val.txt")).unwrap(), b"xy");
+
+        let trunc = run_ni("New-Item", &["-ItemType", "File", "-Force", "f_val.txt"]).expect("trunc");
+        assert_eq!(trunc.code, 0, "{}", trunc.stderr);
+        assert_eq!(fs::read(d.join("f_val.txt")).unwrap(), b"");
+
+        // Read-only existing file with -ItemType File -Force fails (matches PowerShell 5.1).
+        let ro = d.join("ro.txt");
+        fs::write(&ro, "keep-ro").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+        let ro_force = run_ni("New-Item", &["-ItemType", "File", "-Force", "ro.txt"]).expect("ro force");
+        assert_ne!(ro_force.code, 0);
+        assert_eq!(fs::read(&ro).unwrap(), b"keep-ro");
+
+        // File with missing parent fails without -Force and creates parents with -Force.
+        let no_par = run_ni("New-Item", &["-ItemType", "File", r"no\sub\f3.txt"]).expect("no parent");
+        assert_ne!(no_par.code, 0);
+        assert!(!d.join("no").exists());
+        let with_par = run_ni("New-Item", &["-ItemType", "File", "-Force", r"no\sub\f3.txt"]).expect("with parent");
+        assert_eq!(with_par.code, 0, "{}", with_par.stderr);
+        assert!(d.join("no").join("sub").join("f3.txt").is_file());
+
+        // Colon-attached flags work.
+        let col = run_ni("New-Item", &["-ItemType:Directory", "-Path:colon_dir"]).expect("colon");
+        assert_eq!(col.code, 0, "{}", col.stderr);
+        assert!(d.join("colon_dir").is_dir());
+
+        // Untrusted / unsupported forms decline to real PowerShell (None).
+        for decline in [
+            vec![],
+            vec!["-ItemType", "SymbolicLink", "s1"],
+            vec!["-ItemType", "HardLink", "h1"],
+            vec!["-ItemType", "Junction", "j1"],
+            vec!["-ItemType", "Directory", "d_val", "-Value", "x"],
+            vec!["-ItemType", "File", "nonascii.txt", "-Value", "héllo"],
+            vec!["-WhatIf", "wi.txt"],
+            vec!["-Confirm", "cf.txt"],
+            vec!["-ErrorAction", "SilentlyContinue", "d1"],
+            vec!["-LiteralPath", "lp.txt"],
+            vec!["*.txt"],
+            vec!["a?.txt"],
+            vec!["[a].txt"],
+            vec!["a,b"],
+            vec!["env:FOO"],
+            vec![r"HKCU:\Software"],
+            vec!["/tmp/x"],
+            vec!["."],
+            vec![".."],
+            vec!["-Path", "d1", "-Name", r"C:\abs"],
+            vec!["-ItemType", "Directory", "-Force", "only_file.txt"],
+            vec!["-ItemType", "File", "-Force", "d1"],
+        ] {
+            assert!(run_ni("New-Item", &decline).is_none(), "expected None for {decline:?}");
+        }
+
+        clear_readonly(&ro);
         let _ = fs::remove_dir_all(&d);
     }
 }
