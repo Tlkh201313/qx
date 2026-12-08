@@ -92,6 +92,7 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "test-path" => cmd_test_path(args, cwd),
         "remove-item" | "ri" => cmd_remove_item(args, cwd),
         "copy-item" | "cpi" => cmd_copy_item(args, cwd),
+        "move-item" | "mi" => cmd_move_item(args, cwd),
         "write-output" | "write-host" => {
             if args.iter().any(|a| a.starts_with('-')) {
                 None
@@ -111,7 +112,7 @@ pub const NAMES: &[&str] = &[
     "pwd", "echo", "true", "false", "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm",
     "del", "erase", "cp", "copy", "mv", "move", "touch", "which", "basename", "dirname", "realpath",
     "whoami", "hostname", "seq", "sleep", "clear", "cls", "grep", "sed", "start-sleep", "get-content", "gc",
-    "test-path", "remove-item", "ri", "copy-item", "cpi", "write-output", "write-host",
+    "test-path", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi", "write-output", "write-host",
 ];
 
 /// `Start-Sleep` and `Get-Content` spelled as the built-in that does the same. Any parameter that is
@@ -267,9 +268,16 @@ fn cmd_remove_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 }
 
-/// `Copy-Item` / `cpi` for single files and recursive directory trees. Declines wildcards,
-/// provider paths, non-recursive directory copies, and unsupported flags to real PowerShell.
-fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+struct PsSrcDst {
+    src: String,
+    dst: String,
+    recursive: bool,
+    force: bool,
+    ignore_missing: bool,
+}
+
+/// Shared parser and path validator for PowerShell two-operand item cmdlets (`Copy-Item`, `Move-Item`).
+fn parse_ps_src_dst(args: &[String], allow_recurse: bool) -> Option<PsSrcDst> {
     let (mut src, mut dst, mut recursive, mut force, mut ignore_missing) = (None, None, false, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -288,7 +296,7 @@ fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         match a.to_ascii_lowercase().as_str() {
             "-path" | "-literalpath" | "-lp" if src.is_none() => src = Some(it.next()?.clone()),
             "-destination" | "-dest" if dst.is_none() => dst = Some(it.next()?.clone()),
-            "-recurse" => recursive = true,
+            "-recurse" if allow_recurse => recursive = true,
             "-force" => force = true,
             "-erroraction" | "-ea" => match it.next()?.to_ascii_lowercase().as_str() {
                 "silentlycontinue" | "ignore" => ignore_missing = true,
@@ -312,26 +320,39 @@ fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     if invalid(&raw_src) || invalid(&raw_dst) || dot {
         return None;
     }
-    let src = path_of(cwd, &raw_src);
-    let dst = path_of(cwd, &raw_dst);
+    Some(PsSrcDst {
+        src: raw_src,
+        dst: raw_dst,
+        recursive,
+        force,
+        ignore_missing,
+    })
+}
+
+/// `Copy-Item` / `cpi` for single files and recursive directory trees. Declines wildcards,
+/// provider paths, non-recursive directory copies, and unsupported flags to real PowerShell.
+fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+    let p = parse_ps_src_dst(args, true)?;
+    let src = path_of(cwd, &p.src);
+    let dst = path_of(cwd, &p.dst);
     let md = match fs::symlink_metadata(&src) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Some(if ignore_missing {
+            return Some(if p.ignore_missing {
                 ok(String::new())
             } else {
                 fail(format!("Copy-Item: Cannot find path '{}' because it does not exist.", src.display()))
             });
         }
         Err(e) => {
-            return if ignore_missing {
+            return if p.ignore_missing {
                 None
             } else {
                 Some(fail(format!("Copy-Item: {}: {e}", src.display())))
             };
         }
     };
-    if md.file_type().is_symlink() || (md.is_dir() && (!recursive || has_link(&src, 0))) {
+    if md.file_type().is_symlink() || (md.is_dir() && (!p.recursive || has_link(&src, 0))) {
         return None;
     }
     let target = if dst.is_dir() {
@@ -353,11 +374,106 @@ fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             target.display()
         )));
     }
-    match copy_rec(&src, &target, 0, force) {
+    match copy_rec(&src, &target, 0, p.force) {
         Ok(()) => Some(ok(String::new())),
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Some(stopped()),
-        Err(_) if ignore_missing => None,
+        Err(_) if p.ignore_missing => None,
         Err(e) => Some(fail(format!("Copy-Item: {} -> {}: {e}", src.display(), target.display()))),
+    }
+}
+
+/// `Move-Item` / `mi` with PowerShell overwrite rules (`-Force` needed to replace distinct
+/// existing files; case-renames always allowed). Declines wildcards, providers, symlinks, and
+/// unsupported flags to real PowerShell.
+fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+    let p = parse_ps_src_dst(args, false)?;
+    let src = path_of(cwd, &p.src);
+    let dst = path_of(cwd, &p.dst);
+    let md = match fs::symlink_metadata(&src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(if p.ignore_missing {
+                ok(String::new())
+            } else {
+                fail(format!("Move-Item: Cannot find path '{}' because it does not exist.", src.display()))
+            });
+        }
+        Err(e) => {
+            return if p.ignore_missing {
+                None
+            } else {
+                Some(fail(format!("Move-Item: {}: {e}", src.display())))
+            };
+        }
+    };
+    if md.file_type().is_symlink() {
+        return None;
+    }
+    let target = if dst.is_dir() {
+        dst.join(src.file_name()?)
+    } else {
+        dst.clone()
+    };
+    if into_self(&src, &target, true) {
+        return Some(fail(format!(
+            "Move-Item: {} -> {}: cannot move a directory into itself",
+            src.display(),
+            target.display()
+        )));
+    }
+    if let Ok(tmd) = fs::symlink_metadata(&target) {
+        let same = fs::canonicalize(&src)
+            .ok()
+            .is_some_and(|s| fs::canonicalize(&target).ok().as_ref() == Some(&s));
+        if !same {
+            if !p.force {
+                return if p.ignore_missing {
+                    None
+                } else {
+                    Some(fail(format!(
+                        "Move-Item: Cannot create a file when that file already exists: {}",
+                        target.display()
+                    )))
+                };
+            }
+            if md.is_dir() || tmd.is_dir() || tmd.file_type().is_symlink() {
+                return None;
+            }
+            clear_readonly(&target);
+        }
+    }
+    match fs::rename(&src, &target) {
+        Ok(()) => Some(ok(String::new())),
+        Err(e) if matches!(e.raw_os_error(), Some(17 | 18)) => {
+            if let Err(e2) = move_across(&src, &target) {
+                return if p.ignore_missing {
+                    None
+                } else {
+                    Some(fail(format!("Move-Item: {} -> {}: {e}; {e2}", src.display(), target.display())))
+                };
+            }
+            let gone = if md.is_dir() {
+                remove_tree(&src, p.force)
+            } else {
+                if p.force {
+                    clear_readonly(&src);
+                }
+                fs::remove_file(&src)
+            };
+            match gone {
+                Ok(()) => Some(ok(String::new())),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Some(stopped()),
+                Err(_) if p.ignore_missing => None,
+                Err(e) => Some(fail(format!("Move-Item: {}: copied, but removing the source failed: {e}", src.display()))),
+            }
+        }
+        Err(e) => {
+            if p.ignore_missing {
+                None
+            } else {
+                Some(fail(format!("Move-Item: {} -> {}: {e}", src.display(), target.display())))
+            }
+        }
     }
 }
 
@@ -365,7 +481,7 @@ fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 /// (`/tmp/x`); neither is a Windows path, so the real tool gets it.
 const PATHY: &[&str] = &[
     "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm", "del", "erase", "cp", "copy", "mv", "move",
-    "touch", "realpath", "sed", "grep", "remove-item", "ri", "copy-item", "cpi",
+    "touch", "realpath", "sed", "grep", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -3804,6 +3920,133 @@ mod tests {
 
         clear_readonly(&ro);
         clear_readonly(&copied_deep);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn move_item_cmdlet_matches_powershell_semantics_in_process() {
+        let d = scratch("ps-move-item");
+        let run_mi = |prog: &str, args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            try_exec(prog, &a, Some(&d), &[])
+        };
+        fs::write(d.join("a.txt"), "hello-mv\n").unwrap();
+
+        for (from, to, prog, args) in [
+            ("a.txt", "b.txt", "Move-Item", vec!["a.txt", "b.txt"]),
+            ("b.txt", "c.txt", "mi", vec!["-Path", "b.txt", "-Destination", "c.txt"]),
+            ("c.txt", "d.txt", "Move-Item", vec!["-LiteralPath", "c.txt", "-Dest", "d.txt"]),
+            ("d.txt", "e.txt", "Move-Item", vec!["-Destination", "e.txt", "d.txt"]),
+            ("e.txt", "f.txt", "Move-Item", vec!["-Path:e.txt", "-Destination:f.txt"]),
+        ] {
+            let o = run_mi(prog, &args).expect(to);
+            assert_eq!(o.code, 0, "{}", o.stderr);
+            assert!(o.stdout.is_empty());
+            assert!(!d.join(from).exists(), "{from} should be gone");
+            assert_eq!(fs::read_to_string(d.join(to)).unwrap(), "hello-mv\n");
+        }
+
+        // Refuses to overwrite existing writable destination unless -Force is set.
+        fs::write(d.join("a1.txt"), "new-a1\n").unwrap();
+        fs::write(d.join("b1.txt"), "old-b1\n").unwrap();
+        let deny_wr = run_mi("Move-Item", &["a1.txt", "b1.txt"]).unwrap();
+        assert_eq!(deny_wr.code, 1);
+        assert!(d.join("a1.txt").exists());
+        assert_eq!(fs::read_to_string(d.join("b1.txt")).unwrap(), "old-b1\n");
+        let ok_wr = run_mi("Move-Item", &["-Force", "a1.txt", "b1.txt"]).unwrap();
+        assert_eq!(ok_wr.code, 0, "{}", ok_wr.stderr);
+        assert!(ok_wr.stdout.is_empty() && !d.join("a1.txt").exists());
+        assert_eq!(fs::read_to_string(d.join("b1.txt")).unwrap(), "new-a1\n");
+
+        // Refuses read-only destination without -Force; succeeds with -Force.
+        fs::write(d.join("a2.txt"), "new-a2\n").unwrap();
+        let ro = d.join("ro.txt");
+        fs::write(&ro, "old-ro\n").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+        let deny_ro = run_mi("Move-Item", &["a2.txt", "ro.txt"]).unwrap();
+        assert_eq!(deny_ro.code, 1);
+        assert!(d.join("a2.txt").exists());
+        assert_eq!(fs::read_to_string(&ro).unwrap(), "old-ro\n");
+        let ok_ro = run_mi("Move-Item", &["-Force", "a2.txt", "ro.txt"]).unwrap();
+        assert_eq!(ok_ro.code, 0, "{}", ok_ro.stderr);
+        assert!(ok_ro.stdout.is_empty() && !d.join("a2.txt").exists());
+        assert_eq!(fs::read_to_string(&ro).unwrap(), "new-a2\n");
+
+        // Case-rename succeeds without -Force.
+        fs::write(d.join("Foo.txt"), "case\n").unwrap();
+        let o = run_mi("Move-Item", &["Foo.txt", "foo.txt"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read_to_string(d.join("foo.txt")).unwrap(), "case\n");
+
+        // File into existing directory.
+        let sub = d.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let o = run_mi("Move-Item", &["f.txt", "sub"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!d.join("f.txt").exists());
+        assert_eq!(fs::read_to_string(sub.join("f.txt")).unwrap(), "hello-mv\n");
+
+        // Directory to new path and into existing directory, plus self-move refusal.
+        let nested = d.join("tree").join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("deep.txt"), "tree-mv\n").unwrap();
+        let o = run_mi("Move-Item", &["tree", "moved_tree"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!d.join("tree").exists());
+        assert_eq!(fs::read_to_string(d.join("moved_tree").join("sub").join("deep.txt")).unwrap(), "tree-mv\n");
+
+        let existing = d.join("existing_dir");
+        fs::create_dir(&existing).unwrap();
+        let o = run_mi("Move-Item", &["moved_tree", "existing_dir"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!d.join("moved_tree").exists());
+        assert_eq!(
+            fs::read_to_string(existing.join("moved_tree").join("sub").join("deep.txt")).unwrap(),
+            "tree-mv\n"
+        );
+        assert_eq!(run_mi("Move-Item", &["existing_dir", "existing_dir/inside"]).unwrap().code, 1);
+
+        // Missing parent fails even with -Force; missing source obeys -ErrorAction.
+        fs::write(d.join("keep.txt"), "k\n").unwrap();
+        assert_eq!(run_mi("Move-Item", &["-Force", "keep.txt", "nodir/x.txt"]).unwrap().code, 1);
+        assert!(d.join("keep.txt").exists());
+        let miss = run_mi("Move-Item", &["missing.txt", "out.txt"]).unwrap();
+        assert_eq!(miss.code, 1);
+        assert!(!miss.stderr.is_empty());
+        for ea in [
+            vec!["-ErrorAction", "SilentlyContinue", "missing.txt", "out.txt"],
+            vec!["-ea", "Ignore", "missing.txt", "out.txt"],
+            vec!["-ea:SilentlyContinue", "missing.txt", "out.txt"],
+        ] {
+            let o = run_mi("Move-Item", &ea).unwrap();
+            assert_eq!(o.code, 0, "{}", o.stderr);
+            assert!(o.stdout.is_empty() && o.stderr.is_empty());
+        }
+
+        for decline in [
+            vec!["a.txt"],
+            vec!["-PassThru", "a.txt", "b.txt"],
+            vec!["-WhatIf", "a.txt", "b.txt"],
+            vec!["-Confirm", "a.txt", "b.txt"],
+            vec!["-Recurse", "a.txt", "b.txt"],
+            vec!["-Filter", "*.txt", "a.txt", "b.txt"],
+            vec!["-Include", "*.txt", "a.txt", "b.txt"],
+            vec!["-ErrorAction", "Stop", "missing.txt", "b.txt"],
+            vec!["*.txt", "dst"],
+            vec!["[a].txt", "dst"],
+            vec!["a.txt,b.txt", "dst"],
+            vec!["env:PATH", "dst"],
+            vec!["-Path:env:PATH", "dst"],
+            vec![r"HKCU:\Software", "dst"],
+            vec![".", "dst"],
+            vec!["-Path:/tmp/a", "dst"],
+        ] {
+            assert!(run_mi("Move-Item", &decline).is_none(), "expected None for {decline:?}");
+        }
+
+        clear_readonly(&ro);
         let _ = fs::remove_dir_all(&d);
     }
 }
