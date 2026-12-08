@@ -93,6 +93,7 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "remove-item" | "ri" => cmd_remove_item(args, cwd),
         "copy-item" | "cpi" => cmd_copy_item(args, cwd),
         "move-item" | "mi" => cmd_move_item(args, cwd),
+        "rename-item" | "rni" => cmd_rename_item(args, cwd),
         "write-output" | "write-host" => {
             if args.iter().any(|a| a.starts_with('-')) {
                 None
@@ -112,7 +113,7 @@ pub const NAMES: &[&str] = &[
     "pwd", "echo", "true", "false", "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm",
     "del", "erase", "cp", "copy", "mv", "move", "touch", "which", "basename", "dirname", "realpath",
     "whoami", "hostname", "seq", "sleep", "clear", "cls", "grep", "sed", "start-sleep", "get-content", "gc",
-    "test-path", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi", "write-output", "write-host",
+    "test-path", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi", "rename-item", "rni", "write-output", "write-host",
 ];
 
 /// `Start-Sleep` and `Get-Content` spelled as the built-in that does the same. Any parameter that is
@@ -268,6 +269,13 @@ fn cmd_remove_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PsKind {
+    Copy,
+    Move,
+    Rename,
+}
+
 struct PsSrcDst {
     src: String,
     dst: String,
@@ -276,15 +284,24 @@ struct PsSrcDst {
     ignore_missing: bool,
 }
 
-/// Shared parser and path validator for PowerShell two-operand item cmdlets (`Copy-Item`, `Move-Item`).
-fn parse_ps_src_dst(args: &[String], allow_recurse: bool) -> Option<PsSrcDst> {
+/// Shared parser and path validator for PowerShell two-operand item cmdlets (`Copy-Item`,
+/// `Move-Item`, `Rename-Item`).
+fn parse_ps_src_dst(args: &[String], kind: PsKind) -> Option<PsSrcDst> {
     let (mut src, mut dst, mut recursive, mut force, mut ignore_missing) = (None, None, false, false, false);
     let mut it = args.iter();
+    let is_dst_flag = |f: &str| {
+        if kind == PsKind::Rename {
+            f == "-newname"
+        } else {
+            matches!(f, "-destination" | "-dest")
+        }
+    };
     while let Some(a) = it.next() {
         if let Some((flag, val)) = a.split_once(':').filter(|(f, _)| f.starts_with('-')) {
-            match flag.to_ascii_lowercase().as_str() {
+            let low = flag.to_ascii_lowercase();
+            match low.as_str() {
                 "-path" | "-literalpath" | "-lp" if src.is_none() && !val.is_empty() => src = Some(val.to_string()),
-                "-destination" | "-dest" if dst.is_none() && !val.is_empty() => dst = Some(val.to_string()),
+                _ if is_dst_flag(&low) && dst.is_none() && !val.is_empty() => dst = Some(val.to_string()),
                 "-erroraction" | "-ea" => match val.to_ascii_lowercase().as_str() {
                     "silentlycontinue" | "ignore" => ignore_missing = true,
                     _ => return None,
@@ -293,10 +310,11 @@ fn parse_ps_src_dst(args: &[String], allow_recurse: bool) -> Option<PsSrcDst> {
             }
             continue;
         }
-        match a.to_ascii_lowercase().as_str() {
+        let low = a.to_ascii_lowercase();
+        match low.as_str() {
             "-path" | "-literalpath" | "-lp" if src.is_none() => src = Some(it.next()?.clone()),
-            "-destination" | "-dest" if dst.is_none() => dst = Some(it.next()?.clone()),
-            "-recurse" if allow_recurse => recursive = true,
+            _ if is_dst_flag(&low) && dst.is_none() => dst = Some(it.next()?.clone()),
+            "-recurse" if kind == PsKind::Copy => recursive = true,
             "-force" => force = true,
             "-erroraction" | "-ea" => match it.next()?.to_ascii_lowercase().as_str() {
                 "silentlycontinue" | "ignore" => ignore_missing = true,
@@ -309,15 +327,20 @@ fn parse_ps_src_dst(args: &[String], allow_recurse: bool) -> Option<PsSrcDst> {
         }
     }
     let (raw_src, raw_dst) = (src?, dst?);
-    let invalid = |raw: &str| {
+    let bad_src = |raw: &str| {
         raw.is_empty()
             || raw.starts_with('/')
             || wildcard(raw)
             || raw.contains(['[', ','])
             || raw.find(':').is_some_and(|i| i >= 2)
     };
+    let bad_dst = if kind == PsKind::Rename {
+        raw_dst.is_empty() || wildcard(&raw_dst) || raw_dst.contains(['[', ','])
+    } else {
+        bad_src(&raw_dst)
+    };
     let dot = matches!(raw_src.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next(), Some("." | ".."));
-    if invalid(&raw_src) || invalid(&raw_dst) || dot {
+    if bad_src(&raw_src) || bad_dst || dot {
         return None;
     }
     Some(PsSrcDst {
@@ -332,7 +355,7 @@ fn parse_ps_src_dst(args: &[String], allow_recurse: bool) -> Option<PsSrcDst> {
 /// `Copy-Item` / `cpi` for single files and recursive directory trees. Declines wildcards,
 /// provider paths, non-recursive directory copies, and unsupported flags to real PowerShell.
 fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
-    let p = parse_ps_src_dst(args, true)?;
+    let p = parse_ps_src_dst(args, PsKind::Copy)?;
     let src = path_of(cwd, &p.src);
     let dst = path_of(cwd, &p.dst);
     let md = match fs::symlink_metadata(&src) {
@@ -386,7 +409,7 @@ fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 /// existing files; case-renames always allowed). Declines wildcards, providers, symlinks, and
 /// unsupported flags to real PowerShell.
 fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
-    let p = parse_ps_src_dst(args, false)?;
+    let p = parse_ps_src_dst(args, PsKind::Move)?;
     let src = path_of(cwd, &p.src);
     let dst = path_of(cwd, &p.dst);
     let md = match fs::symlink_metadata(&src) {
@@ -477,11 +500,76 @@ fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 }
 
+/// `Rename-Item` / `rni` renames in place (`src.with_file_name(new_name)`), rejects separators in
+/// `-NewName`, and refuses to overwrite distinct existing items even with `-Force`.
+fn cmd_rename_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+    let p = parse_ps_src_dst(args, PsKind::Rename)?;
+    if p.dst.contains(['/', '\\', ':']) || matches!(p.dst.as_str(), "." | "..") {
+        return if p.ignore_missing {
+            None
+        } else {
+            Some(fail(format!(
+                "Rename-Item: Cannot rename the specified target '{}', because it represents a path or device name.",
+                p.dst
+            )))
+        };
+    }
+    let src = path_of(cwd, &p.src);
+    src.file_name()?;
+    let md = match fs::symlink_metadata(&src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(if p.ignore_missing {
+                ok(String::new())
+            } else {
+                fail(format!("Rename-Item: Cannot rename because item at '{}' does not exist.", src.display()))
+            });
+        }
+        Err(e) => {
+            return if p.ignore_missing {
+                None
+            } else {
+                Some(fail(format!("Rename-Item: {}: {e}", src.display())))
+            };
+        }
+    };
+    if md.file_type().is_symlink() {
+        return None;
+    }
+    let target = src.with_file_name(&p.dst);
+    if fs::symlink_metadata(&target).is_ok() {
+        let same = fs::canonicalize(&src)
+            .ok()
+            .is_some_and(|s| fs::canonicalize(&target).ok().as_ref() == Some(&s));
+        if !same {
+            return if p.ignore_missing {
+                None
+            } else {
+                Some(fail(format!(
+                    "Rename-Item: Cannot create a file when that file already exists: {}",
+                    target.display()
+                )))
+            };
+        }
+    }
+    match fs::rename(&src, &target) {
+        Ok(()) => Some(ok(String::new())),
+        Err(e) => {
+            if p.ignore_missing {
+                None
+            } else {
+                Some(fail(format!("Rename-Item: {} -> {}: {e}", src.display(), target.display())))
+            }
+        }
+    }
+}
+
 /// Names that take file paths. A `/x` argument is a cmd.exe switch (`dir /b`) or an MSYS path
 /// (`/tmp/x`); neither is a Windows path, so the real tool gets it.
 const PATHY: &[&str] = &[
     "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm", "del", "erase", "cp", "copy", "mv", "move",
     "touch", "realpath", "sed", "grep", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi",
+    "rename-item", "rni",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -4047,6 +4135,122 @@ mod tests {
         }
 
         clear_readonly(&ro);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_item_cmdlet_matches_powershell_semantics_in_process() {
+        let d = scratch("ps-rename-item");
+        let run_rni = |prog: &str, args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            try_exec(prog, &a, Some(&d), &[])
+        };
+        fs::write(d.join("a.txt"), "hello-rni\n").unwrap();
+
+        for (from, to, prog, args) in [
+            ("a.txt", "b.txt", "Rename-Item", vec!["a.txt", "b.txt"]),
+            ("b.txt", "c.txt", "rni", vec!["-Path", "b.txt", "-NewName", "c.txt"]),
+            ("c.txt", "d.txt", "Rename-Item", vec!["-LiteralPath", "c.txt", "-NewName", "d.txt"]),
+            ("d.txt", "e.txt", "Rename-Item", vec!["-NewName", "e.txt", "d.txt"]),
+            ("e.txt", "f.txt", "Rename-Item", vec!["-Path:e.txt", "-NewName:f.txt"]),
+        ] {
+            let o = run_rni(prog, &args).expect(to);
+            assert_eq!(o.code, 0, "{}", o.stderr);
+            assert!(o.stdout.is_empty());
+            assert!(!d.join(from).exists(), "{from} should be gone");
+            assert_eq!(fs::read_to_string(d.join(to)).unwrap(), "hello-rni\n");
+        }
+
+        // In-place rename inside a subdirectory updates only the basename inside that folder.
+        let sub = d.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("in.txt"), "sub-rni\n").unwrap();
+        let o = run_rni("Rename-Item", &["sub/in.txt", "out.txt"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!sub.join("in.txt").exists() && !d.join("out.txt").exists());
+        assert_eq!(fs::read_to_string(sub.join("out.txt")).unwrap(), "sub-rni\n");
+
+        // Read-only files rename without -Force.
+        let ro = d.join("ro.txt");
+        fs::write(&ro, "ro-rni\n").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+        let o = run_rni("Rename-Item", &["ro.txt", "ro2.txt"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!ro.exists());
+        assert_eq!(fs::read_to_string(d.join("ro2.txt")).unwrap(), "ro-rni\n");
+
+        // Directory rename succeeds cleanly.
+        let d1 = d.join("d1");
+        fs::create_dir(&d1).unwrap();
+        fs::write(d1.join("nested.txt"), "dir-rni\n").unwrap();
+        let o = run_rni("Rename-Item", &["d1", "d2"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!d1.exists());
+        assert_eq!(fs::read_to_string(d.join("d2").join("nested.txt")).unwrap(), "dir-rni\n");
+
+        // Case-rename and same-name rename succeed.
+        fs::write(d.join("Foo.txt"), "case-rni\n").unwrap();
+        assert_eq!(run_rni("Rename-Item", &["Foo.txt", "foo.txt"]).unwrap().code, 0);
+        assert_eq!(run_rni("Rename-Item", &["foo.txt", "foo.txt"]).unwrap().code, 0);
+        assert_eq!(fs::read_to_string(d.join("foo.txt")).unwrap(), "case-rni\n");
+
+        // Distinct existing destination refuses EVEN with -Force.
+        fs::write(d.join("ex.txt"), "keep-ex\n").unwrap();
+        for args in [vec!["f.txt", "ex.txt"], vec!["-Force", "f.txt", "ex.txt"]] {
+            let deny = run_rni("Rename-Item", &args).unwrap();
+            assert_eq!(deny.code, 1, "expected code 1 for {args:?}");
+            assert_eq!(fs::read_to_string(d.join("f.txt")).unwrap(), "hello-rni\n");
+            assert_eq!(fs::read_to_string(d.join("ex.txt")).unwrap(), "keep-ex\n");
+        }
+
+        // Separators or . / .. in NewName fail cleanly without moving f.txt.
+        for bad in [
+            vec!["f.txt", r"sub\bad.txt"],
+            vec!["-Path", "f.txt", "-NewName", "sub/bad.txt"],
+            vec!["f.txt", ".."],
+        ] {
+            let o = run_rni("Rename-Item", &bad).unwrap();
+            assert_eq!(o.code, 1, "expected code 1 for {bad:?}");
+            assert!(d.join("f.txt").exists());
+        }
+
+        // Missing source fails by default, succeeds silently under SilentlyContinue / Ignore.
+        let miss = run_rni("Rename-Item", &["missing.txt", "z.txt"]).unwrap();
+        assert_eq!(miss.code, 1);
+        assert!(!miss.stderr.is_empty());
+        for ea in [
+            vec!["-ErrorAction", "SilentlyContinue", "missing.txt", "z.txt"],
+            vec!["-ea", "Ignore", "missing.txt", "z.txt"],
+            vec!["-ea:SilentlyContinue", "missing.txt", "z.txt"],
+        ] {
+            let o = run_rni("Rename-Item", &ea).unwrap();
+            assert_eq!(o.code, 0, "{}", o.stderr);
+            assert!(o.stdout.is_empty() && o.stderr.is_empty());
+        }
+
+        for decline in [
+            vec!["f.txt"],
+            vec!["-Destination", "x.txt", "f.txt"],
+            vec!["-Recurse", "f.txt", "x.txt"],
+            vec!["-PassThru", "f.txt", "x.txt"],
+            vec!["-WhatIf", "f.txt", "x.txt"],
+            vec!["-Confirm", "f.txt", "x.txt"],
+            vec!["-ErrorAction", "Stop", "missing.txt", "x.txt"],
+            vec!["*.txt", "x.txt"],
+            vec!["[a].txt", "x.txt"],
+            vec!["a.txt,b.txt", "x.txt"],
+            vec!["env:PATH", "x"],
+            vec!["-Path:env:PATH", "x"],
+            vec![r"HKCU:\Software", "x"],
+            vec![".", "x"],
+            vec!["-Path:/tmp/a", "x"],
+        ] {
+            assert!(run_rni("Rename-Item", &decline).is_none(), "expected None for {decline:?}");
+        }
+
+        clear_readonly(&d.join("ro2.txt"));
         let _ = fs::remove_dir_all(&d);
     }
 }
