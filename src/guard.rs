@@ -2158,7 +2158,32 @@ fn sub_index(args: &[String]) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if matches!(a, "-C" | "-c" | "-n" | "--namespace" | "--git-dir" | "--work-tree" | "--context") {
+        if matches!(
+            a,
+            "-C" | "-c"
+                | "-n"
+                | "-s"
+                | "--namespace"
+                | "--git-dir"
+                | "--work-tree"
+                | "--super-prefix"
+                | "--config-env"
+                | "--context"
+                | "--kubeconfig"
+                | "--server"
+                | "--cluster"
+                | "--user"
+                | "--token"
+                | "--as"
+                | "--as-group"
+                | "--as-uid"
+                | "--cache-dir"
+                | "--certificate-authority"
+                | "--client-certificate"
+                | "--client-key"
+                | "--tls-server-name"
+                | "--request-timeout"
+        ) {
             i += 2;
         } else if a.starts_with('-') {
             i += 1;
@@ -4930,6 +4955,37 @@ mod tests {
         }
         assert!(names_dotenv("-t.env") && names_dotenv("-st.env.local") && names_dotenv("-s.env"));
         assert!(!names_dotenv("--flag.env") && !names_dotenv("-t.envfile") && !names_dotenv("foo-bar.env"));
+    }
+
+    #[test]
+    fn global_valued_flags_do_not_hide_git_or_kubectl_subcommands() {
+        for bad in [
+            "git --config-env core.editor=ED push --force origin main",
+            "git --super-prefix sub/ push --force origin main",
+        ] {
+            assert!(denied(bad), "expected deny: {bad}");
+        }
+        for warn in [
+            "git --config-env core.editor=ED reset --hard",
+            "git --super-prefix sub/ clean -fd",
+            "kubectl delete pod api",
+            "kubectl -n prod delete pod api",
+            "kubectl --kubeconfig prod.yaml delete pod api",
+            "kubectl -s https://k8s.example delete ns prod",
+            "kubectl --server https://k8s.example --cluster prod --user admin delete deploy web",
+            "kubectl --as system:admin --as-group wheel --token tok delete svc db",
+            "kubectl --cache-dir /tmp/kc --certificate-authority ca.crt delete job x",
+        ] {
+            assert_eq!(level(warn), Level::Warn, "expected warn: {warn}");
+        }
+        for ok in [
+            "git --config-env core.editor=ED status",
+            "git --config-env core.editor=ED push --dry-run --force origin main",
+            "kubectl --kubeconfig prod.yaml get pods",
+            "kubectl -s https://k8s.example get ns",
+        ] {
+            assert_eq!(level(ok), Level::Allow, "expected allow: {ok}");
+        }
     }
 
     #[test]
