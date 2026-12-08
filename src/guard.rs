@@ -315,16 +315,10 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 }
             }
         }
-        // Downloads write where `-o`/`-O`/`-OutFile` says.
+        // Downloads write where `-o`/`-O`/`-P`/`--output*`/`--directory-prefix`/`-OutFile` says.
         "curl" | "wget" | "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod" => {
             for (i, a) in args.iter().enumerate() {
-                let l = a.to_ascii_lowercase();
-                let target = match l.split_once('=') {
-                    Some(("--output" | "--output-document", v)) => Some(&a[a.len() - v.len()..]),
-                    _ if matches!(l.as_str(), "-o" | "--output" | "--output-document" | "-outfile") => args.get(i + 1).map(String::as_str),
-                    _ => None,
-                };
-                if let Some(t) = target {
+                if let Some(t) = download_output_target(&name, a, args.get(i + 1).map(String::as_str)) {
                     deny_if_protected(t, cwd, &mut d);
                 }
             }
@@ -1225,6 +1219,48 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     }
 
     finalize(m, d)
+}
+
+/// Destination file or directory for download tools (`-o`/`-O`/`-P`, long flags, PowerShell `-OutFile`).
+fn download_output_target<'a>(name: &str, a: &'a str, next: Option<&'a str>) -> Option<&'a str> {
+    let l = a.to_ascii_lowercase();
+    if let Some((flag, v)) = l.split_once('=') {
+        if !v.is_empty()
+            && (matches!(flag, "--output" | "--output-document" | "--output-dir" | "--directory-prefix")
+                || (flag.len() >= 5 && "-outfile".starts_with(flag)))
+        {
+            return Some(&a[a.len() - v.len()..]);
+        }
+    }
+    if let Some((flag, v)) = l.split_once(':') {
+        if !v.is_empty() && flag.len() >= 5 && "-outfile".starts_with(flag) {
+            return Some(&a[a.len() - v.len()..]);
+        }
+    }
+    if matches!(l.as_str(), "--output" | "--output-document" | "--output-dir" | "--directory-prefix")
+        || (l.len() >= 5 && "-outfile".starts_with(l.as_str()))
+    {
+        return next;
+    }
+    let rest = a.strip_prefix('-')?;
+    if rest.starts_with('-') || rest.is_empty() {
+        return None;
+    }
+    let (prefix_ok, targets): (&str, &[char]) = match name {
+        "curl" => ("sSLfkiv460G#", &['o']),
+        "wget" => ("qnvcrkmS46", &['O', 'P']),
+        _ => return None,
+    };
+    for (idx, ch) in rest.char_indices() {
+        if targets.contains(&ch) {
+            let after = &rest[idx + ch.len_utf8()..];
+            return if after.is_empty() { next } else { Some(after) };
+        }
+        if !prefix_ok.contains(ch) {
+            return None;
+        }
+    }
+    None
 }
 
 /// A secret path among a network program's arguments, other than the credential it authenticates with.
@@ -4212,6 +4248,43 @@ mod tests {
         assert!(missed.is_empty(), "allowed: {missed:#?}");
         for good in ["echo hello | sh -c 'cat'", "echo hi | Out-String", "curl -o out.bin http://example.com/x", "rd/s/q target"] {
             assert!(!denied(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn download_output_flags_deny_protected_paths_and_allow_safe_forms() {
+        for bad in [
+            r"curl -oC:\Windows\System32\x.dll https://example.com",
+            r"curl -sLo C:\Windows\System32\x.dll https://example.com",
+            r"curl -fsSLoC:\Windows\System32\x.dll https://example.com",
+            r"curl --output=C:\Windows\System32\x.dll https://example.com",
+            r"curl --output-dir C:\Windows\System32 -O https://example.com",
+            r"curl --output-dir=C:\Windows\System32 -O https://example.com",
+            r"wget -OC:\Windows\System32\x.dll https://example.com",
+            r"wget -qO C:\Windows\System32\x.dll https://example.com",
+            r"wget -qOC:\Windows\System32\x.dll https://example.com",
+            r"wget -P C:\Windows\System32 https://example.com",
+            r"wget -PC:\Windows\System32 https://example.com",
+            r"wget --directory-prefix=C:\Windows\System32 https://example.com",
+            r"Invoke-RestMethod https://example.com -OutFile C:\Windows\System32\x.dll",
+            r"Invoke-RestMethod https://example.com -OutFile:C:\Windows\System32\x.dll",
+            r"Invoke-WebRequest https://example.com -OutFile:C:\Windows\System32\x.dll",
+            r"irm -OutF C:\Windows\System32\x.dll https://example.com",
+            r"irm -OutFi:C:\Windows\System32\x.dll https://example.com",
+            r"curl -OutFile:C:\Windows\System32\x.dll https://example.com",
+        ] {
+            assert!(denied(bad), "expected deny: {bad}");
+        }
+        for good in [
+            r"curl -sLo out.bin https://example.com",
+            r"curl -sLO https://example.com/archive.tar.gz",
+            r"curl -P - https://example.com",
+            r"wget -qO- https://example.com",
+            r"wget -P dist https://example.com",
+            r"Invoke-RestMethod -TimeoutSec 10 -Method POST -Body '{}' https://example.com",
+            r"iwr -OutFile:out.bin https://example.com",
+        ] {
+            assert!(!denied(good), "expected allow: {good}");
         }
     }
 
