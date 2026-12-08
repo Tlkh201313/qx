@@ -640,7 +640,12 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 }
             }
         }
-        "set-acl" => d.warn("changing file permissions"),
+        "set-acl" => {
+            d.warn("changing file permissions");
+            for a in args.iter().filter_map(|a| ps_target_arg(a)) {
+                deny_if_protected(a, cwd, &mut d);
+            }
+        }
         "docker" => {
             let pair = |a: &str, b: &str| {
                 args.windows(2).any(|p| p[0].eq_ignore_ascii_case(a) && p[1].eq_ignore_ascii_case(b))
@@ -5539,6 +5544,47 @@ mod tests {
             assert_eq!(level(ok), Level::Allow, "expected Allow for: {ok}");
         }
         assert_eq!(level(r"Clear-Content -Path:notes.txt"), Level::Warn);
+    }
+
+    #[test]
+    fn set_acl_protected_paths_and_remaining_guard_arms_are_pinned() {
+        for bad in [
+            r"Set-Acl C:\Windows\System32\drivers\etc\hosts $acl",
+            r"Set-Acl -Path:C:\Windows\win.ini -AclObject $acl",
+            r"Set-Acl -LiteralPath C:\Windows\System32\cmd.exe $acl",
+            "winrm quickconfig",
+            r#"winrm set winrm/config/service @{AllowUnencrypted="true"}"#,
+            "taskkill /F /IM csrss.exe",
+            "taskkill /F /IM winlogon.exe",
+            "taskkill /F /IM services.exe",
+            "nohup rm -rf /",
+        ] {
+            assert!(denied(bad), "expected Deny for: {bad}");
+        }
+        for warn in [
+            "Set-Acl notes.txt $acl",
+            "Stop-Service Spooler",
+            "twine upload dist/*",
+            "powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 0",
+            "powercfg /deviceenablewake keyboard",
+            "powercfg /srumutil",
+        ] {
+            assert_eq!(level(warn), Level::Warn, "Safe mode expected Warn for: {warn}");
+            assert_eq!(
+                check_shell_mode(Mode::Strict, warn, Some(Path::new(r"C:\work\proj"))).level,
+                Level::Deny,
+                "Strict mode expected Deny for: {warn}"
+            );
+        }
+        for ok in [
+            "nohup echo hi",
+            "taskkill /IM csrss.exe",
+            "taskkill /IM winlogon.exe",
+            "taskkill /IM services.exe",
+            "powercfg /list",
+        ] {
+            assert_eq!(level(ok), Level::Allow, "expected Allow for: {ok}");
+        }
     }
 
     #[test]
