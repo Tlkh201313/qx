@@ -91,6 +91,7 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "clear" | "cls" => Some(ok("\x1b[2J\x1b[H".to_string())),
         "test-path" => cmd_test_path(args, cwd),
         "remove-item" | "ri" => cmd_remove_item(args, cwd),
+        "copy-item" | "cpi" => cmd_copy_item(args, cwd),
         "write-output" | "write-host" => {
             if args.iter().any(|a| a.starts_with('-')) {
                 None
@@ -110,7 +111,7 @@ pub const NAMES: &[&str] = &[
     "pwd", "echo", "true", "false", "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm",
     "del", "erase", "cp", "copy", "mv", "move", "touch", "which", "basename", "dirname", "realpath",
     "whoami", "hostname", "seq", "sleep", "clear", "cls", "grep", "sed", "start-sleep", "get-content", "gc",
-    "test-path", "remove-item", "ri", "write-output", "write-host",
+    "test-path", "remove-item", "ri", "copy-item", "cpi", "write-output", "write-host",
 ];
 
 /// `Start-Sleep` and `Get-Content` spelled as the built-in that does the same. Any parameter that is
@@ -266,11 +267,105 @@ fn cmd_remove_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 }
 
+/// `Copy-Item` / `cpi` for single files and recursive directory trees. Declines wildcards,
+/// provider paths, non-recursive directory copies, and unsupported flags to real PowerShell.
+fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+    let (mut src, mut dst, mut recursive, mut force, mut ignore_missing) = (None, None, false, false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if let Some((flag, val)) = a.split_once(':').filter(|(f, _)| f.starts_with('-')) {
+            match flag.to_ascii_lowercase().as_str() {
+                "-path" | "-literalpath" | "-lp" if src.is_none() && !val.is_empty() => src = Some(val.to_string()),
+                "-destination" | "-dest" if dst.is_none() && !val.is_empty() => dst = Some(val.to_string()),
+                "-erroraction" | "-ea" => match val.to_ascii_lowercase().as_str() {
+                    "silentlycontinue" | "ignore" => ignore_missing = true,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+            continue;
+        }
+        match a.to_ascii_lowercase().as_str() {
+            "-path" | "-literalpath" | "-lp" if src.is_none() => src = Some(it.next()?.clone()),
+            "-destination" | "-dest" if dst.is_none() => dst = Some(it.next()?.clone()),
+            "-recurse" => recursive = true,
+            "-force" => force = true,
+            "-erroraction" | "-ea" => match it.next()?.to_ascii_lowercase().as_str() {
+                "silentlycontinue" | "ignore" => ignore_missing = true,
+                _ => return None,
+            },
+            _ if a.starts_with('-') => return None,
+            _ if src.is_none() => src = Some(a.clone()),
+            _ if dst.is_none() => dst = Some(a.clone()),
+            _ => return None,
+        }
+    }
+    let (raw_src, raw_dst) = (src?, dst?);
+    let invalid = |raw: &str| {
+        raw.is_empty()
+            || raw.starts_with('/')
+            || wildcard(raw)
+            || raw.contains(['[', ','])
+            || raw.find(':').is_some_and(|i| i >= 2)
+    };
+    let dot = matches!(raw_src.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next(), Some("." | ".."));
+    if invalid(&raw_src) || invalid(&raw_dst) || dot {
+        return None;
+    }
+    let src = path_of(cwd, &raw_src);
+    let dst = path_of(cwd, &raw_dst);
+    let md = match fs::symlink_metadata(&src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(if ignore_missing {
+                ok(String::new())
+            } else {
+                fail(format!("Copy-Item: Cannot find path '{}' because it does not exist.", src.display()))
+            });
+        }
+        Err(e) => {
+            return if ignore_missing {
+                None
+            } else {
+                Some(fail(format!("Copy-Item: {}: {e}", src.display())))
+            };
+        }
+    };
+    if md.file_type().is_symlink() || (md.is_dir() && (!recursive || has_link(&src, 0))) {
+        return None;
+    }
+    let target = if dst.is_dir() {
+        dst.join(src.file_name()?)
+    } else {
+        dst.clone()
+    };
+    if md.is_dir() && target.is_file() {
+        return Some(fail(format!(
+            "Copy-Item: cannot overwrite non-directory '{}' with directory '{}'",
+            target.display(),
+            src.display()
+        )));
+    }
+    if into_self(&src, &target, false) {
+        return Some(fail(format!(
+            "Copy-Item: {} -> {}: destination is the source or inside it",
+            src.display(),
+            target.display()
+        )));
+    }
+    match copy_rec(&src, &target, 0, force) {
+        Ok(()) => Some(ok(String::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Some(stopped()),
+        Err(_) if ignore_missing => None,
+        Err(e) => Some(fail(format!("Copy-Item: {} -> {}: {e}", src.display(), target.display()))),
+    }
+}
+
 /// Names that take file paths. A `/x` argument is a cmd.exe switch (`dir /b`) or an MSYS path
 /// (`/tmp/x`); neither is a Windows path, so the real tool gets it.
 const PATHY: &[&str] = &[
     "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm", "del", "erase", "cp", "copy", "mv", "move",
-    "touch", "realpath", "sed", "grep", "remove-item", "ri",
+    "touch", "realpath", "sed", "grep", "remove-item", "ri", "copy-item", "cpi",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -2017,7 +2112,7 @@ fn cmd_rm(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     })
 }
 
-fn copy_rec(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+fn copy_rec(src: &Path, dst: &Path, depth: usize, force: bool) -> std::io::Result<()> {
     if crate::exec::should_stop() {
         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped (cancelled or timed out)"));
     }
@@ -2033,6 +2128,9 @@ fn copy_rec(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
                 "refusing to follow a directory symlink",
             ));
         }
+        if force {
+            clear_readonly(dst);
+        }
         fs::copy(src, dst)?;
         return Ok(());
     }
@@ -2044,10 +2142,13 @@ fn copy_rec(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
         }
         for e in fs::read_dir(src)? {
             let e = e?;
-            copy_rec(&e.path(), &dst.join(e.file_name()), depth + 1)?;
+            copy_rec(&e.path(), &dst.join(e.file_name()), depth + 1, force)?;
         }
         Ok(())
     } else {
+        if force {
+            clear_readonly(dst);
+        }
         fs::copy(src, dst)?;
         // CopyFileExW keeps the source's old write time; GNU `cp` stamps now, and make/cargo rely on that.
         if let Ok(f) = fs::OpenOptions::new().write(true).open(dst) {
@@ -2143,7 +2244,7 @@ fn cmd_cp(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             code = 1;
             continue;
         }
-        if let Err(e) = copy_rec(&src, &target, 0) {
+        if let Err(e) = copy_rec(&src, &target, 0, false) {
             err.push_str(&format!("cp: {} -> {}: {e}\n", src.display(), target.display()));
             code = 1;
         }
@@ -2180,7 +2281,7 @@ fn move_across(src: &Path, target: &Path) -> std::io::Result<()> {
     let cleanup = |t: &Path| {
         let _ = if src_dir { fs::remove_dir_all(t) } else { fs::remove_file(t) };
     };
-    if let Err(e) = copy_rec(src, &temp, 0) {
+    if let Err(e) = copy_rec(src, &temp, 0, false) {
         cleanup(&temp);
         return Err(e);
     }
@@ -3583,6 +3684,126 @@ mod tests {
 
         let dot = run_ri("Remove-Item", &["."]).unwrap();
         assert_eq!(dot.code, 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copy_item_cmdlet_matches_powershell_semantics_in_process() {
+        let d = scratch("ps-copy-item");
+        let run_ci = |prog: &str, args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            try_exec(prog, &a, Some(&d), &[])
+        };
+        let src = d.join("a.txt");
+        fs::write(&src, "hello\n").unwrap();
+
+        for (dst_name, prog, args) in [
+            ("b.txt", "Copy-Item", vec!["a.txt", "b.txt"]),
+            ("c.txt", "cpi", vec!["-Path", "a.txt", "-Destination", "c.txt"]),
+            ("d.txt", "Copy-Item", vec!["-LiteralPath", "a.txt", "-Dest", "d.txt"]),
+            ("e.txt", "Copy-Item", vec!["-Destination", "e.txt", "a.txt"]),
+            ("f.txt", "Copy-Item", vec!["-Path:a.txt", "-Destination:f.txt"]),
+        ] {
+            let o = run_ci(prog, &args).expect(dst_name);
+            assert_eq!(o.code, 0, "{}", o.stderr);
+            assert!(o.stdout.is_empty());
+            assert_eq!(fs::read_to_string(d.join(dst_name)).unwrap(), "hello\n");
+        }
+
+        // Overwrites existing writable destination without -Force.
+        let wr = d.join("writable.txt");
+        fs::write(&wr, "old\n").unwrap();
+        let o = run_ci("Copy-Item", &["a.txt", "writable.txt"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read_to_string(&wr).unwrap(), "hello\n");
+
+        // Refuses read-only destination without -Force; succeeds with -Force.
+        let ro = d.join("ro.txt");
+        fs::write(&ro, "old-ro\n").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+        let fail_ro = run_ci("Copy-Item", &["a.txt", "ro.txt"]).unwrap();
+        assert_eq!(fail_ro.code, 1);
+        assert_eq!(fs::read_to_string(&ro).unwrap(), "old-ro\n");
+        let ok_ro = run_ci("Copy-Item", &["-Force", "a.txt", "ro.txt"]).unwrap();
+        assert_eq!(ok_ro.code, 0, "{}", ok_ro.stderr);
+        assert!(ok_ro.stdout.is_empty());
+        assert_eq!(fs::read_to_string(&ro).unwrap(), "hello\n");
+
+        // File copied into existing directory keeps source file name.
+        let sub = d.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let o = run_ci("Copy-Item", &["a.txt", "sub"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read_to_string(sub.join("a.txt")).unwrap(), "hello\n");
+
+        // Missing source fails by default, succeeds quietly on SilentlyContinue / Ignore.
+        let miss = run_ci("Copy-Item", &["missing.txt", "out.txt"]).unwrap();
+        assert_eq!(miss.code, 1);
+        assert!(!miss.stderr.is_empty());
+        for ea in [
+            vec!["-ErrorAction", "SilentlyContinue", "missing.txt", "out.txt"],
+            vec!["-ea", "Ignore", "missing.txt", "out.txt"],
+            vec!["-ea:SilentlyContinue", "missing.txt", "out.txt"],
+        ] {
+            let o = run_ci("Copy-Item", &ea).unwrap();
+            assert_eq!(o.code, 0, "{}", o.stderr);
+            assert!(o.stdout.is_empty() && o.stderr.is_empty());
+        }
+
+        // Recursive directory copies: new dest vs existing dest, plus -Force over read-only tree file.
+        let nested = d.join("tree").join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("deep.txt"), "new-tree\n").unwrap();
+        let o = run_ci("Copy-Item", &["-Recurse", "tree", "dst_new"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read_to_string(d.join("dst_new").join("sub").join("deep.txt")).unwrap(), "new-tree\n");
+
+        let existing = d.join("existing_dir");
+        fs::create_dir(&existing).unwrap();
+        let o = run_ci("Copy-Item", &["-Recurse", "tree", "existing_dir"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        let copied_deep = existing.join("tree").join("sub").join("deep.txt");
+        assert_eq!(fs::read_to_string(&copied_deep).unwrap(), "new-tree\n");
+
+        clear_readonly(&copied_deep);
+        fs::write(&copied_deep, "stale-ro\n").unwrap();
+        let mut perms = fs::metadata(&copied_deep).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&copied_deep, perms).unwrap();
+        let o = run_ci("Copy-Item", &["-Recurse", "-Force", "tree", "existing_dir"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read_to_string(&copied_deep).unwrap(), "new-tree\n");
+
+        // Self-copy and missing parent refuse cleanly.
+        assert_eq!(run_ci("Copy-Item", &["a.txt", "a.txt"]).unwrap().code, 1);
+        assert_eq!(run_ci("Copy-Item", &["-Recurse", "tree", "tree/inside"]).unwrap().code, 1);
+        assert_eq!(run_ci("Copy-Item", &["-Force", "a.txt", "nodir/x.txt"]).unwrap().code, 1);
+
+        for decline in [
+            vec!["tree", "dst_norec"],
+            vec!["a.txt"],
+            vec!["-PassThru", "a.txt", "b.txt"],
+            vec!["-WhatIf", "a.txt", "b.txt"],
+            vec!["-Confirm", "a.txt", "b.txt"],
+            vec!["-Filter", "*.txt", "tree", "dst"],
+            vec!["-Include", "*.txt", "tree", "dst"],
+            vec!["-ErrorAction", "Stop", "missing.txt", "b.txt"],
+            vec!["*.txt", "dst"],
+            vec!["[a].txt", "dst"],
+            vec!["a.txt,b.txt", "dst"],
+            vec!["env:PATH", "dst"],
+            vec!["-Path:env:PATH", "dst"],
+            vec![r"HKCU:\Software", "dst"],
+            vec!["-Recurse", ".", "dst"],
+            vec!["-Path:/tmp/a", "dst"],
+        ] {
+            assert!(run_ci("Copy-Item", &decline).is_none(), "expected None for {decline:?}");
+        }
+
+        clear_readonly(&ro);
+        clear_readonly(&copied_deep);
         let _ = fs::remove_dir_all(&d);
     }
 }
