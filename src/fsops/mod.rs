@@ -129,14 +129,25 @@ pub(crate) fn note_cwd(dir: &Path) {
 }
 
 /// The `op` named, or the only one the arguments can mean. Models drop `op` from `{paths}`,
-/// `{path, edits}` and the like; the call would otherwise fail and be sent again. `pattern` is
-/// glob or grep, so it stays an error.
-fn op_of(args: &Value) -> String {
+/// `{path, edits}` and the like; the call would otherwise fail and be sent again. `pattern`
+/// alone (or with `path`) is still glob or grep unless a grep-only or glob-only key pins it.
+pub(crate) fn op_of(args: &Value) -> String {
+    const GREP_ONLY: &[&str] = &["include", "literal", "max_matches", "context", "-C", "-A", "-B"];
+    let has = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
     match args.get("op").and_then(Value::as_str).filter(|o| !o.is_empty()) {
         Some(o) => o.to_string(),
-        None if args.get("edits").is_some() || args.get("old_string").is_some() => "edit".into(),
-        None if args.get("content").is_some() => "write".into(),
-        None if args.get("paths").is_some() || args.get("path").is_some() || args.get("file_path").is_some() => "read".into(),
+        None if has("edits") || has("old_string") => "edit".into(),
+        None if has("content") => "write".into(),
+        None if has("pattern") => {
+            if GREP_ONLY.iter().any(|k| has(k)) {
+                "grep".into()
+            } else if has("max_results") {
+                "glob".into()
+            } else {
+                String::new()
+            }
+        }
+        None if has("paths") || has("path") || has("file_path") => "read".into(),
         None => String::new(),
     }
 }
@@ -499,6 +510,47 @@ mod tests {
         // A pattern is glob or grep: still an error.
         let r = call(&json!({"cwd": cwd, "pattern": "*.txt"}));
         assert!(r.is_error && r.text.contains("op must be one of"), "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pattern_without_op_never_reads_file_and_infers_only_when_exclusive() {
+        let dir = tmp("op-infer-pattern");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::write(dir.join("sub").join("b.txt"), "two\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        for path in ["a.txt", "sub"] {
+            let r = call(&json!({"cwd": cwd, "pattern": "two", "path": path}));
+            assert!(r.is_error && r.text.contains("op must be one of"), "{path}: {}", r.text);
+        }
+        let r = call(&json!({"cwd": cwd, "pattern": "two", "path": "a.txt", "include": "*.txt"}));
+        assert!(!r.is_error && r.text.contains("two") && !r.text.contains("1: one"), "{}", r.text);
+        for extra in [
+            json!({"literal": true}),
+            json!({"context": 0}),
+            json!({"max_matches": 5}),
+            json!({"-C": 0}),
+        ] {
+            let mut req = json!({"cwd": cwd, "pattern": "two"});
+            for (k, v) in extra.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            let r = call(&req);
+            assert!(!r.is_error && r.text.contains("two"), "{req}: {}", r.text);
+        }
+        let r = call(&json!({"cwd": cwd, "pattern": "*.txt", "max_results": 5}));
+        assert!(!r.is_error && r.text.contains("a.txt"), "{}", r.text);
+        let r = call(&json!({"cwd": cwd, "pattern": "*.txt", "path": "sub", "max_results": 5}));
+        assert!(!r.is_error && r.text.contains("b.txt"), "{}", r.text);
+        let r = call(&json!({"cwd": cwd, "path": "a.txt", "edits": null, "content": null, "pattern": null}));
+        assert!(!r.is_error && r.text.contains("1: one"), "{}", r.text);
+        assert_eq!(op_of(&json!({"path": "a.txt", "edits": []})), "edit");
+        assert_eq!(op_of(&json!({"path": "a.txt", "content": "x"})), "write");
+        assert_eq!(op_of(&json!({"pattern": "x", "include": "*.rs"})), "grep");
+        assert_eq!(op_of(&json!({"pattern": "*.rs", "max_results": 10})), "glob");
+        assert_eq!(op_of(&json!({"path": "a.txt"})), "read");
+        assert_eq!(op_of(&json!({"pattern": "x", "path": "a.txt"})), "");
         let _ = fs::remove_dir_all(&dir);
     }
 
