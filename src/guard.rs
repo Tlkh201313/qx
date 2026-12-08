@@ -393,9 +393,88 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 }
             }
         }
-        "set-content" | "add-content" | "out-file" | "tee" | "tee-object" | "new-item" | "ni" => {
+        "set-content" | "add-content" | "out-file" | "tee" | "tee-object" => {
             for a in args.iter().filter_map(|a| ps_target_arg(a)) {
                 deny_if_protected(a, cwd, &mut d);
+            }
+        }
+        "new-item" | "ni" => {
+            let (mut paths, mut names, mut values, mut hardlink) = (Vec::new(), Vec::new(), Vec::new(), false);
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                if !a.starts_with('-') {
+                    paths.push(a.as_str());
+                } else if let Some((flag, val)) = a.split_once(':').filter(|(_, v)| !v.is_empty()) {
+                    let low = flag.to_ascii_lowercase();
+                    if ps_is_path_flag(&low) || low == "-pa" {
+                        paths.push(val);
+                    } else if low.len() >= 2 && "-name".starts_with(&low) {
+                        names.push(val);
+                    } else if (low.len() >= 3 && "-itemtype".starts_with(&low))
+                        || (low.len() >= 3 && "-type".starts_with(&low))
+                    {
+                        hardlink |= val.eq_ignore_ascii_case("hardlink");
+                    } else if (low.len() >= 4 && "-value".starts_with(&low))
+                        || (low.len() >= 4 && "-target".starts_with(&low))
+                    {
+                        values.push(val);
+                    }
+                } else {
+                    let low = a.to_ascii_lowercase();
+                    if ps_is_path_flag(&low) || low == "-pa" {
+                        paths.extend(it.next().map(String::as_str));
+                    } else if low.len() >= 2 && "-name".starts_with(&low) {
+                        names.extend(it.next().map(String::as_str));
+                    } else if (low.len() >= 3 && "-itemtype".starts_with(&low))
+                        || (low.len() >= 3 && "-type".starts_with(&low))
+                    {
+                        hardlink |= it.next().is_some_and(|v| v.eq_ignore_ascii_case("hardlink"));
+                    } else if (low.len() >= 4 && "-value".starts_with(&low))
+                        || (low.len() >= 4 && "-target".starts_with(&low))
+                    {
+                        values.extend(it.next().map(String::as_str));
+                    } else if matches!(
+                        low.as_str(),
+                        "-credential"
+                            | "-erroraction"
+                            | "-ea"
+                            | "-warningaction"
+                            | "-wa"
+                            | "-informationaction"
+                            | "-errorvariable"
+                            | "-ev"
+                            | "-warningvariable"
+                            | "-wv"
+                            | "-outvariable"
+                            | "-ov"
+                            | "-pipelinevariable"
+                            | "-pv"
+                    ) {
+                        let _ = it.next();
+                    }
+                }
+            }
+            if paths.is_empty() {
+                for n in &names {
+                    deny_if_protected(n, cwd, &mut d);
+                }
+            } else {
+                for p in paths.iter().flat_map(|p| p.split(',')) {
+                    deny_if_protected(p, cwd, &mut d);
+                    if !names.is_empty() {
+                        let base = absolutize(p, cwd);
+                        for n in &names {
+                            deny_if_protected(n, Some(&base), &mut d);
+                        }
+                    }
+                }
+            }
+            if hardlink {
+                for v in &values {
+                    if let Some(r) = write_protected(&norm(&absolutize(v, cwd))) {
+                        d.deny(format!("refusing to hardlink {r}: {v}"));
+                    }
+                }
             }
         }
         "xcopy" | "robocopy" => {
@@ -8126,6 +8205,53 @@ mod tests {
             r#"mklink /D ./py "C:\Program Files\Python312""#,
             r"mklink /J ./junc ./target_dir",
             r"mklink /H ./copy.txt ./orig.txt",
+        ] {
+            let d = check(good);
+            assert_eq!(d.level, Level::Allow, "{good}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn new_item_split_path_name_and_hardlink_are_denied_and_safe_values_allowed() {
+        let cwd = Path::new(r"C:\work\proj");
+        let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(cwd));
+        for bad in [
+            r"New-Item -Path C:\ -Name Windows\System32\evil.dll",
+            r"New-Item -Name:C:\Windows\System32\evil.dll",
+            r"New-Item -Path .git -Name hooks\pre-commit",
+            r"New-Item -Path .git -Name hooks -ItemType Directory",
+            r"ni -Path:.\.git -Name:hooks\pre-commit",
+            r"ni .git -Name hooks\pre-commit",
+            r"New-Item -Path .git\sub -Name ..\hooks\pre-commit",
+            r#"New-Item -Path "C:\Users\USER\AppData\Roaming\Microsoft\Windows\Start Menu\Programs" -Name Startup\evil.bat"#,
+            r"New-Item -Path ~ -Name .ssh\authorized_keys",
+            r"New-Item -Path a,C:\Windows\x.txt",
+        ] {
+            let d = check(bad);
+            assert!(
+                !d.allowed() && d.summary().contains("refusing to write into"),
+                "{bad}: {}",
+                d.summary()
+            );
+        }
+        for bad in [
+            r"New-Item -ItemType HardLink -Path ./hosts -Value C:\Windows\System32\drivers\etc\hosts",
+            r"New-Item -ItemType HardLink -Path ./hosts -Value:C:\Windows\System32\drivers\etc\hosts",
+            r"ni -Type:HardLink -Path ./key -Target:~/.ssh/id_rsa",
+            r"New-Item -ItemType HardLink -Path ./hook -Value .git\hooks\pre-commit",
+        ] {
+            let d = check(bad);
+            assert!(
+                !d.allowed() && d.summary().contains("refusing to hardlink"),
+                "{bad}: {}",
+                d.summary()
+            );
+        }
+        for good in [
+            r"New-Item -Path src -Name foo.rs -ItemType File",
+            r#"New-Item -Path ./note.txt -Value "see C:\Windows\System32""#,
+            r#"New-Item -ItemType SymbolicLink -Path ./py -Value "C:\Program Files\Python312\python.exe""#,
+            r"New-Item -ItemType HardLink -Path ./copy.txt -Value ./orig.txt",
         ] {
             let d = check(good);
             assert_eq!(d.level, Level::Allow, "{good}: {}", d.summary());
