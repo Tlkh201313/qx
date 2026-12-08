@@ -419,8 +419,10 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let with_matches = scans.len();
 
     // Grouped by file, like the dsh grep tool: the path is said once per file, not once per match.
+    let caps = match_caps(&scans, max_matches);
     let mut out = String::new();
     let mut shown = 0usize;
+    let mut unshown_files = 0usize;
     if total > 0 {
         out.push_str(&format!(
             "Found {total} match{} in {with_matches} file{}\n",
@@ -428,18 +430,20 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
             if with_matches == 1 { "" } else { "s" }
         ));
     }
-    'files: for sf in &scans {
-        if shown >= max_matches {
-            break;
+    for (sf, &cap) in scans.iter().zip(&caps) {
+        if cap == 0 {
+            unshown_files += 1;
+            continue;
         }
         out.push('\n');
         out.push_str(&root.display(&sf.path));
-        let lines = if before + after > 0 { context_lines(&sf.path, &sf.matches, before, after, max_line_chars) } else { HashMap::new() };
+        if cap < sf.total {
+            out.push_str(&format!(" ({cap} of {})", sf.total));
+        }
+        let kept = &sf.matches[..cap];
+        let lines = if before + after > 0 { context_lines(&sf.path, kept, before, after, max_line_chars) } else { HashMap::new() };
         let mut next = 1usize; // the first line of this file not yet printed
-        for (i, m) in sf.matches.iter().enumerate() {
-            if shown >= max_matches {
-                break 'files;
-            }
+        for (i, m) in kept.iter().enumerate() {
             let from = m.line.saturating_sub(before).max(next);
             if !lines.is_empty() && from > next && next > 1 {
                 out.push_str("\n--");
@@ -458,7 +462,7 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
             out.push_str(&m.text);
             shown += 1;
             next = m.line + 1;
-            let stop = sf.matches.get(i + 1).map_or(usize::MAX, |n| n.line);
+            let stop = kept.get(i + 1).map_or(usize::MAX, |n| n.line);
             let last = (m.line + after).min(stop.saturating_sub(1));
             let mut printed_to = next;
             for n in next..=last {
@@ -477,9 +481,15 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
         out.push_str("No matches found.\n");
         out.push_str(&outside_note(include_patterns.as_deref().unwrap_or_default(), &root_path));
     } else if total > shown {
-        out.push_str(&format!(
-            "\n[qx] showing {shown} of {total} matches; narrow the pattern, path or include.\n"
-        ));
+        if unshown_files > 0 {
+            out.push_str(&format!(
+                "\n[qx] showing {shown} of {total} matches ({unshown_files} more file(s) not shown); narrow the pattern, path or include.\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n[qx] showing {shown} of {total} matches; narrow the pattern, path or include.\n"
+            ));
+        }
     } else {
         out.push('\n');
     }
@@ -534,6 +544,28 @@ struct ScanFile {
     binary: bool,
     large: bool,
     error: bool,
+}
+
+fn match_caps(scans: &[ScanFile], max_matches: usize) -> Vec<usize> {
+    let total: usize = scans.iter().map(|s| s.total).sum();
+    if total <= max_matches || scans.len() <= 1 {
+        return scans.iter().map(|s| s.matches.len()).collect();
+    }
+    if scans.len() >= max_matches {
+        return (0..scans.len()).map(|i| usize::from(i < max_matches)).collect();
+    }
+    let mut order: Vec<usize> = (0..scans.len()).collect();
+    order.sort_by_key(|&i| (scans[i].matches.len(), i));
+    let mut caps = vec![0usize; scans.len()];
+    let mut rem = max_matches;
+    for (pos, &i) in order.iter().enumerate() {
+        let left = scans.len() - pos;
+        let share = rem.div_ceil(left);
+        let take = scans[i].matches.len().min(share);
+        caps[i] = take;
+        rem -= take;
+    }
+    caps
 }
 
 /// What a search found in a file the last time it read it, valid while the index still reports the
@@ -2816,5 +2848,131 @@ mod tests {
         content_put(last, old, Cached::Text(chunk.clone()));
         assert!(content_get(last, old).is_some(), "a new file is cached after the cache filled");
         assert!(CONTENT_BYTES.load(Ordering::Relaxed) <= MAX_CONTENT_BYTES, "the cache stays within its cap");
+    }
+
+    #[test]
+    fn grep_spreads_max_matches_across_files_instead_of_starving_later_files() {
+        let dir = tmp("grep-spread");
+        let lines = |tag: &str, n: usize| -> String {
+            (1..=n).map(|i| format!("needle {tag}{i}\n")).collect()
+        };
+        fs::write(dir.join("a.rs"), lines("a", 20)).unwrap();
+        fs::write(dir.join("b.rs"), lines("b", 3)).unwrap();
+        fs::write(dir.join("c.rs"), lines("c", 20)).unwrap();
+        fs::write(dir.join("d.rs"), lines("d", 2)).unwrap();
+
+        let r = invoke(&dir, "grep", json!({"pattern": "needle", "max_matches": 10}));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["shown"], 10, "{}", r.text);
+        assert_eq!(r.structured["count"], 45, "{}", r.text);
+        assert_eq!(r.structured["files"], 4, "{}", r.text);
+        assert_eq!(r.structured["truncated"], true, "{}", r.text);
+
+        for f in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+            assert!(r.text.contains(f), "missing {f} in:\n{}", r.text);
+        }
+        assert!(r.text.contains("a.rs (3 of 20)\n1: needle a1\n2: needle a2\n3: needle a3\n"), "{}", r.text);
+        assert!(!r.text.contains("needle a4"), "{}", r.text);
+        assert!(r.text.contains("\nb.rs\n1: needle b1\n2: needle b2\n3: needle b3\n") && !r.text.contains("b.rs ("), "{}", r.text);
+        assert!(r.text.contains("c.rs (2 of 20)\n1: needle c1\n2: needle c2\n"), "{}", r.text);
+        assert!(!r.text.contains("needle c3"), "{}", r.text);
+        assert!(r.text.contains("\nd.rs\n1: needle d1\n2: needle d2\n") && !r.text.contains("d.rs ("), "{}", r.text);
+        assert!(
+            r.text.contains("\n[qx] showing 10 of 45 matches; narrow the pattern, path or include.\n"),
+            "{}",
+            r.text
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_notes_unshown_files_when_matching_files_exceed_max_matches() {
+        let dir = tmp("grep-unshown-files");
+        for i in 1..=5 {
+            fs::write(
+                dir.join(format!("f{i}.rs")),
+                format!("needle f{i}_1\nneedle f{i}_2\nneedle f{i}_3\n"),
+            )
+            .unwrap();
+        }
+
+        let r = invoke(&dir, "grep", json!({"pattern": "needle", "max_matches": 3}));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["shown"], 3, "{}", r.text);
+        assert_eq!(r.structured["count"], 15, "{}", r.text);
+        assert_eq!(r.structured["files"], 5, "{}", r.text);
+        assert_eq!(r.structured["truncated"], true, "{}", r.text);
+
+        for i in 1..=3 {
+            assert!(
+                r.text.contains(&format!("f{i}.rs (1 of 3)\n1: needle f{i}_1\n")),
+                "missing f{i}.rs (1 of 3) in:\n{}",
+                r.text
+            );
+            assert!(!r.text.contains(&format!("needle f{i}_2")), "{}", r.text);
+        }
+        assert!(!r.text.contains("f4.rs") && !r.text.contains("f5.rs"), "{}", r.text);
+        assert!(
+            r.text.contains("\n[qx] showing 3 of 15 matches (2 more file(s) not shown); narrow the pattern, path or include.\n"),
+            "{}",
+            r.text
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_with_context_and_per_file_cap_only_prints_kept_matches_and_their_context() {
+        let dir = tmp("grep-ctx-cap");
+        // a.rs has adjacent matches at lines 2 and 3 plus later matches at 6 and 9 (cap = 1).
+        fs::write(
+            dir.join("a.rs"),
+            "a1\nneedle a2\nneedle a3\na4\na5\nneedle a6\na7\na8\nneedle a9\na10\n",
+        )
+        .unwrap();
+        // b.rs has 2 matches (cap = 2 via water-filling) separated by gap lines so `--` is expected only in b.rs.
+        fs::write(
+            dir.join("b.rs"),
+            "b1\nneedle b2\nb3\nb4\nb5\nneedle b6\nb7\n",
+        )
+        .unwrap();
+        // c.rs has 2 matches (cap = 1) so only line 2 and its +/-1 context appear.
+        fs::write(
+            dir.join("c.rs"),
+            "c1\nneedle c2\nc3\nc4\nc5\nneedle c6\nc7\n",
+        )
+        .unwrap();
+
+        let r = invoke(&dir, "grep", json!({"pattern": "needle", "context": 1, "max_matches": 4}));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["shown"], 4, "{}", r.text);
+        assert_eq!(r.structured["count"], 8, "{}", r.text);
+        assert_eq!(r.structured["files"], 3, "{}", r.text);
+
+        // Adjacent match at line 3 must appear as `3-` after-context of line 2, not truncated by unshown match at line 3.
+        assert!(
+            r.text.contains("a.rs (1 of 4)\n1- a1\n2: needle a2\n3- needle a3\n"),
+            "expected a.rs with 3- after-context in:\n{}",
+            r.text
+        );
+        assert!(!r.text.contains("3: needle a3") && !r.text.contains("a4") && !r.text.contains("a6") && !r.text.contains("a9"), "{}", r.text);
+
+        // b.rs gets both matches uncapped, with `--` separating its two hunks.
+        assert!(
+            r.text.contains("\nb.rs\n1- b1\n2: needle b2\n3- b3\n--\n5- b5\n6: needle b6\n7- b7\n") && !r.text.contains("b.rs ("),
+            "{}",
+            r.text
+        );
+
+        // c.rs gets 1 of 2 matches and only its +/-1 context.
+        assert!(
+            r.text.contains("c.rs (1 of 2)\n1- c1\n2: needle c2\n3- c3\n"),
+            "{}",
+            r.text
+        );
+        assert!(!r.text.contains("c5") && !r.text.contains("c6") && !r.text.contains("c7"), "{}", r.text);
+
+        // Only b.rs has 2 shown hunks, so there must be exactly 1 `--` separator (no stray `--` in capped files).
+        assert_eq!(r.text.matches("\n--\n").count(), 1, "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
