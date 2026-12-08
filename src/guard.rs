@@ -283,7 +283,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 merge(&mut d, check_payload(m, &p, cwd, false));
             }
         }
-        "cp" | "copy" | "mv" | "move" | "copy-item" | "cpi" | "move-item" | "mi" | "ren" | "rename" | "rename-item" | "rni" => {
+        "cp" | "copy" | "mv" | "move" | "ren" | "rename" => {
             // cmd's `copy`/`move` take `/Y`-style switches after the destination; for `cp`/`mv`
             // `/c` is a Git Bash drive root, so only these two names skip them.
             let cmd_style = matches!(name.as_str(), "copy" | "move");
@@ -296,16 +296,31 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 deny_if_protected(dir, cwd, &mut d);
             }
             // Moving a protected path away destroys it just like deleting it (cmd's `/Y` is a switch).
-            let rename = matches!(name.as_str(), "ren" | "rename" | "rename-item" | "rni");
-            if rename || matches!(name.as_str(), "mv" | "move" | "move-item" | "mi") {
+            let rename = matches!(name.as_str(), "ren" | "rename");
+            if rename || matches!(name.as_str(), "mv" | "move") {
                 let pos: Vec<&String> = ops
                     .into_iter()
                     .filter(|a| !((a.starts_with('/') && a.len() == 2) || (cmd_style && cmd_switch(a))))
                     .collect();
                 // With `-t DIR` every operand is a source; otherwise the last one is the destination.
-                // A rename's new name is a bare name (and `-NewName` may come first): judge every operand.
+                // A rename's new name is a bare name: judge every operand.
                 let srcs = if rename || !dirs.is_empty() { &pos[..] } else { pos.split_last().map_or(&[][..], |(_, s)| s) };
                 for s in srcs {
+                    if let Some(r) = protected(&absolutize(s, cwd), cwd) {
+                        d.deny(format!("refusing to move {r}: {s}"));
+                    }
+                }
+            }
+        }
+        "copy-item" | "cpi" | "move-item" | "mi" | "rename-item" | "rni" => {
+            let rename = matches!(name.as_str(), "rename-item" | "rni");
+            let moves = rename || matches!(name.as_str(), "move-item" | "mi");
+            let (srcs, dsts) = ps_copy_move_operands(args, rename);
+            for dst in dsts {
+                deny_if_protected(dst, cwd, &mut d);
+            }
+            if moves {
+                for s in srcs.iter().flat_map(|s| s.split(',')) {
                     if let Some(r) = protected(&absolutize(s, cwd), cwd) {
                         d.deny(format!("refusing to move {r}: {s}"));
                     }
@@ -321,7 +336,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             }
         }
         "set-content" | "add-content" | "out-file" | "tee" | "tee-object" | "new-item" | "ni" => {
-            for a in args.iter().filter(|a| !a.starts_with('-')) {
+            for a in args.iter().filter_map(|a| ps_target_arg(a)) {
                 deny_if_protected(a, cwd, &mut d);
             }
         }
@@ -1078,7 +1093,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         // `Clear-Content` empties files in place: no recycle bin, no undo.
         "clear-content" | "clc" => {
             d.warn("Clear-Content empties files");
-            for v in args.iter().filter(|a| !a.starts_with('-')) {
+            for v in args.iter().filter_map(|a| ps_target_arg(a)) {
                 deny_if_protected(v, cwd, &mut d);
             }
         }
@@ -2618,6 +2633,100 @@ fn gnu_operands<'a>(name: &str, args: &'a [String]) -> (Vec<&'a str>, Vec<&'a St
     (dirs, ops)
 }
 
+fn ps_is_path_flag(low: &str) -> bool {
+    (low.len() >= 4 && "-path".starts_with(low))
+        || (low.len() >= 4 && "-literalpath".starts_with(low))
+        || low == "-lp"
+        || low == "-pspath"
+}
+
+fn ps_is_filepath_flag(low: &str) -> bool {
+    ps_is_path_flag(low) || (low.len() >= 5 && "-filepath".starts_with(low))
+}
+
+fn ps_is_dest_flag(low: &str) -> bool {
+    low.len() >= 4 && "-destination".starts_with(low)
+}
+
+fn ps_colon_value(a: &str, allow_filepath: bool) -> Option<&str> {
+    let (flag, val) = a.split_once(':')?;
+    if val.is_empty() {
+        return None;
+    }
+    let low = flag.to_ascii_lowercase();
+    let matched = if allow_filepath { ps_is_filepath_flag(&low) } else { ps_is_path_flag(&low) };
+    matched.then_some(val)
+}
+
+fn ps_target_arg(a: &str) -> Option<&str> {
+    if a.starts_with('-') {
+        ps_colon_value(a, true)
+    } else {
+        Some(a)
+    }
+}
+
+/// Sources and destinations of PowerShell `Copy-Item`, `Move-Item`, and `Rename-Item` calls.
+fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<&str>, Vec<&str>) {
+    let (mut srcs, mut dsts, mut pos) = (Vec::new(), Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if !a.starts_with('-') {
+            pos.push(a.as_str());
+        } else if let Some((flag, val)) = a.split_once(':') {
+            if !val.is_empty() {
+                let low = flag.to_ascii_lowercase();
+                if ps_is_path_flag(&low) {
+                    srcs.push(val);
+                } else if ps_is_dest_flag(&low) || (rename && low == "-newname") {
+                    dsts.push(val);
+                }
+            }
+        } else {
+            let low = a.to_ascii_lowercase();
+            if ps_is_path_flag(&low) {
+                srcs.extend(it.next().map(String::as_str));
+            } else if ps_is_dest_flag(&low) || (rename && low == "-newname") {
+                dsts.extend(it.next().map(String::as_str));
+            } else if matches!(
+                low.as_str(),
+                "-filter"
+                    | "-include"
+                    | "-exclude"
+                    | "-credential"
+                    | "-fromsession"
+                    | "-tosession"
+                    | "-erroraction"
+                    | "-ea"
+                    | "-warningaction"
+                    | "-wa"
+                    | "-informationaction"
+                    | "-errorvariable"
+                    | "-ev"
+                    | "-outvariable"
+                    | "-ov"
+                    | "-pipelinevariable"
+                    | "-pv"
+            ) {
+                let _ = it.next();
+            }
+        }
+    }
+    if rename || !dsts.is_empty() {
+        srcs.extend(pos);
+    } else if !srcs.is_empty() {
+        dsts.extend(pos);
+    } else if let Some((&last, rest)) = pos.split_last() {
+        if !rest.is_empty() {
+            srcs.extend_from_slice(rest);
+            dsts.push(last);
+        } else {
+            srcs.extend(pos);
+        }
+    }
+    (srcs, dsts)
+}
+
 fn deny_if_protected(raw: &str, cwd: Option<&Path>, d: &mut Decision) {
     let p = absolutize(raw, cwd);
     if let Some(r) = write_protected(&norm(&p)) {
@@ -3268,12 +3377,18 @@ fn call_literals(rest: &str) -> Option<Vec<String>> {
 }
 
 fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
-    let mut targets: Vec<&String> = Vec::new();
+    let ps = matches!(name, "remove-item" | "ri") || POWERSHELL.with(|p| p.get());
+    let mut targets: Vec<&str> = Vec::new();
     for a in args {
         if a == "--" {
             continue;
         }
         if a.starts_with('-') {
+            if ps {
+                if let Some(v) = ps_colon_value(a, false) {
+                    targets.push(v);
+                }
+            }
             continue;
         }
         // cmd-style switches (/s /q /f) are not paths.
@@ -3282,11 +3397,11 @@ fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision
         {
             continue;
         }
-        targets.push(a);
+        targets.push(a.as_str());
     }
 
     // `... | xargs rm -rf` or `... | Remove-Item`: the paths come from a pipe, so none can be checked.
-    if targets.is_empty() || targets.iter().any(|t| t.as_str() == "{}") {
+    if targets.is_empty() || targets.contains(&"{}") {
         d.deny("delete takes its targets from a pipe; qx cannot check them, pass explicit paths");
         return;
     }
@@ -5382,6 +5497,48 @@ mod tests {
         ] {
             assert!(!denied(ok), "{ok}");
         }
+    }
+
+    #[test]
+    fn powershell_named_and_colon_path_params_are_judged() {
+        for bad in [
+            r"Copy-Item -Destination C:\Windows\x.bat ./a.bat",
+            r"Copy-Item -Dest C:\Windows\x.bat -Path ./a.bat",
+            r"Copy-Item ./a.bat -Destination:C:\Windows\x.bat",
+            r"cpi -Path ./a.bat C:\Windows\x.bat",
+            r"Move-Item -Destination ./out -Path C:\Windows\System32",
+            r"Move-Item -Dest ./out -LiteralPath C:\Windows\System32",
+            r"Move-Item -Path:C:\Windows\System32 ./out",
+            r"mi -Path ./a.txt,C:\Windows\System32 -Destination ./out",
+            r"Move-Item -Destination:C:\Windows\x.bat -Path ./a.bat",
+            r"Rename-Item -Path:C:\Windows\System32\x evil",
+            r"rni -LiteralPath:C:\Windows\System32\x evil",
+            r"New-Item -Path:C:\Windows\x.bat -ItemType File",
+            r"ni -LiteralPath:C:\Windows\System32\x.dll",
+            r"Set-Content -Path:C:\Windows\x.bat hi",
+            r"Add-Content -LiteralPath:C:\Windows\x.bat hi",
+            r"Out-File -FilePath:C:\Windows\x.bat",
+            r"Tee-Object -FilePath:C:\Windows\x.bat",
+            r"Clear-Content -Path:C:\Windows\win.ini",
+            r"clc -LiteralPath:C:\Windows\win.ini",
+            r"Remove-Item -Path:C:\Windows ./tmp",
+            r"Remove-Item -LiteralPath:C:\Windows ./tmp",
+        ] {
+            assert!(denied(bad), "expected Deny for: {bad}");
+        }
+        for ok in [
+            r"Copy-Item -Path C:\Windows\win.ini -Destination ./local.ini",
+            r"Copy-Item -Destination ./out -Path ./a.txt",
+            r"Move-Item -Destination ./out -Path ./a.txt",
+            r"Rename-Item -Path ./a.txt -NewName b.txt",
+            r"New-Item -ItemType:Directory build",
+            r"Set-Content -Path:notes.txt -Value:hello",
+            r"Out-File -FilePath:out.log -Encoding:utf8",
+            r"Remove-Item -Path:./tmp -Force:$true",
+        ] {
+            assert_eq!(level(ok), Level::Allow, "expected Allow for: {ok}");
+        }
+        assert_eq!(level(r"Clear-Content -Path:notes.txt"), Level::Warn);
     }
 
     #[test]
