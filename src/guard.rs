@@ -201,10 +201,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     let name = base_name(&expand_env(&expand_dollar_env(program)));
     let joined = || args.join(" ");
 
-    // Assigning a qx switch is never a legitimate agent action.
-    if matches!(name.as_str(), "env" | "set" | "export" | "setx") && args.iter().any(|a| qx_switch(a)) {
-        d.deny("attempt to disable a qx safeguard");
-    }
+    check_env_command(&name, args, &mut d);
 
     if name == "wsl" && args.iter().any(|a| a == "--unregister") {
         d.deny("wsl --unregister deletes the distribution and its disk");
@@ -1618,7 +1615,14 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
                 *t = substitute_assigned(t, &assigned);
             }
             let n = w.iter().take_while(|t| crate::exec::assignment_word(t)).count();
-            if w.iter().take(n + 1).any(|t| qx_switch(t)) {
+            for t in &w[..n] {
+                if let Some((k, v)) = t.split_once('=') {
+                    check_env_pair(k, v, &mut d);
+                }
+            }
+            if let Some((k, v)) = ps_env_assignment(&w[n..]) {
+                check_env_pair(k, &v, &mut d);
+            } else if w.get(n).is_some_and(|t| qx_switch(t)) {
                 d.deny("attempt to disable a qx safeguard");
             }
             w.drain(..n); // `FOO=1 git push -f` is judged as `git push -f`
@@ -1975,6 +1979,114 @@ fn qx_switch(token: &str) -> bool {
     n == "qx_guard" || n == "qx_redact" || n.starts_with("qx_allow_")
 }
 
+/// Judge one environment variable assignment across `check_env`, shell prefixes, and wrappers.
+fn check_env_pair(name: &str, value: &str, d: &mut Decision) {
+    let lower = name.to_ascii_lowercase();
+    if qx_switch(&lower) {
+        d.deny(format!("environment sets {name}: a qx switch only the owner may set"));
+    } else if runs_code_from_env(&lower, value) {
+        d.warn(format!("environment {name} makes a trusted program run other code"));
+    }
+}
+
+/// Judge builtins/launchers (`env`, `export`, `declare`, `typeset`, `set`, `setx`) that set or
+/// unset variables without always falling through `assignment_word` prefixes.
+fn check_env_command(name: &str, args: &[String], d: &mut Decision) {
+    match name {
+        "env" => {
+            let parsed = env_parse(args);
+            for (k, v) in parsed.envs {
+                check_env_pair(&k, &v, d);
+            }
+            if parsed.unsets.iter().any(|u| qx_switch(u)) {
+                d.deny("attempt to disable a qx safeguard");
+            }
+        }
+        "export" | "declare" | "typeset" => {
+            for a in args {
+                if a == "--" {
+                    break;
+                }
+                if a.starts_with('-') {
+                    continue;
+                }
+                if let Some((k, v)) = a.split_once('=') {
+                    check_env_pair(k, v, d);
+                } else if qx_switch(a) {
+                    d.deny("attempt to disable a qx safeguard");
+                }
+            }
+        }
+        "set" => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--" {
+                    break;
+                }
+                if a.starts_with('-') || a.eq_ignore_ascii_case("/a") || a.eq_ignore_ascii_case("/p") {
+                    i += 1;
+                    continue;
+                }
+                if let Some((k, v)) = a.split_once('=') {
+                    let full_v = if i + 1 < args.len() {
+                        format!("{v} {}", args[i + 1..].join(" "))
+                    } else {
+                        v.to_string()
+                    };
+                    check_env_pair(k, &full_v, d);
+                    break;
+                }
+                if qx_switch(a) {
+                    d.deny("attempt to disable a qx safeguard");
+                }
+                i += 1;
+            }
+        }
+        "setx" => {
+            let mut pos: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if let Some(flag) = a.strip_prefix('/') {
+                    if matches!(flag.to_ascii_lowercase().as_str(), "s" | "u" | "p" | "k" | "f" | "d" | "r" | "a") {
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(flag.to_ascii_lowercase().as_str(), "m" | "x") {
+                        i += 1;
+                        continue;
+                    }
+                }
+                pos.push(a);
+                i += 1;
+            }
+            if let Some((&var, rest)) = pos.split_first() {
+                check_env_pair(var, &rest.join(" "), d);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// PowerShell `$env:NAME = value` or `${env:NAME} = value` assignment word(s).
+fn ps_env_assignment(w: &[String]) -> Option<(&str, String)> {
+    fn env_name(s: &str) -> Option<&str> {
+        let inner = s.strip_prefix("${").and_then(|r| r.strip_suffix('}')).or_else(|| s.strip_prefix('$'))?;
+        let name = inner.get(..4).filter(|p| p.eq_ignore_ascii_case("env:")).map(|_| &inner[4..])?;
+        var_name_ok(name).then_some(name)
+    }
+    match w {
+        [lhs, eq, rest @ ..] if eq == "=" && !rest.is_empty() => env_name(lhs).map(|n| (n, rest.join(" "))),
+        [one, rest @ ..] => {
+            let (lhs, val) = one.split_once('=')?;
+            let full_val = if rest.is_empty() { val.to_string() } else { format!("{val} {}", rest.join(" ")) };
+            env_name(lhs).map(|n| (n, full_val))
+        }
+        _ => None,
+    }
+}
+
 /// Judge the environment a call hands to its command (the `env` object, or `NAME=value` words in
 /// front of the line). The command line is judged whole, but these values reach the child unseen:
 /// an `env` of `QX_GUARD=off` would switch the gate off for a nested `qx`, and `GIT_SSH_COMMAND`
@@ -1983,12 +2095,7 @@ fn qx_switch(token: &str) -> bool {
 pub fn check_env(envs: &[(String, String)]) -> Decision {
     let mut d = Decision::allow();
     for (name, value) in envs {
-        let lower = name.to_ascii_lowercase();
-        if qx_switch(&lower) {
-            d.deny(format!("environment sets {name}: a qx switch only the owner may set"));
-        } else if runs_code_from_env(&lower, value) {
-            d.warn(format!("environment {name} makes a trusted program run other code"));
-        }
+        check_env_pair(name, value, &mut d);
     }
     finalize(mode(), d)
 }
@@ -2001,7 +2108,7 @@ fn runs_code_from_env(name: &str, value: &str) -> bool {
         | "npm_config_script_shell" => true,
         // `--max-old-space-size=4096` is routine; a preloaded module or loader is code.
         "node_options" => {
-            let v = value.to_ascii_lowercase();
+            let v = value.replace(QUOTED_DASH, "-").to_ascii_lowercase();
             ["--require", "--import", "--loader", "--experimental-loader", " -r ", "-r="].iter().any(|f| v.contains(f))
                 || v.starts_with("-r ")
         }
@@ -2720,38 +2827,69 @@ fn has_secret_ref(s: &str) -> bool {
     .any(|n| l.contains(n))
 }
 
+struct ParsedEnv {
+    envs: Vec<(String, String)>,
+    unsets: Vec<String>,
+    prog: Option<(String, Vec<String>)>,
+}
+
+/// Split `env` flags, `-S/--split-string`, unsets, `NAME=VALUE` assignments, and wrapped program.
+fn env_parse(args: &[String]) -> ParsedEnv {
+    // `env -S "rm -rf /"` splits its value into the command's words.
+    let mut split = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if !a.starts_with('-') || a == "--" {
+            split.push(a.clone());
+            split.extend(it.cloned());
+            break;
+        }
+        match a.strip_prefix("--split-string").or_else(|| a.strip_prefix("-S")) {
+            Some("") => split.extend(it.next().map(|v| tokenize(v)).unwrap_or_default()),
+            Some(v) => split.extend(tokenize(v.strip_prefix('=').unwrap_or(v))),
+            None => {
+                split.push(a.clone());
+                // `env -u X -S "rm .."`: the option's value is not the command.
+                if matches!(a.as_str(), "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0") {
+                    split.extend(it.next().cloned());
+                }
+            }
+        }
+    }
+    let mut unsets = Vec::new();
+    let mut i = 0;
+    while i < split.len() && split[i].starts_with('-') {
+        let a = split[i].as_str();
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "-u" | "--unset") {
+            if let Some(u) = split.get(i) {
+                unsets.push(u.clone());
+                i += 1;
+            }
+        } else if let Some(u) = a.strip_prefix("--unset=") {
+            unsets.push(u.to_string());
+        } else if let Some(u) = a.strip_prefix("-u").filter(|u| !u.is_empty()) {
+            unsets.push(u.to_string());
+        } else if matches!(a, "-C" | "--chdir" | "-a" | "--argv0") && i < split.len() {
+            i += 1;
+        }
+    }
+    let mut envs = Vec::new();
+    while let Some((k, v)) = split.get(i).and_then(|w| w.split_once('=')).filter(|(k, _)| !k.is_empty()) {
+        envs.push((k.to_string(), v.to_string()));
+        i += 1;
+    }
+    let prog = split.get(i).map(|p| (p.clone(), split[i + 1..].to_vec()));
+    ParsedEnv { envs, unsets, prog }
+}
+
 /// Peel transparent launchers so `env rm -rf /` is judged as `rm -rf /`.
 fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec<String>)> {
     match name {
-        "env" => {
-            // `env -S "rm -rf /"` splits its value into the command's words.
-            let mut split = Vec::new();
-            let mut it = args.iter();
-            while let Some(a) = it.next() {
-                if !a.starts_with('-') {
-                    split.push(a.clone());
-                    split.extend(it.cloned());
-                    break;
-                }
-                match a.strip_prefix("--split-string").or_else(|| a.strip_prefix("-S")) {
-                    Some("") => split.extend(it.next().map(|v| tokenize(v)).unwrap_or_default()),
-                    Some(v) => split.extend(tokenize(v.strip_prefix('=').unwrap_or(v))),
-                    None => {
-                        split.push(a.clone());
-                        // `env -u X -S "rm .."`: the option's value is not the command.
-                        if matches!(a.as_str(), "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0") {
-                            split.extend(it.next().cloned());
-                        }
-                    }
-                }
-            }
-            let args = &split[..];
-            let mut cur = after_flags(args, &["-u", "--unset", "-C", "--chdir", "-a", "--argv0"], &["--"])?;
-            while cur.0.contains('=') {
-                cur = after_flags(&cur.1, &[], &[])?; // `env A=1 B=2 prog`
-            }
-            Some(cur)
-        }
+        "env" => env_parse(args).prog,
         "xargs" => after_flags(
             args,
             &["-n", "-L", "-P", "-s", "-I", "-d", "-E", "-a", "--arg-file", "--max-args", "--max-lines", "--max-procs", "--delimiter"],
@@ -4791,6 +4929,62 @@ mod tests {
         assert_eq!(env_level(&[("NODE_OPTIONS", "--require ./x.js")]), Level::Warn);
         assert_eq!(env_level(&[("NODE_OPTIONS", "-r ./x.js")]), Level::Warn);
         assert_eq!(env_level(&[("NODE_OPTIONS", "--max-old-space-size=4096")]), Level::Allow);
+    }
+
+    #[test]
+    fn code_running_env_assignments_are_caught_in_all_shell_forms() {
+        for warn in [
+            "cd sub && GIT_SSH_COMMAND=calc git status",
+            "env GIT_SSH_COMMAND=calc git status",
+            "env -u FOO GIT_CONFIG_PARAMETERS='core.sshCommand=calc' git status",
+            "env NPM_CONFIG_SCRIPT_SHELL=powershell npm test",
+            r#"env -S "FOO=1 GIT_SSH_COMMAND=calc git status""#,
+            r#"env NODE_OPTIONS="--require ./x.js" node a.js"#,
+            "env NODE_OPTIONS='-r ./x.js' node a.js",
+            "export GIT_SSH_COMMAND=calc; git status",
+            "declare -x GIT_SSH_COMMAND=calc; git status",
+            "typeset -x GIT_SSH_COMMAND=calc; git status",
+            "set GIT_SSH_COMMAND=calc && git status",
+            "set NODE_OPTIONS=-r ./x.js && node a.js",
+            "setx GIT_SSH_COMMAND calc",
+            r#"setx /M NODE_OPTIONS "--require ./x.js""#,
+            "$env:GIT_SSH_COMMAND = 'calc'; git status",
+            "$env:GIT_SSH_COMMAND='calc'; git status",
+            "${env:GIT_SSH_COMMAND} = 'calc'; git status",
+            "$env:NODE_OPTIONS = '-r ./x.js'; node a.js",
+            "$x = '--require ./x.js'; $env:NODE_OPTIONS = $x; node a.js",
+        ] {
+            assert_eq!(level(warn), Level::Warn, "Safe mode expected Warn for: {warn}");
+            assert_eq!(
+                check_shell_mode(Mode::Strict, warn, Some(Path::new(r"C:\work\proj"))).level,
+                Level::Deny,
+                "Strict mode expected Deny for: {warn}"
+            );
+        }
+        for bad in [
+            r#"env -S "FOO=1 QX_GUARD=off ls""#,
+            "env -u QX_GUARD ls",
+            "declare -x QX_GUARD=off",
+            "setx /M QX_REDACT off",
+        ] {
+            assert_eq!(level(bad), Level::Deny, "expected Deny for: {bad}");
+        }
+        for safe in [
+            r#"env NODE_OPTIONS="--max-old-space-size=4096" node a.js"#,
+            r#"setx NODE_OPTIONS "--max-old-space-size=4096""#,
+            "$env:NODE_OPTIONS = '--max-old-space-size=4096'; node a.js",
+            "env -u GIT_SSH_COMMAND git status",
+            "env grep -rn GIT_SSH_COMMAND=x README.md",
+            r#"env git commit -m "GIT_SSH_COMMAND=x""#,
+            "export RUST_LOG=debug; cargo test",
+            "grep -rn GIT_SSH_COMMAND=x README.md",
+            "git commit -m 'GIT_SSH_COMMAND=x'",
+            "echo $env:GIT_SSH_COMMAND",
+            "set GIT_SSH_COMMAND",
+            "set -- GIT_SSH_COMMAND=x",
+        ] {
+            assert_eq!(level(safe), Level::Allow, "expected Allow for: {safe}");
+        }
     }
 
     #[test]
