@@ -90,6 +90,7 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "sleep" => cmd_sleep(args),
         "clear" | "cls" => Some(ok("\x1b[2J\x1b[H".to_string())),
         "test-path" => cmd_test_path(args, cwd),
+        "remove-item" | "ri" => cmd_remove_item(args, cwd),
         "write-output" | "write-host" => {
             if args.iter().any(|a| a.starts_with('-')) {
                 None
@@ -109,7 +110,7 @@ pub const NAMES: &[&str] = &[
     "pwd", "echo", "true", "false", "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm",
     "del", "erase", "cp", "copy", "mv", "move", "touch", "which", "basename", "dirname", "realpath",
     "whoami", "hostname", "seq", "sleep", "clear", "cls", "grep", "sed", "start-sleep", "get-content", "gc",
-    "test-path", "write-output", "write-host",
+    "test-path", "remove-item", "ri", "write-output", "write-host",
 ];
 
 /// `Start-Sleep` and `Get-Content` spelled as the built-in that does the same. Any parameter that is
@@ -184,11 +185,92 @@ fn cmd_test_path(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     Some(ok(format!("{}\n", if yes { "True" } else { "False" })))
 }
 
+fn clear_readonly(p: &Path) {
+    if let Ok(md) = fs::symlink_metadata(p) {
+        let mut perms = md.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(p, perms);
+        }
+    }
+}
+
+/// `Remove-Item` / `ri` for common file and tree removals. Declines `-WhatIf`, `-Confirm`,
+/// wildcards, comma lists, and non-empty directories without `-Recurse` to real PowerShell.
+fn cmd_remove_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+    let (mut path, mut recursive, mut force, mut ignore_missing) = (None, false, false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.to_ascii_lowercase().as_str() {
+            "-path" | "-literalpath" | "-lp" if path.is_none() => path = Some(it.next()?.clone()),
+            "-recurse" => recursive = true,
+            "-force" => force = true,
+            "-erroraction" | "-ea" => match it.next()?.to_ascii_lowercase().as_str() {
+                "silentlycontinue" | "ignore" => ignore_missing = true,
+                _ => return None,
+            },
+            _ if a.starts_with('-') || path.is_some() => return None,
+            _ => path = Some(a.clone()),
+        }
+    }
+    let raw = path?;
+    if wildcard(&raw) || raw.contains(['[', ',']) {
+        return None;
+    }
+    let path = path_of(cwd, &raw);
+    let dot = matches!(raw.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next(), Some("." | ".."));
+    if dot || dangerous(&path, cwd) {
+        return Some(fail(format!("Remove-Item: refusing to remove {}", path.display())));
+    }
+    let md = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(if ignore_missing {
+                ok(String::new())
+            } else {
+                fail(format!("Remove-Item: Cannot find path '{}' because it does not exist.", path.display()))
+            });
+        }
+        Err(e) => return Some(fail(format!("Remove-Item: {}: {e}", path.display()))),
+    };
+    let res = if md.file_type().is_symlink() {
+        if fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+    } else if md.is_dir() {
+        if recursive {
+            remove_tree(&path, force)
+        } else {
+            if force {
+                clear_readonly(&path);
+            }
+            match fs::remove_dir(&path) {
+                Ok(()) => Ok(()),
+                Err(_) => return None,
+            }
+        }
+    } else {
+        if force {
+            clear_readonly(&path);
+        }
+        fs::remove_file(&path)
+    };
+    match res {
+        Ok(()) => Some(ok(String::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Some(stopped()),
+        Err(e) if ignore_missing && e.kind() == std::io::ErrorKind::NotFound => Some(ok(String::new())),
+        Err(e) => Some(fail(format!("Remove-Item: {}: {e}", path.display()))),
+    }
+}
+
 /// Names that take file paths. A `/x` argument is a cmd.exe switch (`dir /b`) or an MSYS path
 /// (`/tmp/x`); neither is a Windows path, so the real tool gets it.
 const PATHY: &[&str] = &[
     "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm", "del", "erase", "cp", "copy", "mv", "move",
-    "touch", "realpath", "sed", "grep",
+    "touch", "realpath", "sed", "grep", "remove-item", "ri",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -293,8 +375,9 @@ fn stopped() -> BuiltinOut {
 }
 
 /// `remove_dir_all`, one top-level entry at a time so a cancel or timeout stops it between entries.
-/// Each entry still goes through std's own removal, which never follows a link and clears read-only.
-fn remove_tree(path: &Path) -> std::io::Result<()> {
+/// Each entry still goes through std's own removal, which never follows a link and clears read-only
+/// when `force` is set.
+fn remove_tree(path: &Path, force: bool) -> std::io::Result<()> {
     for entry in fs::read_dir(path)? {
         if crate::exec::should_stop() {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped (cancelled or timed out)"));
@@ -302,12 +385,22 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
         let p = entry?.path();
         let md = fs::symlink_metadata(&p)?;
         if md.is_dir() && !md.file_type().is_symlink() {
-            fs::remove_dir_all(&p)?;
+            if force {
+                remove_tree(&p, true)?;
+            } else {
+                fs::remove_dir_all(&p)?;
+            }
         } else if md.file_type().is_symlink() && fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
             fs::remove_dir(&p)?; // a directory link: the link only
         } else {
+            if force {
+                clear_readonly(&p);
+            }
             fs::remove_dir_all(&p).or_else(|_| fs::remove_file(&p))?;
         }
+    }
+    if force {
+        clear_readonly(path);
     }
     fs::remove_dir(path)
 }
@@ -1899,7 +1992,7 @@ fn cmd_rm(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                 let link = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
                 // A link to a directory: std removes the link only. A real tree: entry by entry,
                 // so a cancel or timeout can stop it.
-                if link { fs::remove_dir_all(&path) } else { remove_tree(&path) }
+                if link { fs::remove_dir_all(&path) } else { remove_tree(&path, false) }
             } else {
                 Err(std::io::Error::other(
                     "is a directory (use -r)",
@@ -3412,4 +3505,84 @@ mod tests {
         assert!(try_exec("ls", &[here.to_string_lossy().into_owned()], Some(here), &[]).is_some());
         assert_eq!(try_exec("Write-Output", &["a".into(), "b".into()], None, &[]).unwrap().stdout, "a\nb\n");
         assert!(try_exec("Write-Host", &["-NoNewline".into(), "a".into()], None, &[]).is_none());
-    }}
+    }
+
+    #[test]
+    fn remove_item_cmdlet_matches_powershell_semantics_in_process() {
+        let d = scratch("ps-remove-item");
+        let run_ri = |prog: &str, args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            try_exec(prog, &a, Some(&d), &[])
+        };
+        for (name, prog, args) in [
+            ("a.txt", "Remove-Item", vec!["a.txt"]),
+            ("b.txt", "ri", vec!["-Path", "b.txt"]),
+            ("c.txt", "Remove-Item", vec!["-LiteralPath", "c.txt"]),
+        ] {
+            fs::write(d.join(name), "x\n").unwrap();
+            let o = run_ri(prog, &args).expect(name);
+            assert_eq!(o.code, 0, "{}", o.stderr);
+            assert!(o.stdout.is_empty() && !d.join(name).exists(), "{name}");
+        }
+        let ro = d.join("ro.txt");
+        fs::write(&ro, "ro\n").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+        let o = run_ri("Remove-Item", &["-Force", "ro.txt"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!ro.exists());
+
+        let miss = run_ri("Remove-Item", &["-Force", "missing.txt"]).unwrap();
+        assert_eq!(miss.code, 1);
+        assert!(!miss.stderr.is_empty());
+
+        for ea in ["-ErrorAction", "-ea"] {
+            for act in ["SilentlyContinue", "Ignore"] {
+                let o = run_ri("Remove-Item", &["-Recurse", "-Force", ea, act, "missing_dir"]).unwrap();
+                assert_eq!(o.code, 0, "{}", o.stderr);
+                assert!(o.stdout.is_empty() && o.stderr.is_empty());
+            }
+        }
+
+        let nested = d.join("tree").join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        let nro = nested.join("deep.txt");
+        fs::write(&nro, "deep\n").unwrap();
+        let mut perms = fs::metadata(&nro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&nro, perms).unwrap();
+        let o = run_ri("Remove-Item", &["-Recurse", "-Force", "tree"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!d.join("tree").exists());
+
+        let empty_dir = d.join("empty_dir");
+        fs::create_dir(&empty_dir).unwrap();
+        let o = run_ri("Remove-Item", &["empty_dir"]).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!empty_dir.exists());
+
+        let nonempty = d.join("nonempty");
+        fs::create_dir(&nonempty).unwrap();
+        fs::write(nonempty.join("f.txt"), "1").unwrap();
+        assert!(run_ri("Remove-Item", &["nonempty"]).is_none());
+
+        for decline in [
+            vec!["-WhatIf", "a.txt"],
+            vec!["-Confirm", "a.txt"],
+            vec!["-Include", "*.txt", "."],
+            vec!["*.tmp"],
+            vec!["[a].txt"],
+            vec!["a.txt,b.txt"],
+            vec!["env:PATH"],
+            vec![r"HKCU:\Software"],
+            vec!["-ErrorAction", "Stop", "missing.txt"],
+        ] {
+            assert!(run_ri("Remove-Item", &decline).is_none(), "expected None for {decline:?}");
+        }
+
+        let dot = run_ri("Remove-Item", &["."]).unwrap();
+        assert_eq!(dot.code, 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+}
