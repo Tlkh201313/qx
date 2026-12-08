@@ -327,6 +327,64 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 }
             }
         }
+        "ln" => {
+            let (dirs, ops) = gnu_operands(&name, args);
+            for dir in &dirs {
+                deny_if_protected(dir, cwd, &mut d);
+            }
+            if dirs.is_empty() {
+                if ops.len() >= 2 {
+                    deny_if_protected(ops[ops.len() - 1], cwd, &mut d);
+                } else if ops.len() == 1 {
+                    deny_if_protected(".", cwd, &mut d);
+                }
+            }
+            let symbolic = args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+                if a == "--symbolic" {
+                    return true;
+                }
+                let Some(c) = a.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+                    return false;
+                };
+                let flags = match c.find(['t', 'S']) {
+                    Some(i) => &c[..i],
+                    None => c,
+                };
+                flags.contains('s')
+            });
+            if !symbolic {
+                let srcs = if !dirs.is_empty() || ops.len() == 1 {
+                    &ops[..]
+                } else {
+                    ops.split_last().map_or(&[][..], |(_, s)| s)
+                };
+                for s in srcs {
+                    if let Some(r) = write_protected(&norm(&absolutize(s, cwd))) {
+                        d.deny(format!("refusing to hardlink {r}: {s}"));
+                    }
+                }
+            }
+        }
+        "mklink"
+            if !args.iter().any(|a| a.trim_matches('"') == "/?") =>
+        {
+            let hardlink = args.iter().any(|a| a.trim_matches('"').eq_ignore_ascii_case("/h"));
+            let pos: Vec<&str> = args
+                .iter()
+                .map(|a| a.trim_matches('"'))
+                .filter(|a| !matches!(a.to_ascii_lowercase().as_str(), "/d" | "/h" | "/j"))
+                .collect();
+            if let Some(link) = pos.first() {
+                deny_if_protected(link, cwd, &mut d);
+            }
+            if hardlink {
+                if let Some(target) = pos.get(1) {
+                    if let Some(r) = write_protected(&norm(&absolutize(target, cwd))) {
+                        d.deny(format!("refusing to hardlink {r}: {target}"));
+                    }
+                }
+            }
+        }
         // Downloads write where `-o`/`-O`/`-P`/`--output*`/`--directory-prefix`/`-OutFile` says.
         "curl" | "wget" | "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod" => {
             for (i, a) in args.iter().enumerate() {
@@ -2617,7 +2675,7 @@ pub(crate) fn write_protected(s: &str) -> Option<&'static str> {
     if s.contains("\\.ssh\\") || s.ends_with("\\.ssh") {
         return Some("the SSH directory");
     }
-    if s.contains("\\.git\\hooks\\") {
+    if s.contains("\\.git\\hooks\\") || s.ends_with("\\.git\\hooks") {
         return Some("git hooks");
     }
     None
@@ -2635,10 +2693,14 @@ fn cmd_switch(a: &str) -> bool {
 /// `-t DIR`; it may sit in a short cluster (`-rt DIR`, `-tDIR`) the way getopt reads one: `t` (or `S`)
 /// takes the rest of the cluster, or the next word when nothing follows it.
 fn gnu_operands<'a>(name: &str, args: &'a [String]) -> (Vec<&'a str>, Vec<&'a String>) {
-    let gnu = matches!(name, "cp" | "mv");
+    let gnu = matches!(name, "cp" | "mv" | "ln");
     let (mut dirs, mut ops) = (Vec::new(), Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
+        if a == "--" {
+            ops.extend(it);
+            break;
+        }
         if !a.starts_with('-') {
             ops.push(a);
         } else if !gnu {
@@ -8003,6 +8065,70 @@ mod tests {
             (r#"cmd /c "rd /s /q %QX_UNSET_VAR:~0,3%""#, "powershell"),
         ] {
             assert_eq!(check_shell(line, shell, None).level, Level::Warn, "{line} ({shell})");
+        }
+    }
+
+    #[test]
+    fn ln_and_mklink_deny_protected_links_and_hardlink_sources_and_allow_safe_forms() {
+        let cwd = Path::new(r"C:\work\proj");
+        let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(cwd));
+        for bad in [
+            r"ln -s ./src C:\Windows\System32\x.dll",
+            r"ln -sf ./src ~/.ssh/authorized_keys",
+            r"ln -sf ./src .git/hooks/pre-commit",
+            r"ln -t .git/hooks ./pre-commit",
+            r"ln -sft.git/hooks ./pre-commit",
+            r"ln --target-directory=.git/hooks ./pre-commit",
+            r"ln -sf -- ./src .git/hooks/pre-commit",
+            r"cd .git/hooks && ln -s ./pre-commit",
+            r"mklink C:\Windows\System32\evil.dll C:\tmp\x.dll",
+            r"cmd /c mklink /D C:\Windows\evil C:\tmp",
+            r"cmd /c mklink /J .git\hooks C:\tmp\hooks",
+            r"cmd /c mklink /J C:\Users\USER\.ssh C:\tmp\ssh",
+            r#"mklink "C:\Users\USER\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\evil.bat" C:\tmp\evil.bat"#,
+            r"cp evil.sh .git/hooks",
+            r"Copy-Item evil.sh -Destination .git\hooks",
+        ] {
+            let d = check(bad);
+            assert!(
+                !d.allowed() && d.summary().contains("refusing to write into"),
+                "{bad}: {}",
+                d.summary()
+            );
+        }
+        for bad in [
+            r"ln C:\Windows\System32\drivers\etc\hosts ./hosts",
+            r"ln -f ~/.ssh/id_rsa ./key",
+            r"ln -t ./out .git/hooks/pre-commit",
+            r"ln -t./s C:\Windows\System32\drivers\etc\hosts",
+            r"ln -S.s C:\Windows\System32\drivers\etc\hosts ./h",
+            r"ln -f -- C:\Windows\System32\drivers\etc\hosts ./-s",
+            r"mklink /H ./hosts C:\Windows\System32\drivers\etc\hosts",
+            r"mklink /H ./key ~/.ssh/id_rsa",
+            r"mklink /H ./hook .git\hooks\pre-commit",
+        ] {
+            let d = check(bad);
+            assert!(
+                !d.allowed() && d.summary().contains("refusing to hardlink"),
+                "{bad}: {}",
+                d.summary()
+            );
+        }
+        for good in [
+            r"ln --help",
+            r"ln -s ./a ./b",
+            r#"ln -sf "C:\Program Files\Python312\python.exe" ./.venv/python.exe"#,
+            r"ln --symbolic C:\Windows\System32\drivers\etc\hosts ./hosts_link",
+            r"ln ./a.txt ./b.txt",
+            r"ln -t ./sub ./a.txt ./b.txt",
+            r"mklink /?",
+            r"mklink ./link.txt ./target.txt",
+            r#"mklink /D ./py "C:\Program Files\Python312""#,
+            r"mklink /J ./junc ./target_dir",
+            r"mklink /H ./copy.txt ./orig.txt",
+        ] {
+            let d = check(good);
+            assert_eq!(d.level, Level::Allow, "{good}: {}", d.summary());
         }
     }
 }
