@@ -1117,26 +1117,51 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             }
         }
         "icacls" => {
-            let changes = args.iter().any(|a| {
+            fn icacls_switch(a: &str) -> Option<String> {
                 let s = a.trim_matches('"');
-                let Some(body) = s.strip_prefix('/').or_else(|| s.strip_prefix('-')) else {
-                    return false;
-                };
-                let name = body.split(':').next().unwrap_or(body);
-                matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "grant"
-                        | "deny"
-                        | "remove"
-                        | "setowner"
-                        | "reset"
-                        | "restore"
-                        | "inheritance"
-                        | "setintegritylevel"
-                )
-            });
+                let body = s.strip_prefix('/').or_else(|| s.strip_prefix('-'))?;
+                let key = body.split(':').next().unwrap_or(body);
+                (!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic() || b == b'?'))
+                    .then(|| key.to_ascii_lowercase())
+            }
+            let (mut target, mut changes, mut i) = (None, false, 0);
+            while i < args.len() {
+                if let Some(sw) = icacls_switch(&args[i]) {
+                    if sw == "save" {
+                        if let Some(out) = args.get(i + 1) {
+                            deny_if_protected(out.trim_matches('"'), cwd, &mut d);
+                            i += 2;
+                            continue;
+                        }
+                    } else if matches!(
+                        sw.as_str(),
+                        "grant"
+                            | "deny"
+                            | "remove"
+                            | "setowner"
+                            | "reset"
+                            | "restore"
+                            | "inheritance"
+                            | "setintegritylevel"
+                            | "substitute"
+                    ) {
+                        changes = true;
+                    }
+                } else if target.is_none() {
+                    target = Some(args[i].trim_matches('"'));
+                }
+                i += 1;
+            }
             if changes {
                 d.warn("changing file permissions");
+                if let Some(t) = target {
+                    let s = norm(&absolutize(t, cwd));
+                    if (s.len() == 2 && s.ends_with(':')) || t == "/" || t == "\\" {
+                        d.deny("refusing to change permissions on a filesystem root");
+                    } else {
+                        deny_if_protected(t, cwd, &mut d);
+                    }
+                }
             }
         }
         "wmic" => match wmic_verb_at(args) {
@@ -7749,6 +7774,34 @@ mod tests {
         for c in [r"icacls C:\work\proj", "icacls /?", r"icacls C:\work\proj /T", r"icacls C:\grant\notes", r"icacls C:\work\proj /verify"] {
             let d = judge(c);
             assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
+        }
+    }
+
+    #[test]
+    fn icacls_mutations_and_save_on_protected_paths_are_denied() {
+        for bad in [
+            r"icacls C:\Windows\System32\drivers\etc\hosts /grant Everyone:F",
+            r"icacls C:\Windows /reset /T",
+            r"icacls C:\Windows /setowner Administrators",
+            r"icacls C:\Windows /deny Everyone:F",
+            r"icacls C:\Windows /restore acl.txt",
+            r"icacls C:\Windows /inheritance:r",
+            r"icacls C:\Windows /substitute S-1-1-0 S-1-5-11",
+            r"icacls /c/Windows /grant Everyone:F",
+            r"icacls C:\ /grant Everyone:F",
+            r"icacls ~/.ssh /grant Everyone:F",
+            r"icacls C:\work\proj /save C:\Windows\evil.acl",
+            r"icacls /save C:\Windows\evil.acl C:\work\proj",
+        ] {
+            assert!(denied(bad), "expected Deny for: {bad}");
+        }
+        assert_eq!(level(r"icacls C:\work\proj /substitute S-1-1-0 S-1-5-11"), Level::Warn);
+        for ok in [
+            r"icacls C:\Windows",
+            r"icacls C:\Windows /verify",
+            r"icacls C:\work\proj /save acl.txt",
+        ] {
+            assert_eq!(level(ok), Level::Allow, "expected Allow for: {ok}");
         }
     }
 
