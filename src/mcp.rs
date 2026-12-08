@@ -465,6 +465,14 @@ fn handle(req: &Value) -> Option<Value> {
     }
 }
 
+fn fs_stats_key(args: &Value) -> String {
+    if args.get("ops").is_some_and(|v| !v.is_null()) {
+        return "batch".to_string();
+    }
+    let op = crate::fsops::op_of(args);
+    if op.is_empty() { "?".to_string() } else { op }
+}
+
 /// `call_tool` plus one ledger line (see `stats`): tool, op or command's first word, time and sizes.
 fn call_logged(req: &Value, id: Option<Value>) -> Value {
     if !stats::enabled() {
@@ -477,15 +485,7 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
     let text = |v: &Value| v.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("").to_string();
     let reply_text = text(&reply);
     let (tool, key) = match req.pointer("/params/name").and_then(Value::as_str) {
-        Some("fs") => (
-            "fs",
-            match args.get("op").and_then(Value::as_str) {
-                Some(op) => op.to_string(),
-                None if args.get("ops").is_some() => "batch".to_string(),
-                None if args.get("paths").is_some() => "read".to_string(),
-                None => "?".to_string(),
-            },
-        ),
+        Some("fs") => ("fs", fs_stats_key(args)),
         Some("run") => (
             "run",
             if args.get("job").is_some() {
@@ -2580,5 +2580,19 @@ mod tests {
         assert_eq!(busy.pointer("/result/isError"), Some(&json!(true)));
         let text = busy.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
         assert!(text.contains("qx busy"), "over-limit text: {text}");
+    }
+
+    #[test]
+    fn fs_stats_key_matches_inferred_ops() {
+        assert_eq!(fs_stats_key(&json!({"ops": [{"path": "a.txt"}]})), "batch");
+        assert_eq!(fs_stats_key(&json!({"path": "a.txt", "edits": []})), "edit");
+        assert_eq!(fs_stats_key(&json!({"path": "a.txt", "content": "x"})), "write");
+        assert_eq!(fs_stats_key(&json!({"path": "a.txt"})), "read");
+        assert_eq!(fs_stats_key(&json!({"paths": ["a.txt"]})), "read");
+        assert_eq!(fs_stats_key(&json!({"pattern": "x", "include": "*.rs"})), "grep");
+        assert_eq!(fs_stats_key(&json!({"pattern": "*.rs", "max_results": 5})), "glob");
+        assert_eq!(fs_stats_key(&json!({"pattern": "x", "path": "a.txt"})), "?");
+        assert_eq!(fs_stats_key(&json!({"op": ""})), "?");
+        assert_eq!(fs_stats_key(&json!({"op": "grep", "pattern": "x"})), "grep");
     }
 }
