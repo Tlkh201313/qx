@@ -270,3 +270,61 @@ fn digest_keeps_every_error_line_or_says_it_cut() {
         }
     }
 }
+
+/// 2,000-case property pin over all outline grammars, symbol resolution, and line-span byte slicing:
+/// arbitrary/hostile Unicode, CRLF, unbalanced braces, quotes, comments, and long lines never panic,
+/// never emit out-of-bounds line spans, and always slice on valid UTF-8 character boundaries.
+#[test]
+fn outline_symbol_and_line_span_invariants_hold_under_fuzz() {
+    const LANGS: &[&str] = &[
+        "rust", "typescript", "javascript", "python", "go", "c_cpp", "csharp", "java", "kotlin", "swift",
+        "powershell", "markdown", "toml", "yaml", "json",
+    ];
+    const FRAGS: &[&str] = &[
+        "pub fn ", "async def ", "export class ", "func (s *S) ", "function Invoke-", "struct ", "impl<'a> ",
+        "interface ", "type ", "mod ", "const ", "get ", "set ", "# ", "## ", "[section]\n", "key: val\n",
+        "\"alpha\": {\n", "greet_世界", "café_fn", "🚀", "/* ", "*/", "<# ", "#>", "// ", "#", "{", "}", ";",
+        "(", ")", "'a'", "\"str\\\"{\"", "`tpl{`", "\r\n", "\n", "    ", "\t", "a_very_long_identifier_segment_",
+    ];
+    let mut r = Rng(0x0000_00F5_0000_2000);
+    for case in 0..2000 {
+        let lang = LANGS[case % LANGS.len()];
+        let pieces = r.below(24);
+        let mut text = String::new();
+        for _ in 0..pieces {
+            text.push_str(FRAGS[r.below(FRAGS.len())]);
+        }
+        let line_count = text.lines().count().max(1);
+        let syms = crate::fsops::extract_symbols(lang, &text);
+        for s in &syms {
+            assert!(
+                s.start >= 1 && s.start <= s.end && s.end <= line_count,
+                "case {case} ({lang}): invalid span {}-{} for {line_count} lines in {text:?}",
+                s.start,
+                s.end
+            );
+            if let Some((b0, b1)) = crate::fsops::line_span_bytes(&text, s.start, s.end) {
+                assert!(
+                    b0 <= b1 && b1 <= text.len() && text.is_char_boundary(b0) && text.is_char_boundary(b1),
+                    "case {case} ({lang}): invalid byte span {b0}..{b1} (len {})",
+                    text.len()
+                );
+            }
+        }
+        let query = if let Some(first) = syms.first() {
+            first.name.as_str()
+        } else {
+            "greet_世界"
+        };
+        let (matched, _) = crate::fsops::resolve_symbol_spans(lang, &text, query);
+        for (i, a) in matched.iter().enumerate() {
+            for (j, b) in matched.iter().enumerate() {
+                if i != j {
+                    let strictly_inside =
+                        b.start <= a.start && a.end <= b.end && (b.start < a.start || a.end < b.end);
+                    assert!(!strictly_inside, "case {case} ({lang}): nested duplicate span in resolve_symbol_spans");
+                }
+            }
+        }
+    }
+}

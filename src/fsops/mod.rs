@@ -35,6 +35,10 @@ use read::*;
 use search::*;
 pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, prime, skip_dir_name, vcs_dir_name, walk_every_file, walk_live, walk_lost};
 #[cfg(test)]
+pub(crate) use mutate::line_span_bytes;
+#[cfg(test)]
+pub(crate) use outline::{extract_symbols, resolve_symbol_spans};
+#[cfg(test)]
 use tests::{invoke, tmp};
 
 const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
@@ -1020,6 +1024,48 @@ fn test_compute() {
         );
         assert!(fail_batch.is_error, "{}", fail_batch.text);
         assert_eq!(fs::read_to_string(dir.join("lib.rs")).unwrap(), after_batch);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_symbol_ops_reject_binary_nuls_and_handle_unicode_identifiers() {
+        let dir = tmp("qa-bin-uni");
+        let bin_bytes = b"\x00\x01\nfn fake() -> i32 {\n    1\n}\n\x00";
+        fs::write(dir.join("bin.rs"), bin_bytes).unwrap();
+        fs::write(
+            dir.join("uni.rs"),
+            "/// 日本語 🚀\r\npub fn greet_世界(msg: &str) -> i32 {\r\n    1\r\n}\r\n",
+        )
+        .unwrap();
+        fs::write(dir.join("uni.py"), "def café():\n    return 2\n").unwrap();
+
+        // Symbol edit must refuse NUL-byte binary files with FS_BINARY and leave bytes intact.
+        let rb = invoke(&dir, "edit", json!({ "path": "bin.rs", "symbol": "fake", "new_string": "fn fake() -> i32 { 2 }" }));
+        assert!(rb.is_error && rb.structured["code"] == "FS_BINARY", "{}", rb.text);
+        assert_eq!(fs::read(dir.join("bin.rs")).unwrap(), bin_bytes);
+
+        // Unicode identifiers work end-to-end across outline, slice, symbols, and symbol edit.
+        let ro = invoke(&dir, "outline", json!({ "path": "uni.rs" }));
+        assert!(!ro.is_error, "{}", ro.text);
+        assert_eq!(ro.structured["symbols"][0]["name"], "greet_世界", "{}", ro.text);
+
+        let rs = invoke(&dir, "read", json!({ "path": "uni.rs", "symbol": "greet_世界" }));
+        assert!(!rs.is_error && rs.structured["name"] == "greet_世界", "{}", rs.text);
+
+        let rsym = invoke(&dir, "symbols", json!({ "pattern": "greet_世界" }));
+        assert!(!rsym.is_error && rsym.structured["count"] == 1, "{}", rsym.text);
+
+        let re = invoke(
+            &dir,
+            "edit",
+            json!({ "path": "uni.rs", "symbol": "greet_世界", "new_string": "pub fn greet_世界(msg: &str) -> i32 {\n    42\n}" }),
+        );
+        assert!(!re.is_error, "{}", re.text);
+        assert!(fs::read_to_string(dir.join("uni.rs")).unwrap().contains("42\r\n"));
+
+        let rp = invoke(&dir, "read", json!({ "path": "uni.py", "symbol": "café" }));
+        assert!(!rp.is_error && rp.structured["name"] == "café", "{}", rp.text);
 
         let _ = fs::remove_dir_all(&dir);
     }
