@@ -628,8 +628,11 @@ fn line_delta(old: &[u8], new: &[u8]) -> (usize, usize) {
     (count_lines(&new[..new.len() - tail]), count_lines(&old[..old.len() - tail]))
 }
 
-/// One `{old_string, new_string, replace_all?}` replacement, applied to `text` in memory.
-fn apply_edit(text: &str, raw: &str, e: &Value, label: &str) -> Result<(String, usize), FsError> {
+/// One `{old_string, new_string, replace_all?}` or `{symbol, new_string}` replacement in memory.
+fn apply_edit(text: &str, path: &Path, raw: &str, e: &Value, label: &str) -> Result<(String, usize), FsError> {
+    if let Some(sym_query) = opt_str(e, "symbol").map(str::trim).filter(|s| !s.is_empty()) {
+        return apply_symbol_edit(text, path, raw, sym_query, e, label).map(|(u, _)| (u, 1));
+    }
     let old = match e.get("old_string").and_then(Value::as_str) {
         Some(s) if !s.is_empty() => s,
         _ => return Err(FsError::arg(format!("{label}old_string must be a non-empty string"))),
@@ -698,6 +701,173 @@ fn apply_edit(text: &str, raw: &str, e: &Value, label: &str) -> Result<(String, 
     Ok((updated, count))
 }
 
+fn line_span_bytes(text: &str, start_line: usize, end_line: usize) -> Option<(usize, usize)> {
+    if start_line == 0 || end_line < start_line {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut line_no = 1usize;
+    let mut i = 0usize;
+    let mut span_start = None;
+    let mut span_end = None;
+    while i <= bytes.len() {
+        let line_start = i;
+        let mut line_end = i;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let content_end = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        if line_no == start_line {
+            span_start = Some(line_start);
+        }
+        if line_no == end_line {
+            span_end = Some(content_end);
+            break;
+        }
+        if line_end >= bytes.len() {
+            break;
+        }
+        i = line_end + 1;
+        line_no += 1;
+    }
+    Some((span_start?, span_end?))
+}
+
+fn apply_symbol_edit(
+    text: &str,
+    path: &Path,
+    raw: &str,
+    sym_query: &str,
+    e: &Value,
+    label: &str,
+) -> Result<(String, Symbol), FsError> {
+    let new = match e.get("new_string").and_then(Value::as_str) {
+        Some(s) => s,
+        None => return Err(FsError::arg(format!("{label}new_string must be a string"))),
+    };
+    if new.len() > MAX_EDIT_BYTES {
+        return Err(FsError::new(
+            "FS_TOO_LARGE",
+            format!("{label}edit strings are capped at {MAX_EDIT_BYTES} bytes"),
+        )
+        .fb("edit"));
+    }
+    let Some(lang) = lang_for(path) else {
+        return Err(FsError::new(
+            "FS_NOT_FOUND",
+            format!("{label}no outline grammar for \"{raw}\" to resolve symbol \"{sym_query}\""),
+        )
+        .fb("edit"));
+    };
+    let (matches, hints) = resolve_symbol_spans(lang, text, sym_query);
+    if matches.is_empty() {
+        let hint = if hints.is_empty() {
+            String::new()
+        } else {
+            format!(" (available: {})", hints.join(", "))
+        };
+        return Err(FsError::new(
+            "FS_NOT_FOUND",
+            format!("{label}symbol \"{sym_query}\" not found in \"{raw}\"{hint}"),
+        )
+        .fb("edit"));
+    }
+    if matches.len() > 1 {
+        let list: Vec<String> = matches
+            .iter()
+            .take(6)
+            .map(|s| format!("{}-{}: {}", s.start, s.end, s.signature))
+            .collect();
+        return Err(FsError::new(
+            "FS_AMBIGUOUS",
+            format!(
+                "{label}symbol \"{sym_query}\" matches {} definitions in \"{raw}\": {}; use old_string with context",
+                matches.len(),
+                list.join("; ")
+            ),
+        )
+        .fb("edit"));
+    }
+    let sym = matches.into_iter().next().unwrap();
+    let Some((byte_start, byte_end)) = line_span_bytes(text, sym.start, sym.end) else {
+        return Err(FsError::new(
+            "FS_NOT_FOUND",
+            format!("{label}could not locate line span {}-{} for \"{sym_query}\"", sym.start, sym.end),
+        )
+        .fb("edit"));
+    };
+    let existing = &text[byte_start..byte_end];
+    let trimmed_new = new
+        .strip_suffix("\r\n")
+        .or_else(|| new.strip_suffix('\n'))
+        .unwrap_or(new);
+    let (_, new_norm) = match_line_endings(text, existing, trimmed_new);
+    if existing == new_norm {
+        return Err(FsError::arg(format!(
+            "{label}symbol replacement is identical to existing \"{sym_query}\""
+        )));
+    }
+    let cap = MAX_WRITE_BYTES.max(text.len().saturating_mul(2));
+    let next_len = text.len() - (byte_end - byte_start) + new_norm.len();
+    if next_len > cap {
+        return Err(FsError::new(
+            "FS_TOO_LARGE",
+            format!("{label}the edited file would pass {cap} bytes; use the native {} tool", native(Native::Edit)),
+        )
+        .fb("edit"));
+    }
+    let mut updated = String::with_capacity(next_len);
+    updated.push_str(&text[..byte_start]);
+    updated.push_str(&new_norm);
+    updated.push_str(&text[byte_end..]);
+    Ok((updated, sym))
+}
+
+/// CLI entrypoint backing `qx patch <file> <symbol> [--text STR | --file PATH | --stdin] [--dry-run] [--cwd DIR]`.
+pub fn patch_cli(
+    raw_path: &str,
+    symbol: &str,
+    new_string: &str,
+    cwd: Option<&Path>,
+    dry_run: bool,
+) -> Result<(String, usize, usize), String> {
+    let base = match cwd {
+        Some(c) => c.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
+    };
+    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
+    let guard = lock_mutation();
+    let path = root.resolve_existing(raw_path).map_err(|e| e.message)?;
+    root.check_mutable(&path).map_err(|e| e.message)?;
+    let (bytes, current) = read_file(&path, "edit").map_err(|e| e.message)?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Err(format!("\"{raw_path}\" is not valid UTF-8"));
+    };
+    let arg = json!({ "symbol": symbol, "new_string": new_string });
+    let (updated, sym) = apply_symbol_edit(text, &path, raw_path, symbol, &arg, "").map_err(|e| e.message)?;
+    let delta = line_delta(&bytes, updated.as_bytes());
+    let display = root.display(&path);
+    if !dry_run && updated.as_bytes() != bytes {
+        atomic_replace(&root, &path, updated.as_bytes(), current).map_err(|e| e.message)?;
+        let version = version_after(&path, updated.as_bytes()).map_err(|e| e.message)?;
+        remember(&path, version);
+    }
+    drop(guard);
+    let verb = if dry_run { "[dry-run] Would patch" } else { "Patched" };
+    let msg = format!(
+        "{verb} {} in {display} (lines {}-{}, {})",
+        sym.name,
+        sym.start,
+        sym.end,
+        lines_note(false, delta)
+    );
+    Ok((msg, bytes.len(), updated.len()))
+}
+
 pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let raw = req_path(args)?;
     // `edits` is a batch on one file: applied in order to the text as the earlier ones left it, written
@@ -737,7 +907,7 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
                 let label = format!("edits[{i}]: ");
                 // The first edit reads the file's own text; no copy of it is made.
                 let before = if i == 0 { text } else { cur.as_str() };
-                let (next, n) = apply_edit(before, raw, e, &label)?;
+                let (next, n) = apply_edit(before, &path, raw, e, &label)?;
                 let d = line_delta(before.as_bytes(), next.as_bytes());
                 steps = (steps.0 + d.0, steps.1 + d.1);
                 cur = next;
@@ -745,7 +915,7 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
             }
             (cur, total)
         }
-        None => apply_edit(text, raw, args, "")?,
+        None => apply_edit(text, &path, raw, args, "")?,
     };
     let replace_all = batch.is_none() && bool_arg(args, "replace_all", false);
     if updated.as_bytes() != bytes {

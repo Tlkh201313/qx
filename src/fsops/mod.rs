@@ -25,6 +25,7 @@ mod path;
 mod read;
 mod search;
 use mutate::*;
+pub use mutate::patch_cli;
 use orient::*;
 pub use orient::orient_cli;
 use outline::*;
@@ -954,6 +955,71 @@ fn test_compute() {
         // Zero matches returns clean non-error empty result.
         let rm = invoke(&dir, "symbols", json!({ "pattern": "no_such_symbol_xyz" }));
         assert!(!rm.is_error && rm.structured["count"] == 0, "{}", rm.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_with_symbol_replaces_atomically_preserves_crlf_supports_batch_and_rejects_ambiguous() {
+        let dir = tmp("edit-symbol");
+        let initial = "fn alpha() -> i32 {\r\n    1\r\n}\r\n\r\nfn beta() -> i32 {\r\n    2\r\n}\r\n\r\nstruct A;\r\nimpl A {\r\n    fn dup() -> i32 {\r\n        1\r\n    }\r\n}\r\nstruct B;\r\nimpl B {\r\n    fn dup() -> i32 {\r\n        2\r\n    }\r\n}\r\n";
+        fs::write(dir.join("lib.rs"), initial).unwrap();
+
+        // Single symbol replace without old_string, preserving CRLF.
+        let r = invoke(
+            &dir,
+            "edit",
+            json!({
+                "path": "lib.rs",
+                "symbol": "alpha",
+                "new_string": "fn alpha() -> i32 {\n    10\n}\n"
+            }),
+        );
+        assert!(!r.is_error, "{}", r.text);
+        let after = fs::read_to_string(dir.join("lib.rs")).unwrap();
+        assert!(after.contains("fn alpha() -> i32 {\r\n    10\r\n}\r\n\r\nfn beta()"), "{after:?}");
+        assert!(!after.contains("\n\n"), "CRLF must be preserved: {after:?}");
+
+        // Atomic multi-symbol batch edit shifts lines safely in one call.
+        let rb = invoke(
+            &dir,
+            "edit",
+            json!({
+                "path": "lib.rs",
+                "edits": [
+                    { "symbol": "alpha", "new_string": "fn alpha() -> i32 {\n    let v = 100;\n    v\n}" },
+                    { "symbol": "beta", "new_string": "fn beta() -> i32 {\n    200\n}" }
+                ]
+            }),
+        );
+        assert!(!rb.is_error, "{}", rb.text);
+        let after_batch = fs::read_to_string(dir.join("lib.rs")).unwrap();
+        assert!(after_batch.contains("let v = 100;") && after_batch.contains("    200\r\n"), "{after_batch:?}");
+
+        // Ambiguous symbol refuses with FS_AMBIGUOUS and leaves file untouched.
+        let amb = invoke(&dir, "edit", json!({ "path": "lib.rs", "symbol": "dup", "new_string": "fn dup() -> i32 { 0 }" }));
+        assert!(amb.is_error && amb.structured["code"] == "FS_AMBIGUOUS", "{}", amb.text);
+        assert_eq!(fs::read_to_string(dir.join("lib.rs")).unwrap(), after_batch);
+
+        // Missing symbol returns FS_NOT_FOUND with available hints.
+        let miss = invoke(&dir, "edit", json!({ "path": "lib.rs", "symbol": "nope", "new_string": "fn nope() {}" }));
+        assert!(miss.is_error && miss.structured["code"] == "FS_NOT_FOUND", "{}", miss.text);
+        assert!(miss.text.contains("alpha") || miss.text.contains("beta"), "{}", miss.text);
+
+        // Failed second item in batch leaves disk completely unchanged (all-or-nothing).
+        let fail_batch = invoke(
+            &dir,
+            "edit",
+            json!({
+                "path": "lib.rs",
+                "edits": [
+                    { "symbol": "alpha", "new_string": "fn alpha() -> i32 { 999 }" },
+                    { "symbol": "missing_sym", "new_string": "fn x() {}" }
+                ]
+            }),
+        );
+        assert!(fail_batch.is_error, "{}", fail_batch.text);
+        assert_eq!(fs::read_to_string(dir.join("lib.rs")).unwrap(), after_batch);
 
         let _ = fs::remove_dir_all(&dir);
     }
