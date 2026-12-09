@@ -1,0 +1,993 @@
+//! Fast zero-dependency structural code outlines for `fs op=outline` and `qx outline`.
+//!
+//! Scans source files in a single linear pass to emit `start-end: signature` spans
+//! across Rust, TypeScript/JavaScript, Python, Go, C/C++/C#/Java/Kotlin/Swift,
+//! PowerShell, Markdown, TOML, YAML, and JSON without external parsers.
+
+use super::*;
+use std::fmt::Write as _;
+
+const DEFAULT_OUTLINE_LIMIT: usize = 200;
+const MAX_OUTLINE_LIMIT: usize = 1_000;
+const DEFAULT_OUTLINE_FILES: usize = 32;
+const MAX_OUTLINE_FILES: usize = 100;
+const MAX_SIG_CHARS: usize = 140;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Symbol {
+    pub start: usize,
+    pub end: usize,
+    pub depth: usize,
+    pub kind: &'static str,
+    pub name: String,
+    pub signature: String,
+}
+
+pub(crate) struct FileOutline {
+    pub path: String,
+    pub lang: Option<&'static str>,
+    pub lines: usize,
+    pub raw_bytes: usize,
+    pub total_symbols: usize,
+    pub shown: Vec<Symbol>,
+    pub truncated: bool,
+}
+
+pub(super) fn outline(root: &Root, args: &Value) -> Result<Reply, FsError> {
+    let raw = path_arg(args).unwrap_or(".");
+    let filter = opt_str(args, "pattern").map(str::trim).filter(|s| !s.is_empty());
+    let limit = usize_arg(args, "limit", DEFAULT_OUTLINE_LIMIT, 1, MAX_OUTLINE_LIMIT)?;
+    let max_files = usize_arg(args, "max_results", DEFAULT_OUTLINE_FILES, 1, MAX_OUTLINE_FILES)?;
+    let all = bool_arg(args, "all", false);
+    let target = root.resolve_read(raw).map_err(|e| e.fb("read"))?;
+    let md = fs::metadata(&target)
+        .map_err(|e| FsError::io(format!("cannot read \"{raw}\""), e).fb("read"))?;
+    if md.is_dir() {
+        return outline_dir(root, &target, filter, limit, max_files, all);
+    }
+    let fo = outline_single_file(root, &target, raw, filter, limit)?;
+    crate::stats::note_raw(fo.raw_bytes);
+    let text = render_file_outline(&fo);
+    let structured = json!({
+        "op": "outline",
+        "path": fo.path,
+        "lang": fo.lang.unwrap_or("unknown"),
+        "lines": fo.lines,
+        "count": fo.total_symbols,
+        "shown": fo.shown.len(),
+        "truncated": fo.truncated,
+        "bytes": fo.raw_bytes,
+        "symbols": symbols_json(&fo.shown),
+    });
+    Ok(Reply { text, structured, is_error: false })
+}
+
+fn outline_dir(
+    root: &Root,
+    dir: &Path,
+    filter: Option<&str>,
+    limit: usize,
+    max_files: usize,
+    all: bool,
+) -> Result<Reply, FsError> {
+    let (buckets, _skipped, _capped) = walk_live(dir, all, Vec::new, |acc, p, _| {
+        if lang_for(p).is_some() {
+            acc.push(p.to_path_buf());
+        }
+    });
+    let mut files: Vec<PathBuf> = buckets.into_iter().flatten().collect();
+    files.sort_by_key(|a| root.display(a));
+    let mut out = String::new();
+    let mut file_objs = Vec::new();
+    let mut total_symbols = 0usize;
+    let mut total_bytes = 0usize;
+    let mut shown_files = 0usize;
+    let mut truncated = false;
+    for path in files {
+        if shown_files >= max_files || out.len() >= CLIENT_REPLY_BYTES - 2_000 {
+            truncated = true;
+            break;
+        }
+        let disp = root.display(&path);
+        let Ok(fo) = outline_single_file(root, &path, &disp, filter, limit) else {
+            continue;
+        };
+        if filter.is_some() && fo.shown.is_empty() {
+            continue;
+        }
+        total_bytes += fo.raw_bytes;
+        total_symbols += fo.shown.len();
+        shown_files += 1;
+        out.push_str(&render_file_outline(&fo));
+        out.push('\n');
+        file_objs.push(json!({
+            "path": fo.path,
+            "lang": fo.lang.unwrap_or("unknown"),
+            "lines": fo.lines,
+            "count": fo.total_symbols,
+            "symbols": symbols_json(&fo.shown),
+        }));
+    }
+    crate::stats::note_raw(total_bytes);
+    if out.is_empty() {
+        out = match filter {
+            Some(f) => format!("no outline symbols matching \"{f}\" under {}", root.display(dir)),
+            None => format!("no supported source files under {}", root.display(dir)),
+        };
+    } else if truncated {
+        let _ = writeln!(out, "[qx] output capped at {shown_files} files; pass a narrower path or pattern");
+    }
+    Ok(Reply {
+        text: out.trim_end().to_string(),
+        structured: json!({
+            "op": "outline",
+            "path": root.display(dir),
+            "files": shown_files,
+            "count": total_symbols,
+            "truncated": truncated,
+            "bytes": total_bytes,
+            "items": file_objs,
+        }),
+        is_error: false,
+    })
+}
+
+/// CLI entrypoint backing `qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]`.
+pub fn outline_cli(
+    paths: &[String],
+    cwd: Option<&Path>,
+    filter: Option<&str>,
+    limit: usize,
+    as_json: bool,
+) -> Result<(String, usize, usize), String> {
+    let started = Instant::now();
+    let base = match cwd {
+        Some(c) => c.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
+    };
+    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
+    let filter = filter.map(str::trim).filter(|s| !s.is_empty());
+    let limit = limit.clamp(1, MAX_OUTLINE_LIMIT);
+    let targets: Vec<String> = if paths.is_empty() { vec![".".to_string()] } else { paths.to_vec() };
+    let mut outlines: Vec<FileOutline> = Vec::new();
+    for raw in &targets {
+        let resolved = root.resolve_read(raw).map_err(|e| e.message)?;
+        let md = fs::metadata(&resolved).map_err(|e| format!("cannot read \"{raw}\": {e}"))?;
+        if md.is_dir() {
+            let (buckets, _, _) = walk_live(&resolved, false, Vec::new, |acc, p, _| {
+                if lang_for(p).is_some() {
+                    acc.push(p.to_path_buf());
+                }
+            });
+            let mut dir_files: Vec<PathBuf> = buckets.into_iter().flatten().collect();
+            dir_files.sort_by_key(|a| root.display(a));
+            for p in dir_files.into_iter().take(MAX_OUTLINE_FILES) {
+                let disp = root.display(&p);
+                if let Some(fo) = outline_single_file(&root, &p, &disp, filter, limit)
+                    .ok()
+                    .filter(|fo| filter.is_none() || !fo.shown.is_empty())
+                {
+                    outlines.push(fo);
+                }
+            }
+        } else {
+            outlines.push(outline_single_file(&root, &resolved, raw, filter, limit).map_err(|e| e.message)?);
+        }
+    }
+    let raw_bytes: usize = outlines.iter().map(|f| f.raw_bytes).sum();
+    let total_symbols: usize = outlines.iter().map(|f| f.shown.len()).sum();
+    let rendered = if as_json {
+        let files_json: Vec<Value> = outlines
+            .iter()
+            .map(|fo| {
+                json!({
+                    "path": fo.path,
+                    "lang": fo.lang.unwrap_or("unknown"),
+                    "lines": fo.lines,
+                    "count": fo.total_symbols,
+                    "truncated": fo.truncated,
+                    "symbols": symbols_json(&fo.shown),
+                })
+            })
+            .collect();
+        serde_json::to_string(&json!({
+            "files": files_json,
+            "total_symbols": total_symbols,
+            "duration_ms": started.elapsed().as_millis() as u64,
+        }))
+        .map_err(|e| format!("json error: {e}"))?
+    } else {
+        let mut s = String::new();
+        for (i, fo) in outlines.iter().enumerate() {
+            if i > 0 {
+                s.push('\n');
+            }
+            s.push_str(&render_file_outline(fo));
+        }
+        s
+    };
+    Ok((rendered, raw_bytes, total_symbols))
+}
+
+fn outline_single_file(
+    root: &Root,
+    path: &Path,
+    raw: &str,
+    filter: Option<&str>,
+    limit: usize,
+) -> Result<FileOutline, FsError> {
+    let (bytes, _version) = read_file(path, "read")?;
+    if bytes
+        .iter()
+        .take(8192)
+        .any(|&b| b == 0 && !(bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])))
+    {
+        return Err(FsError::new("FS_BINARY", format!("cannot outline \"{raw}\": binary data")).fb("read"));
+    }
+    let text = decode_text(&bytes);
+    let line_count = count_lines(text.as_bytes());
+    let display = root.display(path);
+    let lang = lang_for(path);
+    let mut syms = match lang {
+        Some(l) => extract_symbols(l, &text),
+        None => Vec::new(),
+    };
+    if let Some(needle) = filter {
+        let low = needle.to_ascii_lowercase();
+        syms.retain(|s| s.name.to_ascii_lowercase().contains(&low) || s.signature.to_ascii_lowercase().contains(&low));
+    }
+    let total_symbols = syms.len();
+    let truncated = syms.len() > limit;
+    syms.truncate(limit);
+    Ok(FileOutline {
+        path: display,
+        lang,
+        lines: line_count,
+        raw_bytes: bytes.len(),
+        total_symbols,
+        shown: syms,
+        truncated,
+    })
+}
+
+fn render_file_outline(fo: &FileOutline) -> String {
+    let mut out = String::new();
+    match fo.lang {
+        None => {
+            let _ = writeln!(out, "{} ({} lines; no structural outline for this file type)", fo.path, fo.lines);
+            return out;
+        }
+        Some(_) if fo.shown.len() < fo.total_symbols => {
+            let _ = writeln!(
+                out,
+                "{} ({} lines, {} of {} symbols)",
+                fo.path,
+                fo.lines,
+                fo.shown.len(),
+                fo.total_symbols
+            );
+        }
+        Some(_) => {
+            let _ = writeln!(out, "{} ({} lines, {} symbols)", fo.path, fo.lines, fo.total_symbols);
+        }
+    }
+    for s in &fo.shown {
+        for _ in 0..s.depth {
+            out.push_str("  ");
+        }
+        if s.start == s.end {
+            let _ = writeln!(out, "{}: {}", s.start, s.signature);
+        } else {
+            let _ = writeln!(out, "{}-{}: {}", s.start, s.end, s.signature);
+        }
+    }
+    if fo.truncated {
+        let _ = writeln!(out, "[qx] {} more symbol(s) omitted; raise limit or pass pattern", fo.total_symbols - fo.shown.len());
+    }
+    out
+}
+
+fn symbols_json(syms: &[Symbol]) -> Vec<Value> {
+    syms.iter()
+        .map(|s| {
+            json!({
+                "start": s.start,
+                "end": s.end,
+                "depth": s.depth,
+                "kind": s.kind,
+                "name": s.name,
+                "signature": s.signature,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn lang_for(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "py" | "pyi" => Some("python"),
+        "go" => Some("go"),
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => Some("c_cpp"),
+        "cs" => Some("csharp"),
+        "java" => Some("java"),
+        "kt" | "kts" => Some("kotlin"),
+        "swift" => Some("swift"),
+        "ps1" | "psm1" | "psd1" => Some("powershell"),
+        "md" | "mdx" => Some("markdown"),
+        "toml" => Some("toml"),
+        "yaml" | "yml" => Some("yaml"),
+        "json" => Some("json"),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_symbols(lang: &str, text: &str) -> Vec<Symbol> {
+    let lines: Vec<&str> = text.lines().collect();
+    match lang {
+        "python" => extract_python(&lines),
+        "markdown" => extract_markdown(&lines),
+        "toml" => extract_toml(&lines),
+        "yaml" => extract_yaml(&lines),
+        "json" => extract_json(&lines),
+        _ => extract_braced(lang, &lines),
+    }
+}
+
+// ------------------------------------------------------------------ braced langs
+
+struct LineBraces {
+    opens: usize,
+    closes: usize,
+    saw_semi: bool,
+}
+
+fn scan_brace_line(lang: &str, line: &str, in_block_comment: &mut bool) -> LineBraces {
+    let b = line.as_bytes();
+    let n = b.len();
+    let (mut i, mut opens, mut closes, mut saw_semi) = (0, 0, 0, false);
+    let ps = lang == "powershell";
+    let rust = lang == "rust";
+    let go = lang == "go";
+    while i < n {
+        if *in_block_comment {
+            let ends_comment = i + 1 < n
+                && ((ps && b[i] == b'#' && b[i + 1] == b'>') || (!ps && b[i] == b'*' && b[i + 1] == b'/'));
+            if ends_comment {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let c = b[i];
+        if ps && c == b'#' {
+            break;
+        }
+        if ps && i + 1 < n && c == b'<' && b[i + 1] == b'#' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if !ps && i + 1 < n && c == b'/' && b[i + 1] == b'/' {
+            break;
+        }
+        if !ps && i + 1 < n && c == b'/' && b[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if c == b'"' {
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && !ps {
+                    i += 2;
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c == b'`' && !ps {
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && !go {
+                    i += 2;
+                } else if b[i] == b'`' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c == b'\'' {
+            if rust {
+                if i + 1 < n && b[i + 1] == b'\\' {
+                    i += 2;
+                    while i < n && b[i] != b'\'' {
+                        i += 1;
+                    }
+                    if i < n {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 2 < n && b[i + 2] == b'\'' {
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && !ps {
+                    i += 2;
+                } else if b[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        match c {
+            b'{' => opens += 1,
+            b'}' => closes += 1,
+            b';' if opens == 0 => saw_semi = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    LineBraces { opens, closes, saw_semi }
+}
+
+struct OpenBlock {
+    sym_idx: usize,
+    close_depth: usize,
+    is_container: bool,
+}
+
+fn extract_braced(lang: &str, lines: &[&str]) -> Vec<Symbol> {
+    let mut syms: Vec<Symbol> = Vec::new();
+    let mut blocks: Vec<OpenBlock> = Vec::new();
+    let mut pending: Option<(usize, usize, bool)> = None;
+    let mut fn_end_depth: Option<usize> = None;
+    let mut depth = 0usize;
+    let mut in_block_comment = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let depth_before = depth;
+        let was_in_comment = in_block_comment;
+        let lb = scan_brace_line(lang, line, &mut in_block_comment);
+        let depth_after = depth_before + lb.opens - lb.closes.min(depth_before + lb.opens);
+
+        if !was_in_comment && fn_end_depth.is_none() {
+            if let Some((sym_idx, start_depth, is_container)) = pending {
+                if lb.opens > 0 {
+                    pending = None;
+                    if depth_after <= start_depth {
+                        syms[sym_idx].end = line_no;
+                    } else {
+                        blocks.push(OpenBlock { sym_idx, close_depth: start_depth, is_container });
+                        if !is_container {
+                            fn_end_depth = Some(start_depth);
+                        }
+                    }
+                } else if lb.saw_semi {
+                    pending = None;
+                    syms[sym_idx].end = line_no;
+                }
+            } else {
+                let in_class_like = blocks.last().is_some_and(|b| b.is_container);
+                if let Some((kind, name, is_container, may_have_body)) = match_braced_decl(lang, line.trim(), depth_before, in_class_like) {
+                    let sig = collect_signature(lines, idx, lang);
+                    let sym_idx = syms.len();
+                    syms.push(Symbol {
+                        start: line_no,
+                        end: line_no,
+                        depth: blocks.len(),
+                        kind,
+                        name,
+                        signature: sig,
+                    });
+                    if may_have_body {
+                        if lb.opens > 0 {
+                            if depth_after <= depth_before {
+                                syms[sym_idx].end = line_no;
+                            } else {
+                                blocks.push(OpenBlock { sym_idx, close_depth: depth_before, is_container });
+                                if !is_container {
+                                    fn_end_depth = Some(depth_before);
+                                }
+                            }
+                        } else if !lb.saw_semi {
+                            pending = Some((sym_idx, depth_before, is_container));
+                        }
+                    }
+                }
+            }
+        }
+
+        depth = depth_after;
+        if fn_end_depth.is_some_and(|t| depth <= t) {
+            fn_end_depth = None;
+        }
+        while let Some(top) = blocks.last() {
+            if depth <= top.close_depth {
+                let b = blocks.pop().unwrap();
+                syms[b.sym_idx].end = line_no;
+            } else {
+                break;
+            }
+        }
+    }
+    let last = lines.len().max(1);
+    for b in blocks {
+        syms[b.sym_idx].end = last;
+    }
+    syms
+}
+
+fn match_braced_decl(
+    lang: &str,
+    trimmed: &str,
+    depth: usize,
+    in_container: bool,
+) -> Option<(&'static str, String, bool, bool)> {
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('@')
+    {
+        return None;
+    }
+    match lang {
+        "rust" => match_rust(trimmed, depth),
+        "typescript" | "javascript" => match_ts_js(trimmed, depth, in_container),
+        "go" => match_go(trimmed, depth),
+        "powershell" => match_ps(trimmed),
+        _ => match_c_family(trimmed, depth, in_container),
+    }
+}
+
+fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(word)?;
+    if rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric() && rest.as_bytes()[0] != b'_' {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn ident_prefix(s: &str) -> Option<String> {
+    let end = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'$'))
+        .count();
+    (end > 0).then(|| s[..end].to_string())
+}
+
+fn match_rust(t: &str, depth: usize) -> Option<(&'static str, String, bool, bool)> {
+    let mut s = t;
+    if let Some(after_pub) = strip_word(s, "pub") {
+        s = after_pub
+            .strip_prefix('(')
+            .and_then(|ap| ap.split_once(')').map(|(_, rest)| rest.trim_start()))
+            .unwrap_or(after_pub);
+    }
+    for kw in ["default", "unsafe", "async", "const"] {
+        if kw == "const" && strip_word(s, "const").is_some_and(|r| !r.starts_with("fn") && !r.starts_with("unsafe")) {
+            break;
+        }
+        if let Some(rest) = strip_word(s, kw) {
+            s = rest;
+        }
+    }
+    if let Some(after_ext) = strip_word(s, "extern") {
+        s = after_ext
+            .strip_prefix('"')
+            .and_then(|q| q.split_once('"').map(|(_, rest)| rest.trim_start()))
+            .unwrap_or(after_ext);
+    }
+    if let Some(r) = strip_word(s, "fn") {
+        return Some(("fn", ident_prefix(r)?, false, true));
+    }
+    if let Some(r) = strip_word(s, "struct") {
+        return Some(("struct", ident_prefix(r)?, false, true));
+    }
+    if let Some(r) = strip_word(s, "enum") {
+        return Some(("enum", ident_prefix(r)?, false, true));
+    }
+    if let Some(r) = strip_word(s, "trait") {
+        return Some(("trait", ident_prefix(r)?, true, true));
+    }
+    if let Some(r) = strip_word(s, "impl") {
+        let name = r.split('{').next().unwrap_or(r).trim().to_string();
+        return (!name.is_empty()).then_some(("impl", name, true, true));
+    }
+    if let Some(r) = strip_word(s, "mod") {
+        return Some(("mod", ident_prefix(r)?, true, true));
+    }
+    if let Some(r) = strip_word(s, "macro_rules!") {
+        return Some(("macro", ident_prefix(r.trim_start())?, false, true));
+    }
+    if let Some(r) = strip_word(s, "type") {
+        return Some(("type", ident_prefix(r)?, false, false));
+    }
+    if depth == 0 {
+        if let Some(r) = strip_word(s, "const") {
+            return Some(("const", ident_prefix(r)?, false, false));
+        }
+        if let Some(r) = strip_word(s, "static") {
+            let r = strip_word(r, "mut").unwrap_or(r);
+            return Some(("static", ident_prefix(r)?, false, false));
+        }
+    }
+    None
+}
+
+fn match_ts_js(t: &str, depth: usize, in_container: bool) -> Option<(&'static str, String, bool, bool)> {
+    let mut s = t;
+    for kw in [
+        "export", "default", "declare", "abstract", "async", "public", "private", "protected", "readonly", "static",
+        "override",
+    ] {
+        if let Some(rest) = strip_word(s, kw) {
+            s = rest;
+        }
+    }
+    if let Some(r) = strip_word(s, "function") {
+        let r = r.strip_prefix('*').unwrap_or(r).trim_start();
+        return Some(("fn", ident_prefix(r)?, false, true));
+    }
+    if let Some(r) = strip_word(s, "class") {
+        return Some(("class", ident_prefix(r)?, true, true));
+    }
+    if let Some(r) = strip_word(s, "interface") {
+        return Some(("interface", ident_prefix(r)?, true, true));
+    }
+    if let Some(r) = strip_word(s, "namespace") {
+        return Some(("namespace", ident_prefix(r)?, true, true));
+    }
+    if let Some(r) = strip_word(s, "enum") {
+        return Some(("enum", ident_prefix(r)?, false, true));
+    }
+    if let Some(r) = strip_word(s, "type") {
+        return Some(("type", ident_prefix(r)?, false, false));
+    }
+    if depth == 0 {
+        for kw in ["const", "let", "var"] {
+            if let Some(r) = strip_word(s, kw) {
+                let name = ident_prefix(r)?;
+                if r.contains("=>") || r.contains("function") {
+                    return Some(("fn", name, false, true));
+                }
+            }
+        }
+    }
+    if in_container {
+        let s = strip_word(s, "get")
+            .or_else(|| strip_word(s, "set"))
+            .filter(|rest| rest.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'$'))
+            .unwrap_or(s);
+        let name = ident_prefix(s)?;
+        if !matches!(
+            name.as_str(),
+            "if" | "for" | "while" | "switch" | "catch" | "return" | "new" | "throw" | "else" | "try" | "finally"
+        ) && s[name.len()..].trim_start().starts_with(['(', '<'])
+            && t.contains('{')
+        {
+            return Some(("method", name, false, true));
+        }
+    }
+    None
+}
+
+fn match_go(t: &str, depth: usize) -> Option<(&'static str, String, bool, bool)> {
+    if let Some(r) = strip_word(t, "func") {
+        let after_recv = if let Some(rest) = r.strip_prefix('(') {
+            rest.split_once(')')?.1.trim_start()
+        } else {
+            r
+        };
+        return Some(("fn", ident_prefix(after_recv)?, false, true));
+    }
+    if depth == 0 {
+        return strip_word(t, "type").and_then(|r| Some(("type", ident_prefix(r)?, false, true)));
+    }
+    None
+}
+
+fn match_ps(t: &str) -> Option<(&'static str, String, bool, bool)> {
+    let low = t.to_ascii_lowercase();
+    for (kw, kind, is_c) in [
+        ("function", "fn", false),
+        ("filter", "fn", false),
+        ("class", "class", true),
+        ("enum", "enum", false),
+    ] {
+        if let Some(rest) = strip_word(&low, kw) {
+            let offset = low.len() - rest.len();
+            let name = ident_prefix(&t[offset..])?;
+            return Some((kind, name, is_c, true));
+        }
+    }
+    None
+}
+
+fn match_c_family(t: &str, depth: usize, in_container: bool) -> Option<(&'static str, String, bool, bool)> {
+    let mut s = t;
+    for kw in [
+        "public", "private", "protected", "internal", "static", "final", "abstract", "virtual", "override", "async",
+        "extern", "inline", "constexpr", "sealed", "partial", "export", "open", "data",
+    ] {
+        if let Some(rest) = strip_word(s, kw) {
+            s = rest;
+        }
+    }
+    for (kw, kind, is_c) in [
+        ("namespace", "namespace", true),
+        ("class", "class", true),
+        ("struct", "struct", true),
+        ("interface", "interface", true),
+        ("protocol", "protocol", true),
+        ("trait", "trait", true),
+        ("record", "record", true),
+        ("enum", "enum", false),
+        ("fun", "fn", false),
+        ("func", "fn", false),
+    ] {
+        if let Some(r) = strip_word(s, kw) {
+            return Some((kind, ident_prefix(r)?, is_c, true));
+        }
+    }
+    if (depth == 0 || in_container) && t.contains('(') && t.ends_with('{') && !t.contains('=') {
+        let before = t.split('(').next()?.trim_end();
+        let name = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '~').next()?;
+        if !name.is_empty()
+            && !matches!(
+                name,
+                "if" | "for" | "while" | "switch" | "catch" | "else" | "do" | "try" | "lock" | "using" | "synchronized" | "return"
+            )
+        {
+            return Some(("fn", name.to_string(), false, true));
+        }
+    }
+    None
+}
+
+fn collect_signature(lines: &[&str], start_idx: usize, lang: &str) -> String {
+    let mut raw = String::new();
+    for line in lines.iter().skip(start_idx).take(8) {
+        let t = line.trim();
+        let cut = if lang == "powershell" {
+            t.split('#').next().unwrap_or(t)
+        } else {
+            t.split("//").next().unwrap_or(t)
+        }
+        .trim();
+        if !raw.is_empty() && !cut.is_empty() {
+            raw.push(' ');
+        }
+        if let Some(before) = cut.split('{').next() {
+            raw.push_str(before.trim_end());
+            if cut.contains('{') || cut.ends_with(';') {
+                break;
+            }
+        }
+    }
+    let cleaned = raw
+        .trim_end_matches(['{', ';', ' '])
+        .trim_end_matches("=>")
+        .trim()
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .replace(", )", ")")
+        .replace(",)", ")");
+    if cleaned.len() > MAX_SIG_CHARS {
+        let mut end = MAX_SIG_CHARS - 3;
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &cleaned[..end])
+    } else {
+        cleaned
+    }
+}
+
+// ------------------------------------------------------------ non-braced langs
+
+fn extract_python(lines: &[&str]) -> Vec<Symbol> {
+    let mut syms: Vec<Symbol> = Vec::new();
+    let mut indents: Vec<usize> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        let (kind, rest) = if let Some(r) = strip_word(trimmed, "class") {
+            ("class", r)
+        } else if let Some(r) = strip_word(trimmed, "def") {
+            ("fn", r)
+        } else if let Some(r) = strip_word(trimmed, "async").and_then(|r| strip_word(r, "def")) {
+            ("fn", r)
+        } else {
+            continue;
+        };
+        let Some(name) = ident_prefix(rest) else {
+            continue;
+        };
+        while indents.last().is_some_and(|&prev| indent <= prev) {
+            indents.pop();
+        }
+        let depth = indents.len();
+        indents.push(indent);
+        let mut end = i + 1;
+        for (j, next) in lines.iter().enumerate().skip(i + 1) {
+            let nt = next.trim_start();
+            if nt.is_empty() || nt.starts_with('#') {
+                continue;
+            }
+            if next.len() - nt.len() <= indent {
+                break;
+            }
+            end = j + 1;
+        }
+        let mut sig = String::new();
+        for l in lines.iter().skip(i).take(6) {
+            let t = l.trim();
+            if !sig.is_empty() {
+                sig.push(' ');
+            }
+            sig.push_str(t);
+            if t.ends_with(':') {
+                break;
+            }
+        }
+        let sig = sig.trim_end_matches(':').trim().to_string();
+        syms.push(Symbol {
+            start: i + 1,
+            end,
+            depth,
+            kind,
+            name,
+            signature: sig,
+        });
+    }
+    syms
+}
+
+fn extract_markdown(lines: &[&str]) -> Vec<Symbol> {
+    let mut syms: Vec<Symbol> = Vec::new();
+    let mut fence: Option<u8> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            let ch = t.as_bytes()[0];
+            fence = if fence == Some(ch) { None } else if fence.is_none() { Some(ch) } else { fence };
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let hashes = t.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && t.as_bytes().get(hashes) == Some(&b' ') {
+            let title = t[hashes + 1..].trim().to_string();
+            if let Some(prev) = syms.last_mut() {
+                prev.end = i;
+            }
+            syms.push(Symbol {
+                start: i + 1,
+                end: lines.len(),
+                depth: hashes - 1,
+                kind: "heading",
+                name: title,
+                signature: t.trim().to_string(),
+            });
+        }
+    }
+    syms
+}
+
+fn extract_toml(lines: &[&str]) -> Vec<Symbol> {
+    let mut syms: Vec<Symbol> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[#") {
+            let inner = t.trim_matches(['[', ']']).trim();
+            if inner.is_empty() {
+                continue;
+            }
+            if let Some(prev) = syms.last_mut() {
+                prev.end = i;
+            }
+            let depth = usize::from(inner.contains('.'));
+            syms.push(Symbol {
+                start: i + 1,
+                end: lines.len(),
+                depth,
+                kind: "section",
+                name: inner.to_string(),
+                signature: t.to_string(),
+            });
+        }
+    }
+    syms
+}
+
+fn extract_yaml(lines: &[&str]) -> Vec<Symbol> {
+    let mut syms: Vec<Symbol> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.is_empty() || line.starts_with([' ', '\t', '#', '-', '.']) {
+            continue;
+        }
+        if let Some((key, _)) = line.split_once(':') {
+            let key = key.trim().trim_matches(['"', '\'']);
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(prev) = syms.last_mut() {
+                prev.end = i;
+            }
+            syms.push(Symbol {
+                start: i + 1,
+                end: lines.len(),
+                depth: 0,
+                kind: "key",
+                name: key.to_string(),
+                signature: key.to_string(),
+            });
+        }
+    }
+    syms
+}
+
+fn extract_json(lines: &[&str]) -> Vec<Symbol> {
+    let mut syms: Vec<Symbol> = Vec::new();
+    let mut depth = 0usize;
+    let mut in_comment = false;
+    for (i, line) in lines.iter().enumerate() {
+        let before = depth;
+        if before == 1 {
+            if let Some((key, after)) = line
+                .trim_start()
+                .strip_prefix('"')
+                .and_then(|rest| rest.split_once('"'))
+                .filter(|(_, after)| after.trim_start().starts_with(':'))
+            {
+                let _ = after;
+                if let Some(prev) = syms.last_mut() {
+                    prev.end = i;
+                }
+                syms.push(Symbol {
+                    start: i + 1,
+                    end: i + 1,
+                    depth: 0,
+                    kind: "key",
+                    name: key.to_string(),
+                    signature: key.to_string(),
+                });
+            }
+        }
+        let lb = scan_brace_line("json", line, &mut in_comment);
+        depth = before + lb.opens - lb.closes.min(before + lb.opens);
+    }
+    if let Some(last) = syms.last_mut() {
+        last.end = lines.len().saturating_sub(1).max(last.start);
+    }
+    syms
+}

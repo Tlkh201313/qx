@@ -609,11 +609,11 @@ fn fs_schema() -> Value {
     let mut schema = json!({
         "name": "fs",
         "title": "qx fs",
-        "description": "In-process files in the workspace. op=read (path, offset?, limit?, fresh?; also dirs, any path, any size; a repeat read of an unchanged file returns a one-line stub, fresh=true re-sends); write (path, content; replacing a file needs a prior read); edit (path, old_string, new_string, replace_all?; unique exact match, no prior read); glob (pattern, path?; newest first); grep (pattern REGEX, path?, include?, ignore_case?, literal?); list; stat; history: what ran or was searched here (n, grep, searches, show). Batch: `ops:[{op,...}]` (max 32, in order, shared cwd), `paths:[..]` reads/stats many, `edits:[{old_string,new_string,replace_all?}]` atomic on one path. Pass `cwd`. Writes stay inside cwd or %TEMP%\\claude; reads can go anywhere. Generated dirs (node_modules, target, build, dist, vendor) are skipped unless named or all=true.",
+        "description": "In-process files in the workspace. op=read (path, offset?, limit?, fresh?; also dirs, any path, any size; a repeat read of an unchanged file returns a one-line stub, fresh=true re-sends); write (path, content; replacing a file needs a prior read); edit (path, old_string, new_string, replace_all?; unique exact match, no prior read); glob (pattern, path?; newest first); grep (pattern REGEX, path?, include?, ignore_case?, literal?); list; stat; outline (path|paths|dir, pattern?, limit?; code skeleton with line spans); history: what ran or was searched here (n, grep, searches, show). Batch: `ops:[{op,...}]` (max 32, in order, shared cwd), `paths:[..]` reads/stats/outlines many, `edits:[{old_string,new_string,replace_all?}]` atomic on one path. Pass `cwd`. Writes stay inside cwd or %TEMP%\\claude; reads can go anywhere. Generated dirs (node_modules, target, build, dist, vendor) are skipped unless named or all=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "op": { "type": "string", "enum": ["read", "write", "edit", "glob", "grep", "list", "stat", "history"] },
+                "op": { "type": "string", "enum": ["read", "write", "edit", "glob", "grep", "list", "stat", "outline", "history"] },
                 "cwd": { "type": "string", "description": "Session working directory. Omitted: the last one given." },
                 "path": { "type": "string", "description": "File or directory (default '.')." },
                 "content": { "type": "string" },

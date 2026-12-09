@@ -75,7 +75,7 @@ fn main() {
 /// The first words `dispatch` takes as qx's own commands: `qx which git` is not `which git`.
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
-    "policy", "audit", "proxy", "squeeze",
+    "policy", "audit", "proxy", "squeeze", "outline",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -104,6 +104,7 @@ fn dispatch(args: &[String]) -> i32 {
         "check" | "policy" => check_cmd(&args[1..]),
         "audit" => audit_cmd(&args[1..]),
         "squeeze" => squeeze_cmd(&args[1..]),
+        "outline" => outline_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -827,6 +828,55 @@ fn squeeze_cmd(rest: &[String]) -> i32 {
     0
 }
 
+/// `qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]`: emit structural
+/// symbols with line spans (`start-end: signature`) so agents navigate code without reading full files.
+fn outline_cmd(rest: &[String]) -> i32 {
+    let mut paths: Vec<String> = Vec::new();
+    let mut filter: Option<String> = None;
+    let mut limit: usize = 200;
+    let mut cwd: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]");
+                return 0;
+            }
+            "--filter" | "-f" => flag_value(a, it.next(), "a filter string").map(|v| filter = Some(v.clone())),
+            "--limit" | "-n" => flag_num(a, it.next(), false).map(|n| limit = n as usize),
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ => {
+                paths.push(a.clone());
+                Ok(())
+            }
+        };
+        if let Err(e) = bad {
+            eprintln!("qx outline: {e}");
+            return 2;
+        }
+    }
+    let started = Instant::now();
+    match fsops::outline_cli(&paths, cwd.as_deref(), filter.as_deref(), limit, as_json) {
+        Ok((out, raw_bytes, _)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            record_stat("outline", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx outline: {e}");
+            1
+        }
+    }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -871,6 +921,8 @@ USAGE
   qx which <command>...              show the real binary that will run
   qx squeeze --label "<cmd line>" [--code N] [--cwd DIR] [--max-ratio PCT]
                                      digest stdin as the output of that command, which exited N (a search, path list, test or build run shrinks, cuts name the full text); else stdin with secrets redacted and colour stripped. Counted in `qx gain`; --cwd DIR also lists the command in `qx history`
+  qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]
+                                     code skeleton (functions, types, methods, headings) with start-end line spans
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
@@ -1082,5 +1134,17 @@ mod tests {
         let green = squeeze("cargo test", &text, 100, 0).expect("the same text still shrinks");
         assert!(red.contains("panicked at") && green.contains("panicked at"), "{red}\n{green}");
         assert!(red.contains("seed_marker_7") && !green.contains("seed_marker_7"), "{red}\n{green}");
+    }
+
+    #[test]
+    fn outline_cli_subcommand_parses_flags_and_outputs_text_or_json() {
+        assert!(SUBCOMMANDS.contains(&"outline"));
+        let args: Vec<String> = ["outline", "src/runmem.rs", "--filter", "seen", "--json"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&args), 0);
+        let bad: Vec<String> = ["outline", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
     }
 }
