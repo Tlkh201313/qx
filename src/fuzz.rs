@@ -333,3 +333,29 @@ fn outline_symbol_and_line_span_invariants_hold_under_fuzz() {
         }
     }
 }
+
+#[test]
+fn context_pack_sections_never_panics_and_obeys_budget() {
+    let mut r = Rng(0xC0DE_5AFE_2026_0027);
+    let budgets = [64, 96, 128, 256, 512, 1024, 2048, 4096];
+    let titles = ["definitions", "slices", "callers", "outline", "head", "orient"];
+    for case in 0..2000 {
+        let budget = budgets[case % budgets.len()];
+        let h_pieces = 1 + r.below(20);
+        let header = junk(&mut r, h_pieces);
+        let n_sec = r.below(5);
+        let mut secs: Vec<(&str, String)> = Vec::with_capacity(n_sec);
+        for s_idx in 0..n_sec {
+            let title = titles[(case + s_idx) % titles.len()];
+            let n_lines = r.below(18);
+            let body = lines(&mut r, n_lines);
+            secs.push((title, body));
+        }
+        let (out, _included, _truncated) = crate::fsops::pack_sections(&header, &secs, budget);
+        assert!(
+            out.len() <= budget,
+            "case {case}: packed {} bytes > budget {budget}",
+            out.len()
+        );
+    }
+}
