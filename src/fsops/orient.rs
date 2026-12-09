@@ -673,3 +673,114 @@ fn orient_json(d: &OrientData, duration_ms: Option<u64>) -> Value {
     }
     obj
 }
+
+// ------------------------------------------------------------------ verify plan
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyStep {
+    pub label: String,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifyPlan {
+    pub ecosystems: Vec<&'static str>,
+    pub steps: Vec<VerifyStep>,
+}
+
+fn make_step(program: &str, args: &[&str]) -> VerifyStep {
+    let args_vec: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let label = if args_vec.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args_vec.join(" "))
+    };
+    VerifyStep {
+        label,
+        program: program.to_string(),
+        args: args_vec,
+    }
+}
+
+/// Deterministically infer build/typecheck/lint/test verification steps from workspace manifests.
+pub fn detect_verify_plan(dir: &Path, fast: bool) -> VerifyPlan {
+    let mut ecosystems: Vec<&'static str> = Vec::new();
+    let mut steps: Vec<VerifyStep> = Vec::new();
+
+    if dir.join("Cargo.toml").is_file() {
+        ecosystems.push("rust");
+        steps.push(make_step("cargo", &["check", "--all-targets"]));
+        if !fast {
+            steps.push(make_step("cargo", &["test", "--quiet"]));
+        }
+    }
+
+    if let Some(pkg) = read_small_text(&dir.join("package.json")) {
+        ecosystems.push("node");
+        let pm = if dir.join("pnpm-lock.yaml").is_file() {
+            "pnpm"
+        } else if dir.join("yarn.lock").is_file() {
+            "yarn"
+        } else if dir.join("bun.lockb").is_file() || dir.join("bun.lock").is_file() {
+            "bun"
+        } else {
+            "npm"
+        };
+        if let Some(scripts) = serde_json::from_str::<Value>(&pkg)
+            .ok()
+            .and_then(|v| v.get("scripts").and_then(Value::as_object).cloned())
+        {
+            let mut added_static = false;
+            for key in ["typecheck", "check"] {
+                if scripts.get(key).and_then(Value::as_str).is_some() {
+                    steps.push(make_step(pm, &["run", key]));
+                    added_static = true;
+                    break;
+                }
+            }
+            if scripts.get("lint").and_then(Value::as_str).is_some() {
+                steps.push(make_step(pm, &["run", "lint"]));
+                added_static = true;
+            }
+            if !added_static && scripts.get("build").and_then(Value::as_str).is_some() {
+                steps.push(make_step(pm, &["run", "build"]));
+            }
+            if !fast
+                && scripts
+                    .get("test")
+                    .and_then(Value::as_str)
+                    .is_some_and(|body| !body.contains("no test specified"))
+            {
+                if pm == "npm" {
+                    steps.push(make_step("npm", &["test"]));
+                } else {
+                    steps.push(make_step(pm, &["run", "test"]));
+                }
+            }
+        }
+    }
+
+    if dir.join("pyproject.toml").is_file() || dir.join("pytest.ini").is_file() {
+        ecosystems.push("python");
+        if !fast {
+            if dir.join("uv.lock").is_file() {
+                steps.push(make_step("uv", &["run", "pytest", "-q"]));
+            } else if dir.join("poetry.lock").is_file() {
+                steps.push(make_step("poetry", &["run", "pytest", "-q"]));
+            } else {
+                steps.push(make_step("pytest", &["-q"]));
+            }
+        }
+    }
+
+    if dir.join("go.mod").is_file() {
+        ecosystems.push("go");
+        steps.push(make_step("go", &["vet", "./..."]));
+        if !fast {
+            steps.push(make_step("go", &["test", "./..."]));
+        }
+    }
+
+    VerifyPlan { ecosystems, steps }
+}
