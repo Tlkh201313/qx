@@ -29,7 +29,7 @@ pub use mutate::patch_cli;
 use orient::*;
 pub use orient::{detect_verify_plan, orient_cli};
 use outline::*;
-pub use outline::{context_cli, diff_symbols_cli, outline_cli, refs_cli, slice_cli, symbols_cli};
+pub use outline::{context_cli, diff_symbols_cli, impact_cli, outline_cli, refs_cli, slice_cli, symbols_cli};
 use path::*;
 use read::*;
 use search::*;
@@ -37,7 +37,10 @@ pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, pri
 #[cfg(test)]
 pub(crate) use mutate::line_span_bytes;
 #[cfg(test)]
-pub(crate) use outline::{extract_symbols, line_has_code_ident, pack_sections, parse_diff_hunks, resolve_symbol_spans};
+pub(crate) use outline::{
+    compute_impact_bfs, extract_symbols, line_has_code_ident, pack_sections, parse_diff_hunks, resolve_symbol_spans,
+    ImpactEdge,
+};
 #[cfg(test)]
 use tests::{invoke, tmp};
 
@@ -351,9 +354,10 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         "refs" => refs(&root, args),
         "diff_symbols" => diff_symbols(&root, args),
         "context" => context(&root, args),
+        "impact" => impact(&root, args),
         "history" => history_op(&root, args),
         _ => Err(FsError::arg(
-            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, context, history",
+            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, context, impact, history",
         )),
     }
 }
@@ -1264,6 +1268,59 @@ fn test_compute() {
         // 6. Binary file rejection.
         let bin = invoke(&dir, "context", json!({ "path": "blob.bin" }));
         assert!(bin.is_error && bin.structured["code"] == "FS_BINARY", "{}", bin.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn impact_traces_transitive_callers_detects_tests_handles_cycles_and_file_seeds() {
+        let dir = tmp("impact-bfs");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/core.rs"),
+            "pub fn leaf_calc(x: i32) -> i32 {\n    x + 1\n}\n\npub fn mid_step(x: i32) -> i32 {\n    leaf_calc(x) * 2\n}\n\npub fn cyc_a(n: i32) -> i32 {\n    if n > 0 { cyc_b(n - 1) } else { leaf_calc(0) }\n}\n\npub fn cyc_b(n: i32) -> i32 {\n    cyc_a(n)\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/app.rs"),
+            "pub fn top_entry(x: i32) -> i32 {\n    mid_step(x)\n}\n\n#[test]\nfn checks_top_entry_behavior() {\n    assert_eq!(top_entry(3), 8);\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("blob.bin"), b"abc\0def").unwrap();
+
+        // Depth 1: direct callers of leaf_calc -> mid_step and cyc_a (not top_entry).
+        let d1 = invoke(&dir, "impact", json!({ "pattern": "leaf_calc", "limit": 1 }));
+        assert!(!d1.is_error, "{}", d1.text);
+        assert_eq!(d1.structured["op"], "impact");
+        assert_eq!(d1.structured["mode"], "symbol");
+        assert!(d1.text.contains("mid_step") && d1.text.contains("cyc_a"), "{}", d1.text);
+        assert!(!d1.text.contains("top_entry"), "depth 1 should not include hop 2: {}", d1.text);
+
+        // Depth 3: reaches mid_step (1) -> top_entry (2) -> checks_top_entry_behavior (3, detected as #[test]!) and terminates cleanly on cyc_a <-> cyc_b.
+        let d3 = invoke(&dir, "impact", json!({ "pattern": "leaf_calc", "limit": 3 }));
+        assert!(!d3.is_error, "{}", d3.text);
+        assert!(d3.text.contains("top_entry"), "{}", d3.text);
+        assert!(d3.text.contains("checks_top_entry_behavior"), "{}", d3.text);
+        let tests = d3.structured["affected_tests"].as_array().unwrap();
+        assert!(
+            tests.iter().any(|t| t["caller"] == "checks_top_entry_behavior"),
+            "missing affected test: {:?}",
+            tests
+        );
+
+        // File mode: seeding from src/core.rs finds top_entry in src/app.rs.
+        let fm = invoke(&dir, "impact", json!({ "path": "src/core.rs", "limit": 2 }));
+        assert!(!fm.is_error, "{}", fm.text);
+        assert_eq!(fm.structured["mode"], "file");
+        assert!(fm.text.contains("top_entry"), "{}", fm.text);
+
+        // Binary file rejected cleanly.
+        let bin = invoke(&dir, "impact", json!({ "path": "blob.bin" }));
+        assert!(bin.is_error && bin.structured["code"] == "FS_BINARY", "{}", bin.text);
+
+        // Missing pattern and directory-only path rejected cleanly.
+        let bad = invoke(&dir, "impact", json!({}));
+        assert!(bad.is_error && bad.structured["code"] == "FS_BAD_ARG", "{}", bad.text);
 
         let _ = fs::remove_dir_all(&dir);
     }

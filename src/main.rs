@@ -76,7 +76,7 @@ fn main() {
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
     "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols", "refs", "patch", "verify",
-    "diff-symbols", "context",
+    "diff-symbols", "context", "impact",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -114,6 +114,7 @@ fn dispatch(args: &[String]) -> i32 {
         "verify" => verify_cmd(&args[1..]),
         "diff-symbols" => diff_symbols_cmd(&args[1..]),
         "context" => context_cmd(&args[1..]),
+        "impact" => impact_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -1574,6 +1575,71 @@ fn context_cmd(rest: &[String]) -> i32 {
     }
 }
 
+/// `qx impact <symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]`:
+/// transitive caller blast-radius and affected test finder across workspace hops.
+fn impact_cmd(rest: &[String]) -> i32 {
+    let mut target: Option<String> = None;
+    let mut depth: usize = 2;
+    let mut limit: usize = 60;
+    let mut include: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut all = false;
+    let mut as_json = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx impact <symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]");
+                return 0;
+            }
+            "--depth" => flag_value(a, it.next(), "a hop depth (1..5)")
+                .and_then(|v| v.parse::<usize>().map_err(|_| format!("invalid --depth {v}")))
+                .map(|n| depth = n),
+            "--limit" => flag_value(a, it.next(), "a caller cap (1..200)")
+                .and_then(|v| v.parse::<usize>().map_err(|_| format!("invalid --limit {v}")))
+                .map(|n| limit = n),
+            "--include" => flag_value(a, it.next(), "a glob").map(|v| include = Some(v.to_string())),
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            "--all" => {
+                all = true;
+                Ok(())
+            }
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ if target.is_none() => {
+                target = Some(a.clone());
+                Ok(())
+            }
+            _ => Err(format!("unexpected extra argument {a}")),
+        };
+        if let Err(e) = bad {
+            eprintln!("qx impact: {e}");
+            return 2;
+        }
+    }
+    let Some(t) = target else {
+        eprintln!("qx impact: missing <symbol|file> (try `qx impact --help`)");
+        return 2;
+    };
+    let started = Instant::now();
+    match fsops::impact_cli(&t, depth, limit, include.as_deref(), cwd.as_deref(), all, as_json) {
+        Ok((out, raw_bytes)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            record_stat("impact", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx impact: {e}");
+            1
+        }
+    }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -1636,6 +1702,8 @@ USAGE
                                      semantic git diff mapping changed hunks to exact touched symbols and line deltas
   qx context [query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]
                                      one-shot token-budgeted AI context bundle (definitions, slices, callers, outline/orient)
+  qx impact <symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]
+                                     transitive caller blast-radius and affected test finder across workspace hops
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
@@ -2038,6 +2106,23 @@ mod tests {
             .collect();
         assert_eq!(dispatch(&text), 0);
         let bad: Vec<String> = ["context", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
+    }
+
+    #[test]
+    fn impact_cli_subcommand_parses_flags_and_outputs_text_or_json() {
+        assert!(SUBCOMMANDS.contains(&"impact"));
+        let args: Vec<String> = ["impact", "pack_sections", "--depth", "2", "--json"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&args), 0);
+        let text: Vec<String> = ["impact", "pack_sections", "--depth", "1"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&text), 0);
+        let bad: Vec<String> = ["impact", "--bogus"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&bad), 2);
     }
 }
