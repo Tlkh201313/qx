@@ -75,7 +75,7 @@ fn main() {
 /// The first words `dispatch` takes as qx's own commands: `qx which git` is not `which git`.
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
-    "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols",
+    "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols", "patch",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -108,6 +108,7 @@ fn dispatch(args: &[String]) -> i32 {
         "slice" => slice_cmd(&args[1..]),
         "orient" => orient_cmd(&args[1..]),
         "symbols" => symbols_cmd(&args[1..]),
+        "patch" => patch_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -1057,6 +1058,93 @@ fn symbols_cmd(rest: &[String]) -> i32 {
     }
 }
 
+/// `qx patch <file> <symbol> [--text STR | --file PATH | --stdin] [--dry-run] [--cwd DIR]`:
+/// atomically replace one uniquely matched symbol definition without passing `old_string`.
+fn patch_cmd(rest: &[String]) -> i32 {
+    let mut positional: Vec<String> = Vec::new();
+    let mut text: Option<String> = None;
+    let mut from_file: Option<PathBuf> = None;
+    let mut from_stdin = false;
+    let mut dry_run = false;
+    let mut cwd: Option<PathBuf> = None;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx patch <file> <symbol> (--text STR | --file PATH | --stdin) [--dry-run] [--cwd DIR]");
+                return 0;
+            }
+            "--text" | "-t" => flag_value(a, it.next(), "replacement text").map(|v| text = Some(v.clone())),
+            "--file" | "-f" => flag_value(a, it.next(), "a file path").map(|v| from_file = Some(PathBuf::from(v))),
+            "--stdin" => {
+                from_stdin = true;
+                Ok(())
+            }
+            "--dry-run" => {
+                dry_run = true;
+                Ok(())
+            }
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ => {
+                positional.push(a.clone());
+                Ok(())
+            }
+        };
+        if let Err(e) = bad {
+            eprintln!("qx patch: {e}");
+            return 2;
+        }
+    }
+    let (file, symbol) = match positional.as_slice() {
+        [single] => match single.rsplit_once(':').filter(|(p, s)| p.len() > 1 && !s.is_empty()) {
+            Some((p, s)) => (p.to_string(), s.to_string()),
+            None => {
+                eprintln!("qx patch: needs <file> <symbol> (or <file>:<symbol>)");
+                return 2;
+            }
+        },
+        [file, sym] => (file.clone(), sym.clone()),
+        _ => {
+            eprintln!("qx patch: needs <file> <symbol> (or <file>:<symbol>)");
+            return 2;
+        }
+    };
+    let replacement = if let Some(t) = text {
+        t
+    } else if let Some(p) = from_file {
+        match std::fs::read_to_string(&p) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("qx patch: cannot read {}: {e}", p.display());
+                return 1;
+            }
+        }
+    } else if from_stdin || !std::io::stdin().is_terminal() {
+        let mut buf = String::new();
+        if let Err(e) = std::io::stdin().lock().read_to_string(&mut buf) {
+            eprintln!("qx patch: cannot read stdin: {e}");
+            return 1;
+        }
+        buf
+    } else {
+        eprintln!("qx patch: needs --text STR, --file PATH, or --stdin");
+        return 2;
+    };
+    let started = Instant::now();
+    match fsops::patch_cli(&file, &symbol, &replacement, cwd.as_deref(), dry_run) {
+        Ok((out, before_bytes, _)) => {
+            println!("{out}");
+            record_stat("patch", started.elapsed().as_millis() as u64, 0, before_bytes, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx patch: {e}");
+            1
+        }
+    }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -1109,6 +1197,8 @@ USAGE
                                      one-shot repo orientation (stack, git, commands, dirs, entries, hotspots)
   qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR]
                                      workspace-wide jump-to-definition search (ranked, skips callsites)
+  qx patch <file> <symbol> (--text STR | --file PATH | --stdin) [--dry-run] [--cwd DIR]
+                                     atomically replace one symbol definition without old_string (also `<file>:<symbol>`)
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
@@ -1379,5 +1469,51 @@ mod tests {
         assert_eq!(dispatch(&inc), 0);
         let bad: Vec<String> = ["symbols", "--bogus"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&bad), 2);
+    }
+
+    #[test]
+    fn patch_cli_subcommand_supports_dry_run_text_colon_shorthand_and_flags() {
+        assert!(SUBCOMMANDS.contains(&"patch"));
+        let dir = std::env::temp_dir().join(format!("qx-patch-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("demo.rs");
+        let initial = "fn greet() -> &'static str {\n    \"old\"\n}\n";
+        fs::write(&file, initial).unwrap();
+        let cwd_s = dir.to_string_lossy().to_string();
+
+        let dry: Vec<String> = [
+            "patch",
+            "demo.rs",
+            "greet",
+            "--text",
+            "fn greet() -> &'static str {\n    \"new\"\n}",
+            "--dry-run",
+            "--cwd",
+            &cwd_s,
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert_eq!(dispatch(&dry), 0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+
+        let real: Vec<String> = [
+            "patch",
+            "demo.rs:greet",
+            "--text",
+            "fn greet() -> &'static str {\n    \"new\"\n}",
+            "--cwd",
+            &cwd_s,
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert_eq!(dispatch(&real), 0);
+        assert!(fs::read_to_string(&file).unwrap().contains("\"new\""));
+
+        let bad: Vec<String> = ["patch", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
