@@ -76,6 +76,7 @@ fn main() {
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
     "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols", "refs", "patch", "verify",
+    "diff-symbols",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -111,6 +112,7 @@ fn dispatch(args: &[String]) -> i32 {
         "refs" => refs_cmd(&args[1..]),
         "patch" => patch_cmd(&args[1..]),
         "verify" => verify_cmd(&args[1..]),
+        "diff-symbols" => diff_symbols_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -1463,6 +1465,57 @@ fn verify_cmd(rest: &[String]) -> i32 {
     if all_ok { 0 } else { first_fail_code }
 }
 
+/// `qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]`: semantic git diff mapping changed hunks
+/// to exact touched symbols and line deltas so agents review diffs at symbol granularity.
+fn diff_symbols_cmd(rest: &[String]) -> i32 {
+    let mut rev: Option<String> = None;
+    let mut staged = false;
+    let mut cwd: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]");
+                return 0;
+            }
+            "--staged" | "--cached" => {
+                staged = true;
+                Ok(())
+            }
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ if rev.is_none() => {
+                rev = Some(a.clone());
+                Ok(())
+            }
+            _ => Err(format!("unexpected extra argument {a}")),
+        };
+        if let Err(e) = bad {
+            eprintln!("qx diff-symbols: {e}");
+            return 2;
+        }
+    }
+    let started = Instant::now();
+    match fsops::diff_symbols_cli(rev.as_deref(), staged, cwd.as_deref(), as_json) {
+        Ok((out, raw_bytes)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            record_stat("diff-symbols", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx diff-symbols: {e}");
+            1
+        }
+    }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -1521,6 +1574,8 @@ USAGE
                                      atomically replace one symbol definition without old_string (also `<file>:<symbol>`)
   qx verify [dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR]
                                      auto-detect and run project check/lint/test steps with digest, redaction, and git-tree replay
+  qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]
+                                     semantic git diff mapping changed hunks to exact touched symbols and line deltas
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
@@ -1896,5 +1951,16 @@ mod tests {
         let bad: Vec<String> = ["verify", "--bogus"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&bad), 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_symbols_cli_subcommand_parses_flags_and_outputs_text_or_json() {
+        assert!(SUBCOMMANDS.contains(&"diff-symbols"));
+        let args: Vec<String> = ["diff-symbols", "--staged", "--json"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&args), 0);
+        let text: Vec<String> = ["diff-symbols", "HEAD"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&text), 0);
+        let bad: Vec<String> = ["diff-symbols", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
     }
 }

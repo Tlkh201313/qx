@@ -321,6 +321,7 @@ fn outline_symbol_and_line_span_invariants_hold_under_fuzz() {
         for line in text.lines() {
             let _ = crate::fsops::line_has_code_ident(lang, line, query, &mut in_bc);
         }
+        let _ = crate::fsops::parse_diff_hunks(&text);
         for (i, a) in matched.iter().enumerate() {
             for (j, b) in matched.iter().enumerate() {
                 if i != j {
