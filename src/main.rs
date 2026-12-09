@@ -75,7 +75,7 @@ fn main() {
 /// The first words `dispatch` takes as qx's own commands: `qx which git` is not `which git`.
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
-    "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient",
+    "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -107,6 +107,7 @@ fn dispatch(args: &[String]) -> i32 {
         "outline" => outline_cmd(&args[1..]),
         "slice" => slice_cmd(&args[1..]),
         "orient" => orient_cmd(&args[1..]),
+        "symbols" => symbols_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -993,6 +994,69 @@ fn orient_cmd(rest: &[String]) -> i32 {
     }
 }
 
+/// `qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`:
+/// workspace-wide parallel symbol definition search (ranks exact definitions first, skips callsites).
+fn symbols_cmd(rest: &[String]) -> i32 {
+    let mut positional: Vec<String> = Vec::new();
+    let mut include: Option<String> = None;
+    let mut limit: usize = 50;
+    let mut cwd: Option<PathBuf> = None;
+    let mut all = false;
+    let mut as_json = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]");
+                return 0;
+            }
+            "--include" | "-i" => flag_value(a, it.next(), "a glob pattern").map(|v| include = Some(v.clone())),
+            "--limit" | "-n" => flag_num(a, it.next(), false).map(|n| limit = n as usize),
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            "--all" => {
+                all = true;
+                Ok(())
+            }
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ => {
+                positional.push(a.clone());
+                Ok(())
+            }
+        };
+        if let Err(e) = bad {
+            eprintln!("qx symbols: {e}");
+            return 2;
+        }
+    }
+    let (query, dir) = match positional.as_slice() {
+        [] => (None, None),
+        [q] => (Some(q.as_str()), None),
+        [q, d] => (Some(q.as_str()), Some(d.as_str())),
+        _ => {
+            eprintln!("qx symbols: expected at most [query] [dir]");
+            return 2;
+        }
+    };
+    let started = Instant::now();
+    match fsops::symbols_cli(query, dir, include.as_deref(), cwd.as_deref(), limit, all, as_json) {
+        Ok((out, raw_bytes, _)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            record_stat("symbols", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx symbols: {e}");
+            1
+        }
+    }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -1043,6 +1107,8 @@ USAGE
                                      slice only the named symbol's exact line span (also `<file>:<symbol>`)
   qx orient [dir] [--json] [--cwd DIR] [--all]
                                      one-shot repo orientation (stack, git, commands, dirs, entries, hotspots)
+  qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR]
+                                     workspace-wide jump-to-definition search (ranked, skips callsites)
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
@@ -1295,6 +1361,23 @@ mod tests {
         let text: Vec<String> = ["orient", "."].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&text), 0);
         let bad: Vec<String> = ["orient", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
+    }
+
+    #[test]
+    fn symbols_cli_subcommand_parses_flags_and_outputs_text_or_json() {
+        assert!(SUBCOMMANDS.contains(&"symbols"));
+        let args: Vec<String> = ["symbols", "write_protected", "src", "--json"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&args), 0);
+        let inc: Vec<String> = ["symbols", "orient_cli", "--include", "*.rs", "--limit", "5"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&inc), 0);
+        let bad: Vec<String> = ["symbols", "--bogus"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&bad), 2);
     }
 }

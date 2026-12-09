@@ -1575,7 +1575,7 @@ fn names_ignored_dir(root: &Path, pattern: &str) -> bool {
     false
 }
 
-fn fs_threads() -> usize {
+pub(super) fn fs_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         std::env::var("QX_FS_THREADS")
@@ -1589,6 +1589,33 @@ fn fs_threads() -> usize {
             })
             .clamp(1, 32)
     })
+}
+
+pub(super) fn filter_paths_by_include(paths: &mut Vec<PathBuf>, rel_to: &Path, include: &str) -> Result<(), FsError> {
+    if split_top_level(include).len() > 1 {
+        return Err(FsError::arg(
+            "include takes one glob; comma-separated lists are not supported (use *.{a,b})",
+        ));
+    }
+    if include.starts_with('!') {
+        return Err(FsError::new(
+            "FS_UNSUPPORTED",
+            "negated include globs are not supported; search with a narrower include",
+        ));
+    }
+    let patterns = expand_braces(&relative_pattern(include, rel_to));
+    let globs = compile_globs(&patterns, false);
+    let mut scratch = GlobScratch::default();
+    paths.retain(|p| {
+        let rel = p
+            .strip_prefix(rel_to)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let base = p.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+        matches_any(&globs, &rel, &base, &mut scratch)
+    });
+    Ok(())
 }
 
 // --------------------------------------------------------------------- glob
