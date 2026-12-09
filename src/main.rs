@@ -75,7 +75,7 @@ fn main() {
 /// The first words `dispatch` takes as qx's own commands: `qx which git` is not `which git`.
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
-    "policy", "audit", "proxy", "squeeze", "outline", "slice",
+    "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -106,6 +106,7 @@ fn dispatch(args: &[String]) -> i32 {
         "squeeze" => squeeze_cmd(&args[1..]),
         "outline" => outline_cmd(&args[1..]),
         "slice" => slice_cmd(&args[1..]),
+        "orient" => orient_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -941,6 +942,57 @@ fn slice_cmd(rest: &[String]) -> i32 {
     }
 }
 
+/// `qx orient [dir] [--json] [--cwd DIR] [--all]`: one-shot in-process repository orientation
+/// (stack, git branch/SHA, build/test commands, languages, directory clusters, entries, hotspots).
+fn orient_cmd(rest: &[String]) -> i32 {
+    let mut dir: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut all = false;
+    let mut as_json = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx orient [dir] [--json] [--cwd DIR] [--all]");
+                return 0;
+            }
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            "--all" => {
+                all = true;
+                Ok(())
+            }
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ if dir.is_none() => {
+                dir = Some(a.clone());
+                Ok(())
+            }
+            _ => Err(format!("unexpected extra argument {a}")),
+        };
+        if let Err(e) = bad {
+            eprintln!("qx orient: {e}");
+            return 2;
+        }
+    }
+    let started = Instant::now();
+    match fsops::orient_cli(dir.as_deref(), cwd.as_deref(), all, as_json) {
+        Ok((out, raw_bytes)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            record_stat("orient", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx orient: {e}");
+            1
+        }
+    }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -989,6 +1041,8 @@ USAGE
                                      code skeleton (functions, types, methods, headings) with start-end line spans
   qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]
                                      slice only the named symbol's exact line span (also `<file>:<symbol>`)
+  qx orient [dir] [--json] [--cwd DIR] [--all]
+                                     one-shot repo orientation (stack, git, commands, dirs, entries, hotspots)
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
@@ -1231,5 +1285,16 @@ mod tests {
         assert_eq!(dispatch(&bad), 2);
         let missing: Vec<String> = ["slice", "src/runmem.rs"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&missing), 2);
+    }
+
+    #[test]
+    fn orient_cli_subcommand_parses_flags_and_outputs_text_or_json() {
+        assert!(SUBCOMMANDS.contains(&"orient"));
+        let args: Vec<String> = ["orient", "--json"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&args), 0);
+        let text: Vec<String> = ["orient", "."].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&text), 0);
+        let bad: Vec<String> = ["orient", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
     }
 }

@@ -19,11 +19,14 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod mutate;
+mod orient;
 mod outline;
 mod path;
 mod read;
 mod search;
 use mutate::*;
+use orient::*;
+pub use orient::orient_cli;
 use outline::*;
 pub use outline::{outline_cli, slice_cli};
 use path::*;
@@ -338,9 +341,10 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         "list" => list(&root, args),
         "stat" => stat(&root, args),
         "outline" => outline(&root, args),
+        "orient" => orient(&root, args),
         "history" => history_op(&root, args),
         _ => Err(FsError::arg(
-            "op must be one of read, write, edit, glob, grep, list, stat, outline, history",
+            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, history",
         )),
     }
 }
@@ -809,5 +813,82 @@ fn test_compute() {
         assert!(unsup.is_error && unsup.structured["code"] == "FS_NOT_FOUND", "{}", unsup.text);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orient_op_summarizes_multilang_repo_git_commands_entries_and_hotspots() {
+        let dir = tmp("orient-repo");
+        fs::create_dir_all(dir.join(".git/refs/heads/feat")).unwrap();
+        fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+        fs::create_dir_all(dir.join("src/api")).unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/ignored")).unwrap();
+
+        fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feat/cool\n").unwrap();
+        fs::write(
+            dir.join(".git/refs/heads/feat/cool"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo-app\"\nversion = \"1.2.3\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"web-ui","scripts":{"dev":"vite","build":"tsc && vite build","test":"vitest run","lint":"eslint ."}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+        fs::write(dir.join("README.md"), "# Demo App\n").unwrap();
+        fs::write(dir.join("src/main.rs"), format!("fn main() {{\n{}\n}}\n", "    let _ = 1;\n".repeat(120))).unwrap();
+        fs::write(dir.join("src/api/routes.ts"), "export const ok = true;\n").unwrap();
+        fs::write(dir.join("src/api/auth.ts"), "export function login() { return 1; }\n").unwrap();
+        fs::write(dir.join("tests/smoke.py"), "def test_ok():\n    assert True\n").unwrap();
+        fs::write(dir.join("node_modules/ignored/junk.js"), "console.log(1);\n").unwrap();
+
+        let r = invoke(&dir, "orient", json!({}));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["op"], "orient");
+        assert_eq!(r.structured["project"]["name"], "demo-app");
+        assert_eq!(r.structured["project"]["version"], "1.2.3");
+        assert_eq!(r.structured["git"]["branch"], "feat/cool");
+        assert_eq!(r.structured["git"]["sha"], "0123456");
+        assert!(r.text.contains("demo-app"), "{}", r.text);
+        assert!(r.text.contains("feat/cool"), "{}", r.text);
+        assert!(r.text.contains("cargo test"), "{}", r.text);
+        assert!(r.text.contains("npm run test") || r.text.contains("vitest run"), "{}", r.text);
+        assert!(r.text.contains("src/main.rs"), "{}", r.text);
+        assert!(!r.text.contains("node_modules"), "{}", r.text);
+
+        // Worktree `.git` gitdir pointer file resolves branch + packed-refs SHA without spawning git.
+        let wt = tmp("orient-wt");
+        let real_git = tmp("orient-wt-gitdir");
+        fs::create_dir_all(real_git.join("worktrees/w1")).unwrap();
+        fs::write(real_git.join("worktrees/w1/commondir"), "../..\n").unwrap();
+        fs::write(real_git.join("worktrees/w1/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            real_git.join("packed-refs"),
+            "# pack-refs\nfedcba9876543210fedcba9876543210fedcba98 refs/heads/main\n",
+        )
+        .unwrap();
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", real_git.join("worktrees/w1").display()),
+        )
+        .unwrap();
+        fs::write(wt.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+        fs::write(wt.join("go.mod"), "module example.com/wt\n\ngo 1.22\n").unwrap();
+
+        let rw = invoke(&wt, "orient", json!({}));
+        assert!(!rw.is_error, "{}", rw.text);
+        assert_eq!(rw.structured["git"]["branch"], "main");
+        assert_eq!(rw.structured["git"]["sha"], "fedcba9");
+        assert!(rw.text.contains("go test ./..."), "{}", rw.text);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&wt);
+        let _ = fs::remove_dir_all(&real_git);
     }
 }

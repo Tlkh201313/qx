@@ -60,7 +60,7 @@ const RUN_PARAMETERS = Type.Object({
 const FS_PARAMETERS = Type.Object({
   op: Type.Optional(
     Type.Union(
-      ["read", "write", "edit", "glob", "grep", "list", "stat", "outline", "history"].map((name) =>
+      ["read", "write", "edit", "glob", "grep", "list", "stat", "outline", "orient", "history"].map((name) =>
         Type.Literal(name),
       ),
     ),
@@ -126,7 +126,7 @@ const RUN_DESCRIPTION =
   "Run a local command fast through qx. Prefer `program` + `args` (direct exec, no shell); use `command` only for pipes/redirects. In-process built-ins: pwd, echo, ls, cat, head, tail, wc, grep, sed, mkdir, rm, cp, mv, touch, which, basename, dirname, realpath, whoami, hostname, seq, sleep. Output is compacted and secrets are redacted. A command still running after `timeout_ms` keeps running as a background job: follow it with `job` and `wait_ms`, stop it with `kill`. On failure fall back to the native `bash` tool.";
 
 const FS_DESCRIPTION =
-  "Fast in-process filesystem operations: op=read (line-numbered; pass `symbol` to slice one function/type), write, edit (exact unique replace), glob, grep (regex; literal:true for plain text), list, stat, outline (code skeleton with line spans). Batch with `ops`, read/stat/outline many with `paths`, apply several edits to one file with `edits`. Always pass `cwd`; writes outside it are refused, reads can go anywhere. Replacing an existing file with write needs a prior qx read; edit does not. On any error fall back to the native `read`/`write`/`edit` tools.";
+  "Fast in-process filesystem operations: op=read (line-numbered; pass `symbol` to slice one function/type), write, edit (exact unique replace), glob, grep (regex; literal:true for plain text), list, stat, outline (code skeleton with line spans), orient (one-shot repo summary: stack, git, commands, entries, hotspots). Batch with `ops`, read/stat/outline many with `paths`, apply several edits to one file with `edits`. Always pass `cwd`; writes outside it are refused, reads can go anywhere. Replacing an existing file with write needs a prior qx read; edit does not. On any error fall back to the native `read`/`write`/`edit` tools.";
 
 export default function (pi) {
   const register = (name, label, description, parameters, tool) => {
