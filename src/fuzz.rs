@@ -359,3 +359,40 @@ fn context_pack_sections_never_panics_and_obeys_budget() {
         );
     }
 }
+
+#[test]
+fn impact_bfs_never_loops_and_obeys_depth_node_and_uniqueness_invariants() {
+    use std::collections::{HashMap, HashSet};
+    let mut r = Rng(0x1A9A_C7BF_2026_0028);
+    let syms = ["a", "b", "c", "d", "e", "f", "greet_世界", "test_x", "(top-level)"];
+    let paths = ["src/a.rs", "src/b.rs", "tests/t.rs"];
+    for case in 0..2000 {
+        let mut edges: HashMap<String, Vec<crate::fsops::ImpactEdge>> = HashMap::new();
+        let n_edges = r.below(24);
+        for _ in 0..n_edges {
+            let callee = syms[r.below(syms.len())].to_string();
+            let caller = syms[r.below(syms.len())].to_string();
+            let path = paths[r.below(paths.len())].to_string();
+            let line = 1 + r.below(200);
+            let is_test = caller.starts_with("test_") || path.starts_with("tests/");
+            edges.entry(callee).or_default().push(crate::fsops::ImpactEdge {
+                caller,
+                path,
+                line,
+                is_test,
+            });
+        }
+        let n_seeds = 1 + r.below(3);
+        let seeds: Vec<String> = (0..n_seeds).map(|_| syms[r.below(syms.len())].to_string()).collect();
+        let max_depth = 1 + r.below(5);
+        let max_nodes = 1 + r.below(15);
+        let (nodes, _trunc) = crate::fsops::compute_impact_bfs(&seeds, &edges, max_depth, max_nodes);
+        assert!(nodes.len() <= max_nodes, "case {case}: exceeded max_nodes");
+        let mut seen: HashSet<(&str, &str)> = HashSet::new();
+        for n in &nodes {
+            assert!(n.depth >= 1 && n.depth <= max_depth, "case {case}: bad depth {}", n.depth);
+            assert!(!seeds.contains(&n.caller), "case {case}: seed leaked as caller");
+            assert!(seen.insert((n.caller.as_str(), n.path.as_str())), "case {case}: duplicate node");
+        }
+    }
+}
