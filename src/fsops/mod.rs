@@ -27,7 +27,7 @@ mod search;
 use mutate::*;
 pub use mutate::patch_cli;
 use orient::*;
-pub use orient::orient_cli;
+pub use orient::{detect_verify_plan, orient_cli};
 use outline::*;
 pub use outline::{outline_cli, refs_cli, slice_cli, symbols_cli};
 use path::*;
@@ -1117,6 +1117,45 @@ fn test_compute() {
 
         let missing = invoke(&dir, "refs", json!({}));
         assert!(missing.is_error && missing.structured["code"] == "FS_BAD_ARG", "{}", missing.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_plan_detects_rust_node_python_go_and_respects_fast_flag() {
+        let dir = tmp("verify-plans");
+        let rust_d = dir.join("rs");
+        let node_d = dir.join("nd");
+        let py_d = dir.join("py");
+        let go_d = dir.join("go");
+        for d in [&rust_d, &node_d, &py_d, &go_d] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(rust_d.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        fs::write(node_d.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        fs::write(
+            node_d.join("package.json"),
+            r#"{"scripts":{"typecheck":"tsc --noEmit","lint":"eslint .","test":"vitest run"}}"#,
+        )
+        .unwrap();
+        fs::write(py_d.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+        fs::write(py_d.join("uv.lock"), "version = 1\n").unwrap();
+        fs::write(go_d.join("go.mod"), "module example.com/g\n").unwrap();
+
+        let rp = detect_verify_plan(&rust_d, false);
+        assert_eq!(rp.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), vec!["cargo check --all-targets", "cargo test --quiet"]);
+        assert_eq!(detect_verify_plan(&rust_d, true).steps.len(), 1);
+
+        let np = detect_verify_plan(&node_d, false);
+        assert_eq!(np.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), vec!["pnpm run typecheck", "pnpm run lint", "pnpm run test"]);
+        assert_eq!(detect_verify_plan(&node_d, true).steps.len(), 2);
+
+        let pp = detect_verify_plan(&py_d, false);
+        assert_eq!(pp.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), vec!["uv run pytest -q"]);
+
+        let gp = detect_verify_plan(&go_d, false);
+        assert_eq!(gp.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), vec!["go vet ./...", "go test ./..."]);
+        assert_eq!(detect_verify_plan(&go_d, true).steps.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

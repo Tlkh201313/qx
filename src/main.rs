@@ -75,7 +75,7 @@ fn main() {
 /// The first words `dispatch` takes as qx's own commands: `qx which git` is not `which git`.
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
-    "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols", "refs", "patch",
+    "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols", "refs", "patch", "verify",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -110,6 +110,7 @@ fn dispatch(args: &[String]) -> i32 {
         "symbols" => symbols_cmd(&args[1..]),
         "refs" => refs_cmd(&args[1..]),
         "patch" => patch_cmd(&args[1..]),
+        "verify" => verify_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -1208,6 +1209,260 @@ fn patch_cmd(rest: &[String]) -> i32 {
     }
 }
 
+/// `qx verify [dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR] [--timeout SECS]`:
+/// auto-detect project verification commands, guard + run them through qx's digest/redaction/replay pipeline,
+/// and return one structured pass/fail report with `file:line` diagnostics on failure.
+fn verify_cmd(rest: &[String]) -> i32 {
+    let mut dir_arg: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut fast = false;
+    let mut dry_run = false;
+    let mut keep_going = false;
+    let mut fresh = std::env::var("QX_FRESH").ok().as_deref() == Some("1");
+    let mut as_json = false;
+    let mut timeout = Duration::from_secs(300);
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx verify [dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR] [--timeout SECS]");
+                return 0;
+            }
+            "--fast" => {
+                fast = true;
+                Ok(())
+            }
+            "--dry-run" => {
+                dry_run = true;
+                Ok(())
+            }
+            "--keep-going" => {
+                keep_going = true;
+                Ok(())
+            }
+            "--fresh" => {
+                fresh = true;
+                Ok(())
+            }
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            "--timeout" => flag_num(a, it.next(), true).map(|s| timeout = Duration::from_secs(s.max(1))),
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ if dir_arg.is_none() => {
+                dir_arg = Some(a.clone());
+                Ok(())
+            }
+            _ => Err(format!("unexpected extra argument {a}")),
+        };
+        if let Err(e) = bad {
+            eprintln!("qx verify: {e}");
+            return 2;
+        }
+    }
+    let base = match cwd {
+        Some(c) => c,
+        None => match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("qx verify: cannot resolve cwd: {e}");
+                return 1;
+            }
+        },
+    };
+    let target = match dir_arg.as_deref() {
+        Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
+        Some(p) => base.join(p),
+        None => base,
+    };
+    if !target.is_dir() {
+        eprintln!("qx verify: not a directory: {}", target.display());
+        return 2;
+    }
+    let plan = fsops::detect_verify_plan(&target, fast);
+    if plan.steps.is_empty() {
+        eprintln!("qx verify: no supported project manifests found in {}", target.display());
+        return 2;
+    }
+    if dry_run {
+        if as_json {
+            let steps_j: Vec<serde_json::Value> = plan
+                .steps
+                .iter()
+                .map(|s| serde_json::json!({ "label": s.label, "program": s.program, "args": s.args }))
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "path": target.display().to_string(),
+                    "ecosystems": plan.ecosystems,
+                    "steps": steps_j,
+                })
+            );
+        } else {
+            println!("[dry-run] verify plan ({}):", plan.ecosystems.join(", "));
+            for s in &plan.steps {
+                println!("  {}", s.label);
+            }
+        }
+        return 0;
+    }
+
+    let started = Instant::now();
+    let mut step_results: Vec<serde_json::Value> = Vec::new();
+    let mut text_lines: Vec<String> = Vec::new();
+    let mut passed_n = 0usize;
+    let mut failed_n = 0usize;
+    let mut first_fail_code = 0i32;
+    let mut first_fail_label = String::new();
+    let mut total_raw = 0usize;
+
+    for step in &plan.steps {
+        let mut full_argv = Vec::with_capacity(step.args.len() + 1);
+        full_argv.push(step.program.clone());
+        full_argv.extend(step.args.iter().cloned());
+        let decision = cli_decision(None, "auto", &full_argv, Some(&target));
+        guard::record("verify", &step.label, &decision);
+        if !decision.allowed() {
+            failed_n += 1;
+            if first_fail_code == 0 {
+                first_fail_code = 126;
+                first_fail_label = step.label.clone();
+            }
+            let msg = format!("[qx guard] BLOCKED: {}", decision.summary());
+            text_lines.push(format!("  FAIL  {} (blocked, exit 126)\n    {msg}", step.label));
+            step_results.push(serde_json::json!({
+                "label": step.label,
+                "ok": false,
+                "exit_code": 126,
+                "duration_ms": 0,
+                "cached": false,
+                "output": msg,
+            }));
+            if !keep_going {
+                break;
+            }
+            continue;
+        }
+
+        let step_start = Instant::now();
+        let (code, output, cached, raw_len) = match history::before(&target, &step.label, fresh) {
+            history::Before::Replay(c, txt) => (c, txt, true, 0usize),
+            history::Before::Run(fp) => {
+                let cmds_res = if let Some(direct) = npm::direct(&step.program, &step.args, Some(&target)) {
+                    Ok(direct)
+                } else {
+                    exec::build_command_env(&step.program, &step.args, Some(&target), &[]).map(|mut c| {
+                        exec::apply_cwd(&mut c, &Some(target.clone()));
+                        vec![c]
+                    })
+                };
+                match cmds_res.and_then(|cmds| exec::run_chain(cmds, Some(timeout)).map_err(|e| e.to_string())) {
+                    Ok(out) => {
+                        let raw = out.stdout.len() + out.stderr.len();
+                        let so = clean_text(out.stdout);
+                        let se = clean_text(out.stderr);
+                        let body = if let Some(d) = digest::digest(&step.label, &so, &se, out.code) {
+                            format!("{}{}", d.stdout, d.stderr)
+                        } else {
+                            let combined = if se.is_empty() {
+                                so.clone()
+                            } else if so.is_empty() {
+                                se.clone()
+                            } else {
+                                format!("{so}\n{se}")
+                            };
+                            compact::compact(&combined, 80, 30, 40).0
+                        };
+                        let raw_combined = if se.is_empty() { so } else if so.is_empty() { se } else { format!("{so}\n{se}") };
+                        let elapsed = step_start.elapsed().as_millis() as u64;
+                        let stored = if out.code == 0 && body.len() > 1800 {
+                            format!("PASS {}", step.label)
+                        } else {
+                            body.clone()
+                        };
+                        history::record_output(&target, &step.label, out.code, elapsed, &raw_combined, &stored, fp);
+                        (out.code, body.trim().to_string(), false, raw)
+                    }
+                    Err(e) => (127, format!("qx verify: {e}"), false, 0),
+                }
+            }
+        };
+        let elapsed_ms = step_start.elapsed().as_millis() as u64;
+        total_raw = total_raw.saturating_add(raw_len);
+        let ok = code == 0;
+        if ok {
+            passed_n += 1;
+            let tag = if cached { " [cached]" } else { "" };
+            text_lines.push(format!("  PASS  {} ({:.2}s){tag}", step.label, elapsed_ms as f64 / 1000.0));
+        } else {
+            failed_n += 1;
+            if first_fail_code == 0 {
+                first_fail_code = code;
+                first_fail_label = step.label.clone();
+            }
+            let mut block = format!(
+                "  FAIL  {} ({:.2}s, exit {code})",
+                step.label,
+                elapsed_ms as f64 / 1000.0
+            );
+            if !output.is_empty() {
+                for line in output.lines().take(60) {
+                    block.push_str("\n    ");
+                    block.push_str(line);
+                }
+            }
+            text_lines.push(block);
+        }
+        step_results.push(serde_json::json!({
+            "label": step.label,
+            "ok": ok,
+            "exit_code": code,
+            "duration_ms": elapsed_ms,
+            "cached": cached,
+            "output": if ok { "" } else { output.as_str() },
+        }));
+        if !ok && !keep_going {
+            break;
+        }
+    }
+
+    let total_ms = started.elapsed().as_millis() as u64;
+    let all_ok = failed_n == 0;
+    let rendered = if as_json {
+        serde_json::json!({
+            "ok": all_ok,
+            "dry_run": false,
+            "path": target.display().to_string(),
+            "ecosystems": plan.ecosystems,
+            "passed": passed_n,
+            "failed": failed_n,
+            "total": plan.steps.len(),
+            "duration_ms": total_ms,
+            "steps": step_results,
+        })
+        .to_string()
+    } else {
+        let header = if all_ok {
+            format!("VERIFY PASS ({passed_n}/{} steps, {:.2}s)", plan.steps.len(), total_ms as f64 / 1000.0)
+        } else {
+            format!(
+                "VERIFY FAIL ({passed_n}/{} passed, failed: {first_fail_label}, exit {first_fail_code}, {:.2}s)",
+                plan.steps.len(),
+                total_ms as f64 / 1000.0
+            )
+        };
+        format!("{header}\n{}", text_lines.join("\n"))
+    };
+    println!("{rendered}");
+    record_stat("verify", total_ms, first_fail_code, total_raw, rendered.len());
+    if all_ok { 0 } else { first_fail_code }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -1264,6 +1519,8 @@ USAGE
                                      workspace-wide caller/reference finder with enclosing symbol (skips comments/strings)
   qx patch <file> <symbol> (--text STR | --file PATH | --stdin) [--dry-run] [--cwd DIR]
                                      atomically replace one symbol definition without old_string (also `<file>:<symbol>`)
+  qx verify [dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR]
+                                     auto-detect and run project check/lint/test steps with digest, redaction, and git-tree replay
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
@@ -1599,5 +1856,45 @@ mod tests {
         assert_eq!(dispatch(&bad), 2);
         let missing: Vec<String> = ["refs"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&missing), 2);
+    }
+
+    #[test]
+    fn verify_cli_subcommand_detects_stacks_runs_real_pass_fail_and_respects_flags() {
+        assert!(SUBCOMMANDS.contains(&"verify"));
+        let dry: Vec<String> = ["verify", "--dry-run", "--json"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&dry), 0);
+
+        let dir = std::env::temp_dir().join(format!("qx-verify-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+
+        // Empty repo with no manifest returns exit 2 cleanly.
+        let empty: Vec<String> = ["verify", &dir_s, "--dry-run"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&empty), 2);
+
+        // Real Node project: passing verify returns 0.
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"vdemo","scripts":{"check":"node -e \"console.log('chk ok')\"","test":"node -e \"console.log('tst ok')\""}}"#,
+        )
+        .unwrap();
+        let pass: Vec<String> = ["verify", &dir_s, "--fresh", "--json"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&pass), 0);
+
+        // Failing test script returns non-zero; --fast skips test and returns 0.
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"vdemo","scripts":{"check":"node -e \"console.log('chk ok')\"","test":"node -e \"console.error('error: fail at a.js:3'); process.exit(1)\""}}"#,
+        )
+        .unwrap();
+        let fail: Vec<String> = ["verify", &dir_s, "--fresh"].iter().map(|s| (*s).to_string()).collect();
+        assert_ne!(dispatch(&fail), 0);
+        let fast: Vec<String> = ["verify", &dir_s, "--fast", "--fresh"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&fast), 0);
+
+        let bad: Vec<String> = ["verify", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
