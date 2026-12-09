@@ -39,7 +39,7 @@ pub(crate) use mutate::line_span_bytes;
 #[cfg(test)]
 pub(crate) use outline::{
     compute_impact_bfs, extract_symbols, line_has_code_ident, pack_sections, parse_diff_hunks, resolve_symbol_spans,
-    ImpactEdge,
+    ImpactNode,
 };
 #[cfg(test)]
 use tests::{invoke, tmp};
@@ -1321,6 +1321,35 @@ fn test_compute() {
         // Missing pattern and directory-only path rejected cleanly.
         let bad = invoke(&dir, "impact", json!({}));
         assert!(bad.is_error && bad.structured["code"] == "FS_BAD_ARG", "{}", bad.text);
+        let dir_only = invoke(&dir, "impact", json!({ "path": "src" }));
+        assert!(dir_only.is_error && dir_only.structured["code"] == "FS_BAD_ARG", "{}", dir_only.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn impact_file_seeds_every_symbol_and_agrees_with_refs_on_the_caller() {
+        let dir = tmp("impact-seeds");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let core: String = (1..=30).map(|i| format!("pub fn f{i}() -> i32 {{\n    {i}\n}}\n\n")).collect();
+        fs::write(dir.join("src/core.rs"), core).unwrap();
+        fs::write(
+            dir.join("src/app.rs"),
+            "pub struct App;\n\nimpl App {\n    pub fn run(&self) -> i32 {\n        f30()\n    }\n}\n",
+        )
+        .unwrap();
+
+        // A file seed past the 25th symbol must still find its caller, never a silent "no callers".
+        let fm = invoke(&dir, "impact", json!({ "path": "src/core.rs" }));
+        assert!(!fm.is_error, "{}", fm.text);
+        assert_eq!(fm.structured["seeds"].as_array().unwrap().len(), 30, "{}", fm.text);
+        let callers = fm.structured["callers"].as_array().unwrap();
+        assert!(callers.iter().any(|c| c["caller"] == "run" && c["via"] == "f30"), "{}", fm.text);
+
+        // impact names the same enclosing symbol refs does for the same line.
+        let r = invoke(&dir, "refs", json!({ "pattern": "f30" }));
+        let hit = r.structured["items"].as_array().unwrap().iter().find(|h| h["kind"] == "ref").cloned().unwrap();
+        assert_eq!(hit["enclosing"], "run", "{}", r.text);
 
         let _ = fs::remove_dir_all(&dir);
     }

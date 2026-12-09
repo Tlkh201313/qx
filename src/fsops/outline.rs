@@ -824,10 +824,13 @@ fn symbols_hits_json(hits: &[SymbolHit]) -> Vec<Value> {
 // ------------------------------------------------------------ workspace refs
 
 struct RefHit {
+    /// Index of the matched name in the `needles` given to `scan_refs`.
+    needle: usize,
     is_def: bool,
     path: String,
     line: usize,
     enclosing: Option<String>,
+    in_test: bool,
     snippet: String,
 }
 
@@ -937,12 +940,36 @@ fn collect_refs(
     all: bool,
 ) -> Result<RefsResult, FsError> {
     let md = fs::metadata(target).map_err(|e| FsError::io(format!("cannot read \"{raw}\""), e).fb("grep"))?;
-    let mut files: Vec<PathBuf> = if md.is_file() {
-        if lang_for(target).is_some() {
-            vec![target.to_path_buf()]
-        } else {
-            Vec::new()
-        }
+    let files = ref_files(root, target, md.is_file(), include, all)?;
+    let (raw_bytes, mut hits) = scan_refs(root, &files, &[query]);
+    hits.sort_by(|a, b| {
+        b.is_def
+            .cmp(&a.is_def)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    let definitions = hits.iter().filter(|h| h.is_def).count();
+    let references = hits.len() - definitions;
+    let truncated = hits.len() > limit;
+    hits.truncate(limit);
+
+    Ok(RefsResult {
+        query: query.to_string(),
+        scope: root.display(target),
+        scanned_files: files.len(),
+        raw_bytes,
+        definitions,
+        references,
+        shown: hits,
+        truncated,
+    })
+}
+
+/// Files a reference scan reads: `target` itself, or every code file under it minus
+/// CACHEDIR.TAG build dirs (unless `all`), narrowed by `include`.
+fn ref_files(root: &Root, target: &Path, is_file: bool, include: Option<&str>, all: bool) -> Result<Vec<PathBuf>, FsError> {
+    let mut files: Vec<PathBuf> = if is_file {
+        lang_for(target).map(|_| target.to_path_buf()).into_iter().collect()
     } else {
         let cache_dirs: Vec<String> = if all {
             Vec::new()
@@ -973,14 +1000,14 @@ fn collect_refs(
         });
         buckets.into_iter().flatten().collect()
     };
-
     if let Some(inc) = include {
-        let rel_to = if md.is_file() { root.cwd.as_path() } else { target };
-        filter_paths_by_include(&mut files, rel_to, inc)?;
+        filter_paths_by_include(&mut files, if is_file { root.cwd.as_path() } else { target }, inc)?;
     }
+    Ok(files)
+}
 
-    let scanned_files = files.len();
-    let q_bytes = query.as_bytes();
+/// Whole-word code references to any of `needles` in `files`, read in parallel: (bytes read, hits).
+fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str]) -> (usize, Vec<RefHit>) {
     let threads = if files.len() <= 8 {
         1
     } else {
@@ -1006,43 +1033,48 @@ fn collect_refs(
             return (0, Vec::new());
         }
         // Fast exact-byte pre-filter skips >95% of non-matching files before symbol parsing.
-        if !is_utf16 && !contains_exact_bytes(&bytes, q_bytes) {
+        let found: Vec<usize> =
+            (0..needles.len()).filter(|&i| is_utf16 || contains_exact_bytes(&bytes, needles[i].as_bytes())).collect();
+        if found.is_empty() {
             return (raw_len, Vec::new());
         }
         let text = decode_text(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
         let syms = extract_symbols(lang, &text);
         let disp = root.display(path);
         let mut out = Vec::new();
-        let mut in_block_comment = false;
-        for (idx, line) in text.lines().enumerate() {
-            let line_no = idx + 1;
-            if !line_has_code_ident(lang, line, query, &mut in_block_comment) {
-                continue;
+        for needle in found {
+            let query = needles[needle];
+            let mut in_block_comment = false;
+            for (idx, line) in lines.iter().enumerate() {
+                let line_no = idx + 1;
+                if !line_has_code_ident(lang, line, query, &mut in_block_comment) {
+                    continue;
+                }
+                let is_def = syms.iter().any(|s| s.start == line_no && s.name == query);
+                let enc = syms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.start <= line_no && line_no <= s.end)
+                    .max_by(|(_, a), (_, b)| a.depth.cmp(&b.depth).then_with(|| (b.end - b.start).cmp(&(a.end - a.start))))
+                    .map(|(i, _)| i);
+                out.push(RefHit {
+                    needle,
+                    is_def,
+                    path: disp.clone(),
+                    line: line_no,
+                    enclosing: if is_def { Some(query.to_string()) } else { enc.map(|i| syms[i].name.clone()) },
+                    in_test: is_test_code(lang, &disp, &syms, enc, &lines),
+                    snippet: clip_ref_line(line.trim()),
+                });
             }
-            let is_def = syms.iter().any(|s| s.start == line_no && s.name == query);
-            let enclosing = if is_def {
-                Some(query.to_string())
-            } else {
-                syms.iter()
-                    .filter(|s| s.start <= line_no && line_no <= s.end)
-                    .max_by(|a, b| a.depth.cmp(&b.depth).then_with(|| (b.end - b.start).cmp(&(a.end - a.start))))
-                    .map(|s| s.name.clone())
-            };
-            let snippet = clip_ref_line(line.trim());
-            out.push(RefHit {
-                is_def,
-                path: disp.clone(),
-                line: line_no,
-                enclosing,
-                snippet,
-            });
         }
         (raw_len, out)
     };
 
     let (mut raw_bytes, mut hits) = (0usize, Vec::new());
     if threads <= 1 {
-        for p in &files {
+        for p in files {
             let (b, mut h) = scan_one(p);
             raw_bytes = raw_bytes.saturating_add(b);
             hits.append(&mut h);
@@ -1073,28 +1105,7 @@ fn collect_refs(
             hits.append(&mut h);
         }
     }
-
-    hits.sort_by(|a, b| {
-        b.is_def
-            .cmp(&a.is_def)
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.line.cmp(&b.line))
-    });
-    let definitions = hits.iter().filter(|h| h.is_def).count();
-    let references = hits.len() - definitions;
-    let truncated = hits.len() > limit;
-    hits.truncate(limit);
-
-    Ok(RefsResult {
-        query: query.to_string(),
-        scope: root.display(target),
-        scanned_files,
-        raw_bytes,
-        definitions,
-        references,
-        shown: hits,
-        truncated,
-    })
+    (raw_bytes, hits)
 }
 
 fn contains_exact_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -2230,17 +2241,9 @@ const DEFAULT_IMPACT_DEPTH: usize = 2;
 const MAX_IMPACT_DEPTH: usize = 5;
 const DEFAULT_IMPACT_LIMIT: usize = 60;
 const MAX_IMPACT_LIMIT: usize = 200;
-const MAX_IMPACT_SEEDS: usize = 25;
-const MAX_FRONTIER_WIDTH: usize = 40;
+const TOP_LEVEL: &str = "(top-level)";
 
-#[derive(Clone, Debug)]
-pub(crate) struct ImpactEdge {
-    pub caller: String,
-    pub path: String,
-    pub line: usize,
-    pub is_test: bool,
-}
-
+/// `caller` at `path:line` references `via`, `depth` hops from a seed.
 #[derive(Clone, Debug)]
 pub(crate) struct ImpactNode {
     pub depth: usize,
@@ -2258,98 +2261,77 @@ struct ImpactResult {
     depth: usize,
     scanned_files: usize,
     raw_bytes: usize,
-    affected_files: Vec<String>,
     nodes: Vec<ImpactNode>,
     truncated: bool,
 }
 
-/// Pure, cycle-safe BFS blast-radius expansion over a callee -> callers adjacency map.
-/// Guarantees `1 <= node.depth <= max_depth`, `nodes.len() <= max_nodes`, no duplicate
-/// `(caller, path)` entries, and deterministic termination on cycles.
+/// Breadth-first caller expansion from `seeds`; `callers_of(frontier)` returns the callers of
+/// those names. Each `(caller, path)` appears once and seeds never do. Tests and top-level code
+/// are reported but not expanded, and a name is expanded once, so cycles end. Each level is sorted
+/// tests first, then by path and line, before the `max_nodes` cap cuts it.
 pub(crate) fn compute_impact_bfs(
     seeds: &[String],
-    edges: &HashMap<String, Vec<ImpactEdge>>,
     max_depth: usize,
     max_nodes: usize,
+    mut callers_of: impl FnMut(&[String]) -> Vec<ImpactNode>,
 ) -> (Vec<ImpactNode>, bool) {
     use std::collections::HashSet;
-    let depth_cap = max_depth.clamp(1, MAX_IMPACT_DEPTH);
-    let node_cap = max_nodes.clamp(1, MAX_IMPACT_LIMIT);
-    let mut seed_set: HashSet<String> = HashSet::new();
-    let mut seen_syms: HashSet<String> = HashSet::new();
-    let mut frontier: Vec<String> = Vec::new();
-    for s in seeds {
-        if !s.is_empty() && seed_set.insert(s.clone()) {
-            seen_syms.insert(s.clone());
-            frontier.push(s.clone());
-        }
-    }
-    let mut seen_nodes: HashSet<(String, String)> = HashSet::new();
+    let mut expanded: HashSet<String> = seeds.iter().cloned().collect();
+    let mut frontier: Vec<String> = expanded.iter().cloned().collect();
+    frontier.sort();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut nodes: Vec<ImpactNode> = Vec::new();
-
-    for hop in 1..=depth_cap {
+    for depth in 1..=max_depth {
         if frontier.is_empty() {
             break;
         }
-        frontier.sort();
-        frontier.dedup();
-        let mut next_frontier: Vec<String> = Vec::new();
-        for callee in &frontier {
-            let Some(list) = edges.get(callee) else {
-                continue;
-            };
-            for e in list {
-                if seed_set.contains(&e.caller) {
-                    continue;
-                }
-                if !seen_nodes.insert((e.caller.clone(), e.path.clone())) {
-                    continue;
-                }
-                nodes.push(ImpactNode {
-                    depth: hop,
-                    caller: e.caller.clone(),
-                    path: e.path.clone(),
-                    line: e.line,
-                    via: callee.clone(),
-                    is_test: e.is_test,
-                });
-                if !e.is_test && e.caller != "(top-level)" && seen_syms.insert(e.caller.clone()) {
-                    next_frontier.push(e.caller.clone());
-                }
-            }
+        let mut level: Vec<ImpactNode> = callers_of(&frontier)
+            .into_iter()
+            .filter(|n| !seeds.contains(&n.caller) && seen.insert((n.caller.clone(), n.path.clone())))
+            .map(|n| ImpactNode { depth, ..n })
+            .collect();
+        level.sort_by(|a, b| {
+            b.is_test
+                .cmp(&a.is_test)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.caller.cmp(&b.caller))
+        });
+        let room = max_nodes.saturating_sub(nodes.len());
+        if level.len() > room {
+            level.truncate(room);
+            nodes.append(&mut level);
+            return (nodes, true);
         }
-        frontier = next_frontier;
+        frontier = level
+            .iter()
+            .filter(|n| !n.is_test && n.caller != TOP_LEVEL && expanded.insert(n.caller.clone()))
+            .map(|n| n.caller.clone())
+            .collect();
+        frontier.sort();
+        nodes.append(&mut level);
     }
-
-    nodes.sort_by(|a, b| {
-        a.depth
-            .cmp(&b.depth)
-            .then_with(|| b.is_test.cmp(&a.is_test))
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.caller.cmp(&b.caller))
-    });
-    let truncated = nodes.len() > node_cap;
-    nodes.truncate(node_cap);
-    (nodes, truncated)
+    (nodes, false)
 }
 
 pub(super) fn impact(root: &Root, args: &Value) -> Result<Reply, FsError> {
-    let raw_path = path_arg(args).map(str::trim).filter(|s| !s.is_empty());
-    let query = opt_str(args, "pattern").map(str::trim).filter(|s| !s.is_empty());
+    let path = path_arg(args).map(str::trim).filter(|s| !s.is_empty());
+    let (target, scope) = match opt_str(args, "pattern").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => (p, path.unwrap_or(".")),
+        None => match path {
+            Some(p) if root.resolve_read(p).is_ok_and(|r| r.is_file()) => (p, "."),
+            _ => return Err(FsError::arg("impact needs pattern (a symbol or file) or path (a file)")),
+        },
+    };
     let include = opt_str(args, "include").map(str::trim).filter(|s| !s.is_empty());
-    let all = bool_arg(args, "all", false);
     let depth = usize_arg(args, "limit", DEFAULT_IMPACT_DEPTH, 1, MAX_IMPACT_DEPTH)?;
     let max_nodes = usize_arg(args, "max_results", DEFAULT_IMPACT_LIMIT, 1, MAX_IMPACT_LIMIT)?;
-    let res = collect_impact(root, raw_path, query, include, depth, max_nodes, all)?;
+    let res = collect_impact(root, target, scope, include, depth, max_nodes, bool_arg(args, "all", false))?;
     crate::stats::note_raw(res.raw_bytes);
-    let text = render_impact(&res);
-    let structured = impact_json(&res, None);
-    Ok(Reply { text, structured, is_error: false })
+    Ok(Reply { text: render_impact(&res), structured: impact_json(&res, None), is_error: false })
 }
 
 /// CLI entrypoint backing `qx impact <symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]`.
-#[allow(clippy::too_many_arguments)]
 pub fn impact_cli(
     target: &str,
     depth: usize,
@@ -2360,18 +2342,18 @@ pub fn impact_cli(
     as_json: bool,
 ) -> Result<(String, usize), String> {
     let started = Instant::now();
+    let t = target.trim();
+    if t.is_empty() {
+        return Err("impact needs a symbol name or file path".to_string());
+    }
     let base = match cwd {
         Some(c) => c.to_path_buf(),
         None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
     };
     let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
-    let t = target.trim();
-    if t.is_empty() {
-        return Err("impact requires a symbol name or file path".to_string());
-    }
-    let d = depth.clamp(1, MAX_IMPACT_DEPTH);
-    let lim = max_nodes.clamp(1, MAX_IMPACT_LIMIT);
-    let res = collect_impact(&root, None, Some(t), include, d, lim, all).map_err(|e| e.message)?;
+    let depth = depth.clamp(1, MAX_IMPACT_DEPTH);
+    let max_nodes = max_nodes.clamp(1, MAX_IMPACT_LIMIT);
+    let res = collect_impact(&root, t, ".", include, depth, max_nodes, all).map_err(|e| e.message)?;
     let rendered = if as_json {
         serde_json::to_string(&impact_json(&res, Some(started.elapsed().as_millis() as u64)))
             .map_err(|e| format!("json error: {e}"))?
@@ -2383,395 +2365,144 @@ pub fn impact_cli(
 
 fn is_test_path(path: &str) -> bool {
     let low = path.to_ascii_lowercase();
+    let file = low.rsplit('/').next().unwrap_or(&low);
     low.starts_with("tests/")
         || low.contains("/tests/")
-        || low.contains(".test.")
-        || low.contains(".spec.")
-        || low.contains("_test.")
-        || low.rsplit('/').next().is_some_and(|f| f.starts_with("test_"))
+        || file.starts_with("test_")
+        || [".test.", ".spec.", "_test."].iter().any(|m| file.contains(m))
 }
 
-fn is_test_caller(lang: &str, path: &str, syms: &[Symbol], enc_idx: Option<usize>, lines: &[&str]) -> bool {
+/// True when the symbol `enc` of `syms` (or the file at `path`) is test code: a test file,
+/// a `test_*`/`*_test` name, or in Rust a `#[test]`-style attribute or a `mod tests` around it.
+fn is_test_code(lang: &str, path: &str, syms: &[Symbol], enc: Option<usize>, lines: &[&str]) -> bool {
     if is_test_path(path) {
         return true;
     }
-    let Some(idx) = enc_idx else {
+    let Some(sym) = enc.map(|i| &syms[i]) else {
         return false;
     };
-    let sym = &syms[idx];
     let low = sym.name.to_ascii_lowercase();
     if low.starts_with("test_") || low.ends_with("_test") || low == "tests" {
         return true;
     }
-    if lang == "rust" {
-        let first = sym.start.saturating_sub(4);
-        let end = sym.start.saturating_sub(1).min(lines.len());
-        for line in &lines[first..end] {
-            let t = line.trim();
-            if t.starts_with("#[test")
-                || t.contains("::test]")
-                || t.contains("::test(")
-                || t.starts_with("#[cfg(test")
-            {
-                return true;
-            }
-        }
-        if syms.iter().any(|outer| {
-            outer.kind == "mod"
-                && outer.name.eq_ignore_ascii_case("tests")
-                && outer.start <= sym.start
-                && sym.end <= outer.end
-        }) {
-            return true;
-        }
-    }
-    false
+    lang == "rust"
+        && (lines.get(sym.start.saturating_sub(4)..sym.start.saturating_sub(1)).unwrap_or(&[]).iter().any(|l| {
+            let t = l.trim();
+            t.starts_with("#[test") || t.starts_with("#[cfg(test") || t.contains("::test]") || t.contains("::test(")
+        }) || syms.iter().any(|m| {
+            m.kind == "mod" && m.name.eq_ignore_ascii_case("tests") && m.start <= sym.start && sym.end <= m.end
+        }))
 }
 
-fn extract_file_seeds(file_path: &Path, raw_p: &str) -> Result<(Vec<String>, usize), FsError> {
-    let (text, bytes_len) = read_text_for_context(file_path, raw_p)?;
-    let Some(lang) = lang_for(file_path) else {
-        return Err(FsError::new(
-            "FS_UNSUPPORTED",
-            format!("no outline grammar for \"{raw_p}\" to extract impact seeds"),
-        )
-        .fb("read"));
-    };
-    let syms = extract_symbols(lang, &text);
-    let mut non_test: Vec<String> = Vec::new();
-    let mut fallback: Vec<String> = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    for (i, s) in syms.iter().enumerate() {
-        if s.name.is_empty() || matches!(s.kind, "mod" | "impl") {
-            continue;
-        }
-        if is_test_caller(lang, raw_p, &syms, Some(i), &lines) {
-            push_unique(&mut fallback, s.name.clone());
-        } else {
-            push_unique(&mut non_test, s.name.clone());
-        }
-    }
-    let mut seeds = if non_test.is_empty() { fallback } else { non_test };
-    seeds.truncate(MAX_IMPACT_SEEDS);
-    Ok((seeds, bytes_len))
-}
-
-#[allow(clippy::too_many_arguments)]
 fn collect_impact(
     root: &Root,
-    raw_path: Option<&str>,
-    query: Option<&str>,
+    target: &str,
+    scope_raw: &str,
     include: Option<&str>,
     max_depth: usize,
     max_nodes: usize,
     all: bool,
 ) -> Result<ImpactResult, FsError> {
-    use std::collections::HashSet;
-    let mut raw_bytes = 0usize;
-
-    let explicit_file = match raw_path {
-        Some(p) if p != "." => {
-            let r = root.resolve_read(p).map_err(|e| e.fb("read"))?;
-            let md = fs::metadata(&r).map_err(|e| FsError::io(format!("cannot read \"{p}\""), e).fb("read"))?;
-            if md.is_file() { Some((r, p.to_string())) } else { None }
-        }
-        _ => None,
-    };
-
-    let (mode, target_label, seeds, scope_dir): (&'static str, String, Vec<String>, PathBuf) =
-        if let Some((file_path, raw_p)) = explicit_file {
-            if let Some(q) = query {
-                ("symbol", q.to_string(), vec![q.to_string()], root.cwd.clone())
-            } else {
-                let (s, b) = extract_file_seeds(&file_path, &raw_p)?;
-                raw_bytes = raw_bytes.saturating_add(b);
-                ("file", root.display(&file_path), s, root.cwd.clone())
-            }
-        } else if let Some(q) = query {
-            if raw_path.is_none() {
-                if let Some(file_path) = root.resolve_read(q).ok().filter(|p| p.is_file()) {
-                    let (s, b) = extract_file_seeds(&file_path, q)?;
-                    raw_bytes = raw_bytes.saturating_add(b);
-                    ("file", root.display(&file_path), s, root.cwd.clone())
-                } else {
-                    ("symbol", q.to_string(), vec![q.to_string()], root.cwd.clone())
+    let (mode, label, seeds, mut raw_bytes) = match root.resolve_read(target).ok().filter(|p| p.is_file()) {
+        Some(file) => {
+            let (text, bytes) = read_text_for_context(&file, target)?;
+            let lang = lang_for(&file).ok_or_else(|| {
+                FsError::new("FS_UNSUPPORTED", format!("no outline grammar for \"{target}\" to seed impact")).fb("read")
+            })?;
+            let mut seeds = Vec::new();
+            for s in extract_symbols(lang, &text) {
+                if !s.name.is_empty() && !matches!(s.kind, "mod" | "impl") {
+                    push_unique(&mut seeds, s.name);
                 }
-            } else {
-                let sc = root.resolve_read(raw_path.unwrap_or(".")).map_err(|e| e.fb("grep"))?;
-                ("symbol", q.to_string(), vec![q.to_string()], sc)
             }
-        } else {
-            return Err(FsError::arg("impact requires a symbol pattern or a file path"));
-        };
-
-    let cache_dirs: Vec<String> = if all {
-        Vec::new()
-    } else {
-        fs::read_dir(&scope_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                (p.is_dir() && p.join("CACHEDIR.TAG").is_file())
-                    .then(|| format!("{}/", e.file_name().to_string_lossy()))
+            ("file", root.display(&file), seeds, bytes)
+        }
+        None => ("symbol", target.to_string(), vec![target.to_string()], 0),
+    };
+    let scope = root.resolve_read(scope_raw).map_err(|e| e.fb("grep"))?;
+    let md = fs::metadata(&scope).map_err(|e| FsError::io(format!("cannot read \"{scope_raw}\""), e).fb("grep"))?;
+    let files = ref_files(root, &scope, md.is_file(), include, all)?;
+    let (nodes, truncated) = compute_impact_bfs(&seeds, max_depth, max_nodes, |frontier| {
+        let needles: Vec<&str> = frontier.iter().map(String::as_str).collect();
+        let (bytes, hits) = scan_refs(root, &files, &needles);
+        raw_bytes = raw_bytes.saturating_add(bytes);
+        hits.into_iter()
+            .filter(|h| !h.is_def)
+            .filter_map(|h| {
+                let via = needles[h.needle];
+                let caller = h.enclosing.unwrap_or_else(|| TOP_LEVEL.to_string());
+                (caller != via).then(|| ImpactNode {
+                    depth: 0,
+                    caller,
+                    path: h.path,
+                    line: h.line,
+                    via: via.to_string(),
+                    is_test: h.in_test,
+                })
             })
             .collect()
-    };
-    let (buckets, _skipped) = walk_files(&scope_dir, all, Vec::new, |acc, p, _| {
-        if !lang_for(p).is_some_and(is_code_ref_lang) {
-            return;
-        }
-        if !cache_dirs.is_empty() {
-            let rel = p.strip_prefix(&scope_dir).unwrap_or(p).to_string_lossy().replace('\\', "/");
-            if cache_dirs.iter().any(|c| rel.starts_with(c)) {
-                return;
-            }
-        }
-        acc.push(p.to_path_buf());
     });
-    let mut files: Vec<PathBuf> = buckets.into_iter().flatten().collect();
-    if let Some(inc) = include {
-        filter_paths_by_include(&mut files, &scope_dir, inc)?;
-    }
-    let scanned_files = files.len();
-    let threads = if files.len() <= 8 { 1 } else { fs_threads().min(files.len()) };
-
-    // Read eligible source files ONCE across all BFS hops (zero repeated disk I/O per hop).
-    struct CachedFile {
-        lang: &'static str,
-        disp: String,
-        bytes: Vec<u8>,
-        is_utf16: bool,
-    }
-    let load_one = |path: &Path| -> Option<CachedFile> {
-        let lang = lang_for(path)?;
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
-            return None;
-        }
-        let bytes = fs::read(path).ok()?;
-        let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
-        if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
-            return None;
-        }
-        Some(CachedFile {
-            lang,
-            disp: root.display(path),
-            bytes,
-            is_utf16,
-        })
-    };
-    let cached: Vec<CachedFile> = if threads <= 1 {
-        files.iter().filter_map(|p| load_one(p)).collect()
-    } else {
-        let chunk = files.len().div_ceil(threads);
-        let load_ref = &load_one;
-        std::thread::scope(|s| {
-            let handles: Vec<_> = files
-                .chunks(chunk)
-                .map(|slice| {
-                    s.spawn(move || slice.iter().filter_map(|p| load_ref(p)).collect::<Vec<_>>())
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
-        })
-    };
-    for cf in &cached {
-        raw_bytes = raw_bytes.saturating_add(cf.bytes.len());
-    }
-
-    let mut edges_map: HashMap<String, Vec<ImpactEdge>> = HashMap::new();
-    let mut seen_syms: HashSet<String> = seeds.iter().cloned().collect();
-    let mut frontier: Vec<String> = seeds.clone();
-
-    for _hop in 1..=max_depth {
-        frontier.truncate(MAX_FRONTIER_WIDTH);
-        if frontier.is_empty() {
-            break;
-        }
-        let frontier_ref = &frontier;
-        let scan_cached = |cf: &CachedFile| -> Vec<(String, ImpactEdge)> {
-            let matched: Vec<&str> = frontier_ref
-                .iter()
-                .map(String::as_str)
-                .filter(|n| cf.is_utf16 || contains_exact_bytes(&cf.bytes, n.as_bytes()))
-                .collect();
-            if matched.is_empty() {
-                return Vec::new();
-            }
-            let text = decode_text(&cf.bytes);
-            let lines: Vec<&str> = text.lines().collect();
-            let syms = extract_symbols(cf.lang, &text);
-            let mut local: Vec<(String, ImpactEdge)> = Vec::new();
-            let mut seen_local: HashSet<(String, String)> = HashSet::new();
-
-            for needle in matched {
-                let mut in_bc = false;
-                for (idx, line) in lines.iter().enumerate() {
-                    let line_no = idx + 1;
-                    if !line_has_code_ident(cf.lang, line, needle, &mut in_bc) {
-                        continue;
-                    }
-                    if syms.iter().any(|s| s.start == line_no && s.name == needle) {
-                        continue;
-                    }
-                    let enc_idx = syms
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, s)| {
-                            s.start <= line_no
-                                && line_no <= s.end
-                                && !matches!(s.kind, "mod" | "impl")
-                        })
-                        .min_by_key(|(_, s)| (s.end.saturating_sub(s.start), s.start))
-                        .map(|(i, _)| i);
-                    let caller = match enc_idx {
-                        Some(i) if syms[i].name == needle => continue,
-                        Some(i) => syms[i].name.clone(),
-                        None => "(top-level)".to_string(),
-                    };
-                    if !seen_local.insert((needle.to_string(), caller.clone())) {
-                        continue;
-                    }
-                    let is_test = is_test_caller(cf.lang, &cf.disp, &syms, enc_idx, &lines);
-                    local.push((
-                        needle.to_string(),
-                        ImpactEdge {
-                            caller,
-                            path: cf.disp.clone(),
-                            line: line_no,
-                            is_test,
-                        },
-                    ));
-                }
-            }
-            local
-        };
-
-        let mut hop_edges: Vec<(String, ImpactEdge)> = Vec::new();
-        if threads <= 1 || cached.len() <= 8 {
-            for cf in &cached {
-                hop_edges.append(&mut scan_cached(cf));
-            }
-        } else {
-            let chunk = cached.len().div_ceil(threads);
-            let scan_ref = &scan_cached;
-            let parts: Vec<Vec<(String, ImpactEdge)>> = std::thread::scope(|s| {
-                let handles: Vec<_> = cached
-                    .chunks(chunk)
-                    .map(|slice| {
-                        s.spawn(move || {
-                            let mut acc = Vec::new();
-                            for cf in slice {
-                                acc.append(&mut scan_ref(cf));
-                            }
-                            acc
-                        })
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
-            });
-            for mut e in parts {
-                hop_edges.append(&mut e);
-            }
-        }
-
-        let mut next_frontier: Vec<String> = Vec::new();
-        for (callee, edge) in hop_edges {
-            if !edge.is_test && edge.caller != "(top-level)" && seen_syms.insert(edge.caller.clone()) {
-                next_frontier.push(edge.caller.clone());
-            }
-            edges_map.entry(callee).or_default().push(edge);
-        }
-        frontier = next_frontier;
-    }
-
-    let (nodes, truncated) = compute_impact_bfs(&seeds, &edges_map, max_depth, max_nodes);
-    let mut affected_files: Vec<String> = Vec::new();
-    for n in &nodes {
-        push_unique(&mut affected_files, n.path.clone());
-    }
-    affected_files.sort();
-
     Ok(ImpactResult {
         mode,
-        target: target_label,
+        target: label,
         seeds,
         depth: max_depth,
-        scanned_files,
+        scanned_files: files.len(),
         raw_bytes,
-        affected_files,
         nodes,
         truncated,
     })
 }
 
 fn render_impact(r: &ImpactResult) -> String {
-    let test_nodes: Vec<&ImpactNode> = r.nodes.iter().filter(|n| n.is_test).collect();
+    let what = if r.mode == "file" { format!("{} ({} symbols)", r.target, r.seeds.len()) } else { r.target.clone() };
     if r.nodes.is_empty() {
-        return format!(
-            "impact({}, depth<={}): no callers found across {} files",
-            r.target, r.depth, r.scanned_files
-        );
+        return format!("impact {what} (depth {}): no callers across {} files", r.depth, r.scanned_files);
     }
+    let files: std::collections::HashSet<&str> = r.nodes.iter().map(|n| n.path.as_str()).collect();
+    let tests = r.nodes.iter().filter(|n| n.is_test).count();
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "impact({}, depth<={}): {} caller(s) across {} file(s), {} affected test(s)",
-        r.target,
+        "impact {what} (depth {}): {} caller(s) in {} file(s), {tests} test(s); [hop] path:line caller (via callee)",
         r.depth,
         r.nodes.len(),
-        r.affected_files.len(),
-        test_nodes.len()
+        files.len()
     );
-    if !test_nodes.is_empty() {
-        let _ = writeln!(out, "affected tests:");
-        for t in &test_nodes {
-            let _ = writeln!(out, "  [hop {}] {}:{} {} (via {})", t.depth, t.path, t.line, t.caller, t.via);
+    for (label, want_test) in [("tests:", true), ("callers:", false)] {
+        let mut group = r.nodes.iter().filter(|n| n.is_test == want_test).peekable();
+        if group.peek().is_none() {
+            continue;
+        }
+        let _ = writeln!(out, "{label}");
+        for n in group {
+            let _ = writeln!(out, "  [{}] {}:{} {} (via {})", n.depth, n.path, n.line, n.caller, n.via);
         }
     }
-    let _ = writeln!(out, "callers:");
-    for n in &r.nodes {
-        let tag = if n.is_test { " [test]" } else { "" };
-        let _ = writeln!(out, "  [hop {}] {}:{} {}{} (via {})", n.depth, n.path, n.line, n.caller, tag, n.via);
-    }
     if r.truncated {
-        let _ = writeln!(
-            out,
-            "[qx] capped at {} callers; raise --limit/max_results or lower --depth",
-            r.nodes.len()
-        );
+        let _ = writeln!(out, "[qx] capped at {} callers; raise max_results (--limit) or lower depth", r.nodes.len());
     }
     out.trim_end().to_string()
 }
 
 fn impact_json(r: &ImpactResult, duration_ms: Option<u64>) -> Value {
-    let to_val = |n: &ImpactNode| {
-        json!({
-            "depth": n.depth,
-            "caller": n.caller,
-            "path": n.path,
-            "line": n.line,
-            "via": n.via,
-            "is_test": n.is_test,
-        })
+    let list = |test: bool| -> Vec<Value> {
+        r.nodes
+            .iter()
+            .filter(|n| n.is_test == test)
+            .map(|n| json!({ "depth": n.depth, "caller": n.caller, "path": n.path, "line": n.line, "via": n.via }))
+            .collect()
     };
-    let nodes_json: Vec<Value> = r.nodes.iter().map(to_val).collect();
-    let tests_json: Vec<Value> = r.nodes.iter().filter(|n| n.is_test).map(to_val).collect();
     let mut obj = json!({
         "op": "impact",
         "mode": r.mode,
         "target": r.target,
         "seeds": r.seeds,
         "depth": r.depth,
-        "scanned_files": r.scanned_files,
-        "files": r.affected_files.len(),
-        "affected_files": r.affected_files,
+        "files": r.scanned_files,
         "count": r.nodes.len(),
-        "affected_tests": tests_json,
-        "nodes": nodes_json,
+        "callers": list(false),
+        "affected_tests": list(true),
         "truncated": r.truncated,
     });
     if let (Some(ms), Value::Object(map)) = (duration_ms, &mut obj) {
