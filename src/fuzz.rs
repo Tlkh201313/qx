@@ -317,6 +317,10 @@ fn outline_symbol_and_line_span_invariants_hold_under_fuzz() {
             "greet_世界"
         };
         let (matched, _) = crate::fsops::resolve_symbol_spans(lang, &text, query);
+        let mut in_bc = false;
+        for line in text.lines() {
+            let _ = crate::fsops::line_has_code_ident(lang, line, query, &mut in_bc);
+        }
         for (i, a) in matched.iter().enumerate() {
             for (j, b) in matched.iter().enumerate() {
                 if i != j {
