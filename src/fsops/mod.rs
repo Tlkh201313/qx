@@ -25,7 +25,7 @@ mod read;
 mod search;
 use mutate::*;
 use outline::*;
-pub use outline::outline_cli;
+pub use outline::{outline_cli, slice_cli};
 use path::*;
 use read::*;
 use search::*;
@@ -203,7 +203,7 @@ pub fn call(args: &Value) -> Reply {
 const KNOWN_KEYS: &[&str] = &[
     "op", "cwd", "path", "file_path", "content", "old_string", "new_string", "replace_all", "ops", "paths", "edits",
     "pattern", "include", "offset", "limit", "max_results", "max_matches", "max_line_chars", "ignore_case", "literal",
-    "all", "context", "-C", "-A", "-B", "fresh", "n", "grep", "searches", "show",
+    "all", "context", "-C", "-A", "-B", "fresh", "symbol", "n", "grep", "searches", "show",
 ];
 
 /// The keys of the call (and of each `ops` item) that no operation reads, in first-seen order.
@@ -718,6 +718,95 @@ mod tests {
         assert!(!r.is_error && r.text.contains("2 lines"), "{}", r.text);
         let r = invoke(&dir, "outline", json!({ "path": "bin.dat" }));
         assert!(r.is_error && r.structured["code"] == "FS_BINARY", "{}", r.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_with_symbol_slices_exact_spans_supports_context_multi_match_memory_and_errors() {
+        let dir = tmp("read-symbol");
+        let rs = "\
+pub struct Alpha {
+    x: i32,
+}
+
+impl Alpha {
+    pub fn new() -> Self {
+        Self { x: 1 }
+    }
+
+    pub fn compute(&self) -> i32 {
+        self.x + 41
+    }
+}
+
+pub struct Beta;
+impl Beta {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+fn helper() -> i32 {
+    0
+}
+
+fn test_compute() {
+    assert_eq!(Alpha::new().compute(), 42);
+}
+";
+        fs::write(dir.join("sample.rs"), rs).unwrap();
+        fs::write(
+            dir.join("tool.py"),
+            "class Runner:\n    def execute(self, cmd):\n        return cmd\n\ndef other():\n    return 1\n",
+        )
+        .unwrap();
+        fs::write(dir.join("notes.xyz"), "plain line 1\nplain line 2\n").unwrap();
+
+        // Exact symbol match wins over substring (`compute` does not pull `test_compute` or `helper`).
+        let r = invoke(&dir, "read", json!({ "path": "sample.rs", "symbol": "compute" }));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["symbol"], "compute");
+        assert_eq!(r.structured["matched"], 1);
+        assert_eq!(r.structured["start_line"], 10);
+        assert_eq!(r.structured["end_line"], 12);
+        assert!(r.text.contains("self.x + 41"), "{}", r.text);
+        assert!(!r.text.contains("test_compute"), "{}", r.text);
+        assert!(!r.text.contains("fn helper"), "{}", r.text);
+        assert!(!r.text.contains("ignored (not fs options)"), "{}", r.text);
+
+        // Repeat identical symbol read returns read-memory stub; fresh=true resends.
+        let r2 = invoke(&dir, "read", json!({ "path": "sample.rs", "symbol": "compute" }));
+        assert!(!r2.is_error && r2.structured["unchanged"] == true, "{}", r2.text);
+        let r3 = invoke(&dir, "read", json!({ "path": "sample.rs", "symbol": "compute", "fresh": true }));
+        assert!(!r3.is_error && r3.text.contains("self.x + 41"), "{}", r3.text);
+
+        // Context lines expand around the symbol span.
+        let rc = invoke(&dir, "read", json!({ "path": "sample.rs", "symbol": "helper", "context": 1 }));
+        assert!(!rc.is_error, "{}", rc.text);
+        assert_eq!(rc.structured["start_line"], 21);
+        assert_eq!(rc.structured["end_line"], 25);
+        assert!(rc.text.contains("fn helper"), "{}", rc.text);
+
+        // Multiple exact matches (two `new` methods) return both spans.
+        let rm = invoke(&dir, "read", json!({ "path": "sample.rs", "symbol": "new" }));
+        assert!(!rm.is_error, "{}", rm.text);
+        assert_eq!(rm.structured["matched"], 2);
+        assert!(rm.text.contains("Self { x: 1 }") && rm.text.contains("17:"), "{}", rm.text);
+
+        // Case-insensitive match works on Python.
+        let rp = invoke(&dir, "read", json!({ "path": "tool.py", "symbol": "EXECUTE" }));
+        assert!(!rp.is_error, "{}", rp.text);
+        assert!(rp.text.contains("def execute") && !rp.text.contains("def other"), "{}", rp.text);
+
+        // Missing symbol returns FS_NOT_FOUND with available symbol hints.
+        let err = invoke(&dir, "read", json!({ "path": "sample.rs", "symbol": "no_such_fn" }));
+        assert!(err.is_error && err.structured["code"] == "FS_NOT_FOUND", "{}", err.text);
+        assert!(err.text.contains("compute") || err.text.contains("helper"), "{}", err.text);
+
+        // Unsupported file extension returns FS_NOT_FOUND clearly.
+        let unsup = invoke(&dir, "read", json!({ "path": "notes.xyz", "symbol": "plain" }));
+        assert!(unsup.is_error && unsup.structured["code"] == "FS_NOT_FOUND", "{}", unsup.text);
 
         let _ = fs::remove_dir_all(&dir);
     }
