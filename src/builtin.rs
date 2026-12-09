@@ -95,6 +95,8 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "move-item" | "mi" => cmd_move_item(args, cwd),
         "rename-item" | "rni" => cmd_rename_item(args, cwd),
         "new-item" | "ni" => cmd_new_item(args, cwd),
+        "set-content" => cmd_write_content(args, cwd, false),
+        "add-content" | "ac" => cmd_write_content(args, cwd, true),
         "write-output" | "write-host" => {
             if args.iter().any(|a| a.starts_with('-')) {
                 None
@@ -115,7 +117,7 @@ pub const NAMES: &[&str] = &[
     "del", "erase", "cp", "copy", "mv", "move", "touch", "which", "basename", "dirname", "realpath",
     "whoami", "hostname", "seq", "sleep", "clear", "cls", "grep", "sed", "start-sleep", "get-content", "gc",
     "test-path", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi", "rename-item", "rni", "new-item", "ni",
-    "write-output", "write-host",
+    "set-content", "add-content", "ac", "write-output", "write-host",
 ];
 
 /// `Start-Sleep` and `Get-Content` spelled as the built-in that does the same. Any parameter that is
@@ -683,12 +685,93 @@ fn cmd_new_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 }
 
+/// `Set-Content` and `Add-Content` / `ac` for ASCII writes and appends (`-Path`, `-LiteralPath`,
+/// `-lp`, `-Value`, `-NoNewline`, `-Force`; positional `path value`). Preserves read-only attributes
+/// under `-Force` and declines `sc` (`sc.exe`), non-ASCII values, symlinks, and unsupported flags.
+fn cmd_write_content(args: &[String], cwd: Option<&Path>, append: bool) -> Option<BuiltinOut> {
+    let (mut path, mut value, mut no_newline, mut force) = (None, None, false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (flag, val) = if a.starts_with('-') {
+            match a.split_once(':') {
+                Some((f, v)) if !v.is_empty() => (f.to_ascii_lowercase(), Some(v.to_string())),
+                Some(_) => return None,
+                None => (a.to_ascii_lowercase(), None),
+            }
+        } else {
+            (String::new(), None)
+        };
+        match flag.as_str() {
+            "-path" | "-literalpath" | "-lp" if path.is_none() => {
+                path = Some(val.or_else(|| it.next().cloned())?);
+            }
+            "-value" if value.is_none() => value = Some(val.or_else(|| it.next().cloned())?),
+            "-nonewline" if val.is_none() => no_newline = true,
+            "-force" if val.is_none() => force = true,
+            "" if path.is_none() => path = Some(a.clone()),
+            "" if value.is_none() => value = Some(a.clone()),
+            _ => return None,
+        }
+    }
+    let (raw_path, value) = (path?, value?);
+    if !value.is_ascii() {
+        return None;
+    }
+    let bad = raw_path.is_empty()
+        || raw_path.starts_with('/')
+        || wildcard(&raw_path)
+        || raw_path.contains(['[', ','])
+        || raw_path.find(':').is_some_and(|i| i >= 2)
+        || matches!(raw_path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next(), Some("." | ".."));
+    if bad {
+        return None;
+    }
+    let target = path_of(cwd, &raw_path);
+    let label = if append { "Add-Content" } else { "Set-Content" };
+    let was_readonly = match fs::symlink_metadata(&target) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || md.is_dir() {
+                return None;
+            }
+            let ro = md.permissions().readonly();
+            if ro && force {
+                clear_readonly(&target);
+            }
+            ro
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Some(fail(format!("{label}: {}: {e}", target.display()))),
+    };
+    let res = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .append(append)
+        .truncate(!append)
+        .open(&target)
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, value.as_bytes())?;
+            if !no_newline {
+                std::io::Write::write_all(&mut f, b"\r\n")?;
+            }
+            Ok(())
+        });
+    if let Some(md) = fs::metadata(&target).ok().filter(|_| was_readonly && force) {
+        let mut perms = md.permissions();
+        perms.set_readonly(true);
+        let _ = fs::set_permissions(&target, perms);
+    }
+    match res {
+        Ok(()) => Some(ok(String::new())),
+        Err(e) => Some(fail(format!("{label}: {}: {e}", target.display()))),
+    }
+}
+
 /// Names that take file paths. A `/x` argument is a cmd.exe switch (`dir /b`) or an MSYS path
 /// (`/tmp/x`); neither is a Windows path, so the real tool gets it.
 const PATHY: &[&str] = &[
     "ls", "dir", "cat", "type", "head", "tail", "wc", "mkdir", "rm", "del", "erase", "cp", "copy", "mv", "move",
     "touch", "realpath", "sed", "grep", "remove-item", "ri", "copy-item", "cpi", "move-item", "mi",
-    "rename-item", "rni", "new-item", "ni",
+    "rename-item", "rni", "new-item", "ni", "set-content", "add-content", "ac",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -4478,6 +4561,115 @@ mod tests {
             vec!["-ItemType", "File", "-Force", "d1"],
         ] {
             assert!(run_ni("New-Item", &decline).is_none(), "expected None for {decline:?}");
+        }
+
+        clear_readonly(&ro);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn set_and_add_content_match_powershell_semantics_in_process() {
+        let d = scratch("ps-set-add-content");
+        let run_c = |prog: &str, args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            try_exec(prog, &a, Some(&d), &[])
+        };
+
+        // Set-Content defaults to CRLF trailing newline and empty stdout.
+        let o = run_c("Set-Content", &["-Path", "a.txt", "-Value", "hello"]).expect("sc basic");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(o.stdout.is_empty());
+        assert_eq!(fs::read(d.join("a.txt")).unwrap(), b"hello\r\n");
+
+        // -NoNewline omits CRLF; Add-Content appends CRLF after it.
+        let o = run_c("Set-Content", &["-Path", "b.txt", "-Value", "hello", "-NoNewline"]).expect("sc nonl");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("b.txt")).unwrap(), b"hello");
+
+        let o = run_c("Add-Content", &["-Path", "b.txt", "-Value", "world"]).expect("ac");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("b.txt")).unwrap(), b"helloworld\r\n");
+
+        // Short alias `ac`, `-LiteralPath`, creating new file with `-NoNewline`.
+        let o = run_c("ac", &["-LiteralPath", "c.txt", "-Value", "first", "-NoNewline"]).expect("ac new");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("c.txt")).unwrap(), b"first");
+
+        // Positional args and colon-attached flags (-Path:, -lp:, -Value:).
+        let o = run_c("Set-Content", &["pos.txt", "posval"]).expect("pos");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("pos.txt")).unwrap(), b"posval\r\n");
+
+        let o = run_c("Set-Content", &["-Path:col.txt", "-Value:hi"]).expect("col");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("col.txt")).unwrap(), b"hi\r\n");
+
+        let o = run_c("Add-Content", &["-lp:col.txt", "-Value:2"]).expect("lp");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("col.txt")).unwrap(), b"hi\r\n2\r\n");
+
+        // Empty -Value writes only CRLF by default, 0 bytes under -NoNewline.
+        let o = run_c("Set-Content", &["-Path", "e1.txt", "-Value", ""]).expect("e1");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("e1.txt")).unwrap(), b"\r\n");
+
+        let o = run_c("Set-Content", &["-Path", "e2.txt", "-Value", "", "-NoNewline"]).expect("e2");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(fs::read(d.join("e2.txt")).unwrap(), b"");
+
+        // Read-only files fail without -Force, succeed with -Force AND stay read-only afterward.
+        let ro = d.join("a.txt");
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+
+        let no_force = run_c("Set-Content", &["-Path", "a.txt", "-Value", "nope"]).expect("ro noforce");
+        assert_ne!(no_force.code, 0);
+        assert_eq!(fs::read(&ro).unwrap(), b"hello\r\n");
+
+        let sc_force = run_c("Set-Content", &["-Path", "a.txt", "-Value", "forced", "-Force"]).expect("ro force");
+        assert_eq!(sc_force.code, 0, "{}", sc_force.stderr);
+        assert!(fs::metadata(&ro).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&ro).unwrap(), b"forced\r\n");
+
+        let ac_force = run_c("ac", &["-Path", "a.txt", "-Value", "more", "-Force"]).expect("ac ro force");
+        assert_eq!(ac_force.code, 0, "{}", ac_force.stderr);
+        assert!(fs::metadata(&ro).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&ro).unwrap(), b"forced\r\nmore\r\n");
+
+        // Missing parent directory fails even with -Force (matches PowerShell 5.1).
+        for prog in ["Set-Content", "Add-Content"] {
+            let miss = run_c(prog, &["-Path", r"no\sub\x.txt", "-Value", "hi", "-Force"]).expect(prog);
+            assert_ne!(miss.code, 0);
+            assert!(!d.join("no").exists());
+        }
+
+        // Untrusted / unsupported / Windows command collision (`sc`!) forms return None.
+        let dir = d.join("sub");
+        fs::create_dir(&dir).unwrap();
+        for (prog, decline) in [
+            ("Set-Content", vec!["a.txt"]),
+            ("Set-Content", vec!["-Path", "pos.txt", "-Value", "x", "-Encoding", "UTF8"]),
+            ("Set-Content", vec!["-Path", "pos.txt", "-Value", "x", "-PassThru"]),
+            ("Set-Content", vec!["-Path", "pos.txt", "-Value", "x", "-WhatIf"]),
+            ("Set-Content", vec!["-Path", "pos.txt", "-Value", "x", "-Confirm"]),
+            ("Set-Content", vec!["-Path", "pos.txt", "-Value", "x", "-ErrorAction", "SilentlyContinue"]),
+            ("Set-Content", vec!["-Path", "pos.txt", "-Value", "x", "-Stream", "ads"]),
+            ("Set-Content", vec!["-Path", "pos.txt", "-Value", "héllo"]),
+            ("Set-Content", vec!["*.txt", "x"]),
+            ("Set-Content", vec!["a?.txt", "x"]),
+            ("Set-Content", vec!["[a].txt", "x"]),
+            ("Set-Content", vec!["a,b", "x"]),
+            ("Set-Content", vec!["env:FOO", "x"]),
+            ("Set-Content", vec![r"HKCU:\Software", "x"]),
+            ("Set-Content", vec!["/tmp/x", "x"]),
+            ("Set-Content", vec![".", "x"]),
+            ("Set-Content", vec!["..", "x"]),
+            ("Set-Content", vec!["pos.txt", "x", "extra"]),
+            ("Set-Content", vec!["sub", "x"]),
+            ("sc", vec!["-Path", "pos.txt", "-Value", "x"]),
+        ] {
+            assert!(run_c(prog, &decline).is_none(), "expected None for {prog} {decline:?}");
         }
 
         clear_readonly(&ro);

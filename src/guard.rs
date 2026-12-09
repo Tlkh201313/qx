@@ -393,7 +393,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 }
             }
         }
-        "set-content" | "add-content" | "out-file" | "tee" | "tee-object" => {
+        "set-content" | "add-content" | "ac" | "out-file" | "tee" | "tee-object" => {
             for a in args.iter().filter_map(|a| ps_target_arg(a)) {
                 deny_if_protected(a, cwd, &mut d);
             }
@@ -5688,6 +5688,8 @@ mod tests {
             r"ni -LiteralPath:C:\Windows\System32\x.dll",
             r"Set-Content -Path:C:\Windows\x.bat hi",
             r"Add-Content -LiteralPath:C:\Windows\x.bat hi",
+            r"ac C:\Windows\x.bat hi",
+            r"ac -Path:C:\Windows\x.bat hi",
             r"Out-File -FilePath:C:\Windows\x.bat",
             r"Tee-Object -FilePath:C:\Windows\x.bat",
             r"Clear-Content -Path:C:\Windows\win.ini",
