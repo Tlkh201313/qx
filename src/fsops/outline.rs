@@ -341,7 +341,7 @@ pub(crate) fn extract_symbols(lang: &str, text: &str) -> Vec<Symbol> {
 /// Resolve a symbol query against a file's outline symbols.
 /// Exact name match wins over case-insensitive exact match, which wins over substring match.
 /// Returns `(matched_symbols, sample_available_names)` for helpful error hints.
-pub(super) fn resolve_symbol_spans(lang: &str, text: &str, query: &str) -> (Vec<Symbol>, Vec<String>) {
+pub(crate) fn resolve_symbol_spans(lang: &str, text: &str, query: &str) -> (Vec<Symbol>, Vec<String>) {
     let all = extract_symbols(lang, text);
     let mut hints: Vec<String> = Vec::new();
     for s in &all {
@@ -1048,7 +1048,7 @@ fn match_braced_decl(
 
 fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
     let rest = s.strip_prefix(word)?;
-    if rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric() && rest.as_bytes()[0] != b'_' {
+    if !rest.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
         Some(rest.trim_start())
     } else {
         None
@@ -1057,9 +1057,11 @@ fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
 
 fn ident_prefix(s: &str) -> Option<String> {
     let end = s
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'$'))
-        .count();
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphanumeric() || matches!(c, '_' | '-' | '$'))
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
     (end > 0).then(|| s[..end].to_string())
 }
 
@@ -1164,7 +1166,7 @@ fn match_ts_js(t: &str, depth: usize, in_container: bool) -> Option<(&'static st
     if in_container {
         let s = strip_word(s, "get")
             .or_else(|| strip_word(s, "set"))
-            .filter(|rest| rest.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'$'))
+            .filter(|rest| rest.chars().next().is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$')))
             .unwrap_or(s);
         let name = ident_prefix(s)?;
         if !matches!(
@@ -1239,7 +1241,7 @@ fn match_c_family(t: &str, depth: usize, in_container: bool) -> Option<(&'static
     }
     if (depth == 0 || in_container) && t.contains('(') && t.ends_with('{') && !t.contains('=') {
         let before = t.split('(').next()?.trim_end();
-        let name = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '~').next()?;
+        let name = before.rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '~').next()?;
         if !name.is_empty()
             && !matches!(
                 name,

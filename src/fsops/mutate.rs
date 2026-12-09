@@ -701,7 +701,7 @@ fn apply_edit(text: &str, path: &Path, raw: &str, e: &Value, label: &str) -> Res
     Ok((updated, count))
 }
 
-fn line_span_bytes(text: &str, start_line: usize, end_line: usize) -> Option<(usize, usize)> {
+pub(crate) fn line_span_bytes(text: &str, start_line: usize, end_line: usize) -> Option<(usize, usize)> {
     if start_line == 0 || end_line < start_line {
         return None;
     }
@@ -745,6 +745,13 @@ fn apply_symbol_edit(
     e: &Value,
     label: &str,
 ) -> Result<(String, Symbol), FsError> {
+    if text.as_bytes().contains(&0) {
+        return Err(FsError::new(
+            "FS_BINARY",
+            format!("{label}cannot edit \"{raw}\" by symbol: binary data"),
+        )
+        .fb("edit"));
+    }
     let new = match e.get("new_string").and_then(Value::as_str) {
         Some(s) => s,
         None => return Err(FsError::arg(format!("{label}new_string must be a string"))),
