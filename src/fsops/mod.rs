@@ -19,10 +19,13 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod mutate;
+mod outline;
 mod path;
 mod read;
 mod search;
 use mutate::*;
+use outline::*;
+pub use outline::outline_cli;
 use path::*;
 use read::*;
 use search::*;
@@ -247,7 +250,7 @@ fn batch_items(args: &Value, op: &str) -> Option<Result<Vec<Value>, FsError>> {
         }
         return Some(Ok(list.iter().map(inherit).collect()));
     }
-    if matches!(op, "read" | "stat") {
+    if matches!(op, "read" | "stat" | "outline") {
         if let Some(paths) = args.get("paths").and_then(Value::as_array).filter(|a| !a.is_empty()) {
             if paths.len() > MAX_BATCH {
                 return Some(Err(FsError::arg(format!("paths is capped at {MAX_BATCH} per call"))));
@@ -334,9 +337,10 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         "grep" => searched(&root, args, "grep", grep),
         "list" => list(&root, args),
         "stat" => stat(&root, args),
+        "outline" => outline(&root, args),
         "history" => history_op(&root, args),
         _ => Err(FsError::arg(
-            "op must be one of read, write, edit, glob, grep, list, stat, history",
+            "op must be one of read, write, edit, glob, grep, list, stat, outline, history",
         )),
     }
 }
@@ -594,6 +598,127 @@ mod tests {
         assert!(!r.is_error && r.text.contains("skipped"), "{}", r.text);
         let r = call(&json!({"cwd": dir, "ops":[{"op":"read","ops":[]}]}));
         assert!(r.is_error, "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outline_op_extracts_multilang_symbols_spans_filters_and_batches() {
+        let dir = tmp("outline");
+        fs::write(
+            dir.join("sample.rs"),
+            "pub const VERSION: &str = \"1\";\n\
+             pub struct Engine<'a> {\n\
+                 pub name: &'a str,\n\
+             }\n\
+             impl<'a> Engine<'a> {\n\
+                 pub fn run(\n\
+                     &self,\n\
+                     tag: &'static str,\n\
+                 ) -> bool {\n\
+                     let _brace = '{';\n\
+                     let _s = \"}\";\n\
+                     true\n\
+                 }\n\
+             }\n\
+             mod tests {\n\
+                 #[test]\n\
+                 fn works() {\n\
+                     assert!(true);\n\
+                 }\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("app.ts"),
+            "export interface User {\n  id: number;\n}\n\
+             export class Store {\n  get(id: number): User | null {\n    if (id < 0) { return null; }\n    return null;\n  }\n}\n\
+             export async function boot(name: string) {\n  return name;\n}\n\
+             export const sum = (a: number, b: number) => {\n  return a + b;\n};\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tool.py"),
+            "class Runner:\n    def execute(self, cmd):\n        return 0\n\nasync def fetch(url):\n    return url\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("srv.go"),
+            "package main\n\ntype Srv struct {\n\tPort int\n}\n\nfunc (s *Srv) Handle(x int) int {\n\treturn x\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("build.ps1"),
+            "function Invoke-Build {\n    param($Target)\n    Write-Output $Target\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("README.md"),
+            "# Intro\ntext\n```bash\n# not a heading\n```\n## Usage\nmore\n",
+        )
+        .unwrap();
+        fs::write(dir.join("cfg.toml"), "[package]\nname = \"qx\"\n\n[dependencies]\nregex = \"1\"\n").unwrap();
+        fs::write(dir.join("data.json"), "{\n  \"alpha\": 1,\n  \"beta\": {\n    \"nested\": true\n  }\n}\n").unwrap();
+        fs::write(dir.join("ci.yaml"), "name: ci\njobs:\n  test:\n    runs-on: windows\n").unwrap();
+        fs::write(dir.join("bin.dat"), b"\x00\x01\x02\x03").unwrap();
+        fs::write(dir.join("notes.xyz"), "plain line 1\nplain line 2\n").unwrap();
+
+        // Rust: spans, lifetimes, multi-line sigs, nested methods, no local noise.
+        let r = invoke(&dir, "outline", json!({ "path": "sample.rs" }));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["lang"], "rust");
+        assert!(r.text.contains("1: pub const VERSION"), "{}", r.text);
+        assert!(r.text.contains("2-4: pub struct Engine<'a>"), "{}", r.text);
+        assert!(r.text.contains("5-14: impl<'a> Engine<'a>"), "{}", r.text);
+        assert!(r.text.contains("  6-13: pub fn run(&self, tag: &'static str) -> bool"), "{}", r.text);
+        assert!(r.text.contains("15-20: mod tests"), "{}", r.text);
+        assert!(r.text.contains("  17-19: fn works()"), "{}", r.text);
+        assert!(!r.text.contains("_brace"), "{}", r.text);
+
+        // TypeScript: interface, class + method (not `if`), async function, const arrow.
+        let r = invoke(&dir, "outline", json!({ "path": "app.ts" }));
+        assert!(!r.is_error, "{}", r.text);
+        assert!(r.text.contains("1-3: export interface User"), "{}", r.text);
+        assert!(r.text.contains("4-9: export class Store"), "{}", r.text);
+        assert!(r.text.contains("  5-8: get(id: number): User | null"), "{}", r.text);
+        assert!(r.text.contains("10-12: export async function boot(name: string)"), "{}", r.text);
+        assert!(r.text.contains("13-15: export const sum = (a: number, b: number)"), "{}", r.text);
+        assert!(!r.text.contains("if (id"), "{}", r.text);
+
+        // Python: indentation-scoped class/method and async def.
+        let r = invoke(&dir, "outline", json!({ "path": "tool.py" }));
+        assert!(!r.is_error, "{}", r.text);
+        assert!(r.text.contains("1-3: class Runner"), "{}", r.text);
+        assert!(r.text.contains("  2-3: def execute(self, cmd)"), "{}", r.text);
+        assert!(r.text.contains("5-6: async def fetch(url)"), "{}", r.text);
+
+        // Go, PowerShell, Markdown (skipping fenced code), TOML, JSON, YAML.
+        let r = invoke(&dir, "outline", json!({ "path": "srv.go" }));
+        assert!(!r.is_error && r.text.contains("3-5: type Srv struct") && r.text.contains("7-9: func (s *Srv) Handle(x int) int"), "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "path": "build.ps1" }));
+        assert!(!r.is_error && r.text.contains("1-4: function Invoke-Build"), "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "path": "README.md" }));
+        assert!(!r.is_error && r.text.contains("1-5: # Intro") && r.text.contains("  6-7: ## Usage") && !r.text.contains("not a heading"), "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "path": "cfg.toml" }));
+        assert!(!r.is_error && r.text.contains("[package]") && r.text.contains("[dependencies]"), "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "path": "data.json" }));
+        assert!(!r.is_error && r.text.contains("alpha") && r.text.contains("beta") && !r.text.contains("nested"), "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "path": "ci.yaml" }));
+        assert!(!r.is_error && r.text.contains("name") && r.text.contains("jobs") && !r.text.contains("runs-on"), "{}", r.text);
+
+        // Filter, limit, paths batch, directory outline, fallback, and binary rejection.
+        let r = invoke(&dir, "outline", json!({ "path": "sample.rs", "pattern": "RUN" }));
+        assert!(!r.is_error && r.text.contains("pub fn run") && !r.text.contains("struct Engine"), "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "path": "sample.rs", "limit": 2 }));
+        assert!(!r.is_error && r.structured["shown"] == 2 && r.structured["truncated"] == true, "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "paths": ["sample.rs", "tool.py"] }));
+        assert!(!r.is_error && r.text.contains("== 1/2 outline sample.rs") && r.text.contains("== 2/2 outline tool.py"), "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "path": ".", "pattern": "Handle" }));
+        assert!(!r.is_error && r.text.contains("srv.go") && r.text.contains("Handle") && !r.text.contains("sample.rs"), "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "path": "notes.xyz" }));
+        assert!(!r.is_error && r.text.contains("2 lines"), "{}", r.text);
+        let r = invoke(&dir, "outline", json!({ "path": "bin.dat" }));
+        assert!(r.is_error && r.structured["code"] == "FS_BINARY", "{}", r.text);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
