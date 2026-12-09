@@ -1313,6 +1313,440 @@ fn refs_hits_json(hits: &[RefHit]) -> Vec<Value> {
         .collect()
 }
 
+// ------------------------------------------------------------ semantic diff-symbols
+
+#[derive(Clone, Debug)]
+pub(crate) struct DiffHunk {
+    pub lo: usize,
+    pub hi: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DiffFileHunks {
+    pub path: String,
+    pub deleted: bool,
+    pub added: usize,
+    pub removed: usize,
+    pub hunks: Vec<DiffHunk>,
+}
+
+struct TouchedSymbol {
+    start: usize,
+    end: usize,
+    kind: &'static str,
+    name: String,
+    signature: String,
+    added: usize,
+    removed: usize,
+}
+
+struct DiffFileSummary {
+    path: String,
+    deleted: bool,
+    added: usize,
+    removed: usize,
+    symbols: Vec<TouchedSymbol>,
+    top_level_changes: usize,
+}
+
+struct DiffSymbolsResult {
+    rev: String,
+    raw_diff_bytes: usize,
+    total_added: usize,
+    total_removed: usize,
+    total_symbols: usize,
+    files: Vec<DiffFileSummary>,
+}
+
+fn validate_diff_rev(rev: &str) -> Result<(), FsError> {
+    if rev.is_empty() || rev.bytes().any(|b| b < 0x20 || b == 0x7f || b == b' ') {
+        return Err(FsError::arg("invalid git rev"));
+    }
+    if rev.starts_with('-') && !matches!(rev, "--staged" | "--cached") {
+        return Err(FsError::arg(format!(
+            "git option \"{rev}\" is not allowed; pass a ref, range, or --staged"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn diff_symbols(root: &Root, args: &Value) -> Result<Reply, FsError> {
+    let rev = opt_str(args, "pattern").map(str::trim).filter(|s| !s.is_empty());
+    if let Some(r) = rev {
+        validate_diff_rev(r)?;
+    }
+    let scope = path_arg(args).map(str::trim).filter(|s| !s.is_empty() && *s != ".");
+    let res = collect_diff_symbols(&root.cwd, rev, scope)?;
+    crate::stats::note_raw(res.raw_diff_bytes);
+    let text = render_diff_symbols(&res);
+    let structured = diff_symbols_json(&res, None);
+    Ok(Reply { text, structured, is_error: false })
+}
+
+/// CLI entrypoint backing `qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]`.
+pub fn diff_symbols_cli(
+    rev: Option<&str>,
+    staged: bool,
+    cwd: Option<&Path>,
+    as_json: bool,
+) -> Result<(String, usize), String> {
+    let started = Instant::now();
+    let base = match cwd {
+        Some(c) => c.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
+    };
+    let effective_rev = if staged {
+        Some("--staged")
+    } else {
+        rev.map(str::trim).filter(|s| !s.is_empty())
+    };
+    if let Some(r) = effective_rev {
+        validate_diff_rev(r).map_err(|e| e.message)?;
+    }
+    let res = collect_diff_symbols(&base, effective_rev, None).map_err(|e| e.message)?;
+    let rendered = if as_json {
+        serde_json::to_string(&diff_symbols_json(&res, Some(started.elapsed().as_millis() as u64)))
+            .map_err(|e| format!("json error: {e}"))?
+    } else {
+        render_diff_symbols(&res)
+    };
+    Ok((rendered, res.raw_diff_bytes))
+}
+
+fn run_git_capture(cwd: &Path, args: &[&str]) -> Result<String, FsError> {
+    let mut c = std::process::Command::new("git");
+    c.arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    let out = c
+        .output()
+        .map_err(|e| FsError::io("cannot run git diff", e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(FsError::new(
+            "FS_GIT_ERROR",
+            if err.is_empty() { "git diff failed".to_string() } else { err },
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn collect_diff_symbols(
+    cwd: &Path,
+    rev: Option<&str>,
+    scope: Option<&str>,
+) -> Result<DiffSymbolsResult, FsError> {
+    let top = run_git_capture(cwd, &["rev-parse", "--show-toplevel"])?;
+    let git_root = PathBuf::from(top.trim());
+    let mut git_args: Vec<&str> = vec!["diff", "--unified=0", "--no-color", "--no-ext-diff"];
+    if let Some(r) = rev {
+        if matches!(r, "--staged" | "--cached") {
+            git_args.push("--cached");
+        } else {
+            git_args.push(r);
+        }
+    }
+    if let Some(sc) = scope {
+        git_args.push("--");
+        git_args.push(sc);
+    }
+    let diff = run_git_capture(cwd, &git_args)?;
+    let raw_diff_bytes = diff.len();
+    let parsed = parse_diff_hunks(&diff);
+
+    let mut files = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let mut total_symbols = 0usize;
+
+    for df in parsed {
+        total_added += df.added;
+        total_removed += df.removed;
+        if df.deleted {
+            files.push(DiffFileSummary {
+                path: df.path,
+                deleted: true,
+                added: df.added,
+                removed: df.removed,
+                symbols: Vec::new(),
+                top_level_changes: 0,
+            });
+            continue;
+        }
+        let full = git_root.join(&df.path);
+        let syms = lang_for(&full)
+            .and_then(|lang| {
+                let bytes = fs::read(&full).ok()?;
+                if bytes.len() as u64 > MAX_GREP_FILE_BYTES {
+                    return None;
+                }
+                let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+                if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
+                    return None;
+                }
+                let text = decode_text(&bytes);
+                Some(extract_symbols(lang, &text))
+            })
+            .unwrap_or_default();
+
+        let mut sym_deltas: Vec<(usize, usize, usize)> = Vec::new(); // (sym_idx, add, rem)
+        let mut top_level_changes = 0usize;
+        for h in &df.hunks {
+            let overlapping: Vec<usize> = syms
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.start <= h.hi && h.lo <= s.end)
+                .map(|(i, _)| i)
+                .collect();
+            let leaf: Vec<usize> = overlapping
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let s = &syms[i];
+                    !overlapping.iter().any(|&j| {
+                        j != i
+                            && s.start <= syms[j].start
+                            && syms[j].end <= s.end
+                            && (s.start < syms[j].start || syms[j].end < s.end)
+                    })
+                })
+                .collect();
+            if leaf.is_empty() {
+                top_level_changes += 1;
+            } else {
+                let multi = leaf.len() > 1;
+                for idx in leaf {
+                    let ov = h.hi.min(syms[idx].end).saturating_sub(h.lo.max(syms[idx].start)) + 1;
+                    let add_n = if multi { h.added.min(ov) } else { h.added };
+                    let rem_n = if multi { h.removed.min(ov) } else { h.removed };
+                    if let Some(entry) = sym_deltas.iter_mut().find(|(k, _, _)| *k == idx) {
+                        entry.1 += add_n;
+                        entry.2 += rem_n;
+                    } else {
+                        sym_deltas.push((idx, add_n, rem_n));
+                    }
+                }
+            }
+        }
+        sym_deltas.sort_by_key(|(idx, _, _)| *idx);
+        let touched: Vec<TouchedSymbol> = sym_deltas
+            .into_iter()
+            .map(|(idx, a, r)| {
+                let s = &syms[idx];
+                TouchedSymbol {
+                    start: s.start,
+                    end: s.end,
+                    kind: s.kind,
+                    name: s.name.clone(),
+                    signature: s.signature.clone(),
+                    added: a,
+                    removed: r,
+                }
+            })
+            .collect();
+        total_symbols += touched.len();
+        files.push(DiffFileSummary {
+            path: df.path,
+            deleted: false,
+            added: df.added,
+            removed: df.removed,
+            symbols: touched,
+            top_level_changes,
+        });
+    }
+
+    Ok(DiffSymbolsResult {
+        rev: rev.unwrap_or("working-tree").to_string(),
+        raw_diff_bytes,
+        total_added,
+        total_removed,
+        total_symbols,
+        files,
+    })
+}
+
+pub(crate) fn parse_diff_hunks(diff: &str) -> Vec<DiffFileHunks> {
+    let mut files: Vec<DiffFileHunks> = Vec::new();
+    let mut cur: Option<DiffFileHunks> = None;
+    let mut cur_hunk: Option<DiffHunk> = None;
+
+    let flush_hunk = |cur: &mut Option<DiffFileHunks>, h: &mut Option<DiffHunk>| {
+        if let (Some(f), Some(hk)) = (cur.as_mut(), h.take()) {
+            f.added += hk.added;
+            f.removed += hk.removed;
+            f.hunks.push(hk);
+        }
+    };
+
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_hunk(&mut cur, &mut cur_hunk);
+            if let Some(f) = cur.take() {
+                files.push(f);
+            }
+            let path = rest
+                .split(" b/")
+                .nth(1)
+                .unwrap_or(rest)
+                .trim_matches('"')
+                .to_string();
+            cur = Some(DiffFileHunks {
+                path,
+                deleted: false,
+                added: 0,
+                removed: 0,
+                hunks: Vec::new(),
+            });
+            continue;
+        }
+        if line == "+++ /dev/null" {
+            if let Some(f) = cur.as_mut() {
+                f.deleted = true;
+            }
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("+++ b/") {
+            if let Some(f) = cur.as_mut() {
+                f.path = p.trim_matches('"').to_string();
+            }
+            continue;
+        }
+        if line.starts_with("--- ") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            flush_hunk(&mut cur, &mut cur_hunk);
+            if let Some((lo, hi)) = parse_hunk_new_range(rest) {
+                cur_hunk = Some(DiffHunk { lo, hi, added: 0, removed: 0 });
+            }
+            continue;
+        }
+        if let Some(h) = cur_hunk.as_mut() {
+            if line.starts_with('+') {
+                h.added += 1;
+            } else if line.starts_with('-') {
+                h.removed += 1;
+            }
+        }
+    }
+    flush_hunk(&mut cur, &mut cur_hunk);
+    if let Some(f) = cur.take() {
+        files.push(f);
+    }
+    files
+}
+
+fn parse_hunk_new_range(rest: &str) -> Option<(usize, usize)> {
+    let header = rest.split(" @@").next()?;
+    let plus = header.split_whitespace().find(|tok| tok.starts_with('+'))?;
+    let body = &plus[1..];
+    let (start_s, count_s) = match body.split_once(',') {
+        Some((a, b)) => (a, Some(b)),
+        None => (body, None),
+    };
+    let start: usize = start_s.parse().ok()?;
+    let count: usize = match count_s {
+        Some(c) => c.parse().ok()?,
+        None => 1,
+    };
+    let lo = start.max(1);
+    let hi = if count == 0 {
+        lo
+    } else {
+        lo.saturating_add(count - 1)
+    };
+    Some((lo, hi))
+}
+
+fn render_diff_symbols(r: &DiffSymbolsResult) -> String {
+    if r.files.is_empty() {
+        return format!("diff-symbols ({}): no changes", r.rev);
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "diff-symbols ({}, {} file(s), {} symbol(s), +{} -{} lines)",
+        r.rev,
+        r.files.len(),
+        r.total_symbols,
+        r.total_added,
+        r.total_removed
+    );
+    for f in &r.files {
+        if f.deleted {
+            let _ = writeln!(out, "{} (deleted, -{} lines)", f.path, f.removed);
+            continue;
+        }
+        let _ = writeln!(out, "{} (+{} -{})", f.path, f.added, f.removed);
+        for s in &f.symbols {
+            if s.start == s.end {
+                let _ = writeln!(out, "  {} [{}] {} (+{} -{})", s.start, s.kind, s.signature, s.added, s.removed);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {}-{} [{}] {} (+{} -{})",
+                    s.start, s.end, s.kind, s.signature, s.added, s.removed
+                );
+            }
+        }
+        if f.symbols.is_empty() && f.top_level_changes > 0 {
+            let _ = writeln!(out, "  (top-level / non-symbol changes: {} hunk(s))", f.top_level_changes);
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn diff_symbols_json(r: &DiffSymbolsResult, duration_ms: Option<u64>) -> Value {
+    let items: Vec<Value> = r
+        .files
+        .iter()
+        .map(|f| {
+            let syms: Vec<Value> = f
+                .symbols
+                .iter()
+                .map(|s| {
+                    json!({
+                        "start": s.start,
+                        "end": s.end,
+                        "kind": s.kind,
+                        "name": s.name,
+                        "signature": s.signature,
+                        "added": s.added,
+                        "removed": s.removed,
+                    })
+                })
+                .collect();
+            json!({
+                "path": f.path,
+                "status": if f.deleted { "deleted" } else { "modified" },
+                "added": f.added,
+                "removed": f.removed,
+                "symbols": syms,
+            })
+        })
+        .collect();
+    let mut obj = json!({
+        "op": "diff_symbols",
+        "rev": r.rev,
+        "files": r.files.len(),
+        "count": r.total_symbols,
+        "added": r.total_added,
+        "removed": r.total_removed,
+        "bytes": r.raw_diff_bytes,
+        "items": items,
+    });
+    if let (Some(ms), Value::Object(map)) = (duration_ms, &mut obj) {
+        map.insert("duration_ms".to_string(), json!(ms));
+    }
+    obj
+}
+
 // ------------------------------------------------------------------ braced langs
 
 struct LineBraces {

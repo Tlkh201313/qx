@@ -29,7 +29,7 @@ pub use mutate::patch_cli;
 use orient::*;
 pub use orient::{detect_verify_plan, orient_cli};
 use outline::*;
-pub use outline::{outline_cli, refs_cli, slice_cli, symbols_cli};
+pub use outline::{diff_symbols_cli, outline_cli, refs_cli, slice_cli, symbols_cli};
 use path::*;
 use read::*;
 use search::*;
@@ -37,7 +37,7 @@ pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, pri
 #[cfg(test)]
 pub(crate) use mutate::line_span_bytes;
 #[cfg(test)]
-pub(crate) use outline::{extract_symbols, line_has_code_ident, resolve_symbol_spans};
+pub(crate) use outline::{extract_symbols, line_has_code_ident, parse_diff_hunks, resolve_symbol_spans};
 #[cfg(test)]
 use tests::{invoke, tmp};
 
@@ -349,9 +349,10 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         "orient" => orient(&root, args),
         "symbols" => symbols(&root, args),
         "refs" => refs(&root, args),
+        "diff_symbols" => diff_symbols(&root, args),
         "history" => history_op(&root, args),
         _ => Err(FsError::arg(
-            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, history",
+            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, history",
         )),
     }
 }
@@ -1156,6 +1157,55 @@ fn test_compute() {
         let gp = detect_verify_plan(&go_d, false);
         assert_eq!(gp.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), vec!["go vet ./...", "go test ./..."]);
         assert_eq!(detect_verify_plan(&go_d, true).steps.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_symbols_maps_modified_hunks_to_exact_symbols_supports_staged_rev_and_blocks_flag_injection() {
+        let dir = tmp("diff-syms");
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git").current_dir(&dir).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        fs::write(
+            dir.join("lib.rs"),
+            "pub fn untouched() -> i32 {\n    1\n}\n\npub fn changed() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        run_git(&["add", "lib.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Edit only `changed`.
+        fs::write(
+            dir.join("lib.rs"),
+            "pub fn untouched() -> i32 {\n    1\n}\n\npub fn changed() -> i32 {\n    let v = 20;\n    v\n}\n",
+        )
+        .unwrap();
+
+        let r = invoke(&dir, "diff_symbols", json!({}));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["op"], "diff_symbols");
+        assert_eq!(r.structured["files"], 1);
+        assert!(r.text.contains("changed") && !r.text.contains("untouched"), "{}", r.text);
+
+        // Staged diff.
+        run_git(&["add", "lib.rs"]);
+        let rs = invoke(&dir, "diff_symbols", json!({ "pattern": "--staged" }));
+        assert!(!rs.is_error && rs.text.contains("changed") && !rs.text.contains("untouched"), "{}", rs.text);
+
+        // Committed rev diff (`HEAD~1`).
+        run_git(&["commit", "-q", "-m", "update changed"]);
+        let rr = invoke(&dir, "diff_symbols", json!({ "pattern": "HEAD~1" }));
+        assert!(!rr.is_error && rr.text.contains("changed") && !rr.text.contains("untouched"), "{}", rr.text);
+
+        // Hostile flag injection into git diff must be refused.
+        let evil = invoke(&dir, "diff_symbols", json!({ "pattern": "--output=evil.txt" }));
+        assert!(evil.is_error && evil.structured["code"] == "FS_BAD_ARG", "{}", evil.text);
+        assert!(!dir.join("evil.txt").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
