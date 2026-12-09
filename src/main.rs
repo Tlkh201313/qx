@@ -1956,9 +1956,9 @@ mod tests {
     #[test]
     fn diff_symbols_cli_subcommand_parses_flags_and_outputs_text_or_json() {
         assert!(SUBCOMMANDS.contains(&"diff-symbols"));
-        let args: Vec<String> = ["diff-symbols", "HEAD~1", "--json"].iter().map(|s| (*s).to_string()).collect();
+        let args: Vec<String> = ["diff-symbols", "--staged", "--json"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&args), 0);
-        let text: Vec<String> = ["diff-symbols", "HEAD~1"].iter().map(|s| (*s).to_string()).collect();
+        let text: Vec<String> = ["diff-symbols", "HEAD"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&text), 0);
         let bad: Vec<String> = ["diff-symbols", "--bogus"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&bad), 2);
