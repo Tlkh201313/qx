@@ -76,7 +76,7 @@ fn main() {
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
     "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols", "refs", "patch", "verify",
-    "diff-symbols",
+    "diff-symbols", "context",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -113,6 +113,7 @@ fn dispatch(args: &[String]) -> i32 {
         "patch" => patch_cmd(&args[1..]),
         "verify" => verify_cmd(&args[1..]),
         "diff-symbols" => diff_symbols_cmd(&args[1..]),
+        "context" => context_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -1516,6 +1517,63 @@ fn diff_symbols_cmd(rest: &[String]) -> i32 {
     }
 }
 
+/// `qx context [query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]`:
+/// one-shot token-budgeted AI context packer combining definitions, slices, callers, and outline/orient.
+fn context_cmd(rest: &[String]) -> i32 {
+    let mut query: Option<String> = None;
+    let mut budget: usize = 4_096;
+    let mut include: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut all = false;
+    let mut as_json = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx context [query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]");
+                return 0;
+            }
+            "--budget" | "--limit" => flag_value(a, it.next(), "a byte budget (512..65536)")
+                .and_then(|v| v.parse::<usize>().map_err(|_| format!("invalid {a} {v}")))
+                .map(|n| budget = n),
+            "--include" => flag_value(a, it.next(), "a glob").map(|v| include = Some(v.to_string())),
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            "--all" => {
+                all = true;
+                Ok(())
+            }
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ if query.is_none() => {
+                query = Some(a.clone());
+                Ok(())
+            }
+            _ => Err(format!("unexpected extra argument {a}")),
+        };
+        if let Err(e) = bad {
+            eprintln!("qx context: {e}");
+            return 2;
+        }
+    }
+    let started = Instant::now();
+    match fsops::context_cli(query.as_deref(), budget, include.as_deref(), cwd.as_deref(), all, as_json) {
+        Ok((out, raw_bytes)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            record_stat("context", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx context: {e}");
+            1
+        }
+    }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -1576,6 +1634,8 @@ USAGE
                                      auto-detect and run project check/lint/test steps with digest, redaction, and git-tree replay
   qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]
                                      semantic git diff mapping changed hunks to exact touched symbols and line deltas
+  qx context [query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]
+                                     one-shot token-budgeted AI context bundle (definitions, slices, callers, outline/orient)
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
@@ -1961,6 +2021,23 @@ mod tests {
         let text: Vec<String> = ["diff-symbols", "HEAD"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&text), 0);
         let bad: Vec<String> = ["diff-symbols", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
+    }
+
+    #[test]
+    fn context_cli_subcommand_parses_flags_and_outputs_text_or_json() {
+        assert!(SUBCOMMANDS.contains(&"context"));
+        let args: Vec<String> = ["context", "diff_symbols", "--budget", "2048", "--json"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&args), 0);
+        let text: Vec<String> = ["context", "src/main.rs", "--budget", "1024"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&text), 0);
+        let bad: Vec<String> = ["context", "--bogus"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&bad), 2);
     }
 }

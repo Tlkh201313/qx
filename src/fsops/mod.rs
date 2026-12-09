@@ -29,7 +29,7 @@ pub use mutate::patch_cli;
 use orient::*;
 pub use orient::{detect_verify_plan, orient_cli};
 use outline::*;
-pub use outline::{diff_symbols_cli, outline_cli, refs_cli, slice_cli, symbols_cli};
+pub use outline::{context_cli, diff_symbols_cli, outline_cli, refs_cli, slice_cli, symbols_cli};
 use path::*;
 use read::*;
 use search::*;
@@ -37,7 +37,7 @@ pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, pri
 #[cfg(test)]
 pub(crate) use mutate::line_span_bytes;
 #[cfg(test)]
-pub(crate) use outline::{extract_symbols, line_has_code_ident, parse_diff_hunks, resolve_symbol_spans};
+pub(crate) use outline::{extract_symbols, line_has_code_ident, pack_sections, parse_diff_hunks, resolve_symbol_spans};
 #[cfg(test)]
 use tests::{invoke, tmp};
 
@@ -350,9 +350,10 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         "symbols" => symbols(&root, args),
         "refs" => refs(&root, args),
         "diff_symbols" => diff_symbols(&root, args),
+        "context" => context(&root, args),
         "history" => history_op(&root, args),
         _ => Err(FsError::arg(
-            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, history",
+            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, context, history",
         )),
     }
 }
@@ -1206,6 +1207,63 @@ fn test_compute() {
         let evil = invoke(&dir, "diff_symbols", json!({ "pattern": "--output=evil.txt" }));
         assert!(evil.is_error && evil.structured["code"] == "FS_BAD_ARG", "{}", evil.text);
         assert!(!dir.join("evil.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_packs_symbol_file_and_repo_within_strict_budget_and_rejects_binary() {
+        let dir = tmp("ctx-pack");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "/// Computes score for 🌍.\npub fn compute_score(x: i32) -> i32 {\n    let base = x * 2;\n    base + 1\n}\n\npub fn greet_世界(n: i32) -> i32 {\n    compute_score(n)\n}\n\npub fn run_pipeline(v: i32) -> i32 {\n    let a = compute_score(v);\n    greet_世界(a)\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("blob.bin"), b"hello\0world\0binary").unwrap();
+
+        // 1. Symbol query mode: definitions + slice + callers, strictly <= budget.
+        let r = invoke(&dir, "context", json!({ "pattern": "compute_score", "limit": 1800 }));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["op"], "context");
+        assert_eq!(r.structured["mode"], "symbol");
+        assert_eq!(r.structured["budget"], 1800);
+        assert_eq!(r.structured["bytes"], r.text.len());
+        assert!(r.text.len() <= 1800, "exceeded budget: {}", r.text.len());
+        assert!(r.text.contains("compute_score") && r.text.contains("let base = x * 2;"), "{}", r.text);
+        assert!(r.text.contains("run_pipeline"), "missing caller: {}", r.text);
+
+        // 2. Tight budget must strictly hold and mark truncated.
+        let tight = invoke(&dir, "context", json!({ "pattern": "compute_score", "limit": 512 }));
+        assert!(!tight.is_error, "{}", tight.text);
+        assert!(tight.text.len() <= 512, "tight exceeded 512: {}", tight.text.len());
+        assert_eq!(tight.structured["truncated"], true);
+
+        // 3. File mode: outline + head lines within budget.
+        let rf = invoke(&dir, "context", json!({ "path": "src/lib.rs", "limit": 1500 }));
+        assert!(!rf.is_error, "{}", rf.text);
+        assert_eq!(rf.structured["mode"], "file");
+        assert!(rf.text.len() <= 1500);
+        assert!(rf.text.contains("compute_score") && rf.text.contains("run_pipeline"), "{}", rf.text);
+
+        // 4. <file>:<symbol> mode: exact slice + callers within budget.
+        let rfs = invoke(&dir, "context", json!({ "pattern": "src/lib.rs:greet_世界", "limit": 1500 }));
+        assert!(!rfs.is_error, "{}", rfs.text);
+        assert_eq!(rfs.structured["mode"], "file_symbol");
+        assert!(rfs.text.len() <= 1500);
+        assert!(rfs.text.contains("greet_世界") && rfs.text.contains("run_pipeline"), "{}", rfs.text);
+
+        // 5. Repo overview mode (no query, dir scope).
+        let rr = invoke(&dir, "context", json!({ "limit": 1500 }));
+        assert!(!rr.is_error, "{}", rr.text);
+        assert_eq!(rr.structured["mode"], "repo");
+        assert!(rr.text.len() <= 1500);
+        assert!(rr.text.contains("demo"), "{}", rr.text);
+
+        // 6. Binary file rejection.
+        let bin = invoke(&dir, "context", json!({ "path": "blob.bin" }));
+        assert!(bin.is_error && bin.structured["code"] == "FS_BINARY", "{}", bin.text);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -87,6 +87,30 @@ pub fn orient_cli(
     Ok((rendered, data.total_bytes.min(usize::MAX as u64) as usize))
 }
 
+/// Fast one-line repo badge (`name [ecosystems] (branch@sha)`) using only manifest and `.git` reads.
+pub(super) fn repo_badge(dir: &Path) -> String {
+    let project = inspect_manifests(dir);
+    let git = read_git_info(dir);
+    let mut s = project.name;
+    if let Some(v) = project.version {
+        let _ = write!(s, " v{v}");
+    }
+    if !project.ecosystems.is_empty() {
+        let _ = write!(s, " [{}]", project.ecosystems.join(", "));
+    }
+    if let Some(g) = git {
+        let _ = write!(s, " ({}@{})", g.branch, g.sha);
+    }
+    s
+}
+
+/// Compact orient text and raw byte footprint for `fs op=context` repo mode.
+pub(super) fn orient_summary_text(root: &Root, dir: &Path, all: bool) -> (String, usize) {
+    let data = collect_orient(root, dir, all, DEFAULT_TOP_ITEMS);
+    let raw = data.total_bytes.min(usize::MAX as u64) as usize;
+    (render_orient(&data), raw)
+}
+
 fn collect_orient(root: &Root, dir: &Path, all: bool, top: usize) -> OrientData {
     let git = read_git_info(dir);
     let mut project = inspect_manifests(dir);
