@@ -103,6 +103,21 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let display = root.display(&path);
     // Memory of what this server already sent: an unchanged file and a window the agent holds get a stub.
     let total = count_lines(text.as_bytes());
+    if let Some(sym_query) = opt_str(args, "symbol").map(str::trim).filter(|s| !s.is_empty()) {
+        return read_symbol(
+            &path,
+            raw,
+            &display,
+            &text,
+            version,
+            bytes.len(),
+            total,
+            sym_query,
+            args,
+            limit,
+            max_line_chars,
+        );
+    }
     let want_hi = offset.saturating_add(limit - 1).min(total);
     if read_memory_on() && !bool_arg(args, "fresh", false) && total > 0 && offset <= total
         && already_served(&path, version, offset, want_hi, max_line_chars)
@@ -148,6 +163,174 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "end_line": out.end_line,
             "truncated": out.truncated,
             "bytes": bytes.len(),
+        }),
+        is_error: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_symbol(
+    path: &Path,
+    raw: &str,
+    display: &str,
+    text: &str,
+    version: Version,
+    raw_bytes: usize,
+    total: usize,
+    sym_query: &str,
+    args: &Value,
+    limit: usize,
+    max_line_chars: usize,
+) -> Result<Reply, FsError> {
+    let Some(lang) = lang_for(path) else {
+        return Err(FsError::new(
+            "FS_NOT_FOUND",
+            format!("no outline grammar for \"{raw}\" to resolve symbol \"{sym_query}\""),
+        )
+        .fb("read"));
+    };
+    let (matches, hints) = resolve_symbol_spans(lang, text, sym_query);
+    if matches.is_empty() {
+        let hint = if hints.is_empty() {
+            String::new()
+        } else {
+            format!(" (available: {})", hints.join(", "))
+        };
+        return Err(FsError::new(
+            "FS_NOT_FOUND",
+            format!("symbol \"{sym_query}\" not found in \"{display}\"{hint}"),
+        )
+        .fb("read"));
+    }
+    let context = usize_arg(args, "context", 0, 0, 50)?;
+    if matches.len() == 1 {
+        let sym = &matches[0];
+        let lo = sym.start.saturating_sub(context).max(1);
+        let hi = (sym.end + context).min(total);
+        let span_limit = (hi.saturating_sub(lo) + 1).min(limit);
+        let want_hi = lo.saturating_add(span_limit.saturating_sub(1)).min(total);
+        if read_memory_on()
+            && !bool_arg(args, "fresh", false)
+            && total > 0
+            && lo <= total
+            && already_served(path, version, lo, want_hi, max_line_chars)
+        {
+            remember(path, version);
+            return Ok(Reply {
+                text: format!(
+                    "[qx] unchanged since your last read (symbol {sym_query}, lines {lo}-{want_hi} of {total}); fresh=true sends it again"
+                ),
+                structured: json!({
+                    "op": "read",
+                    "path": display,
+                    "symbol": sym_query,
+                    "matched": 1,
+                    "lines": 0,
+                    "total_lines": total,
+                    "start_line": lo,
+                    "end_line": want_hi,
+                    "truncated": false,
+                    "unchanged": true,
+                    "bytes": raw_bytes,
+                }),
+                is_error: false,
+            });
+        }
+        let out = render_read(display, text, lo, span_limit, max_line_chars, DEFAULT_READ_BYTES)?;
+        remember(path, version);
+        if out.lines > 0 {
+            note_served(path, version, lo, out.end_line, max_line_chars);
+        }
+        let body = format!(
+            "[symbol: {} (lines {lo}-{} of {total})]\n{}",
+            sym.signature, out.end_line, out.text
+        );
+        return Ok(Reply {
+            text: body,
+            structured: json!({
+                "op": "read",
+                "path": display,
+                "symbol": sym_query,
+                "matched": 1,
+                "name": sym.name,
+                "kind": sym.kind,
+                "signature": sym.signature,
+                "start_line": lo,
+                "end_line": out.end_line,
+                "lines": out.lines,
+                "total_lines": out.total,
+                "truncated": out.truncated,
+                "bytes": raw_bytes,
+            }),
+            is_error: false,
+        });
+    }
+
+    let lines: Vec<&str> = text.split('\n').take(total).collect();
+    let mut rem_lines = limit;
+    let mut body = String::new();
+    let mut shown_lines = 0usize;
+    let mut first_lo = 0usize;
+    let mut last_hi = 0usize;
+    let mut truncated = false;
+    let mut spans_json = Vec::new();
+    for (idx, sym) in matches.iter().enumerate() {
+        if rem_lines == 0 || body.len() >= DEFAULT_READ_BYTES {
+            truncated = true;
+            break;
+        }
+        let lo = sym.start.saturating_sub(context).max(1);
+        let hi = (sym.end + context).min(total);
+        if first_lo == 0 {
+            first_lo = lo;
+        }
+        if idx > 0 {
+            body.push('\n');
+        }
+        body.push_str(&format!("== {lo}-{hi}: {} ==\n", sym.signature));
+        let mut sym_end = lo.saturating_sub(1);
+        for n in lo..=hi {
+            if rem_lines == 0 || body.len() >= DEFAULT_READ_BYTES {
+                truncated = true;
+                break;
+            }
+            if let Some(line) = lines.get(n - 1) {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                push_usize(&mut body, n);
+                body.push_str(": ");
+                push_clipped(&mut body, line, max_line_chars);
+                body.push('\n');
+                shown_lines += 1;
+                rem_lines -= 1;
+                sym_end = n;
+                last_hi = n;
+            }
+        }
+        spans_json.push(json!({
+            "name": sym.name,
+            "kind": sym.kind,
+            "signature": sym.signature,
+            "start": sym.start,
+            "end": sym.end,
+            "slice_start": lo,
+            "slice_end": sym_end,
+        }));
+    }
+    remember(path, version);
+    Ok(Reply {
+        text: body.trim_end().to_string(),
+        structured: json!({
+            "op": "read",
+            "path": display,
+            "symbol": sym_query,
+            "matched": matches.len(),
+            "start_line": first_lo,
+            "end_line": last_hi,
+            "lines": shown_lines,
+            "total_lines": total,
+            "truncated": truncated,
+            "bytes": raw_bytes,
+            "symbols": spans_json,
         }),
         is_error: false,
     })

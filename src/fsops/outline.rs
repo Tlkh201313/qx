@@ -336,6 +336,152 @@ pub(crate) fn extract_symbols(lang: &str, text: &str) -> Vec<Symbol> {
     }
 }
 
+/// Resolve a symbol query against a file's outline symbols.
+/// Exact name match wins over case-insensitive exact match, which wins over substring match.
+/// Returns `(matched_symbols, sample_available_names)` for helpful error hints.
+pub(super) fn resolve_symbol_spans(lang: &str, text: &str, query: &str) -> (Vec<Symbol>, Vec<String>) {
+    let all = extract_symbols(lang, text);
+    let mut hints: Vec<String> = Vec::new();
+    for s in &all {
+        if !hints.contains(&s.name) {
+            hints.push(s.name.clone());
+            if hints.len() >= 8 {
+                break;
+            }
+        }
+    }
+    let mut picked: Vec<Symbol> = all.iter().filter(|s| s.name == query).cloned().collect();
+    if picked.is_empty() {
+        picked = all.iter().filter(|s| s.name.eq_ignore_ascii_case(query)).cloned().collect();
+    }
+    if picked.is_empty() {
+        let low = query.to_ascii_lowercase();
+        picked = all
+            .iter()
+            .filter(|s| {
+                s.name.to_ascii_lowercase().contains(&low) || s.signature.to_ascii_lowercase().contains(&low)
+            })
+            .cloned()
+            .collect();
+    }
+    // Drop matches strictly nested inside another matched span so we never duplicate lines.
+    let kept: Vec<Symbol> = picked
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| {
+            !picked
+                .iter()
+                .enumerate()
+                .any(|(j, o)| j != *i && o.start <= s.start && s.end <= o.end && (o.start < s.start || s.end < o.end))
+        })
+        .map(|(_, s)| s.clone())
+        .collect();
+    (kept, hints)
+}
+
+/// CLI entrypoint backing `qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]`.
+pub fn slice_cli(
+    raw_path: &str,
+    symbol: &str,
+    cwd: Option<&Path>,
+    context: usize,
+    limit: usize,
+    as_json: bool,
+) -> Result<(String, usize, usize), String> {
+    let started = Instant::now();
+    let base = match cwd {
+        Some(c) => c.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
+    };
+    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
+    let resolved = root.resolve_read(raw_path).map_err(|e| e.message)?;
+    let (bytes, _) = read_file(&resolved, "read").map_err(|e| e.message)?;
+    if bytes
+        .iter()
+        .take(8192)
+        .any(|&b| b == 0 && !(bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])))
+    {
+        return Err(format!("cannot slice \"{raw_path}\": binary data"));
+    }
+    let text = decode_text(&bytes);
+    let total = count_lines(text.as_bytes());
+    let display = root.display(&resolved);
+    let Some(lang) = lang_for(&resolved) else {
+        return Err(format!("no outline grammar for \"{raw_path}\" to resolve symbol \"{symbol}\""));
+    };
+    let (matches, hints) = resolve_symbol_spans(lang, &text, symbol);
+    if matches.is_empty() {
+        let hint = if hints.is_empty() {
+            String::new()
+        } else {
+            format!(" (available: {})", hints.join(", "))
+        };
+        return Err(format!("symbol \"{symbol}\" not found in \"{display}\"{hint}"));
+    }
+    let lines: Vec<&str> = text.split('\n').take(total).collect();
+    let ctx = context.min(50);
+    let cap = limit.clamp(1, MAX_READ_LINES);
+    let mut rem = cap;
+    let mut out = String::new();
+    let mut json_matches: Vec<Value> = Vec::new();
+    for (idx, sym) in matches.iter().enumerate() {
+        if rem == 0 {
+            break;
+        }
+        let lo = sym.start.saturating_sub(ctx).max(1);
+        let hi = (sym.end + ctx).min(total).min(lo.saturating_add(rem).saturating_sub(1));
+        let mut block = String::new();
+        for n in lo..=hi {
+            if let Some(line) = lines.get(n - 1) {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if !block.is_empty() {
+                    block.push('\n');
+                }
+                let _ = write!(block, "{n}: {line}");
+            }
+        }
+        rem = rem.saturating_sub(hi.saturating_sub(lo) + 1);
+        if as_json {
+            json_matches.push(json!({
+                "name": sym.name,
+                "kind": sym.kind,
+                "signature": sym.signature,
+                "start": sym.start,
+                "end": sym.end,
+                "slice_start": lo,
+                "slice_end": hi,
+                "text": block,
+            }));
+        } else {
+            if idx > 0 {
+                out.push('\n');
+            }
+            if matches.len() == 1 {
+                let _ = writeln!(out, "{display}:{lo}-{hi} ({})", sym.signature);
+            } else {
+                let _ = writeln!(out, "== {lo}-{hi}: {} ==", sym.signature);
+            }
+            out.push_str(&block);
+            out.push('\n');
+        }
+    }
+    let rendered = if as_json {
+        serde_json::to_string(&json!({
+            "path": display,
+            "lang": lang,
+            "total_lines": total,
+            "query": symbol,
+            "matched": matches.len(),
+            "matches": json_matches,
+            "duration_ms": started.elapsed().as_millis() as u64,
+        }))
+        .map_err(|e| format!("json error: {e}"))?
+    } else {
+        out.trim_end().to_string()
+    };
+    Ok((rendered, bytes.len(), matches.len()))
+}
+
 // ------------------------------------------------------------------ braced langs
 
 struct LineBraces {

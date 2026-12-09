@@ -75,7 +75,7 @@ fn main() {
 /// The first words `dispatch` takes as qx's own commands: `qx which git` is not `which git`.
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
-    "policy", "audit", "proxy", "squeeze", "outline",
+    "policy", "audit", "proxy", "squeeze", "outline", "slice",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -105,6 +105,7 @@ fn dispatch(args: &[String]) -> i32 {
         "audit" => audit_cmd(&args[1..]),
         "squeeze" => squeeze_cmd(&args[1..]),
         "outline" => outline_cmd(&args[1..]),
+        "slice" => slice_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -877,6 +878,69 @@ fn outline_cmd(rest: &[String]) -> i32 {
     }
 }
 
+/// `qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]` (or `<file>:<symbol>`):
+/// slice only the exact line span of the named symbol so agents skip full-file reads.
+fn slice_cmd(rest: &[String]) -> i32 {
+    let mut positional: Vec<String> = Vec::new();
+    let mut context: usize = 0;
+    let mut limit: usize = 500;
+    let mut cwd: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]");
+                return 0;
+            }
+            "--context" | "-C" => flag_num(a, it.next(), false).map(|n| context = n as usize),
+            "--limit" | "-n" => flag_num(a, it.next(), false).map(|n| limit = n as usize),
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ => {
+                positional.push(a.clone());
+                Ok(())
+            }
+        };
+        if let Err(e) = bad {
+            eprintln!("qx slice: {e}");
+            return 2;
+        }
+    }
+    let (file, symbol) = match positional.as_slice() {
+        [single] => match single.rsplit_once(':').filter(|(p, s)| p.len() > 1 && !s.is_empty()) {
+            Some((p, s)) => (p.to_string(), s.to_string()),
+            None => {
+                eprintln!("qx slice: needs <file> <symbol> (or <file>:<symbol>)");
+                return 2;
+            }
+        },
+        [file, sym] => (file.clone(), sym.clone()),
+        _ => {
+            eprintln!("qx slice: needs <file> <symbol> (or <file>:<symbol>)");
+            return 2;
+        }
+    };
+    let started = Instant::now();
+    match fsops::slice_cli(&file, &symbol, cwd.as_deref(), context, limit, as_json) {
+        Ok((out, raw_bytes, _)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            record_stat("slice", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx slice: {e}");
+            1
+        }
+    }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -923,6 +987,8 @@ USAGE
                                      digest stdin as the output of that command, which exited N (a search, path list, test or build run shrinks, cuts name the full text); else stdin with secrets redacted and colour stripped. Counted in `qx gain`; --cwd DIR also lists the command in `qx history`
   qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]
                                      code skeleton (functions, types, methods, headings) with start-end line spans
+  qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]
+                                     slice only the named symbol's exact line span (also `<file>:<symbol>`)
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
@@ -1146,5 +1212,24 @@ mod tests {
         assert_eq!(dispatch(&args), 0);
         let bad: Vec<String> = ["outline", "--bogus"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&bad), 2);
+    }
+
+    #[test]
+    fn slice_cli_subcommand_parses_flags_colon_shorthand_and_json() {
+        assert!(SUBCOMMANDS.contains(&"slice"));
+        let args: Vec<String> = ["slice", "src/runmem.rs", "seen", "--json"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&args), 0);
+        let colon: Vec<String> = ["slice", "src/runmem.rs:table", "--context", "1"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&colon), 0);
+        let bad: Vec<String> = ["slice", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
+        let missing: Vec<String> = ["slice", "src/runmem.rs"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&missing), 2);
     }
 }
