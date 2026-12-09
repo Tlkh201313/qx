@@ -75,7 +75,7 @@ fn main() {
 /// The first words `dispatch` takes as qx's own commands: `qx which git` is not `which git`.
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
-    "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols", "patch",
+    "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols", "refs", "patch",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -108,6 +108,7 @@ fn dispatch(args: &[String]) -> i32 {
         "slice" => slice_cmd(&args[1..]),
         "orient" => orient_cmd(&args[1..]),
         "symbols" => symbols_cmd(&args[1..]),
+        "refs" => refs_cmd(&args[1..]),
         "patch" => patch_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
@@ -1058,6 +1059,68 @@ fn symbols_cmd(rest: &[String]) -> i32 {
     }
 }
 
+/// `qx refs <symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`:
+/// workspace-wide whole-word reference/caller finder with enclosing symbol attribution.
+fn refs_cmd(rest: &[String]) -> i32 {
+    let mut positional: Vec<String> = Vec::new();
+    let mut include: Option<String> = None;
+    let mut limit: usize = 100;
+    let mut cwd: Option<PathBuf> = None;
+    let mut all = false;
+    let mut as_json = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let bad = match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: qx refs <symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]");
+                return 0;
+            }
+            "--include" | "-i" => flag_value(a, it.next(), "a glob pattern").map(|v| include = Some(v.clone())),
+            "--limit" | "-n" => flag_num(a, it.next(), false).map(|n| limit = n as usize),
+            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
+            "--all" => {
+                all = true;
+                Ok(())
+            }
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
+            _ => {
+                positional.push(a.clone());
+                Ok(())
+            }
+        };
+        if let Err(e) = bad {
+            eprintln!("qx refs: {e}");
+            return 2;
+        }
+    }
+    let (query, dir) = match positional.as_slice() {
+        [q] => (q.as_str(), None),
+        [q, d] => (q.as_str(), Some(d.as_str())),
+        _ => {
+            eprintln!("qx refs: needs <symbol> [dir]");
+            return 2;
+        }
+    };
+    let started = Instant::now();
+    match fsops::refs_cli(query, dir, include.as_deref(), cwd.as_deref(), limit, all, as_json) {
+        Ok((out, raw_bytes, _)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            record_stat("refs", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx refs: {e}");
+            1
+        }
+    }
+}
+
 /// `qx patch <file> <symbol> [--text STR | --file PATH | --stdin] [--dry-run] [--cwd DIR]`:
 /// atomically replace one uniquely matched symbol definition without passing `old_string`.
 fn patch_cmd(rest: &[String]) -> i32 {
@@ -1197,6 +1260,8 @@ USAGE
                                      one-shot repo orientation (stack, git, commands, dirs, entries, hotspots)
   qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR]
                                      workspace-wide jump-to-definition search (ranked, skips callsites)
+  qx refs <symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR]
+                                     workspace-wide caller/reference finder with enclosing symbol (skips comments/strings)
   qx patch <file> <symbol> (--text STR | --file PATH | --stdin) [--dry-run] [--cwd DIR]
                                      atomically replace one symbol definition without old_string (also `<file>:<symbol>`)
   qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
@@ -1515,5 +1580,24 @@ mod tests {
         let bad: Vec<String> = ["patch", "--bogus"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(dispatch(&bad), 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refs_cli_subcommand_parses_flags_and_outputs_text_or_json() {
+        assert!(SUBCOMMANDS.contains(&"refs"));
+        let args: Vec<String> = ["refs", "resolve_symbol_spans", "src", "--json"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&args), 0);
+        let inc: Vec<String> = ["refs", "write_protected", "src", "--include", "*.rs", "--limit", "10"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(dispatch(&inc), 0);
+        let bad: Vec<String> = ["refs", "--bogus"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&bad), 2);
+        let missing: Vec<String> = ["refs"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(dispatch(&missing), 2);
     }
 }

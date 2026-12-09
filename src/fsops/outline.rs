@@ -13,6 +13,8 @@ const DEFAULT_OUTLINE_FILES: usize = 32;
 const MAX_OUTLINE_FILES: usize = 100;
 const DEFAULT_SYMBOLS_LIMIT: usize = 50;
 const MAX_SYMBOLS_LIMIT: usize = 500;
+const DEFAULT_REFS_LIMIT: usize = 100;
+const MAX_REFS_LIMIT: usize = 500;
 const MAX_SIG_CHARS: usize = 140;
 
 #[derive(Clone, Debug)]
@@ -814,6 +816,498 @@ fn symbols_hits_json(hits: &[SymbolHit]) -> Vec<Value> {
                 "kind": h.kind,
                 "name": h.name,
                 "signature": h.signature,
+            })
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------ workspace refs
+
+struct RefHit {
+    is_def: bool,
+    path: String,
+    line: usize,
+    enclosing: Option<String>,
+    snippet: String,
+}
+
+struct RefsResult {
+    query: String,
+    scope: String,
+    scanned_files: usize,
+    raw_bytes: usize,
+    definitions: usize,
+    references: usize,
+    shown: Vec<RefHit>,
+    truncated: bool,
+}
+
+pub(super) fn refs(root: &Root, args: &Value) -> Result<Reply, FsError> {
+    let raw = path_arg(args).unwrap_or(".");
+    let query = req_str(args, "pattern")?.trim();
+    if query.is_empty() {
+        return Err(FsError::arg("pattern must be a non-empty symbol name"));
+    }
+    let include = opt_str(args, "include").map(str::trim).filter(|s| !s.is_empty());
+    let limit = usize_arg(
+        args,
+        if args.get("limit").is_some() { "limit" } else { "max_results" },
+        DEFAULT_REFS_LIMIT,
+        1,
+        MAX_REFS_LIMIT,
+    )?;
+    let all = bool_arg(args, "all", false);
+    let target = root.resolve_read(raw).map_err(|e| e.fb("grep"))?;
+    let res = collect_refs(root, &target, raw, query, include, limit, all)?;
+    crate::stats::note_raw(res.raw_bytes);
+    let text = render_refs(&res);
+    let structured = json!({
+        "op": "refs",
+        "path": res.scope,
+        "query": res.query,
+        "files": res.scanned_files,
+        "definitions": res.definitions,
+        "references": res.references,
+        "count": res.definitions + res.references,
+        "shown": res.shown.len(),
+        "truncated": res.truncated,
+        "bytes": res.raw_bytes,
+        "items": refs_hits_json(&res.shown),
+    });
+    Ok(Reply { text, structured, is_error: false })
+}
+
+/// CLI entrypoint backing `qx refs <symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`.
+pub fn refs_cli(
+    query: &str,
+    raw_path: Option<&str>,
+    include: Option<&str>,
+    cwd: Option<&Path>,
+    limit: usize,
+    all: bool,
+    as_json: bool,
+) -> Result<(String, usize, usize), String> {
+    let started = Instant::now();
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("symbol name must be non-empty".to_string());
+    }
+    let base = match cwd {
+        Some(c) => c.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
+    };
+    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
+    let raw = raw_path.unwrap_or(".");
+    let target = root.resolve_read(raw).map_err(|e| e.message)?;
+    let limit = limit.clamp(1, MAX_REFS_LIMIT);
+    let inc = include.map(str::trim).filter(|s| !s.is_empty());
+    let res = collect_refs(&root, &target, raw, q, inc, limit, all).map_err(|e| e.message)?;
+    let total = res.definitions + res.references;
+    let rendered = if as_json {
+        serde_json::to_string(&json!({
+            "path": res.scope,
+            "query": res.query,
+            "files": res.scanned_files,
+            "definitions": res.definitions,
+            "references": res.references,
+            "count": total,
+            "shown": res.shown.len(),
+            "truncated": res.truncated,
+            "items": refs_hits_json(&res.shown),
+            "duration_ms": started.elapsed().as_millis() as u64,
+        }))
+        .map_err(|e| format!("json error: {e}"))?
+    } else {
+        render_refs(&res)
+    };
+    Ok((rendered, res.raw_bytes, total))
+}
+
+fn is_code_ref_lang(lang: &str) -> bool {
+    !matches!(lang, "markdown" | "toml" | "yaml" | "json")
+}
+
+fn collect_refs(
+    root: &Root,
+    target: &Path,
+    raw: &str,
+    query: &str,
+    include: Option<&str>,
+    limit: usize,
+    all: bool,
+) -> Result<RefsResult, FsError> {
+    let md = fs::metadata(target).map_err(|e| FsError::io(format!("cannot read \"{raw}\""), e).fb("grep"))?;
+    let mut files: Vec<PathBuf> = if md.is_file() {
+        if lang_for(target).is_some() {
+            vec![target.to_path_buf()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        let cache_dirs: Vec<String> = if all {
+            Vec::new()
+        } else {
+            fs::read_dir(target)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    (p.is_dir() && p.join("CACHEDIR.TAG").is_file())
+                        .then(|| format!("{}/", e.file_name().to_string_lossy()))
+                })
+                .collect()
+        };
+        let (buckets, _skipped) = walk_files(target, all, Vec::new, |acc, p, _| {
+            if !lang_for(p).is_some_and(is_code_ref_lang) {
+                return;
+            }
+            if !cache_dirs.is_empty() {
+                let rel = p.strip_prefix(target).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                if cache_dirs.iter().any(|c| rel.starts_with(c)) {
+                    return;
+                }
+            }
+            acc.push(p.to_path_buf());
+        });
+        buckets.into_iter().flatten().collect()
+    };
+
+    if let Some(inc) = include {
+        let rel_to = if md.is_file() { root.cwd.as_path() } else { target };
+        filter_paths_by_include(&mut files, rel_to, inc)?;
+    }
+
+    let scanned_files = files.len();
+    let q_bytes = query.as_bytes();
+    let threads = if files.len() <= 8 {
+        1
+    } else {
+        fs_threads().min(files.len())
+    };
+
+    let scan_one = |path: &Path| -> (usize, Vec<RefHit>) {
+        let Some(lang) = lang_for(path) else {
+            return (0, Vec::new());
+        };
+        let Ok(meta) = fs::metadata(path) else {
+            return (0, Vec::new());
+        };
+        if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
+            return (0, Vec::new());
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return (0, Vec::new());
+        };
+        let raw_len = bytes.len();
+        let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+        if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
+            return (0, Vec::new());
+        }
+        // Fast exact-byte pre-filter skips >95% of non-matching files before symbol parsing.
+        if !is_utf16 && !contains_exact_bytes(&bytes, q_bytes) {
+            return (raw_len, Vec::new());
+        }
+        let text = decode_text(&bytes);
+        let syms = extract_symbols(lang, &text);
+        let disp = root.display(path);
+        let mut out = Vec::new();
+        let mut in_block_comment = false;
+        for (idx, line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            if !line_has_code_ident(lang, line, query, &mut in_block_comment) {
+                continue;
+            }
+            let is_def = syms.iter().any(|s| s.start == line_no && s.name == query);
+            let enclosing = if is_def {
+                Some(query.to_string())
+            } else {
+                syms.iter()
+                    .filter(|s| s.start <= line_no && line_no <= s.end)
+                    .max_by(|a, b| a.depth.cmp(&b.depth).then_with(|| (b.end - b.start).cmp(&(a.end - a.start))))
+                    .map(|s| s.name.clone())
+            };
+            let snippet = clip_ref_line(line.trim());
+            out.push(RefHit {
+                is_def,
+                path: disp.clone(),
+                line: line_no,
+                enclosing,
+                snippet,
+            });
+        }
+        (raw_len, out)
+    };
+
+    let (mut raw_bytes, mut hits) = (0usize, Vec::new());
+    if threads <= 1 {
+        for p in &files {
+            let (b, mut h) = scan_one(p);
+            raw_bytes = raw_bytes.saturating_add(b);
+            hits.append(&mut h);
+        }
+    } else {
+        let chunk = files.len().div_ceil(threads);
+        let scan_ref = &scan_one;
+        let parts: Vec<(usize, Vec<RefHit>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk)
+                .map(|slice| {
+                    s.spawn(move || {
+                        let mut b_sum = 0usize;
+                        let mut local = Vec::new();
+                        for p in slice {
+                            let (b, mut h) = scan_ref(p);
+                            b_sum = b_sum.saturating_add(b);
+                            local.append(&mut h);
+                        }
+                        (b_sum, local)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for (b, mut h) in parts {
+            raw_bytes = raw_bytes.saturating_add(b);
+            hits.append(&mut h);
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.is_def
+            .cmp(&a.is_def)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    let definitions = hits.iter().filter(|h| h.is_def).count();
+    let references = hits.len() - definitions;
+    let truncated = hits.len() > limit;
+    hits.truncate(limit);
+
+    Ok(RefsResult {
+        query: query.to_string(),
+        scope: root.display(target),
+        scanned_files,
+        raw_bytes,
+        definitions,
+        references,
+        shown: hits,
+        truncated,
+    })
+}
+
+fn contains_exact_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let limit = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// True when `needle` appears as a whole-word identifier outside strings and comments on `line`,
+/// updating `in_block_comment` across lines.
+pub(crate) fn line_has_code_ident(lang: &str, line: &str, needle: &str, in_block_comment: &mut bool) -> bool {
+    let b = line.as_bytes();
+    let n = b.len();
+    let ps = lang == "powershell";
+    let py = lang == "python";
+    let rust = lang == "rust";
+    let go = lang == "go";
+    let mut i = 0usize;
+    let mut seg_start: Option<usize> = None;
+    let mut found = false;
+
+    let check_seg = |start: usize, end: usize| -> bool {
+        if start >= end || !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+            return false;
+        }
+        let seg = &line[start..end];
+        for (off, _) in seg.match_indices(needle) {
+            let abs_start = start + off;
+            let abs_end = abs_start + needle.len();
+            let before_ok = !line[..abs_start].chars().next_back().is_some_and(is_ident_char);
+            let after_ok = !line[abs_end..].chars().next().is_some_and(is_ident_char);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        false
+    };
+
+    while i < n {
+        if *in_block_comment {
+            let ends = i + 1 < n
+                && ((ps && b[i] == b'#' && b[i + 1] == b'>') || (!ps && !py && b[i] == b'*' && b[i + 1] == b'/'));
+            if ends {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let c = b[i];
+        // Line comments stop the rest of the line.
+        if (py && c == b'#') || (ps && c == b'#' && !(i + 1 < n && b[i + 1] == b'>')) {
+            break;
+        }
+        if !ps && !py && c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            break;
+        }
+        // Block comment start.
+        let starts_block = (ps && c == b'<' && i + 1 < n && b[i + 1] == b'#')
+            || (!ps && !py && c == b'/' && i + 1 < n && b[i + 1] == b'*');
+        if starts_block {
+            if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
+                found = true;
+            }
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        // Double-quoted or backtick string literal.
+        if c == b'"' || (!ps && c == b'`') {
+            if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
+                found = true;
+            }
+            let quote = c;
+            i += 1;
+            while i < n {
+                let is_esc = (!ps && b[i] == b'\\' && !(go && quote == b'`')) || (ps && b[i] == b'`');
+                if is_esc {
+                    i += 2;
+                } else if b[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Single-quoted string (with Rust lifetime safety).
+        if c == b'\'' {
+            if rust {
+                if i + 1 < n && b[i + 1] == b'\\' {
+                    if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
+                        found = true;
+                    }
+                    i += 2;
+                    while i < n && b[i] != b'\'' {
+                        i += 1;
+                    }
+                    if i < n {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 2 < n && b[i + 2] == b'\'' {
+                    if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
+                        found = true;
+                    }
+                    i += 3;
+                    continue;
+                }
+                if seg_start.is_none() {
+                    seg_start = Some(i);
+                }
+                i += 1;
+                continue;
+            }
+            if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
+                found = true;
+            }
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && !ps {
+                    i += 2;
+                } else if b[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if seg_start.is_none() {
+            seg_start = Some(i);
+        }
+        i += 1;
+    }
+    if seg_start.is_some_and(|s| !found && check_seg(s, i)) {
+        found = true;
+    }
+    found
+}
+
+fn clip_ref_line(s: &str) -> String {
+    if s.len() <= MAX_SIG_CHARS {
+        s.to_string()
+    } else {
+        let mut end = MAX_SIG_CHARS - 3;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &s[..end])
+    }
+}
+
+fn render_refs(res: &RefsResult) -> String {
+    if res.shown.is_empty() {
+        return format!("no references to \"{}\" under {}", res.query, res.scope);
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}: {} def(s), {} ref(s) across {} files",
+        res.query, res.definitions, res.references, res.scanned_files
+    );
+    for h in &res.shown {
+        if h.is_def {
+            let _ = writeln!(out, "{}:{} [def] {}", h.path, h.line, h.snippet);
+        } else if let Some(enc) = &h.enclosing {
+            let _ = writeln!(out, "{}:{} [in {enc}] {}", h.path, h.line, h.snippet);
+        } else {
+            let _ = writeln!(out, "{}:{} [top] {}", h.path, h.line, h.snippet);
+        }
+    }
+    if res.truncated {
+        let _ = writeln!(
+            out,
+            "[qx] showing {} of {} occurrences; raise limit or pass include/path",
+            res.shown.len(),
+            res.definitions + res.references
+        );
+    }
+    out.trim_end().to_string()
+}
+
+fn refs_hits_json(hits: &[RefHit]) -> Vec<Value> {
+    hits.iter()
+        .map(|h| {
+            json!({
+                "path": h.path,
+                "line": h.line,
+                "kind": if h.is_def { "def" } else { "ref" },
+                "enclosing": h.enclosing,
+                "text": h.snippet,
             })
         })
         .collect()

@@ -29,7 +29,7 @@ pub use mutate::patch_cli;
 use orient::*;
 pub use orient::orient_cli;
 use outline::*;
-pub use outline::{outline_cli, slice_cli, symbols_cli};
+pub use outline::{outline_cli, refs_cli, slice_cli, symbols_cli};
 use path::*;
 use read::*;
 use search::*;
@@ -37,7 +37,7 @@ pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, pri
 #[cfg(test)]
 pub(crate) use mutate::line_span_bytes;
 #[cfg(test)]
-pub(crate) use outline::{extract_symbols, resolve_symbol_spans};
+pub(crate) use outline::{extract_symbols, line_has_code_ident, resolve_symbol_spans};
 #[cfg(test)]
 use tests::{invoke, tmp};
 
@@ -348,9 +348,10 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         "outline" => outline(&root, args),
         "orient" => orient(&root, args),
         "symbols" => symbols(&root, args),
+        "refs" => refs(&root, args),
         "history" => history_op(&root, args),
         _ => Err(FsError::arg(
-            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, history",
+            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, history",
         )),
     }
 }
@@ -1066,6 +1067,56 @@ fn test_compute() {
 
         let rp = invoke(&dir, "read", json!({ "path": "uni.py", "symbol": "café" }));
         assert!(!rp.is_error && rp.structured["name"] == "café", "{}", rp.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refs_op_attributes_callers_enforces_word_boundaries_skips_comments_and_separates_defs() {
+        let dir = tmp("refs-ws");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+
+        fs::write(
+            dir.join("src/core.rs"),
+            "pub fn parse(s: &str) -> usize {\n    s.len()\n}\n\npub fn parse_fast(s: &str) -> usize {\n    parse(s)\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/app.rs"),
+            "// parse comment must be ignored\npub fn run_app() -> usize {\n    let x = \"parse in string\";\n    parse(x)\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("web/use.ts"),
+            "export function boot() {\n    return parse(\"hi\");\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("node_modules/pkg/a.ts"), "parse(\"ignored\");\n").unwrap();
+
+        let r = invoke(&dir, "refs", json!({ "pattern": "parse" }));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["op"], "refs");
+        assert_eq!(r.structured["definitions"], 1, "{}", r.text);
+        assert_eq!(r.structured["references"], 3, "{}", r.text);
+        assert!(r.text.contains("src/core.rs:1 [def]"), "{}", r.text);
+        assert!(r.text.contains("in parse_fast"), "{}", r.text);
+        assert!(r.text.contains("in run_app"), "{}", r.text);
+        assert!(r.text.contains("in boot"), "{}", r.text);
+        assert!(!r.text.contains("comment must be ignored"), "{}", r.text);
+        assert!(!r.text.contains("parse in string"), "{}", r.text);
+        assert!(!r.text.contains("node_modules"), "{}", r.text);
+
+        let ri = invoke(&dir, "refs", json!({ "pattern": "parse", "include": "*.rs" }));
+        assert!(!ri.is_error && ri.structured["references"] == 2, "{}", ri.text);
+        assert!(!ri.text.contains("web/use.ts"), "{}", ri.text);
+
+        let rl = invoke(&dir, "refs", json!({ "pattern": "parse", "limit": 2 }));
+        assert!(!rl.is_error && rl.structured["shown"] == 2 && rl.structured["truncated"] == true, "{}", rl.text);
+
+        let missing = invoke(&dir, "refs", json!({}));
+        assert!(missing.is_error && missing.structured["code"] == "FS_BAD_ARG", "{}", missing.text);
 
         let _ = fs::remove_dir_all(&dir);
     }
