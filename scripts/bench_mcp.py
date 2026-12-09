@@ -75,7 +75,7 @@ CASES = [
     ("fs grep literal 'fn main'", "fs", {"op": "grep", "pattern": "fn main", "cwd": cwd}),
     ("fs grep regex Regex::new", "fs", {"op": "grep", "pattern": "Regex::new\\(", "cwd": cwd}),
     ("fs grep common 'let '", "fs", {"op": "grep", "pattern": "let ", "path": "src", "cwd": cwd}),
-    ("fs batch 5 reads", "fs", {"cwd": cwd, "paths": ["Cargo.toml", "Map.md", "Goal.md", "CLAUDE.md", "Gatcha.md"]}),
+    ("fs batch 5 reads", "fs", {"cwd": cwd, "paths": ["Cargo.toml", "README.md", "LICENSE", "src/runmem.rs", "src/warmup.rs"]}),
 ]
 N = 12
 INPROC = {"run echo (builtin)", "run ls (builtin)", "fs read Cargo.toml", "fs stat"}
