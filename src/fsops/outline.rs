@@ -11,6 +11,8 @@ const DEFAULT_OUTLINE_LIMIT: usize = 200;
 const MAX_OUTLINE_LIMIT: usize = 1_000;
 const DEFAULT_OUTLINE_FILES: usize = 32;
 const MAX_OUTLINE_FILES: usize = 100;
+const DEFAULT_SYMBOLS_LIMIT: usize = 50;
+const MAX_SYMBOLS_LIMIT: usize = 500;
 const MAX_SIG_CHARS: usize = 140;
 
 #[derive(Clone, Debug)]
@@ -480,6 +482,341 @@ pub fn slice_cli(
         out.trim_end().to_string()
     };
     Ok((rendered, bytes.len(), matches.len()))
+}
+
+// ------------------------------------------------------------ workspace symbols
+
+struct SymbolHit {
+    tier: u8,
+    path: String,
+    start: usize,
+    end: usize,
+    kind: &'static str,
+    name: String,
+    signature: String,
+}
+
+struct SymbolsResult {
+    query: String,
+    scope: String,
+    scanned_files: usize,
+    raw_bytes: usize,
+    total_matches: usize,
+    shown: Vec<SymbolHit>,
+    truncated: bool,
+}
+
+pub(super) fn symbols(root: &Root, args: &Value) -> Result<Reply, FsError> {
+    let raw = path_arg(args).unwrap_or(".");
+    let query = opt_str(args, "pattern").map(str::trim).filter(|s| !s.is_empty());
+    let include = opt_str(args, "include").map(str::trim).filter(|s| !s.is_empty());
+    let limit = usize_arg(
+        args,
+        if args.get("limit").is_some() { "limit" } else { "max_results" },
+        DEFAULT_SYMBOLS_LIMIT,
+        1,
+        MAX_SYMBOLS_LIMIT,
+    )?;
+    let all = bool_arg(args, "all", false);
+    let target = root.resolve_read(raw).map_err(|e| e.fb("grep"))?;
+    let res = collect_symbols(root, &target, raw, query, include, limit, all)?;
+    crate::stats::note_raw(res.raw_bytes);
+    let text = render_symbols(&res);
+    let structured = json!({
+        "op": "symbols",
+        "path": res.scope,
+        "query": res.query,
+        "files": res.scanned_files,
+        "count": res.total_matches,
+        "shown": res.shown.len(),
+        "truncated": res.truncated,
+        "bytes": res.raw_bytes,
+        "symbols": symbols_hits_json(&res.shown),
+    });
+    Ok(Reply { text, structured, is_error: false })
+}
+
+/// CLI entrypoint backing `qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`.
+pub fn symbols_cli(
+    query: Option<&str>,
+    raw_path: Option<&str>,
+    include: Option<&str>,
+    cwd: Option<&Path>,
+    limit: usize,
+    all: bool,
+    as_json: bool,
+) -> Result<(String, usize, usize), String> {
+    let started = Instant::now();
+    let base = match cwd {
+        Some(c) => c.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
+    };
+    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
+    let raw = raw_path.unwrap_or(".");
+    let target = root.resolve_read(raw).map_err(|e| e.message)?;
+    let limit = limit.clamp(1, MAX_SYMBOLS_LIMIT);
+    let q = query.map(str::trim).filter(|s| !s.is_empty());
+    let inc = include.map(str::trim).filter(|s| !s.is_empty());
+    let res = collect_symbols(&root, &target, raw, q, inc, limit, all).map_err(|e| e.message)?;
+    let rendered = if as_json {
+        serde_json::to_string(&json!({
+            "path": res.scope,
+            "query": res.query,
+            "files": res.scanned_files,
+            "count": res.total_matches,
+            "shown": res.shown.len(),
+            "truncated": res.truncated,
+            "symbols": symbols_hits_json(&res.shown),
+            "duration_ms": started.elapsed().as_millis() as u64,
+        }))
+        .map_err(|e| format!("json error: {e}"))?
+    } else {
+        render_symbols(&res)
+    };
+    Ok((rendered, res.raw_bytes, res.total_matches))
+}
+
+fn collect_symbols(
+    root: &Root,
+    target: &Path,
+    raw: &str,
+    query: Option<&str>,
+    include: Option<&str>,
+    limit: usize,
+    all: bool,
+) -> Result<SymbolsResult, FsError> {
+    let md = fs::metadata(target).map_err(|e| FsError::io(format!("cannot read \"{raw}\""), e).fb("grep"))?;
+    let mut files: Vec<PathBuf> = if md.is_file() {
+        if lang_for(target).is_some() {
+            vec![target.to_path_buf()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        let cache_dirs: Vec<String> = if all {
+            Vec::new()
+        } else {
+            fs::read_dir(target)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    (p.is_dir() && p.join("CACHEDIR.TAG").is_file())
+                        .then(|| format!("{}/", e.file_name().to_string_lossy()))
+                })
+                .collect()
+        };
+        let (buckets, _skipped) = walk_files(target, all, Vec::new, |acc, p, _| {
+            if lang_for(p).is_none() {
+                return;
+            }
+            if !cache_dirs.is_empty() {
+                let rel = p.strip_prefix(target).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                if cache_dirs.iter().any(|c| rel.starts_with(c)) {
+                    return;
+                }
+            }
+            acc.push(p.to_path_buf());
+        });
+        buckets.into_iter().flatten().collect()
+    };
+
+    if let Some(inc) = include {
+        let rel_to = if md.is_file() { root.cwd.as_path() } else { target };
+        filter_paths_by_include(&mut files, rel_to, inc)?;
+    }
+
+    let scanned_files = files.len();
+    let q_low = query.map(str::to_ascii_lowercase);
+    let q_bytes = q_low.as_deref().map(str::as_bytes);
+    let threads = if files.len() <= 8 {
+        1
+    } else {
+        fs_threads().min(files.len())
+    };
+
+    let scan_one = |path: &Path| -> (usize, Vec<SymbolHit>) {
+        let Some(lang) = lang_for(path) else {
+            return (0, Vec::new());
+        };
+        let Ok(meta) = fs::metadata(path) else {
+            return (0, Vec::new());
+        };
+        if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
+            return (0, Vec::new());
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return (0, Vec::new());
+        };
+        let raw_len = bytes.len();
+        let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+        if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
+            return (0, Vec::new());
+        }
+        // Fast ASCII case-insensitive pre-filter skips >95% of non-matching files before parsing.
+        if !is_utf16 && q_bytes.is_some_and(|nb| !contains_ascii_ci(&bytes, nb)) {
+            return (raw_len, Vec::new());
+        }
+        let text = decode_text(&bytes);
+        let syms = extract_symbols(lang, &text);
+        let disp = root.display(path);
+        let mut out = Vec::new();
+        for s in syms {
+            if let Some(tier) = rank_symbol(&s, query, q_low.as_deref()) {
+                out.push(SymbolHit {
+                    tier,
+                    path: disp.clone(),
+                    start: s.start,
+                    end: s.end,
+                    kind: s.kind,
+                    name: s.name,
+                    signature: s.signature,
+                });
+            }
+        }
+        (raw_len, out)
+    };
+
+    let (mut raw_bytes, mut hits) = (0usize, Vec::new());
+    if threads <= 1 {
+        for p in &files {
+            let (b, mut h) = scan_one(p);
+            raw_bytes = raw_bytes.saturating_add(b);
+            hits.append(&mut h);
+        }
+    } else {
+        let chunk = files.len().div_ceil(threads);
+        let scan_ref = &scan_one;
+        let parts: Vec<(usize, Vec<SymbolHit>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk)
+                .map(|slice| {
+                    s.spawn(move || {
+                        let mut b_sum = 0usize;
+                        let mut local = Vec::new();
+                        for p in slice {
+                            let (b, mut h) = scan_ref(p);
+                            b_sum = b_sum.saturating_add(b);
+                            local.append(&mut h);
+                        }
+                        (b_sum, local)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for (b, mut h) in parts {
+            raw_bytes = raw_bytes.saturating_add(b);
+            hits.append(&mut h);
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let total_matches = hits.len();
+    let truncated = total_matches > limit;
+    hits.truncate(limit);
+
+    Ok(SymbolsResult {
+        query: query.unwrap_or("").to_string(),
+        scope: root.display(target),
+        scanned_files,
+        raw_bytes,
+        total_matches,
+        shown: hits,
+        truncated,
+    })
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_up = first.to_ascii_uppercase();
+    let limit = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first || b == first_up)
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn rank_symbol(s: &Symbol, query: Option<&str>, q_low: Option<&str>) -> Option<u8> {
+    let (Some(q), Some(low)) = (query, q_low) else {
+        return Some(0);
+    };
+    if s.name == q {
+        Some(0)
+    } else if s.name.eq_ignore_ascii_case(q) {
+        Some(1)
+    } else if s.name.to_ascii_lowercase().starts_with(low) {
+        Some(2)
+    } else if s.name.to_ascii_lowercase().contains(low) {
+        Some(3)
+    } else if s.signature.to_ascii_lowercase().contains(low) {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+fn render_symbols(res: &SymbolsResult) -> String {
+    if res.shown.is_empty() {
+        return if res.query.is_empty() {
+            format!("no symbols found under {}", res.scope)
+        } else {
+            format!("no symbol definitions matching \"{}\" under {}", res.query, res.scope)
+        };
+    }
+    let mut out = String::new();
+    for h in &res.shown {
+        if h.start == h.end {
+            let _ = writeln!(out, "{}:{} [{}] {}", h.path, h.start, h.kind, h.signature);
+        } else {
+            let _ = writeln!(out, "{}:{}-{} [{}] {}", h.path, h.start, h.end, h.kind, h.signature);
+        }
+    }
+    if res.truncated {
+        let _ = writeln!(
+            out,
+            "[qx] showing {} of {} symbol definitions; raise limit or pass include/path",
+            res.shown.len(),
+            res.total_matches
+        );
+    }
+    out.trim_end().to_string()
+}
+
+fn symbols_hits_json(hits: &[SymbolHit]) -> Vec<Value> {
+    hits.iter()
+        .map(|h| {
+            json!({
+                "path": h.path,
+                "start": h.start,
+                "end": h.end,
+                "kind": h.kind,
+                "name": h.name,
+                "signature": h.signature,
+            })
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------ braced langs

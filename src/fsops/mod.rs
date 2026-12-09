@@ -28,7 +28,7 @@ use mutate::*;
 use orient::*;
 pub use orient::orient_cli;
 use outline::*;
-pub use outline::{outline_cli, slice_cli};
+pub use outline::{outline_cli, slice_cli, symbols_cli};
 use path::*;
 use read::*;
 use search::*;
@@ -342,9 +342,10 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         "stat" => stat(&root, args),
         "outline" => outline(&root, args),
         "orient" => orient(&root, args),
+        "symbols" => symbols(&root, args),
         "history" => history_op(&root, args),
         _ => Err(FsError::arg(
-            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, history",
+            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, history",
         )),
     }
 }
@@ -890,5 +891,70 @@ fn test_compute() {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&wt);
         let _ = fs::remove_dir_all(&real_git);
+    }
+
+    #[test]
+    fn symbols_op_finds_definitions_ranks_exact_first_filters_by_include_and_skips_callsites() {
+        let dir = tmp("symbols-ws");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+
+        fs::write(
+            dir.join("src/engine.rs"),
+            "pub struct Router;\n\nimpl Router {\n    pub fn dispatch(&self) -> i32 {\n        1\n    }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/caller.rs"),
+            "pub fn boot(r: &Router) {\n    // dispatch comment\n    let _ = r.dispatch();\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/extra.rs"), "pub fn dispatch_fast() -> i32 {\n    2\n}\n").unwrap();
+        fs::write(
+            dir.join("web/app.ts"),
+            "export function dispatchEvent(id: number) {\n    return id;\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("node_modules/pkg/index.ts"), "export function dispatch() {}\n").unwrap();
+
+        // Exact match ranks first; callsites and generated dirs are excluded.
+        let r = invoke(&dir, "symbols", json!({ "pattern": "dispatch" }));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["op"], "symbols");
+        assert_eq!(r.structured["count"], 3);
+        let syms = r.structured["symbols"].as_array().unwrap();
+        assert_eq!(syms[0]["name"], "dispatch");
+        assert_eq!(syms[0]["path"], "src/engine.rs");
+        assert!(r.text.contains("src/engine.rs:4-6"), "{}", r.text);
+        assert!(r.text.contains("dispatch_fast"), "{}", r.text);
+        assert!(r.text.contains("dispatchEvent"), "{}", r.text);
+        assert!(!r.text.contains("caller.rs"), "{}", r.text);
+        assert!(!r.text.contains("node_modules"), "{}", r.text);
+
+        // `include` glob restricts matched files.
+        let ri = invoke(&dir, "symbols", json!({ "pattern": "dispatch", "include": "*.rs" }));
+        assert!(!ri.is_error, "{}", ri.text);
+        assert_eq!(ri.structured["count"], 2);
+        assert!(ri.text.contains("src/engine.rs") && ri.text.contains("src/extra.rs"), "{}", ri.text);
+        assert!(!ri.text.contains("app.ts"), "{}", ri.text);
+
+        // `limit` caps output while preserving top-ranked exact match.
+        let rl = invoke(&dir, "symbols", json!({ "pattern": "dispatch", "limit": 1 }));
+        assert!(!rl.is_error, "{}", rl.text);
+        assert_eq!(rl.structured["shown"], 1);
+        assert_eq!(rl.structured["truncated"], true);
+        assert!(rl.text.contains("src/engine.rs:4-6"), "{}", rl.text);
+
+        // Omitted pattern lists definitions in a scoped path.
+        let ra = invoke(&dir, "symbols", json!({ "path": "src/engine.rs" }));
+        assert!(!ra.is_error, "{}", ra.text);
+        assert!(ra.text.contains("Router") && ra.text.contains("dispatch"), "{}", ra.text);
+
+        // Zero matches returns clean non-error empty result.
+        let rm = invoke(&dir, "symbols", json!({ "pattern": "no_such_symbol_xyz" }));
+        assert!(!rm.is_error && rm.structured["count"] == 0, "{}", rm.text);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
