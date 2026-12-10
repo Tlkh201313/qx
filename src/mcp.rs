@@ -2596,4 +2596,26 @@ mod tests {
         assert_eq!(fs_stats_key(&json!({"op": ""})), "?");
         assert_eq!(fs_stats_key(&json!({"op": "grep", "pattern": "x"})), "grep");
     }
+
+    #[test]
+    fn an_fs_outline_hands_its_replaced_bytes_to_the_ledger_and_a_batch_hands_none() {
+        let _server = server_lock();
+        let d = std::env::temp_dir().join(format!("qx-mcp-rawnote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src = "fn alpha() {}\n\nfn beta() {\n    alpha();\n}\n".repeat(20);
+        std::fs::write(d.join("a.rs"), &src).unwrap();
+        std::fs::write(d.join("b.rs"), &src).unwrap();
+        let cwd = d.to_string_lossy().to_string();
+        let noted = |args: Value| {
+            stats::take_raw();
+            let r = call_tool(&json!({"params": {"name": "fs", "arguments": args}}), Some(json!(9301)));
+            assert_ne!(r.pointer("/result/isError"), Some(&json!(true)), "{r}");
+            stats::take_raw()
+        };
+        assert_eq!(noted(json!({"op": "outline", "path": "a.rs", "cwd": cwd})), src.len());
+        assert_eq!(noted(json!({"op": "outline", "paths": ["a.rs", "b.rs"], "cwd": cwd})), 0);
+        assert_eq!(noted(json!({"ops": [{"op": "outline", "path": "a.rs"}, {"path": "b.rs"}], "cwd": cwd})), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
