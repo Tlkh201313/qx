@@ -319,7 +319,14 @@ fn outline_symbol_and_line_span_invariants_hold_under_fuzz() {
         let (matched, _) = crate::fsops::resolve_symbol_spans(lang, &text, query);
         let mut in_bc = false;
         for line in text.lines() {
-            let _ = crate::fsops::line_has_code_ident(lang, line, query, &mut in_bc);
+            let mut prev_end = 0;
+            crate::fsops::code_segments(lang, line, &mut in_bc, |s, e| {
+                assert!(
+                    prev_end <= s && s < e && line.get(s..e).is_some(),
+                    "case {case} ({lang}): bad code segment {s}..{e} in {line:?}"
+                );
+                prev_end = e;
+            });
         }
         let _ = crate::fsops::parse_diff_hunks(&text);
         for (i, a) in matched.iter().enumerate() {

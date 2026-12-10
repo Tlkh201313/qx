@@ -830,6 +830,8 @@ struct RefHit {
     path: String,
     line: usize,
     enclosing: Option<String>,
+    /// `enclosing` is a `mod` or `impl` block, not a callable.
+    enclosing_is_scope: bool,
     in_test: bool,
     snippet: String,
 }
@@ -941,7 +943,7 @@ fn collect_refs(
 ) -> Result<RefsResult, FsError> {
     let md = fs::metadata(target).map_err(|e| FsError::io(format!("cannot read \"{raw}\""), e).fb("grep"))?;
     let files = ref_files(root, target, md.is_file(), include, all)?;
-    let (raw_bytes, mut hits) = scan_refs(root, &files, &[query]);
+    let (raw_bytes, mut hits) = scan_refs(root, &files, &[query], false);
     hits.sort_by(|a, b| {
         b.is_def
             .cmp(&a.is_def)
@@ -1007,7 +1009,8 @@ fn ref_files(root: &Root, target: &Path, is_file: bool, include: Option<&str>, a
 }
 
 /// Whole-word code references to any of `needles` in `files`, read in parallel: (bytes read, hits).
-fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str]) -> (usize, Vec<RefHit>) {
+/// `tag_tests` also marks hits that sit in test code.
+fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) -> (usize, Vec<RefHit>) {
     let threads = if files.len() <= 8 {
         1
     } else {
@@ -1042,29 +1045,50 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str]) -> (usize, Vec<Re
         let lines: Vec<&str> = text.lines().collect();
         let syms = extract_symbols(lang, &text);
         let disp = root.display(path);
+        // Identifier needles cost one hash lookup per word; any other needle (`a::b`) a substring scan.
+        let (words, others): (Vec<usize>, Vec<usize>) =
+            found.into_iter().partition(|&i| !needles[i].is_empty() && needles[i].chars().all(is_ident_char));
+        let by_word: HashMap<&str, usize> = words.into_iter().map(|i| (needles[i], i)).collect();
         let mut out = Vec::new();
-        for needle in found {
-            let query = needles[needle];
-            let mut in_block_comment = false;
-            for (idx, line) in lines.iter().enumerate() {
-                let line_no = idx + 1;
-                if !line_has_code_ident(lang, line, query, &mut in_block_comment) {
-                    continue;
+        let mut in_block_comment = false;
+        let mut matched: Vec<usize> = Vec::new();
+        for (idx, &line) in lines.iter().enumerate() {
+            matched.clear();
+            code_segments(lang, line, &mut in_block_comment, |s, e| {
+                for w in line[s..e].split(|c: char| !is_ident_char(c)) {
+                    if let Some(&i) = by_word.get(w) {
+                        if !matched.contains(&i) {
+                            matched.push(i);
+                        }
+                    }
                 }
+                for &i in &others {
+                    if !matched.contains(&i) && seg_has_ident(line, s, e, needles[i]) {
+                        matched.push(i);
+                    }
+                }
+            });
+            if matched.is_empty() {
+                continue;
+            }
+            let line_no = idx + 1;
+            let enc = syms
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.start <= line_no && line_no <= s.end)
+                .max_by(|(_, a), (_, b)| a.depth.cmp(&b.depth).then_with(|| (b.end - b.start).cmp(&(a.end - a.start))))
+                .map(|(i, _)| i);
+            for &needle in &matched {
+                let query = needles[needle];
                 let is_def = syms.iter().any(|s| s.start == line_no && s.name == query);
-                let enc = syms
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.start <= line_no && line_no <= s.end)
-                    .max_by(|(_, a), (_, b)| a.depth.cmp(&b.depth).then_with(|| (b.end - b.start).cmp(&(a.end - a.start))))
-                    .map(|(i, _)| i);
                 out.push(RefHit {
                     needle,
                     is_def,
                     path: disp.clone(),
                     line: line_no,
                     enclosing: if is_def { Some(query.to_string()) } else { enc.map(|i| syms[i].name.clone()) },
-                    in_test: is_test_code(lang, &disp, &syms, enc, &lines),
+                    enclosing_is_scope: !is_def && enc.is_some_and(|i| matches!(syms[i].kind, "mod" | "impl")),
+                    in_test: tag_tests && !is_def && is_test_code(lang, &disp, &syms, enc, &lines),
                     snippet: clip_ref_line(line.trim()),
                 });
             }
@@ -1131,9 +1155,17 @@ fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// True when `needle` appears as a whole-word identifier outside strings and comments on `line`,
+/// True when whole-word `needle` occurs in the code segment `line[start..end]`.
+fn seg_has_ident(line: &str, start: usize, end: usize, needle: &str) -> bool {
+    line[start..end].match_indices(needle).any(|(off, _)| {
+        let (s, e) = (start + off, start + off + needle.len());
+        !line[..s].chars().next_back().is_some_and(is_ident_char) && !line[e..].chars().next().is_some_and(is_ident_char)
+    })
+}
+
+/// Calls `seg(start, end)` for each byte range of `line` outside strings and comments,
 /// updating `in_block_comment` across lines.
-pub(crate) fn line_has_code_ident(lang: &str, line: &str, needle: &str, in_block_comment: &mut bool) -> bool {
+pub(crate) fn code_segments(lang: &str, line: &str, in_block_comment: &mut bool, mut seg: impl FnMut(usize, usize)) {
     let b = line.as_bytes();
     let n = b.len();
     let ps = lang == "powershell";
@@ -1142,23 +1174,10 @@ pub(crate) fn line_has_code_ident(lang: &str, line: &str, needle: &str, in_block
     let go = lang == "go";
     let mut i = 0usize;
     let mut seg_start: Option<usize> = None;
-    let mut found = false;
-
-    let check_seg = |start: usize, end: usize| -> bool {
-        if start >= end || !line.is_char_boundary(start) || !line.is_char_boundary(end) {
-            return false;
+    let mut emit = |start: Option<usize>, end: usize| {
+        if let Some(s) = start.filter(|&s| s < end && line.is_char_boundary(s) && line.is_char_boundary(end)) {
+            seg(s, end);
         }
-        let seg = &line[start..end];
-        for (off, _) in seg.match_indices(needle) {
-            let abs_start = start + off;
-            let abs_end = abs_start + needle.len();
-            let before_ok = !line[..abs_start].chars().next_back().is_some_and(is_ident_char);
-            let after_ok = !line[abs_end..].chars().next().is_some_and(is_ident_char);
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-        false
     };
 
     while i < n {
@@ -1185,18 +1204,14 @@ pub(crate) fn line_has_code_ident(lang: &str, line: &str, needle: &str, in_block
         let starts_block = (ps && c == b'<' && i + 1 < n && b[i + 1] == b'#')
             || (!ps && !py && c == b'/' && i + 1 < n && b[i + 1] == b'*');
         if starts_block {
-            if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
-                found = true;
-            }
+            emit(seg_start.take(), i);
             *in_block_comment = true;
             i += 2;
             continue;
         }
         // Double-quoted or backtick string literal.
         if c == b'"' || (!ps && c == b'`') {
-            if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
-                found = true;
-            }
+            emit(seg_start.take(), i);
             let quote = c;
             i += 1;
             while i < n {
@@ -1216,9 +1231,7 @@ pub(crate) fn line_has_code_ident(lang: &str, line: &str, needle: &str, in_block
         if c == b'\'' {
             if rust {
                 if i + 1 < n && b[i + 1] == b'\\' {
-                    if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
-                        found = true;
-                    }
+                    emit(seg_start.take(), i);
                     i += 2;
                     while i < n && b[i] != b'\'' {
                         i += 1;
@@ -1229,9 +1242,7 @@ pub(crate) fn line_has_code_ident(lang: &str, line: &str, needle: &str, in_block
                     continue;
                 }
                 if i + 2 < n && b[i + 2] == b'\'' {
-                    if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
-                        found = true;
-                    }
+                    emit(seg_start.take(), i);
                     i += 3;
                     continue;
                 }
@@ -1241,9 +1252,7 @@ pub(crate) fn line_has_code_ident(lang: &str, line: &str, needle: &str, in_block
                 i += 1;
                 continue;
             }
-            if seg_start.take().is_some_and(|s| !found && check_seg(s, i)) {
-                found = true;
-            }
+            emit(seg_start.take(), i);
             i += 1;
             while i < n {
                 if b[i] == b'\\' && !ps {
@@ -1262,10 +1271,7 @@ pub(crate) fn line_has_code_ident(lang: &str, line: &str, needle: &str, in_block
         }
         i += 1;
     }
-    if seg_start.is_some_and(|s| !found && check_seg(s, i)) {
-        found = true;
-    }
-    found
+    emit(seg_start, i);
 }
 
 fn clip_ref_line(s: &str) -> String {
@@ -2317,9 +2323,9 @@ pub(crate) fn compute_impact_bfs(
 pub(super) fn impact(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let path = path_arg(args).map(str::trim).filter(|s| !s.is_empty());
     let (target, scope) = match opt_str(args, "pattern").map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => (p, path.unwrap_or(".")),
+        Some(p) => (p, path),
         None => match path {
-            Some(p) if root.resolve_read(p).is_ok_and(|r| r.is_file()) => (p, "."),
+            Some(p) if root.resolve_read(p).is_ok_and(|r| r.is_file()) => (p, None),
             _ => return Err(FsError::arg("impact needs pattern (a symbol or file) or path (a file)")),
         },
     };
@@ -2353,7 +2359,7 @@ pub fn impact_cli(
     let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
     let depth = depth.clamp(1, MAX_IMPACT_DEPTH);
     let max_nodes = max_nodes.clamp(1, MAX_IMPACT_LIMIT);
-    let res = collect_impact(&root, t, ".", include, depth, max_nodes, all).map_err(|e| e.message)?;
+    let res = collect_impact(&root, t, None, include, depth, max_nodes, all).map_err(|e| e.message)?;
     let rendered = if as_json {
         serde_json::to_string(&impact_json(&res, Some(started.elapsed().as_millis() as u64)))
             .map_err(|e| format!("json error: {e}"))?
@@ -2397,40 +2403,55 @@ fn is_test_code(lang: &str, path: &str, syms: &[Symbol], enc: Option<usize>, lin
 fn collect_impact(
     root: &Root,
     target: &str,
-    scope_raw: &str,
+    scope: Option<&str>,
     include: Option<&str>,
     max_depth: usize,
     max_nodes: usize,
     all: bool,
 ) -> Result<ImpactResult, FsError> {
-    let (mode, label, seeds, mut raw_bytes) = match root.resolve_read(target).ok().filter(|p| p.is_file()) {
+    // Without a scope, `target` may name a file whose symbols seed the walk.
+    let file = if scope.is_none() { root.resolve_read(target).ok().filter(|p| p.is_file()) } else { None };
+    let (mode, label, seeds, mut raw_bytes) = match file {
         Some(file) => {
             let (text, bytes) = read_text_for_context(&file, target)?;
             let lang = lang_for(&file).ok_or_else(|| {
                 FsError::new("FS_UNSUPPORTED", format!("no outline grammar for \"{target}\" to seed impact")).fb("read")
             })?;
-            let mut seeds = Vec::new();
-            for s in extract_symbols(lang, &text) {
-                if !s.name.is_empty() && !matches!(s.kind, "mod" | "impl") {
-                    push_unique(&mut seeds, s.name);
+            let syms = extract_symbols(lang, &text);
+            let lines: Vec<&str> = text.lines().collect();
+            let disp = root.display(&file);
+            // Test symbols seed only an all-test file, so the file's own tests stay callers.
+            let (mut seeds, mut tests) = (Vec::new(), Vec::new());
+            for (i, s) in syms.iter().enumerate() {
+                if s.name.is_empty() || matches!(s.kind, "mod" | "impl") {
+                    continue;
                 }
+                let bucket = if is_test_code(lang, &disp, &syms, Some(i), &lines) { &mut tests } else { &mut seeds };
+                push_unique(bucket, s.name.clone());
             }
-            ("file", root.display(&file), seeds, bytes)
+            if seeds.is_empty() {
+                seeds = tests;
+            }
+            ("file", disp, seeds, bytes)
         }
         None => ("symbol", target.to_string(), vec![target.to_string()], 0),
     };
+    let scope_raw = scope.unwrap_or(".");
     let scope = root.resolve_read(scope_raw).map_err(|e| e.fb("grep"))?;
     let md = fs::metadata(&scope).map_err(|e| FsError::io(format!("cannot read \"{scope_raw}\""), e).fb("grep"))?;
     let files = ref_files(root, &scope, md.is_file(), include, all)?;
     let (nodes, truncated) = compute_impact_bfs(&seeds, max_depth, max_nodes, |frontier| {
         let needles: Vec<&str> = frontier.iter().map(String::as_str).collect();
-        let (bytes, hits) = scan_refs(root, &files, &needles);
+        let (bytes, hits) = scan_refs(root, &files, &needles, true);
         raw_bytes = raw_bytes.saturating_add(bytes);
         hits.into_iter()
             .filter(|h| !h.is_def)
             .filter_map(|h| {
                 let via = needles[h.needle];
-                let caller = h.enclosing.unwrap_or_else(|| TOP_LEVEL.to_string());
+                let caller = match h.enclosing {
+                    Some(c) if !h.enclosing_is_scope => c,
+                    _ => TOP_LEVEL.to_string(),
+                };
                 (caller != via).then(|| ImpactNode {
                     depth: 0,
                     caller,
@@ -2499,7 +2520,8 @@ fn impact_json(r: &ImpactResult, duration_ms: Option<u64>) -> Value {
         "target": r.target,
         "seeds": r.seeds,
         "depth": r.depth,
-        "files": r.scanned_files,
+        "files": r.nodes.iter().map(|n| n.path.as_str()).collect::<std::collections::HashSet<_>>().len(),
+        "scanned_files": r.scanned_files,
         "count": r.nodes.len(),
         "callers": list(false),
         "affected_tests": list(true),
