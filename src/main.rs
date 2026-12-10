@@ -25,6 +25,7 @@ mod stats;
 #[cfg_attr(test, allow(dead_code))] // `mcp::serve` starts it outside tests only
 mod warmup;
 
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -168,30 +169,26 @@ enum Val {
     Num(u64),
 }
 
-/// A subcommand line: positionals in order, each flag under its first spelling, the last one winning.
+/// A subcommand line: positionals in order, flags under their first spelling.
 struct Line {
     pos: Vec<String>,
-    set: Vec<(&'static str, Val)>,
+    set: BTreeMap<&'static str, Val>,
 }
 
 impl Line {
-    fn get(&self, flag: &str) -> Option<&Val> {
-        self.set.iter().rev().find(|(f, _)| *f == flag).map(|(_, v)| v)
-    }
-
     fn on(&self, flag: &str) -> bool {
-        self.get(flag).is_some()
+        self.set.contains_key(flag)
     }
 
     fn text(&self, flag: &str) -> Option<&str> {
-        match self.get(flag) {
+        match self.set.get(flag) {
             Some(Val::Text(s)) => Some(s.as_str()),
             _ => None,
         }
     }
 
     fn num(&self, flag: &str, default: u64) -> u64 {
-        match self.get(flag) {
+        match self.set.get(flag) {
             Some(Val::Num(n)) => *n,
             _ => default,
         }
@@ -210,7 +207,7 @@ impl Line {
 /// `-h`/`--help` prints `usage: qx NAME USAGE` and stops with exit 0; a bad line prints `qx NAME: why` and
 /// stops with exit 2. `Err` holds that exit code.
 fn parse_line(name: &str, usage: &str, flags: &[(&'static str, Takes)], max_pos: usize, rest: &[String]) -> Result<Line, i32> {
-    let mut line = Line { pos: Vec::new(), set: Vec::new() };
+    let mut line = Line { pos: Vec::new(), set: BTreeMap::new() };
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         if a == "-h" || a == "--help" {
@@ -227,7 +224,9 @@ fn parse_line(name: &str, usage: &str, flags: &[(&'static str, Takes)], max_pos:
                     flag_value(a, it.next(), what).and_then(|v| v.parse().map(Val::Num).map_err(|_| format!("invalid {a} {v}")))
                 }
             }
-            .map(|v| line.set.push((f.split_once('|').map_or(f, |(key, _)| key), v))),
+            .map(|v| {
+                line.set.insert(f.split_once('|').map_or(f, |(key, _)| key), v);
+            }),
             None if a.starts_with('-') => Err(format!("unknown flag {a}")),
             None if line.pos.len() < max_pos => {
                 line.pos.push(a.clone());
