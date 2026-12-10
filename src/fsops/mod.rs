@@ -38,8 +38,8 @@ pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, pri
 pub(crate) use mutate::line_span_bytes;
 #[cfg(test)]
 pub(crate) use outline::{
-    compute_impact_bfs, extract_symbols, line_has_code_ident, pack_sections, parse_diff_hunks, resolve_symbol_spans,
-    ImpactEdge,
+    code_segments, compute_impact_bfs, extract_symbols, pack_sections, parse_diff_hunks, resolve_symbol_spans,
+    ImpactNode,
 };
 #[cfg(test)]
 use tests::{invoke, tmp};
@@ -1321,6 +1321,65 @@ fn test_compute() {
         // Missing pattern and directory-only path rejected cleanly.
         let bad = invoke(&dir, "impact", json!({}));
         assert!(bad.is_error && bad.structured["code"] == "FS_BAD_ARG", "{}", bad.text);
+        let dir_only = invoke(&dir, "impact", json!({ "path": "src" }));
+        assert!(dir_only.is_error && dir_only.structured["code"] == "FS_BAD_ARG", "{}", dir_only.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn impact_file_seeds_every_symbol_and_agrees_with_refs_on_the_caller() {
+        let dir = tmp("impact-seeds");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let core: String = (1..=30).map(|i| format!("pub fn f{i}() -> i32 {{\n    {i}\n}}\n\n")).collect();
+        fs::write(dir.join("src/core.rs"), core).unwrap();
+        fs::write(
+            dir.join("src/app.rs"),
+            "pub struct App;\n\nimpl App {\n    pub fn run(&self) -> i32 {\n        f30()\n    }\n}\n",
+        )
+        .unwrap();
+
+        // A file seed past the 25th symbol must still find its caller, never a silent "no callers".
+        let fm = invoke(&dir, "impact", json!({ "path": "src/core.rs" }));
+        assert!(!fm.is_error, "{}", fm.text);
+        assert_eq!(fm.structured["seeds"].as_array().unwrap().len(), 30, "{}", fm.text);
+        let callers = fm.structured["callers"].as_array().unwrap();
+        assert!(callers.iter().any(|c| c["caller"] == "run" && c["via"] == "f30"), "{}", fm.text);
+
+        // impact names the same enclosing symbol refs does for the same line.
+        let r = invoke(&dir, "refs", json!({ "pattern": "f30" }));
+        let hit = r.structured["items"].as_array().unwrap().iter().find(|h| h["kind"] == "ref").cloned().unwrap();
+        assert_eq!(hit["enclosing"], "run", "{}", r.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn impact_keeps_in_file_tests_stops_at_mod_scope_and_scoped_pattern_is_a_symbol() {
+        let dir = tmp("impact-scopes");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/core.rs"),
+            "pub fn f1() -> i32 {\n    1\n}\n\npub mod config {\n    pub use super::f1;\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_f1() {\n        assert_eq!(super::f1(), 1);\n    }\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/reader.rs"), "pub fn reader() -> i32 {\n    let config = 5;\n    config + 1\n}\n").unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn helper() {}\n\npub fn uses() {\n    helper();\n}\n").unwrap();
+        fs::write(dir.join("helper"), "not code\n").unwrap();
+
+        // File mode seeds only non-test symbols, so the file's own unit test is reported.
+        let fm = invoke(&dir, "impact", json!({ "path": "src/core.rs" }));
+        assert!(!fm.is_error, "{}", fm.text);
+        let tests = fm.structured["affected_tests"].as_array().unwrap();
+        assert!(tests.iter().any(|t| t["caller"] == "checks_f1"), "{}", fm.text);
+
+        // A reference inside `mod config` is top-level code, never a name to chase into `reader`.
+        let sym = invoke(&dir, "impact", json!({ "pattern": "f1", "limit": 3 }));
+        assert!(sym.text.contains("(top-level)") && !sym.text.contains("reader"), "{}", sym.text);
+
+        // With `path` given, `pattern` is a symbol even when a file of that name is in cwd.
+        let scoped = invoke(&dir, "impact", json!({ "pattern": "helper", "path": "src" }));
+        assert!(!scoped.is_error && scoped.text.contains("uses (via helper)"), "{}", scoped.text);
 
         let _ = fs::remove_dir_all(&dir);
     }

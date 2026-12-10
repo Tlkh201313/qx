@@ -319,7 +319,14 @@ fn outline_symbol_and_line_span_invariants_hold_under_fuzz() {
         let (matched, _) = crate::fsops::resolve_symbol_spans(lang, &text, query);
         let mut in_bc = false;
         for line in text.lines() {
-            let _ = crate::fsops::line_has_code_ident(lang, line, query, &mut in_bc);
+            let mut prev_end = 0;
+            crate::fsops::code_segments(lang, line, &mut in_bc, |s, e| {
+                assert!(
+                    prev_end <= s && s < e && line.get(s..e).is_some(),
+                    "case {case} ({lang}): bad code segment {s}..{e} in {line:?}"
+                );
+                prev_end = e;
+            });
         }
         let _ = crate::fsops::parse_diff_hunks(&text);
         for (i, a) in matched.iter().enumerate() {
@@ -362,37 +369,50 @@ fn context_pack_sections_never_panics_and_obeys_budget() {
 
 #[test]
 fn impact_bfs_never_loops_and_obeys_depth_node_and_uniqueness_invariants() {
+    use crate::fsops::ImpactNode;
     use std::collections::{HashMap, HashSet};
     let mut r = Rng(0x1A9A_C7BF_2026_0028);
     let syms = ["a", "b", "c", "d", "e", "f", "greet_世界", "test_x", "(top-level)"];
     let paths = ["src/a.rs", "src/b.rs", "tests/t.rs"];
     for case in 0..2000 {
-        let mut edges: HashMap<String, Vec<crate::fsops::ImpactEdge>> = HashMap::new();
+        let mut edges: HashMap<&str, Vec<ImpactNode>> = HashMap::new();
         let n_edges = r.below(24);
         for _ in 0..n_edges {
-            let callee = syms[r.below(syms.len())].to_string();
+            let callee = syms[r.below(syms.len())];
             let caller = syms[r.below(syms.len())].to_string();
             let path = paths[r.below(paths.len())].to_string();
             let line = 1 + r.below(200);
             let is_test = caller.starts_with("test_") || path.starts_with("tests/");
-            edges.entry(callee).or_default().push(crate::fsops::ImpactEdge {
-                caller,
-                path,
-                line,
-                is_test,
-            });
+            let via = callee.to_string();
+            edges.entry(callee).or_default().push(ImpactNode { depth: 0, caller, path, line, via, is_test });
         }
         let n_seeds = 1 + r.below(3);
         let seeds: Vec<String> = (0..n_seeds).map(|_| syms[r.below(syms.len())].to_string()).collect();
         let max_depth = 1 + r.below(5);
         let max_nodes = 1 + r.below(15);
-        let (nodes, _trunc) = crate::fsops::compute_impact_bfs(&seeds, &edges, max_depth, max_nodes);
+        let mut scans = 0;
+        let (nodes, truncated) = crate::fsops::compute_impact_bfs(&seeds, max_depth, max_nodes, |frontier| {
+            scans += 1;
+            frontier.iter().flat_map(|f| edges.get(f.as_str()).cloned().unwrap_or_default()).collect()
+        });
+        assert!(scans <= max_depth, "case {case}: {scans} scans for depth {max_depth}");
         assert!(nodes.len() <= max_nodes, "case {case}: exceeded max_nodes");
+        assert!(!truncated || nodes.len() == max_nodes, "case {case}: truncated below the cap");
         let mut seen: HashSet<(&str, &str)> = HashSet::new();
-        for n in &nodes {
+        for (i, n) in nodes.iter().enumerate() {
             assert!(n.depth >= 1 && n.depth <= max_depth, "case {case}: bad depth {}", n.depth);
+            assert!(i == 0 || nodes[i - 1].depth <= n.depth, "case {case}: hops out of order");
             assert!(!seeds.contains(&n.caller), "case {case}: seed leaked as caller");
             assert!(seen.insert((n.caller.as_str(), n.path.as_str())), "case {case}: duplicate node");
+            // Every hop chains to a seed or to an expandable (non-test, non-top-level) caller one hop up.
+            let chained = if n.depth == 1 {
+                seeds.contains(&n.via)
+            } else {
+                nodes.iter().any(|p| {
+                    p.depth + 1 == n.depth && p.caller == n.via && !p.is_test && p.caller != "(top-level)"
+                })
+            };
+            assert!(chained, "case {case}: {} via {} at hop {} has no parent", n.caller, n.via, n.depth);
         }
     }
 }
