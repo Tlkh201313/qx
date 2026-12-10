@@ -987,11 +987,11 @@ fn orient_cmd(rest: &[String]) -> i32 {
     }
     let started = Instant::now();
     match fsops::orient_cli(dir.as_deref(), cwd.as_deref(), all, as_json) {
-        Ok((out, raw_bytes)) => {
+        Ok(out) => {
             if !out.is_empty() {
                 println!("{out}");
             }
-            record_stat("orient", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            record_stat("orient", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
             0
         }
         Err(e) => {
@@ -1050,11 +1050,11 @@ fn symbols_cmd(rest: &[String]) -> i32 {
     };
     let started = Instant::now();
     match fsops::symbols_cli(query, dir, include.as_deref(), cwd.as_deref(), limit, all, as_json) {
-        Ok((out, raw_bytes, _)) => {
+        Ok(out) => {
             if !out.is_empty() {
                 println!("{out}");
             }
-            record_stat("symbols", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            record_stat("symbols", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
             0
         }
         Err(e) => {
@@ -1112,11 +1112,11 @@ fn refs_cmd(rest: &[String]) -> i32 {
     };
     let started = Instant::now();
     match fsops::refs_cli(query, dir, include.as_deref(), cwd.as_deref(), limit, all, as_json) {
-        Ok((out, raw_bytes, _)) => {
+        Ok(out) => {
             if !out.is_empty() {
                 println!("{out}");
             }
-            record_stat("refs", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            record_stat("refs", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
             0
         }
         Err(e) => {
@@ -1561,11 +1561,11 @@ fn context_cmd(rest: &[String]) -> i32 {
     }
     let started = Instant::now();
     match fsops::context_cli(query.as_deref(), budget, include.as_deref(), cwd.as_deref(), all, as_json) {
-        Ok((out, raw_bytes)) => {
+        Ok(out) => {
             if !out.is_empty() {
                 println!("{out}");
             }
-            record_stat("context", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            record_stat("context", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
             0
         }
         Err(e) => {
@@ -1626,11 +1626,11 @@ fn impact_cmd(rest: &[String]) -> i32 {
     };
     let started = Instant::now();
     match fsops::impact_cli(&t, depth, limit, include.as_deref(), cwd.as_deref(), all, as_json) {
-        Ok((out, raw_bytes)) => {
+        Ok(out) => {
             if !out.is_empty() {
                 println!("{out}");
             }
-            record_stat("impact", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
+            record_stat("impact", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
             0
         }
         Err(e) => {

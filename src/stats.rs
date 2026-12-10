@@ -232,6 +232,10 @@ struct Group {
     pub reply: u64,
 }
 
+/// Commands that read many files to answer one question. The bytes they read are work, not output an
+/// agent would have read instead, so they claim no savings. Older ledger rows logged the scan as `in`.
+const SCANS: [&str; 5] = ["refs", "impact", "context", "symbols", "orient"];
+
 /// The only fields read from a ledger line.
 struct Row {
     ts: u64,
@@ -249,14 +253,16 @@ impl Row {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
         let n = |k: &str| v[k].as_u64().unwrap_or(0);
         let s = |k: &str, d: &str| v[k].as_str().unwrap_or(d).to_string();
+        let cmd = s("cmd", "?");
+        let reply = n("out");
         Some(Row {
             ts: n("ts"),
             tool: s("tool", "cli"),
-            cmd: s("cmd", "?"),
+            raw: if SCANS.contains(&cmd.as_str()) { reply } else { n("in") },
+            cmd,
             ms: n("ms"),
             code: v["code"].as_i64().unwrap_or(0),
-            raw: n("in"),
-            reply: n("out"),
+            reply,
             unchanged: v["flags"] == "unchanged",
         })
     }
@@ -337,8 +343,16 @@ fn sidecar(ledger: &std::path::Path) -> PathBuf {
     ledger.with_extension("totals.json")
 }
 
+/// Sidecar format. 2: `SCANS` claim no savings; an older sidecar still holds the bytes they scanned,
+/// so it reads as missing and the next append rebuilds it from the ledger.
+const TOTALS_V: u64 = 2;
+
 fn read_totals(ledger: &std::path::Path) -> Option<Totals> {
-    Totals::from_json(&serde_json::from_slice(&std::fs::read(sidecar(ledger)).ok()?).ok()?)
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar(ledger)).ok()?).ok()?;
+    if v["v"] != TOTALS_V {
+        return None;
+    }
+    Totals::from_json(&v)
 }
 
 /// Write the sidecar through a temp file and a rename, so a reader never sees half of it. Errors are
@@ -346,7 +360,9 @@ fn read_totals(ledger: &std::path::Path) -> Option<Totals> {
 fn write_totals(ledger: &std::path::Path, t: &Totals) {
     let side = sidecar(ledger);
     let tmp = side.with_extension("tmp");
-    if let Ok(body) = serde_json::to_vec(&t.to_json()) {
+    let mut v = t.to_json();
+    v["v"] = TOTALS_V.into();
+    if let Ok(body) = serde_json::to_vec(&v) {
         let written = std::fs::File::create(&tmp).and_then(|mut f| {
             use std::io::Write;
             f.write_all(&body)?;
@@ -610,6 +626,30 @@ mod tests {
         let t = read_totals(&p).unwrap();
         assert_eq!((t.calls, t.raw_bytes), (10, 1000));
         assert!(std::fs::metadata(&p).unwrap().len() < 10 * row.len() as u64, "the ledger was not cut");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    fn scan_row(tool: &str, cmd: &str, raw: u64, reply: u64) -> String {
+        format!("{{\"ts\":1,\"tool\":\"{tool}\",\"cmd\":\"{cmd}\",\"ms\":1,\"code\":0,\"in\":{raw},\"out\":{reply}}}\n")
+    }
+
+    #[test]
+    fn workspace_scans_claim_no_savings_even_in_old_rows() {
+        // Old `qx impact` rows logged every byte scanned as `in`: one call claimed 7 MB saved.
+        let data = scan_row("cli", "impact", 7_000_000, 2000) + &scan_row("fs", "refs", 50_000, 100) + &ledger_row("run", 4000, 1000, "", 1);
+        let t = scan(&data, 0).t;
+        assert_eq!((t.raw_bytes, t.reply_bytes, t.cmd_raw_bytes, t.cmd_reply_bytes), (6100, 3100, 6000, 3000));
+    }
+
+    #[test]
+    fn a_sidecar_from_before_the_scan_fix_is_rebuilt_from_the_ledger() {
+        let p = temp_ledger("legacy");
+        std::fs::write(&p, scan_row("cli", "impact", 7_000_000, 2000)).unwrap();
+        let old = r#"{"calls":1,"failed":0,"raw_bytes":7000000,"reply_bytes":2000,"cmd_raw_bytes":7000000,"cmd_reply_bytes":2000,"stub_reads":0}"#;
+        std::fs::write(sidecar(&p), old).unwrap();
+        append(&p, ledger_row("run", 400, 100, "", 2).as_bytes());
+        let t = read_totals(&p).unwrap();
+        assert_eq!((t.calls, t.raw_bytes, t.reply_bytes), (2, 2400, 2100));
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
