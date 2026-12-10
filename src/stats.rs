@@ -253,12 +253,13 @@ impl Row {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
         let n = |k: &str| v[k].as_u64().unwrap_or(0);
         let s = |k: &str, d: &str| v[k].as_str().unwrap_or(d).to_string();
-        let cmd = s("cmd", "?");
+        let (tool, cmd) = (s("tool", "cli"), s("cmd", "?"));
         let reply = n("out");
         Some(Row {
             ts: n("ts"),
-            tool: s("tool", "cli"),
-            raw: if SCANS.contains(&cmd.as_str()) { reply } else { n("in") },
+            // A `run` row names a program; one called `refs` or `context` is no workspace scan.
+            raw: if tool != "run" && SCANS.contains(&cmd.as_str()) { reply } else { n("in") },
+            tool,
             cmd,
             ms: n("ms"),
             code: v["code"].as_i64().unwrap_or(0),
@@ -637,8 +638,10 @@ mod tests {
     fn workspace_scans_claim_no_savings_even_in_old_rows() {
         // Old `qx impact` rows logged every byte scanned as `in`: one call claimed 7 MB saved.
         let data = scan_row("cli", "impact", 7_000_000, 2000) + &scan_row("fs", "refs", 50_000, 100) + &ledger_row("run", 4000, 1000, "", 1);
+        // A `run` of a program that happens to be called `context` (ConTeXt) keeps its savings.
+        let data = data + &scan_row("run", "context", 50_000, 2000);
         let t = scan(&data, 0).t;
-        assert_eq!((t.raw_bytes, t.reply_bytes, t.cmd_raw_bytes, t.cmd_reply_bytes), (6100, 3100, 6000, 3000));
+        assert_eq!((t.raw_bytes, t.reply_bytes, t.cmd_raw_bytes, t.cmd_reply_bytes), (56_100, 5100, 56_000, 5000));
     }
 
     #[test]
