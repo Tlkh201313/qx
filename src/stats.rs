@@ -30,7 +30,7 @@ thread_local! {
     static RAW: Cell<usize> = const { Cell::new(0) };
 }
 
-/// A `run` that produced `n` bytes of output before compaction. Read back by the call's own thread.
+/// The bytes a call's reply stands in for. Read back by the call's own thread.
 pub fn note_raw(n: usize) {
     RAW.with(|r| r.set(n));
 }

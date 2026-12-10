@@ -1119,8 +1119,11 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
             return tool_text(id, "[qx] cancelled before it started; not run", true);
         }
         let args = args.clone();
-        return match cancellable(&call, move || crate::fsops::call(&args)) {
-            Ok(reply) => {
+        return match cancellable(&call, move || (crate::fsops::call(&args), stats::take_raw())) {
+            Ok((reply, raw)) => {
+                if reply.structured["op"] != "batch" {
+                    stats::note_raw(raw);
+                }
                 // A stub stands in for the whole file when it covers every line: the ledger credits those bytes.
                 let s = &reply.structured;
                 if s.get("unchanged") == Some(&json!(true))
