@@ -1119,8 +1119,11 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
             return tool_text(id, "[qx] cancelled before it started; not run", true);
         }
         let args = args.clone();
-        return match cancellable(&call, move || crate::fsops::call(&args)) {
-            Ok(reply) => {
+        return match cancellable(&call, move || (crate::fsops::call(&args), stats::take_raw())) {
+            Ok((reply, raw)) => {
+                if reply.structured["op"] != "batch" {
+                    stats::note_raw(raw);
+                }
                 // A stub stands in for the whole file when it covers every line: the ledger credits those bytes.
                 let s = &reply.structured;
                 if s.get("unchanged") == Some(&json!(true))
@@ -2595,5 +2598,27 @@ mod tests {
         assert_eq!(fs_stats_key(&json!({"pattern": "x", "path": "a.txt"})), "?");
         assert_eq!(fs_stats_key(&json!({"op": ""})), "?");
         assert_eq!(fs_stats_key(&json!({"op": "grep", "pattern": "x"})), "grep");
+    }
+
+    #[test]
+    fn an_fs_outline_hands_its_replaced_bytes_to_the_ledger_and_a_batch_hands_none() {
+        let _server = server_lock();
+        let d = std::env::temp_dir().join(format!("qx-mcp-rawnote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src = "fn alpha() {}\n\nfn beta() {\n    alpha();\n}\n".repeat(20);
+        std::fs::write(d.join("a.rs"), &src).unwrap();
+        std::fs::write(d.join("b.rs"), &src).unwrap();
+        let cwd = d.to_string_lossy().to_string();
+        let noted = |args: Value| {
+            stats::take_raw();
+            let r = call_tool(&json!({"params": {"name": "fs", "arguments": args}}), Some(json!(9301)));
+            assert_ne!(r.pointer("/result/isError"), Some(&json!(true)), "{r}");
+            stats::take_raw()
+        };
+        assert_eq!(noted(json!({"op": "outline", "path": "a.rs", "cwd": cwd})), src.len());
+        assert_eq!(noted(json!({"op": "outline", "paths": ["a.rs", "b.rs"], "cwd": cwd})), 0);
+        assert_eq!(noted(json!({"ops": [{"op": "outline", "path": "a.rs"}, {"path": "b.rs"}], "cwd": cwd})), 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
