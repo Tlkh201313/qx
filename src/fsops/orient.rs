@@ -52,7 +52,6 @@ pub(super) fn orient(root: &Root, args: &Value) -> Result<Reply, FsError> {
         return Err(FsError::arg(format!("orient expects a directory, got file \"{raw}\"")));
     }
     let data = collect_orient(root, &target, all, top);
-    crate::stats::note_raw(data.total_bytes.min(usize::MAX as u64) as usize);
     let text = render_orient(&data);
     let structured = orient_json(&data, None);
     Ok(Reply { text, structured, is_error: false })
@@ -64,7 +63,7 @@ pub fn orient_cli(
     cwd: Option<&Path>,
     all: bool,
     as_json: bool,
-) -> Result<(String, usize), String> {
+) -> Result<String, String> {
     let started = Instant::now();
     let base = match cwd {
         Some(c) => c.to_path_buf(),
@@ -84,7 +83,7 @@ pub fn orient_cli(
     } else {
         render_orient(&data)
     };
-    Ok((rendered, data.total_bytes.min(usize::MAX as u64) as usize))
+    Ok(rendered)
 }
 
 /// Fast one-line repo badge (`name [ecosystems] (branch@sha)`) using only manifest and `.git` reads.

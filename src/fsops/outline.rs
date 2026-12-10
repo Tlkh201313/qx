@@ -522,7 +522,6 @@ pub(super) fn symbols(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let all = bool_arg(args, "all", false);
     let target = root.resolve_read(raw).map_err(|e| e.fb("grep"))?;
     let res = collect_symbols(root, &target, raw, query, include, limit, all)?;
-    crate::stats::note_raw(res.raw_bytes);
     let text = render_symbols(&res);
     let structured = json!({
         "op": "symbols",
@@ -547,7 +546,7 @@ pub fn symbols_cli(
     limit: usize,
     all: bool,
     as_json: bool,
-) -> Result<(String, usize, usize), String> {
+) -> Result<String, String> {
     let started = Instant::now();
     let base = match cwd {
         Some(c) => c.to_path_buf(),
@@ -575,7 +574,7 @@ pub fn symbols_cli(
     } else {
         render_symbols(&res)
     };
-    Ok((rendered, res.raw_bytes, res.total_matches))
+    Ok(rendered)
 }
 
 fn collect_symbols(
@@ -864,7 +863,6 @@ pub(super) fn refs(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let all = bool_arg(args, "all", false);
     let target = root.resolve_read(raw).map_err(|e| e.fb("grep"))?;
     let res = collect_refs(root, &target, raw, query, include, limit, all)?;
-    crate::stats::note_raw(res.raw_bytes);
     let text = render_refs(&res);
     let structured = json!({
         "op": "refs",
@@ -891,7 +889,7 @@ pub fn refs_cli(
     limit: usize,
     all: bool,
     as_json: bool,
-) -> Result<(String, usize, usize), String> {
+) -> Result<String, String> {
     let started = Instant::now();
     let q = query.trim();
     if q.is_empty() {
@@ -925,7 +923,7 @@ pub fn refs_cli(
     } else {
         render_refs(&res)
     };
-    Ok((rendered, res.raw_bytes, total))
+    Ok(rendered)
 }
 
 fn is_code_ref_lang(lang: &str) -> bool {
@@ -1859,7 +1857,6 @@ pub(super) fn context(root: &Root, args: &Value) -> Result<Reply, FsError> {
         MAX_CONTEXT_BUDGET,
     )?;
     let res = collect_context(root, raw_path, query, include, budget, all)?;
-    crate::stats::note_raw(res.raw_bytes);
     let structured = context_json(&res, None);
     Ok(Reply {
         text: res.text,
@@ -1876,7 +1873,7 @@ pub fn context_cli(
     cwd: Option<&Path>,
     all: bool,
     as_json: bool,
-) -> Result<(String, usize), String> {
+) -> Result<String, String> {
     let started = Instant::now();
     let base = match cwd {
         Some(c) => c.to_path_buf(),
@@ -1892,7 +1889,7 @@ pub fn context_cli(
     } else {
         res.text
     };
-    Ok((rendered, res.raw_bytes))
+    Ok(rendered)
 }
 
 fn split_file_symbol(root: &Root, raw: &str) -> Option<(PathBuf, String)> {
@@ -2266,7 +2263,6 @@ struct ImpactResult {
     seeds: Vec<String>,
     depth: usize,
     scanned_files: usize,
-    raw_bytes: usize,
     nodes: Vec<ImpactNode>,
     truncated: bool,
 }
@@ -2333,7 +2329,6 @@ pub(super) fn impact(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let depth = usize_arg(args, "limit", DEFAULT_IMPACT_DEPTH, 1, MAX_IMPACT_DEPTH)?;
     let max_nodes = usize_arg(args, "max_results", DEFAULT_IMPACT_LIMIT, 1, MAX_IMPACT_LIMIT)?;
     let res = collect_impact(root, target, scope, include, depth, max_nodes, bool_arg(args, "all", false))?;
-    crate::stats::note_raw(res.raw_bytes);
     Ok(Reply { text: render_impact(&res), structured: impact_json(&res, None), is_error: false })
 }
 
@@ -2346,7 +2341,7 @@ pub fn impact_cli(
     cwd: Option<&Path>,
     all: bool,
     as_json: bool,
-) -> Result<(String, usize), String> {
+) -> Result<String, String> {
     let started = Instant::now();
     let t = target.trim();
     if t.is_empty() {
@@ -2366,7 +2361,7 @@ pub fn impact_cli(
     } else {
         render_impact(&res)
     };
-    Ok((rendered, res.raw_bytes))
+    Ok(rendered)
 }
 
 fn is_test_path(path: &str) -> bool {
@@ -2411,9 +2406,9 @@ fn collect_impact(
 ) -> Result<ImpactResult, FsError> {
     // Without a scope, `target` may name a file whose symbols seed the walk.
     let file = if scope.is_none() { root.resolve_read(target).ok().filter(|p| p.is_file()) } else { None };
-    let (mode, label, seeds, mut raw_bytes) = match file {
+    let (mode, label, seeds) = match file {
         Some(file) => {
-            let (text, bytes) = read_text_for_context(&file, target)?;
+            let (text, _) = read_text_for_context(&file, target)?;
             let lang = lang_for(&file).ok_or_else(|| {
                 FsError::new("FS_UNSUPPORTED", format!("no outline grammar for \"{target}\" to seed impact")).fb("read")
             })?;
@@ -2432,9 +2427,9 @@ fn collect_impact(
             if seeds.is_empty() {
                 seeds = tests;
             }
-            ("file", disp, seeds, bytes)
+            ("file", disp, seeds)
         }
-        None => ("symbol", target.to_string(), vec![target.to_string()], 0),
+        None => ("symbol", target.to_string(), vec![target.to_string()]),
     };
     let scope_raw = scope.unwrap_or(".");
     let scope = root.resolve_read(scope_raw).map_err(|e| e.fb("grep"))?;
@@ -2442,8 +2437,7 @@ fn collect_impact(
     let files = ref_files(root, &scope, md.is_file(), include, all)?;
     let (nodes, truncated) = compute_impact_bfs(&seeds, max_depth, max_nodes, |frontier| {
         let needles: Vec<&str> = frontier.iter().map(String::as_str).collect();
-        let (bytes, hits) = scan_refs(root, &files, &needles, true);
-        raw_bytes = raw_bytes.saturating_add(bytes);
+        let (_, hits) = scan_refs(root, &files, &needles, true);
         hits.into_iter()
             .filter(|h| !h.is_def)
             .filter_map(|h| {
@@ -2469,7 +2463,6 @@ fn collect_impact(
         seeds,
         depth: max_depth,
         scanned_files: files.len(),
-        raw_bytes,
         nodes,
         truncated,
     })
