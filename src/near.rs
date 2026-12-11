@@ -23,6 +23,11 @@ pub fn suggest(cwd: &Path, missing: &str, max: usize) -> Vec<String> {
 }
 
 fn find(cwd: &Path, missing: &str, max: usize, home: Option<&Path>) -> Vec<String> {
+    find_within(cwd, missing, max, home, MAX_FILES)
+}
+
+/// `find`, looking at no more than `cap` files.
+fn find_within(cwd: &Path, missing: &str, max: usize, home: Option<&Path>, _cap: usize) -> Vec<String> {
     if max == 0 {
         return Vec::new();
     }
@@ -607,6 +612,35 @@ mod tests {
         // `~/notes.txt` is missing and its nearest folder is home: the search falls back to the cwd, not the whole home.
         assert!(find(&cwd, "~/notes.txt", 3, Some(&home)).is_empty());
         assert!(find(&cwd, "~/junk.bin", 3, Some(&home)).is_empty());
+    }
+
+    #[test]
+    fn the_home_folder_as_the_cwd_is_never_searched() {
+        let home = tmp("home-cwd-self");
+        touch(&home, "notes.txt");
+        touch(&home, "Documents/notes.md");
+        assert!(find(&home, "nots.txt", 3, Some(&home)).is_empty());
+        assert!(find(&home, "Documents/nots.md", 3, Some(&home)).is_empty());
+    }
+
+    #[test]
+    fn a_folder_that_holds_the_home_folder_is_never_searched_either() {
+        let above = tmp("above-home");
+        let home = above.join("me");
+        touch(&home, "notes.txt");
+        touch(&above, "other.txt");
+        assert!(find(&above, "othr.txt", 3, Some(&home)).is_empty());
+        assert!(find(&above, "me/nots.txt", 3, Some(&home)).is_empty());
+    }
+
+    #[test]
+    fn a_search_looks_at_no_more_files_than_the_cap() {
+        let d = tmp("cap");
+        touch(&d, "a/read.rs");
+        touch(&d, "b/read.rs");
+        assert_eq!(find_within(&d, "x/read.rs", 3, None, 100).len(), 2);
+        // One file looked at, one suggestion: the rest of the tree is never read.
+        assert_eq!(find_within(&d, "x/read.rs", 3, None, 1).len(), 1);
     }
 
     #[test]

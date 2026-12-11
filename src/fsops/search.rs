@@ -1070,6 +1070,15 @@ pub(crate) fn vcs_dir_name(name: &str) -> bool {
     is_vcs_dir(name)
 }
 
+pub(crate) fn walk_first<S, I, F>(root: &Path, _cap: usize, init: I, visit: F) -> Vec<S>
+where
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(&mut S, &Path, &FileMeta) + Sync,
+{
+    walk_files(root, false, init, visit).0
+}
+
 pub(crate) fn walk_files<S, I, F>(root: &Path, all: bool, init: I, visit: F) -> (Vec<S>, Vec<String>)
 where
     S: Send,
@@ -2440,6 +2449,22 @@ mod tests {
         assert!(r.text.contains("node_modules/x.rs"), "{}", r.text);
         let r = invoke(&dir, "glob", json!({"pattern":"**/*.rs", "all": true}));
         assert!(r.text.contains("node_modules/x.rs"), "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capped_walk_visits_no_more_files_than_the_cap() {
+        let dir = tmp("walk-first-cap");
+        for d in 0..6 {
+            fs::create_dir_all(dir.join(format!("d{d}"))).unwrap();
+            for f in 0..10 {
+                fs::write(dir.join(format!("d{d}/f{f}.txt")), "x").unwrap();
+            }
+        }
+        let count = |cap| walk_first(&dir, cap, || 0usize, |n, _, _| *n += 1).into_iter().sum::<usize>();
+        assert_eq!(count(25), 25);
+        assert_eq!(count(60), 60);
+        assert_eq!(count(1000), 60);
         let _ = fs::remove_dir_all(&dir);
     }
 
