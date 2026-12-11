@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  # Build and test only: publish runs on a tag.
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'install.ps1'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    env:
+      # Link the C runtime statically so qx.exe needs no VC++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version" }
+      # Pinned like ci.yml: the toolchain must not change under a release.
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: No VC++ runtime dependency
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find '**\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          $deps = & $dumpbin /dependents target/${{ matrix.target }}/release/qx.exe
+          $deps
+          if ($deps -match 'VCRUNTIME|MSVCP') { throw 'qx.exe depends on the VC++ runtime: crt-static did not take effect' }
+      - name: Zip
+        run: Compress-Archive -Path target/${{ matrix.target }}/release/qx.exe, LICENSE -DestinationPath qx-${{ matrix.target }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qx-${{ matrix.target }}
+          path: qx-${{ matrix.target }}.zip
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: qx-${{ matrix.target }}
+      - name: Binary works
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          Expand-Archive qx-${{ matrix.target }}.zip -DestinationPath unpacked
+          $qx = Join-Path $PWD 'unpacked\qx.exe'
+          # The step exits with $LASTEXITCODE, so reset it after each expected non-zero exit.
+          function Expect([int]$code, [string[]]$qxArgs) {
+            & $qx @qxArgs | Out-Host
+            if ($LASTEXITCODE -ne $code) { throw "qx $qxArgs exited $LASTEXITCODE, expected $code" }
+            $global:LASTEXITCODE = 0
+          }
+          $out = & $qx --version
+          if ($out -ne "qx $version") { throw "qx --version printed '$out', expected 'qx $version'" }
+          Expect 2 'check', 'rm -rf /'
+          Expect 0 'check', 'git status'
+      - name: Installer
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $installer = (Resolve-Path install.ps1).Path
+          $zipName = 'qx-${{ matrix.target }}.zip'
+          $work = Join-Path $env:RUNNER_TEMP 'qx-installer'
+          foreach ($dir in 'good', 'badhash', 'nosums') { New-Item -ItemType Directory -Path (Join-Path $work $dir) | Out-Null }
+          foreach ($dir in 'good', 'badhash', 'nosums') { Copy-Item $zipName (Join-Path $work $dir) }
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path (Join-Path $work 'good\SHA256SUMS') -Value "$hash  $zipName" -Encoding ascii
+          Set-Content -Path (Join-Path $work 'badhash\SHA256SUMS') -Value "$('0' * 64)  $zipName" -Encoding ascii
+
+          # The iex path, exactly as `irm | iex` runs it. Returns exit code and output.
+          function Invoke-Installer([string]$shell, [string]$dir, [string]$cargoHome) {
+            $env:QX_ZIP = Join-Path $work "$dir\$zipName"
+            $env:CARGO_HOME = $cargoHome
+            $text = & $shell -NoProfile -Command "Get-Content '$installer' -Raw | iex" 2>&1 | Out-String
+            Write-Host $text
+            $result = @{ Exit = $LASTEXITCODE; Text = $text }
+            $global:LASTEXITCODE = 0
+            return $result
+          }
+          function UserPath {
+            $key = Get-Item 'HKCU:\Environment'
+            @{ Value = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); Kind = $key.GetValueKind('Path') }
+          }
+
+          foreach ($shell in 'powershell.exe', 'pwsh') {
+            Write-Host "::group::$shell"
+            $tag = $shell -replace '\W'
+            $cargoHome = Join-Path $env:RUNNER_TEMP "cargo-home-$tag"
+            $bin = Join-Path $cargoHome 'bin'
+
+            $first = Invoke-Installer $shell 'good' $cargoHome
+            if ($first.Exit -ne 0) { throw "${shell}: install exited $($first.Exit)" }
+            $installed = & (Join-Path $bin 'qx.exe') --version
+            if ($installed -ne "qx $version") { throw "${shell}: installed qx printed '$installed', expected 'qx $version'" }
+            $path = UserPath
+            $count = @($path.Value -split ';' | Where-Object { $_.TrimEnd('\') -ieq $bin }).Count
+            if ($count -ne 1) { throw "${shell}: user PATH holds $bin $count times, expected once: $($path.Value)" }
+            if ($path.Kind -ne 'ExpandString') { throw "${shell}: user PATH kind is $($path.Kind), expected ExpandString" }
+
+            $second = Invoke-Installer $shell 'good' $cargoHome
+            if ($second.Exit -ne 0) { throw "${shell}: second install exited $($second.Exit)" }
+            if ($second.Text -notmatch 'up to date') { throw "${shell}: second install did not report up to date" }
+            $path = UserPath
+            $count = @($path.Value -split ';' | Where-Object { $_.TrimEnd('\') -ieq $bin }).Count
+            if ($count -ne 1) { throw "${shell}: second install left $bin $count times on the user PATH" }
+
+            foreach ($dir in 'badhash', 'nosums') {
+              $emptyHome = Join-Path $env:RUNNER_TEMP "cargo-home-$tag-$dir"
+              $bad = Invoke-Installer $shell $dir $emptyHome
+              if ($bad.Exit -eq 0) { throw "${shell}: $dir install exited 0, expected a failure" }
+              if (Test-Path (Join-Path $emptyHome 'bin\qx.exe')) { throw "${shell}: $dir install left a qx.exe behind" }
+            }
+            Write-Host '::endgroup::'
+          }
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: qx-*
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          cp "$GITHUB_WORKSPACE/install.ps1" .
+          sha256sum qx-*.zip install.ps1 > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag \
+            --title "qx $GITHUB_REF_NAME" \
+            --generate-notes \
+            --notes "Install with one line of PowerShell: see [INSTALL.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/INSTALL.md)."
