@@ -615,6 +615,16 @@ all — set it so they are.
 `node integrations/pi/smoke.mjs <path-to-qx.exe>` exercises the bridge against a
 real server and prints `pi bridge ok`.
 
+### oh-my-pi (omp)
+
+Besides the MCP entry, `qx setup omp` writes `~\.omp\agent\extensions\qx.js`, which runs after omp's
+own tools and never replaces them. Big `bash` results go through `qx squeeze`, big data-file reads
+(`.json`, `.log`, `.csv`) through `qx cat`, and a `read` of lines the agent already read from an
+unchanged file (same `[path#hash]` header, sent within its last 40 tool calls) comes back as a
+one-line note instead of the text. Reading the same path again returns the text. Each agent, subagents
+included, keeps its own memory, and compaction or a new session clears it. `QX_READ_MEMORY=off` turns
+the note off, the same switch as for the repeat-read notes of `qx fs read`.
+
 ### The `run` tool
 
 `run`:
