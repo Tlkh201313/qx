@@ -520,6 +520,7 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
         raw: if raw > 0 { raw } else { reply_text.len() },
         reply: reply_text.len(),
         flags,
+        client: None,
     });
     reply
 }

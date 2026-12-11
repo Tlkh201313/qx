@@ -139,7 +139,7 @@ writeFileSync(
   `const fs = require("node:fs");
 const m = fs.readFileSync(${JSON.stringify(join(dir, "mode"))}, "utf8");
 const input = fs.readFileSync(0, "utf8");
-fs.writeFileSync(${JSON.stringify(join(dir, "squeezed.json"))}, JSON.stringify({ args: process.argv.slice(2), input }));
+fs.writeFileSync(${JSON.stringify(join(dir, "squeezed.json"))}, JSON.stringify({ args: process.argv.slice(2), input, client: process.env.QX_CLIENT, path: process.env.PATH }));
 if (m === "fail") process.exit(1);
 if (m === "ok") process.stdout.write("squeezed\\n[qx] full output: spool.log\\n");
 if (m === "long") process.stdout.write("z".repeat(8000));
@@ -165,6 +165,13 @@ test("tool_result replaces a big bash result with the digest and keeps the trail
     content: [{ type: "text", text: "squeezed\n[qx] full output: spool.log" + TRAILER }],
   });
   assert.ok(r.content[0].text.endsWith("Wall time: 2.00 seconds\n\nCommand exited with code 1"));
+});
+
+test("tool_result starts qx as omp's, keeping the rest of the environment", async () => {
+  setMode("ok");
+  await fire("tool_result", bashEvent("cargo test"), ctx);
+  assert.equal(seen().client, "omp");
+  assert.equal(seen().path, process.env.PATH);
 });
 
 test("tool_result runs qx squeeze with the model's command, exit code, cwd and ratio", async () => {

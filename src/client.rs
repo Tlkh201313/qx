@@ -19,6 +19,9 @@ pub enum Client {
     Cursor,
     Omp,
     Generic,
+    /// qx's own benchmark and test traffic (`QX_CLIENT=bench`): worded like the generic client, and
+    /// filed under its own name in the ledger so `qx gain` can leave it out.
+    Bench,
 }
 
 /// The native tool a client has, so a qx message can tell the model where to go next.
@@ -94,7 +97,13 @@ impl Client {
             Client::Cursor => "cursor",
             Client::Omp => "omp",
             Client::Generic => "generic",
+            Client::Bench => "bench",
         }
+    }
+
+    /// The name the ledger files this client's calls under; `None` when qx cannot tell who called.
+    pub fn ledger_key(self) -> Option<&'static str> {
+        None
     }
 
     pub fn from_key(key: &str) -> Option<Client> {
@@ -108,6 +117,7 @@ impl Client {
             "cursor" => Client::Cursor,
             "omp" | "oh-my-pi" => Client::Omp,
             "generic" => Client::Generic,
+            "bench" => Client::Bench,
             _ => return None,
         })
     }
@@ -148,7 +158,7 @@ impl Client {
             Client::Omp => format!("mcp__qx_{tool}"),
             // Cursor hides MCP tools behind one meta-tool; a server in ~/.cursor/mcp.json is `user-<name>`.
             Client::Cursor => format!("`CallMcpTool` (server `user-qx`, toolName `{tool}`)"),
-            Client::Generic => format!("the qx `{tool}` tool"),
+            Client::Generic | Client::Bench => format!("the qx `{tool}` tool"),
             _ => format!("mcp__qx__{tool}"),
         }
     }
@@ -187,7 +197,7 @@ impl Client {
                 "`file_search`",
                 "`grep_search`",
             ],
-            Client::Generic => ["shell", "read", "write", "edit", "glob", "grep"],
+            Client::Generic | Client::Bench => ["shell", "read", "write", "edit", "glob", "grep"],
         };
         named[n.index() as usize]
     }
@@ -207,7 +217,7 @@ impl Client {
             // omp appends `structuredContent` to the text as JSON, so the model would read it twice.
             Client::ClaudeCode | Client::Codex | Client::Cursor | Client::Omp => Structured::Off,
             Client::Hermes => Structured::Meta,
-            Client::Dsh | Client::OpenCode | Client::Pi | Client::Generic => Structured::Full,
+            Client::Dsh | Client::OpenCode | Client::Pi | Client::Generic | Client::Bench => Structured::Full,
         }
     }
 
@@ -261,6 +271,7 @@ impl Client {
             Client::Cursor => 6,
             Client::Omp => 7,
             Client::Generic => 8,
+            Client::Bench => 9,
         }
     }
 
@@ -274,6 +285,7 @@ impl Client {
             5 => Client::Pi,
             6 => Client::Cursor,
             7 => Client::Omp,
+            9 => Client::Bench,
             _ => Client::Generic,
         }
     }
@@ -341,6 +353,34 @@ mod tests {
         );
         assert_eq!(Client::from_key("claude-code"), Some(Client::ClaudeCode));
         assert_eq!(Client::from_key("nope"), None);
+    }
+
+    #[test]
+    fn bench_words_replies_like_the_generic_client() {
+        assert_eq!(Client::from_key("bench"), Some(Client::Bench));
+        // `QX_CLIENT` beats the name the client gives itself, so a benchmark is never mistaken for it.
+        let env = |k: &str| (k == "QX_CLIENT").then(|| "bench".to_string());
+        assert_eq!(Client::detect(Some("claude-code"), env), Client::Bench);
+        for n in [Native::Shell, Native::Read, Native::Write, Native::Edit, Native::Glob, Native::Grep] {
+            assert_eq!(Client::Bench.native(n), Client::Generic.native(n));
+        }
+        assert_eq!(Client::Bench.tool_id("run"), Client::Generic.tool_id("run"));
+        assert_eq!(Client::Bench.structured(), Client::Generic.structured());
+        assert_eq!(Client::Bench.instructions(), Client::Generic.instructions());
+        assert!(!Client::ALL.contains(&Client::Bench), "`qx setup` must never configure the bench client");
+    }
+
+    #[test]
+    fn the_ledger_names_every_client_but_the_generic_one() {
+        for c in Client::ALL {
+            assert_eq!(c.ledger_key(), Some(c.key()));
+        }
+        assert_eq!(Client::Bench.ledger_key(), Some("bench"));
+        assert_eq!(Client::Generic.ledger_key(), None);
+        // A CLI run has no `initialize`: only `QX_CLIENT` and `CLAUDECODE=1` can name its client.
+        let omp = |k: &str| (k == "QX_CLIENT").then(|| "omp".to_string());
+        assert_eq!(Client::detect(None, omp).ledger_key(), Some("omp"));
+        assert_eq!(Client::detect(None, |_| None).ledger_key(), None);
     }
 
     #[test]

@@ -203,7 +203,7 @@ fn plan_with(c: Client, p: &Paths, exe: &Path, a: Action, node: bool) -> Result<
                 Change { client: c, edit: edit_generated(&hook, fill_exe(OMP_EXTENSION, exe), a), file: hook },
             ])
         }
-        Client::Generic => Err("generic is not a client that can be configured".into()),
+        Client::Generic | Client::Bench => Err(format!("{} is not a client that can be configured", c.key())),
     }
 }
 
@@ -1082,7 +1082,7 @@ fn status_with(c: Client, p: &Paths, node: bool) -> Status {
             }
             (Some(file), command)
         }
-        Client::Generic => (None, None),
+        Client::Generic | Client::Bench => (None, None),
     };
     Status {
         client: c,
@@ -1119,7 +1119,7 @@ fn installed(c: Client, p: &Paths) -> bool {
         Client::Pi => pi::pi_version().is_some(),
         Client::Cursor => p.home.join(".cursor").is_dir(),
         Client::Omp => p.omp_agent_dir.is_dir(),
-        Client::Generic => false,
+        Client::Generic | Client::Bench => false,
     }
 }
 
@@ -1140,7 +1140,7 @@ pub fn run(args: &[String]) -> i32 {
                 return 2;
             }
             other => match Client::from_key(other) {
-                Some(Client::Generic) | None => {
+                Some(Client::Generic | Client::Bench) | None => {
                     eprintln!("qx setup: unknown client {other}");
                     return 2;
                 }

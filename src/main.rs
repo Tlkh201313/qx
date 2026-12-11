@@ -463,6 +463,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
                         raw: text.len(),
                         reply: text.len(),
                         flags: "replay",
+                        client: None,
                     });
                     return code;
                 }
@@ -734,12 +735,13 @@ fn record_stat(label: &str, ms: u64, code: i32, bytes_in: usize, bytes_out: usiz
         raw: bytes_in,
         reply: bytes_out,
         flags: "",
+        client: None,
     });
 }
 
-/// `qx gain [--since 7d] [--line|--json]`: what the ledger holds, per tool and command; `--line` is the
-/// one-line summary for agent-CLI widgets, `--json` the same figures as an object.
-fn gain(rest: &[String]) -> i32 {
+/// The window in seconds (0: everything), the format and whether bench rows count, from the
+/// arguments of `qx gain`.
+fn parse_gain(rest: &[String]) -> Option<(u64, stats::Format, bool)> {
     let (mut since, mut fmt, mut bad) = (None, stats::Format::Text, false);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -754,10 +756,19 @@ fn gain(rest: &[String]) -> i32 {
         }
     }
     if bad {
-        eprintln!("usage: qx gain [--since 7d|12h|30m] [--line|--json]");
-        return 2;
+        return None;
     }
-    stats::report(since.unwrap_or(0), fmt)
+    Some((since.unwrap_or(0), fmt, false))
+}
+
+/// `qx gain [--since 7d] [--line|--json] [--all] [--by client]`: what the ledger holds, per tool and
+/// command; `--line` is the one-line summary for agent-CLI widgets, `--json` the same figures as an object.
+fn gain(rest: &[String]) -> i32 {
+    let Some((since, fmt, all)) = parse_gain(rest) else {
+        eprintln!("usage: qx gain [--since 7d|12h|30m] [--line|--json] [--all] [--by client]");
+        return 2;
+    };
+    stats::report(since, fmt, all)
 }
 
 /// `qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]`: what ran in this repo and what
@@ -1472,6 +1483,17 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn gain_takes_all_and_by_client_and_keeps_the_one_line_formats_to_the_totals() {
+        assert_eq!(parse_gain(&s(&[])), Some((0, stats::Format::Text, false)));
+        assert_eq!(parse_gain(&s(&["--all", "--since", "7d", "--line"])), Some((7 * 86_400, stats::Format::Line, true)));
+        assert_eq!(parse_gain(&s(&["--by", "client"])), Some((0, stats::Format::Clients, false)));
+        assert_eq!(parse_gain(&s(&["--by", "client", "--since", "12h"])), Some((12 * 3_600, stats::Format::Clients, false)));
+        for bad in [&["--by"][..], &["--by", "project"], &["--by", "client", "--line"], &["--json", "--by", "client"]] {
+            assert_eq!(parse_gain(&s(bad)), None, "{bad:?}");
+        }
     }
 
     #[test]
