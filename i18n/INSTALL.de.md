@@ -93,8 +93,10 @@ Jedes Release enthält außerdem eine Kopie von `install.ps1`, die in seiner `SH
    - `qx-aarch64-pc-windows-msvc.zip` für ARM64-PCs (zum Beispiel Snapdragon).
 
    Welche Sie brauchen, sehen Sie, wenn Sie in PowerShell `$env:PROCESSOR_ARCHITECTURE` ausführen: `AMD64` oder `ARM64`.
+   Die folgenden Befehle verwenden den x64-Namen; unter ARM64 nehmen Sie stattdessen `qx-aarch64-pc-windows-msvc.zip`.
 
-2. Prüfen Sie den Hash. Der ausgegebene Hash muss der Zeile der ZIP-Datei in `SHA256SUMS` entsprechen.
+2. Öffnen Sie ein Terminal in dem Ordner mit den Downloads (zum Beispiel mit `cd $HOME\Downloads` in
+   PowerShell) und prüfen Sie den Hash. Der ausgegebene Hash muss der Zeile der ZIP-Datei in `SHA256SUMS` entsprechen.
 
    PowerShell:
 
@@ -121,14 +123,14 @@ Jedes Release enthält außerdem eine Kopie von `install.ps1`, die in seiner `SH
    PowerShell:
 
    ```powershell
-   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx
+   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx -Force
    .\qx\qx.exe deploy
    ```
 
    Eingabeaufforderung:
 
    ```bat
-   mkdir qx
+   if not exist qx mkdir qx
    tar -xf qx-x86_64-pc-windows-msvc.zip -C qx
    qx\qx.exe deploy
    ```
@@ -136,31 +138,36 @@ Jedes Release enthält außerdem eine Kopie von `install.ps1`, die in seiner `SH
    Git Bash:
 
    ```bash
-   unzip qx-x86_64-pc-windows-msvc.zip -d qx
+   unzip -o qx-x86_64-pc-windows-msvc.zip -d qx
    ./qx/qx.exe deploy
    ```
 
 4. Wird `qx` in einem neuen Terminal nicht gefunden, fügen Sie `%USERPROFILE%\.cargo\bin` Ihrer Benutzervariablen `PATH` hinzu
-   oder installieren Sie mit dem Skript und `QX_ZIP`, das diesen Schritt übernimmt:
+   oder lassen Sie das Installer-Skript die heruntergeladene ZIP-Datei installieren; es übernimmt diesen Schritt:
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
    ```
 
-**PC ohne Internetverbindung:** Kopieren Sie die ZIP-Datei, `SHA256SUMS` und `install.ps1` aus einem Release auf den PC und führen Sie
-dann den obigen `QX_ZIP`-Befehl in diesem Ordner aus.
+**PC ohne Internetverbindung:** Kopieren Sie die ZIP-Datei, `SHA256SUMS` und `install.ps1` aus einem Release in einen Ordner auf dem PC,
+öffnen Sie PowerShell in diesem Ordner und führen Sie dann aus:
+
+```powershell
+$env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
 ## cargo install
 
 Sie benötigen [Rust](https://rustup.rs) 1.82 oder neuer mit der standardmäßigen Windows-Toolchain (MSVC; rustup
 bietet an, die dafür nötigen Visual Studio C++ Build Tools zu installieren). Die Befehle sind in
-PowerShell, Eingabeaufforderung und Git Bash dieselben.
+PowerShell, Eingabeaufforderung und Git Bash dieselben. Der erste Befehl baut das neueste `master`, der zweite ein Release,
+der dritte einen Commit:
 
 ```powershell
-cargo install --git https://github.com/Tlkh201313/qx --locked                 # latest master
-cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked    # a release
-cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked  # one commit
+cargo install --git https://github.com/Tlkh201313/qx --locked
+cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked
+cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked
 ```
 
 cargo legt `qx.exe` direkt in `%USERPROFILE%\.cargo\bin` ab, daher gibt es keinen `deploy`-Schritt. Liegt dort bereits eine
@@ -197,7 +204,7 @@ neben der Datei ab (`<name>.qx-bak`). Um nur einen Agent einzurichten, nennen Si
 ## Aktualisieren
 
 Führen Sie denselben Installationsbefehl erneut aus. `qx deploy` ersetzt `qx.exe` auch dann, wenn Agents es gerade ausführen:
-Die laufenden Kopien behalten die alte Datei, bis sie beendet werden, und das nächste Deploy löscht sie.
+Die laufenden Kopien behalten die alte Datei, bis sie beendet werden, und das nächste Deploy löscht die alte Datei.
 `cargo install` kann eine `qx.exe`, die ein Agent ausführt, nicht ersetzen (`Access is denied`). Schließen Sie
 zuerst Ihre Agents oder bauen Sie in einen anderen Ordner und installieren Sie von dort aus:
 
@@ -208,15 +215,28 @@ cargo install --git https://github.com/Tlkh201313/qx --locked --root "$env:TEMP\
 
 ## Deinstallieren
 
-```powershell
-qx setup --remove all                          # take qx out of every agent's config
-Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe"
-```
+1. Entfernen Sie qx aus der Konfiguration jedes Agents und schließen Sie dann Ihre Agents (Windows kann eine `qx.exe`
+   nicht löschen, die noch läuft):
 
-Ist `CARGO_HOME` gesetzt, lautet die Datei `$env:CARGO_HOME\bin\qx.exe`; nach `cargo install` entfernt
-`cargo uninstall qx` sie. qx speichert sein Einsparungsprotokoll, den Befehlsverlauf, das Audit-Protokoll und
-Caches in `%LOCALAPPDATA%\qx` und vollständige Befehlsausgaben in `%TEMP%\qx-spool`; löschen Sie beide Ordner,
-um sie zu entfernen. Lassen Sie `%USERPROFILE%\.cargo\bin` in `PATH`, wenn Rust den Ordner verwendet.
+   ```powershell
+   qx setup --remove all
+   ```
+
+2. Löschen Sie `qx.exe` und jede alte Kopie, die ein Deploy daneben zurückgelassen hat (`qx.exe.old-<number>`):
+
+   ```powershell
+   Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe*"
+   ```
+
+   Ist `CARGO_HOME` gesetzt, liegen die Dateien in `$env:CARGO_HOME\bin`. Nach `cargo install` entfernt stattdessen
+   `cargo uninstall qx` die `qx.exe`.
+
+3. qx speichert sein Einsparungsprotokoll, den Befehlsverlauf, das Audit-Protokoll und Caches in `%LOCALAPPDATA%\qx`
+   sowie vollständige Befehlsausgaben in `%TEMP%\qx-spool`. Löschen Sie beide Ordner, um sie zu entfernen.
+
+4. Der Installer hat `%USERPROFILE%\.cargo\bin` Ihrer Benutzervariablen `PATH` hinzugefügt. Behalten Sie den Eintrag, wenn Rust den Ordner verwendet.
+   Drücken Sie andernfalls Win+R und führen Sie `rundll32 sysdm.cpl,EditEnvironmentVariables` aus; wählen Sie
+   im geöffneten Fenster unter den Benutzervariablen `Path`, klicken Sie auf **Bearbeiten** und löschen Sie diesen Eintrag.
 
 ## Fehlerbehebung
 

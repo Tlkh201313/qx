@@ -93,8 +93,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    - `qx-aarch64-pc-windows-msvc.zip`：适用于 ARM64 电脑（例如 Snapdragon）。
 
    要确定你的电脑属于哪一种，请在 PowerShell 中运行 `$env:PROCESSOR_ARCHITECTURE`：结果为 `AMD64` 或 `ARM64`。
+   下面的命令使用的是 x64 的文件名；在 ARM64 上请改用 `qx-aarch64-pc-windows-msvc.zip`。
 
-2. 校验哈希。打印出的哈希必须与 `SHA256SUMS` 中该 zip 所在的那一行相同。
+2. 在存放下载文件的文件夹中打开终端（例如在 PowerShell 中运行 `cd $HOME\Downloads`），然后校验哈希。
+   打印出的哈希必须与 `SHA256SUMS` 中该 zip 所在的那一行相同。
 
    PowerShell：
 
@@ -121,14 +123,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    PowerShell：
 
    ```powershell
-   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx
+   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx -Force
    .\qx\qx.exe deploy
    ```
 
    命令提示符：
 
    ```bat
-   mkdir qx
+   if not exist qx mkdir qx
    tar -xf qx-x86_64-pc-windows-msvc.zip -C qx
    qx\qx.exe deploy
    ```
@@ -136,30 +138,35 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    Git Bash：
 
    ```bash
-   unzip qx-x86_64-pc-windows-msvc.zip -d qx
+   unzip -o qx-x86_64-pc-windows-msvc.zip -d qx
    ./qx/qx.exe deploy
    ```
 
 4. 如果在新终端中找不到 `qx`，请把 `%USERPROFILE%\.cargo\bin` 加入你的用户环境变量 `PATH`，
-   或者改用脚本配合 `QX_ZIP` 安装，脚本会替你完成这一步：
+   或者让安装脚本安装你下载的 zip，脚本会替你完成这一步：
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
    ```
 
-**离线电脑：** 把发行版中的 zip、`SHA256SUMS` 和 `install.ps1` 复制到该电脑上，然后在那个文件夹中运行上面的
-`QX_ZIP` 命令。
+**离线电脑：** 把发行版中的 zip、`SHA256SUMS` 和 `install.ps1` 复制到该电脑上的同一个文件夹中，
+在该文件夹中打开 PowerShell，然后运行：
+
+```powershell
+$env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
 ## cargo install
 
 你需要 [Rust](https://rustup.rs) 1.82 或更高版本，并使用其默认的 Windows 工具链（MSVC；rustup
 会提示安装它所需的 Visual Studio C++ Build Tools）。这些命令在 PowerShell、命令提示符和 Git Bash 中都相同。
+第一条构建最新的 `master`，第二条构建某个发行版，第三条构建某一次提交：
 
 ```powershell
-cargo install --git https://github.com/Tlkh201313/qx --locked                 # latest master
-cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked    # a release
-cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked  # one commit
+cargo install --git https://github.com/Tlkh201313/qx --locked
+cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked
+cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked
 ```
 
 cargo 会把 `qx.exe` 直接放进 `%USERPROFILE%\.cargo\bin`，所以没有 `deploy` 这一步。如果那里已经有通过其他安装方式得到的
@@ -194,7 +201,7 @@ qx doctor                # check that each agent points at qx
 ## 更新
 
 再次运行同样的安装命令即可。即使智能体正在运行 `qx.exe`，`qx deploy` 也能替换它：正在运行的副本在退出前继续使用旧文件，
-下一次部署会删除旧文件。`cargo install` 无法替换智能体正在运行的 `qx.exe`（`Access is denied`）。请先关闭你的智能体，
+下一次部署会删除那个旧文件。`cargo install` 无法替换智能体正在运行的 `qx.exe`（`Access is denied`）。请先关闭你的智能体，
 或者构建到另一个文件夹，再从那里部署：
 
 ```powershell
@@ -204,15 +211,27 @@ cargo install --git https://github.com/Tlkh201313/qx --locked --root "$env:TEMP\
 
 ## 卸载
 
-```powershell
-qx setup --remove all                          # take qx out of every agent's config
-Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe"
-```
+1. 把 qx 从每个智能体的配置中移除，然后关闭你的智能体（Windows 无法删除仍在运行的 `qx.exe`）：
 
-设置了 `CARGO_HOME` 时，文件是 `$env:CARGO_HOME\bin\qx.exe`；如果是用 `cargo install` 安装的，运行
-`cargo uninstall qx` 即可删除它。qx 把节省账本、命令历史、审计日志和缓存保存在 `%LOCALAPPDATA%\qx`，
-把完整的命令输出保存在 `%TEMP%\qx-spool`；删除这两个文件夹即可清除它们。如果 Rust 在使用
-`%USERPROFILE%\.cargo\bin`，请把它保留在 `PATH` 中。
+   ```powershell
+   qx setup --remove all
+   ```
+
+2. 删除 `qx.exe`，以及部署时留在它旁边的旧副本（`qx.exe.old-<number>`）：
+
+   ```powershell
+   Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe*"
+   ```
+
+   设置了 `CARGO_HOME` 时，这些文件位于 `$env:CARGO_HOME\bin`。如果是用 `cargo install` 安装的，
+   则改为运行 `cargo uninstall qx` 来删除 `qx.exe`。
+
+3. qx 把节省账本、命令历史、审计日志和缓存保存在 `%LOCALAPPDATA%\qx`，
+   把完整的命令输出保存在 `%TEMP%\qx-spool`。删除这两个文件夹即可清除它们。
+
+4. 安装器已把 `%USERPROFILE%\.cargo\bin` 加入你的用户环境变量 `PATH`。如果 Rust 在使用它，请保留。
+   否则，请按 Win+R 并运行 `rundll32 sysdm.cpl,EditEnvironmentVariables`；在打开的窗口中，
+   于用户变量下选择 `Path`，点击 **编辑**，然后删除该条目。
 
 ## 疑难解答
 

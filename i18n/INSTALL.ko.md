@@ -93,8 +93,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    - `qx-aarch64-pc-windows-msvc.zip`: ARM64 PC(예: Snapdragon)용입니다.
 
    어느 쪽이 필요한지 확인하려면 PowerShell에서 `$env:PROCESSOR_ARCHITECTURE`를 실행하세요. 결과는 `AMD64` 또는 `ARM64`입니다.
+   아래 명령은 x64용 이름을 사용합니다. ARM64에서는 대신 `qx-aarch64-pc-windows-msvc.zip`을 사용하세요.
 
-2. 해시를 확인합니다. 출력된 해시는 `SHA256SUMS`에 있는 해당 zip의 줄과 같아야 합니다.
+2. 다운로드한 파일이 있는 폴더에서 터미널을 열고(예: PowerShell에서 `cd $HOME\Downloads`) 해시를 확인합니다.
+   출력된 해시는 `SHA256SUMS`에 있는 해당 zip의 줄과 같아야 합니다.
 
    PowerShell:
 
@@ -121,14 +123,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    PowerShell:
 
    ```powershell
-   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx
+   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx -Force
    .\qx\qx.exe deploy
    ```
 
    명령 프롬프트:
 
    ```bat
-   mkdir qx
+   if not exist qx mkdir qx
    tar -xf qx-x86_64-pc-windows-msvc.zip -C qx
    qx\qx.exe deploy
    ```
@@ -136,30 +138,35 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    Git Bash:
 
    ```bash
-   unzip qx-x86_64-pc-windows-msvc.zip -d qx
+   unzip -o qx-x86_64-pc-windows-msvc.zip -d qx
    ./qx/qx.exe deploy
    ```
 
 4. 새 터미널에서 `qx`를 찾을 수 없으면 `%USERPROFILE%\.cargo\bin`을 사용자 환경 변수 `PATH`에 추가하세요.
-   또는 이 단계를 대신 처리해 주는 스크립트와 `QX_ZIP`으로 설치하세요.
+   또는 설치 프로그램 스크립트로 다운로드한 zip을 설치하세요. 스크립트가 이 단계를 대신 처리합니다.
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
    ```
 
-**오프라인 PC:** 릴리스에서 zip, `SHA256SUMS`, `install.ps1`을 해당 PC에 복사한 다음, 그 폴더에서 위의
-`QX_ZIP` 명령을 실행합니다.
+**오프라인 PC:** 릴리스에서 zip, `SHA256SUMS`, `install.ps1`을 해당 PC의 폴더 하나에 복사하고,
+그 폴더에서 PowerShell을 연 다음 다음을 실행합니다.
+
+```powershell
+$env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
 ## cargo install
 
 [Rust](https://rustup.rs) 1.82 이상과 기본 Windows 도구 체인(MSVC)이 필요합니다. rustup은 필요한
 Visual Studio C++ Build Tools를 설치하도록 제안합니다. 명령은 PowerShell, 명령 프롬프트, Git Bash에서 모두 같습니다.
+첫 번째 명령은 최신 `master`를, 두 번째는 릴리스를, 세 번째는 커밋 하나를 빌드합니다.
 
 ```powershell
-cargo install --git https://github.com/Tlkh201313/qx --locked                 # latest master
-cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked    # a release
-cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked  # one commit
+cargo install --git https://github.com/Tlkh201313/qx --locked
+cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked
+cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked
 ```
 
 cargo는 `qx.exe`를 `%USERPROFILE%\.cargo\bin`에 바로 넣으므로 `deploy` 단계가 없습니다. 다른 설치 방법으로 설치한
@@ -196,7 +203,7 @@ qx doctor                # check that each agent points at qx
 ## 업데이트
 
 같은 설치 명령을 다시 실행하세요. `qx deploy`는 에이전트가 `qx.exe`를 실행 중일 때도 이를 교체합니다. 실행 중인 사본은 종료될 때까지
-이전 파일을 계속 사용하며, 이전 파일은 다음 배포 때 삭제됩니다. `cargo install`은 에이전트가 실행 중인 `qx.exe`를 교체할 수 없습니다
+이전 파일을 계속 사용하며, 그 이전 파일은 다음 배포 때 삭제됩니다. `cargo install`은 에이전트가 실행 중인 `qx.exe`를 교체할 수 없습니다
 (`Access is denied`). 먼저 에이전트를 닫거나, 다른 폴더에 빌드한 다음 그곳에서 배포하세요.
 
 ```powershell
@@ -206,15 +213,27 @@ cargo install --git https://github.com/Tlkh201313/qx --locked --root "$env:TEMP\
 
 ## 제거
 
-```powershell
-qx setup --remove all                          # take qx out of every agent's config
-Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe"
-```
+1. 모든 에이전트의 구성에서 qx를 제거한 다음 에이전트를 닫으세요(Windows는 실행 중인 `qx.exe`를 삭제할 수 없습니다).
 
-`CARGO_HOME`이 설정되어 있으면 파일은 `$env:CARGO_HOME\bin\qx.exe`입니다. `cargo install`로 설치했다면
-`cargo uninstall qx`로 제거할 수 있습니다. qx는 절감 내역 장부, 명령 기록, 감사 로그, 캐시를 `%LOCALAPPDATA%\qx`에 보관하고,
-전체 명령 출력은 `%TEMP%\qx-spool`에 보관합니다. 이를 제거하려면 두 폴더를 삭제하세요. Rust가 `%USERPROFILE%\.cargo\bin`을 사용한다면
-`PATH`에 그대로 두세요.
+   ```powershell
+   qx setup --remove all
+   ```
+
+2. `qx.exe`와 배포할 때 그 옆에 남은 이전 사본(`qx.exe.old-<number>`)을 삭제하세요.
+
+   ```powershell
+   Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe*"
+   ```
+
+   `CARGO_HOME`이 설정되어 있으면 파일은 `$env:CARGO_HOME\bin`에 있습니다. `cargo install`로 설치했다면
+   대신 `cargo uninstall qx`로 `qx.exe`를 제거할 수 있습니다.
+
+3. qx는 절감 내역 장부, 명령 기록, 감사 로그, 캐시를 `%LOCALAPPDATA%\qx`에 보관하고,
+   전체 명령 출력은 `%TEMP%\qx-spool`에 보관합니다. 이를 제거하려면 두 폴더를 모두 삭제하세요.
+
+4. 설치 프로그램이 `%USERPROFILE%\.cargo\bin`을 사용자 환경 변수 `PATH`에 추가했습니다. Rust가 사용한다면 그대로 두세요.
+   그렇지 않으면 Win+R을 누르고 `rundll32 sysdm.cpl,EditEnvironmentVariables`를 실행한 다음,
+   열린 창의 사용자 변수에서 `Path`를 선택하고 **편집**을 클릭하여 해당 항목을 삭제하세요.
 
 ## 문제 해결
 

@@ -39,7 +39,8 @@ git remote add upstream https://github.com/Tlkh201313/qx
 
 GitHub does not run a fork's workflows until you allow it. Open the **Actions** tab of your fork
 and click **I understand my workflows, go ahead and enable them**. From then on CI runs on every
-push and pull request in your fork, and the release workflow runs when you push a tag.
+push to `master` and on every pull request in your fork, and the release workflow runs when you
+push a `v*` tag.
 
 ## 3. Build and run the checks CI runs
 

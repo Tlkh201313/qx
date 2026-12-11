@@ -93,8 +93,10 @@ Chaque version contient aussi une copie de `install.ps1`, répertoriée dans son
    - `qx-aarch64-pc-windows-msvc.zip` pour les PC ARM64 (par exemple Snapdragon).
 
    Pour savoir lequel vous avez, exécutez `$env:PROCESSOR_ARCHITECTURE` dans PowerShell : `AMD64` ou `ARM64`.
+   Les commandes ci-dessous utilisent le nom x64 ; sur ARM64, utilisez plutôt `qx-aarch64-pc-windows-msvc.zip`.
 
-2. Vérifiez le hachage. Le hachage affiché doit être identique à la ligne du zip dans `SHA256SUMS`.
+2. Ouvrez un terminal dans le dossier qui contient les téléchargements (par exemple `cd $HOME\Downloads` dans
+   PowerShell) et vérifiez le hachage. Le hachage affiché doit être identique à la ligne du zip dans `SHA256SUMS`.
 
    PowerShell :
 
@@ -121,14 +123,14 @@ Chaque version contient aussi une copie de `install.ps1`, répertoriée dans son
    PowerShell :
 
    ```powershell
-   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx
+   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx -Force
    .\qx\qx.exe deploy
    ```
 
    Invite de commandes :
 
    ```bat
-   mkdir qx
+   if not exist qx mkdir qx
    tar -xf qx-x86_64-pc-windows-msvc.zip -C qx
    qx\qx.exe deploy
    ```
@@ -136,31 +138,36 @@ Chaque version contient aussi une copie de `install.ps1`, répertoriée dans son
    Git Bash :
 
    ```bash
-   unzip qx-x86_64-pc-windows-msvc.zip -d qx
+   unzip -o qx-x86_64-pc-windows-msvc.zip -d qx
    ./qx/qx.exe deploy
    ```
 
 4. Si `qx` est introuvable dans un nouveau terminal, ajoutez `%USERPROFILE%\.cargo\bin` à la variable utilisateur `PATH`,
-   ou installez avec le script et `QX_ZIP`, qui effectue cette étape :
+   ou laissez le script d’installation installer le zip que vous avez téléchargé, ce qui effectue cette étape :
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
    ```
 
-**PC hors connexion :** copiez-y le zip, `SHA256SUMS` et `install.ps1` d’une version, puis exécutez dans ce dossier
-la commande avec `QX_ZIP` ci-dessus.
+**PC hors connexion :** copiez le zip, `SHA256SUMS` et `install.ps1` d’une version dans un même dossier sur ce PC,
+ouvrez PowerShell dans ce dossier, puis exécutez :
+
+```powershell
+$env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
 ## cargo install
 
 Il vous faut [Rust](https://rustup.rs) 1.82 ou plus récent avec sa chaîne d’outils Windows par défaut (MSVC ; rustup
 propose d’installer les Visual Studio C++ Build Tools dont elle a besoin). Les commandes sont les mêmes dans
-PowerShell, l’Invite de commandes et Git Bash.
+PowerShell, l’Invite de commandes et Git Bash. La première commande compile la dernière `master`, la deuxième une version,
+la troisième un seul commit :
 
 ```powershell
-cargo install --git https://github.com/Tlkh201313/qx --locked                 # latest master
-cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked    # a release
-cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked  # one commit
+cargo install --git https://github.com/Tlkh201313/qx --locked
+cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked
+cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked
 ```
 
 cargo place `qx.exe` directement dans `%USERPROFILE%\.cargo\bin` : il n’y a donc pas d’étape `deploy`. Si un
@@ -197,7 +204,7 @@ Redémarrez ensuite vos agents. `qx setup` ne modifie que l’entrée qx de chaq
 ## Mettre à jour
 
 Exécutez de nouveau la même commande d’installation. `qx deploy` remplace `qx.exe` même lorsque des agents l’exécutent :
-les copies en cours d’exécution gardent l’ancien fichier jusqu’à leur arrêt, et le déploiement suivant le supprime.
+les copies en cours d’exécution gardent l’ancien fichier jusqu’à leur arrêt, et le déploiement suivant supprime cet ancien fichier.
 `cargo install` ne peut pas remplacer un `qx.exe` qu’un agent exécute (`Access is denied`). Fermez d’abord
 vos agents, ou compilez dans un autre dossier et déployez depuis celui-ci :
 
@@ -208,15 +215,28 @@ cargo install --git https://github.com/Tlkh201313/qx --locked --root "$env:TEMP\
 
 ## Désinstaller
 
-```powershell
-qx setup --remove all                          # take qx out of every agent's config
-Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe"
-```
+1. Retirez qx de la configuration de chaque agent, puis fermez vos agents (Windows ne peut pas supprimer un `qx.exe`
+   encore en cours d’exécution) :
 
-Si `CARGO_HOME` est définie, le fichier est `$env:CARGO_HOME\bin\qx.exe` ; après `cargo install`,
-`cargo uninstall qx` le supprime. qx conserve son journal des économies, l’historique des commandes, le journal d’audit et
-les caches dans `%LOCALAPPDATA%\qx`, et les sorties complètes des commandes dans `%TEMP%\qx-spool` ; supprimez les deux dossiers
-pour les effacer. Laissez `%USERPROFILE%\.cargo\bin` dans `PATH` si Rust l’utilise.
+   ```powershell
+   qx setup --remove all
+   ```
+
+2. Supprimez `qx.exe` et toute ancienne copie qu’un déploiement a laissée à côté (`qx.exe.old-<number>`) :
+
+   ```powershell
+   Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe*"
+   ```
+
+   Si `CARGO_HOME` est définie, les fichiers se trouvent dans `$env:CARGO_HOME\bin`. Après `cargo install`,
+   `cargo uninstall qx` supprime `qx.exe` à la place.
+
+3. qx conserve son journal des économies, l’historique des commandes, le journal d’audit et les caches dans `%LOCALAPPDATA%\qx`, et
+   les sorties complètes des commandes dans `%TEMP%\qx-spool`. Supprimez les deux dossiers pour les effacer.
+
+4. Le programme d’installation a ajouté `%USERPROFILE%\.cargo\bin` à la variable utilisateur `PATH`. Conservez-le si Rust l’utilise.
+   Sinon, appuyez sur Win+R et exécutez `rundll32 sysdm.cpl,EditEnvironmentVariables` ; dans la fenêtre
+   qui s’ouvre, sélectionnez `Path` sous les variables utilisateur, cliquez sur **Modifier** et supprimez cette entrée.
 
 ## Dépannage
 

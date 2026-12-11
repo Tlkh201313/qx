@@ -93,8 +93,10 @@ Cada versão também inclui uma cópia de `install.ps1`, listada no `SHA256SUMS`
    - `qx-aarch64-pc-windows-msvc.zip` para PCs ARM64 (por exemplo, Snapdragon).
 
    Para ver qual é o seu, execute `$env:PROCESSOR_ARCHITECTURE` no PowerShell: `AMD64` ou `ARM64`.
+   Os comandos abaixo usam o nome x64; no ARM64, use `qx-aarch64-pc-windows-msvc.zip` no lugar.
 
-2. Confira o hash. O hash exibido deve ser igual à linha do zip em `SHA256SUMS`.
+2. Abra um terminal na pasta que contém os downloads (por exemplo, `cd $HOME\Downloads` no
+   PowerShell) e confira o hash. O hash exibido deve ser igual à linha do zip em `SHA256SUMS`.
 
    PowerShell:
 
@@ -121,14 +123,14 @@ Cada versão também inclui uma cópia de `install.ps1`, listada no `SHA256SUMS`
    PowerShell:
 
    ```powershell
-   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx
+   Expand-Archive .\qx-x86_64-pc-windows-msvc.zip -DestinationPath .\qx -Force
    .\qx\qx.exe deploy
    ```
 
    Prompt de Comando:
 
    ```bat
-   mkdir qx
+   if not exist qx mkdir qx
    tar -xf qx-x86_64-pc-windows-msvc.zip -C qx
    qx\qx.exe deploy
    ```
@@ -136,31 +138,36 @@ Cada versão também inclui uma cópia de `install.ps1`, listada no `SHA256SUMS`
    Git Bash:
 
    ```bash
-   unzip qx-x86_64-pc-windows-msvc.zip -d qx
+   unzip -o qx-x86_64-pc-windows-msvc.zip -d qx
    ./qx/qx.exe deploy
    ```
 
 4. Se o `qx` não for encontrado em um novo terminal, adicione `%USERPROFILE%\.cargo\bin` à variável de usuário `PATH`
-   ou instale com o script e `QX_ZIP`, que faz essa etapa:
+   ou deixe o script do instalador instalar o zip que você baixou, o que faz essa etapa:
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
    ```
 
-**PC offline:** copie para ele o zip, `SHA256SUMS` e `install.ps1` de uma versão e execute nessa pasta o comando com
-`QX_ZIP` mostrado acima.
+**PC offline:** copie o zip, `SHA256SUMS` e `install.ps1` de uma versão para uma única pasta dele,
+abra o PowerShell nessa pasta e execute:
+
+```powershell
+$env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
 ## cargo install
 
 Você precisa do [Rust](https://rustup.rs) 1.82 ou mais recente, com a toolchain padrão do Windows (MSVC; o rustup
 se oferece para instalar o Visual Studio C++ Build Tools de que ela precisa). Os comandos são os mesmos no
-PowerShell, no Prompt de Comando e no Git Bash.
+PowerShell, no Prompt de Comando e no Git Bash. O primeiro compila o `master` mais recente, o segundo uma versão
+e o terceiro um único commit:
 
 ```powershell
-cargo install --git https://github.com/Tlkh201313/qx --locked                 # latest master
-cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked    # a release
-cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked  # one commit
+cargo install --git https://github.com/Tlkh201313/qx --locked
+cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked
+cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked
 ```
 
 O cargo coloca `qx.exe` diretamente em `%USERPROFILE%\.cargo\bin`, por isso não há etapa `deploy`. Se um
@@ -197,7 +204,7 @@ ao lado do arquivo (`<name>.qx-bak`). Para configurar um único agente, informe 
 ## Atualizar
 
 Execute o mesmo comando de instalação novamente. `qx deploy` substitui `qx.exe` mesmo enquanto os agentes o executam:
-as cópias em execução mantêm o arquivo antigo até terminarem, e o próximo deploy o exclui.
+as cópias em execução mantêm o arquivo antigo até terminarem, e o próximo deploy exclui esse arquivo antigo.
 `cargo install` não consegue substituir um `qx.exe` que um agente esteja executando (`Access is denied`). Feche
 seus agentes primeiro ou compile em outra pasta e faça o deploy a partir dela:
 
@@ -208,15 +215,28 @@ cargo install --git https://github.com/Tlkh201313/qx --locked --root "$env:TEMP\
 
 ## Desinstalar
 
-```powershell
-qx setup --remove all                          # take qx out of every agent's config
-Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe"
-```
+1. Remova o qx da configuração de cada agente e depois feche seus agentes (o Windows não consegue excluir um `qx.exe`
+   que ainda está em execução):
 
-Com `CARGO_HOME` definida, o arquivo é `$env:CARGO_HOME\bin\qx.exe`; depois de `cargo install`,
-`cargo uninstall qx` o remove. O qx guarda o registro de economia, o histórico de comandos, o log de auditoria e
-os caches em `%LOCALAPPDATA%\qx`, e as saídas completas dos comandos em `%TEMP%\qx-spool`; exclua as duas pastas
-para removê-los. Deixe `%USERPROFILE%\.cargo\bin` no `PATH` se o Rust o usar.
+   ```powershell
+   qx setup --remove all
+   ```
+
+2. Exclua `qx.exe` e qualquer cópia antiga que um deploy tenha deixado ao lado dele (`qx.exe.old-<number>`):
+
+   ```powershell
+   Remove-Item "$env:USERPROFILE\.cargo\bin\qx.exe*"
+   ```
+
+   Com `CARGO_HOME` definida, os arquivos ficam em `$env:CARGO_HOME\bin`. Depois de `cargo install`,
+   `cargo uninstall qx` remove `qx.exe` em vez disso.
+
+3. O qx guarda o registro de economia, o histórico de comandos, o log de auditoria e os caches em `%LOCALAPPDATA%\qx`, e
+   as saídas completas dos comandos em `%TEMP%\qx-spool`. Exclua as duas pastas para removê-los.
+
+4. O instalador adicionou `%USERPROFILE%\.cargo\bin` à variável de usuário `PATH`. Mantenha-a se o Rust a usar.
+   Caso contrário, pressione Win+R e execute `rundll32 sysdm.cpl,EditEnvironmentVariables`; na janela
+   que abrir, selecione `Path` em variáveis de usuário, clique em **Editar** e exclua essa entrada.
 
 ## Solução de problemas
 

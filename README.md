@@ -114,7 +114,7 @@ says exactly what it does and does not cover.
 - [Build & install](#build--install) and [Usage](#usage)
 - [MCP setup](#mcp-setup) for each agent, the [`run` and `fs` tools](#the-run-tool), [limits](#limits-and-shutdown)
 - [Measured on one machine](#measured-on-one-machine-av-active), [the real bottleneck](#the-real-bottleneck), [design notes](#design-notes)
-- [Tests](#tests) and [License](#license)
+- [Tests, forks and contributing](#tests-forks-and-contributing) and [License](#license)
 
 **Platform:** Windows 10/11 only. The crate builds elsewhere, but command lines are
 routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live under
