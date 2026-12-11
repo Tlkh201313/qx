@@ -625,7 +625,10 @@ from an unchanged file (same `[path#hash]` header, within its last 100 tool resu
 one-line note instead of the text. What the model holds is read from the messages omp is about to
 send, so a result omp blanked or shook out, another extension cut down, or a `/clear`, `/new`, branch or
 compaction dropped is sent again, and a note whose lines leave the conversation later (a compaction
-summarizes them but keeps the note) is sent as the text it replaced. A read with the same path and
+summarizes them but keeps the note) is sent as the text it replaced. omp keeps the note, not that
+text, in the session file, so after a restart (`omp -c`, `/resume`) a note whose lines are gone is
+sent as "lines ... were sent earlier and are no longer in this conversation; read `<path>` again to
+get the text" instead, and so is one qx lost track of. A read with the same path and
 selector as the one holding the lines (and a whole-file read of a path read in ranges) always returns
 the text, because omp would otherwise replace the older read with the note. Reading a noted file again
 right away returns the text too. Each agent, subagents included, keeps its own memory.
