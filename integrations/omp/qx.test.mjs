@@ -34,7 +34,7 @@ test("registers no tool and only the expected handlers", () => {
     on: (name, fn) => (handlers[name] ??= []).push(fn),
   });
   assert.deepEqual(registered, []);
-  assert.deepEqual(Object.keys(handlers).sort(), ["session.compacting", "session_shutdown", "session_start", "tool_result"]);
+  assert.deepEqual(Object.keys(handlers).sort(), ["context", "session.compacting", "session_shutdown", "session_start", "tool_result"]);
 });
 
 // Stubs for `qx cat <file>` and `qx history --brief`: behaviour comes from the `mode` file in the
@@ -271,130 +271,155 @@ test("session.compacting returns nothing when qx prints nothing or fails", async
   }
 });
 
-// Re-read memory. omp's `read` result is a `[path#hash]` header, then `N:text` lines.
+// Re-read memory. omp's `read` result is a `[path#hash]` header, then `N:text` lines. The extension
+// learns what the model holds from the `context` event: the messages about to be sent, as omp's
+// deep copy of them. A read result that omp blanked, shook out or another extension rewrote is not
+// in them, so it never makes a note.
 const body = (from, to, text = (n) => `line ${n}`) =>
   Array.from({ length: to - from + 1 }, (_, i) => `${from + i}:${text(from + i)}`).join("\n");
-const readOf = (path, from, to, { key = "docs/A.md", hash = "71CF", text, ...over } = {}) =>
-  readEvent(path, { content: [{ type: "text", text: `[${key}#${hash}]\n${body(from, to, text)}` }], ...over });
-const noteOf = (from, to, ago, key = "docs/A.md", hash = "71CF") => ({
+const pageOf = (from, to, { key = "docs/A.md", hash = "71CF", text, rows = body(from, to, text) } = {}) =>
+  `[${key}#${hash}]\n${rows}`;
+// A `read` tool_result event: what omp is about to hand the model.
+const readOf = (path, from, to, page, over) =>
+  readEvent(path, { content: [{ type: "text", text: pageOf(from, to, page) }], ...over });
+const noteOf = (ranges, ago, { key = "docs/A.md", hash = "71CF", footer = "" } = {}) => ({
   content: [
     {
       type: "text",
-      text: `[${key}#${hash}]\n[qx] lines ${from}-${to} unchanged since your read ${ago} calls ago; the text is above in this conversation. Read it again to get the text.`,
+      text: `[${key}#${hash}]\n[qx] lines ${ranges} unchanged since your read ${ago} calls ago; the text is above in this conversation. Read it again to get the text.${footer}`,
     },
   ],
 });
 const other = () => ({ toolName: "grep", input: {}, content: [{ type: "text", text: "x" }], isError: false });
 
-// One omp agent: its own factory run, so its own read memory.
-const agent = () => {
-  const { handlers } = load();
-  return { handlers, result: (ev) => handlers.tool_result[0](ev, ctx) };
+// The conversation omp sends: an assistant message with the tool call, then its tool result.
+const chat = () => {
+  const messages = [];
+  let seq = 0;
+  const add = (name, args, text, over = {}) => {
+    const id = `call_${++seq}`;
+    messages.push({ role: "assistant", content: [{ type: "text", text: "ok" }, { type: "toolCall", id, name, arguments: args }] });
+    messages.push({ role: "toolResult", toolCallId: id, toolName: name, content: [{ type: "text", text }], isError: false, timestamp: 1, ...over });
+    return messages[messages.length - 1];
+  };
+  return {
+    messages,
+    add,
+    read: (path, from, to, page, over) => add("read", { path }, pageOf(from, to, page), over),
+    other: () => add("grep", { pattern: "x" }, "x"),
+  };
 };
 
-test("a read of lines the agent already has becomes a note that keeps the header", async () => {
+// One omp agent: its own factory run, so its own read memory. `see` fires the `context` event.
+const agent = (agentCtx = ctx) => {
+  const { handlers } = load();
+  return {
+    handlers,
+    result: (ev, c = agentCtx) => handlers.tool_result[0](ev, c),
+    see: (c) => handlers.context[0]({ type: "context", messages: structuredClone(c.messages) }, agentCtx),
+  };
+};
+const seeing = async (c) => {
+  const a = agent();
+  await a.see(c);
+  return a;
+};
+
+test("a read of lines the model already holds becomes a note that keeps the header", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf("10-40", 1));
+});
+
+test("the context handler only watches: it returns nothing and leaves the messages alone", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const before = structuredClone(c.messages);
+  const a = agent();
+  assert.equal(await a.see(c), undefined);
+  assert.deepEqual(c.messages, before);
+  assert.equal(await a.handlers.context[0]({ type: "context", messages: undefined }, ctx), undefined);
+  assert.equal(await a.handlers.context[0]({ type: "context" }, ctx), undefined);
+});
+
+test("nothing is noted before the first context event, and a tool_result never stores what it carries", async () => {
   const a = agent();
   assert.equal(await a.result(readOf("docs/A.md:1-50", 1, 50)), undefined);
-  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
-});
-
-test("the note counts tool calls since the newest of the lines was sent", async () => {
-  const a = agent();
-  await a.result(readOf("docs/A.md:1-50", 1, 50));
-  assert.equal(await a.result(readOf("docs/A.md:51-100", 51, 100)), undefined);
-  for (let i = 0; i < 3; i++) await a.result(other());
-  assert.deepEqual(await a.result(readOf("docs/A.md:1-100", 1, 100)), noteOf(1, 100, 4));
-});
-
-test("a changed file hash keeps the original and forgets the lines of the old version", async () => {
-  const a = agent();
-  await a.result(readOf("docs/A.md:1-50", 1, 50));
-  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40, { hash: "9B20" })), undefined);
-  assert.equal(await a.result(readOf("docs/A.md:1-50", 1, 50, { hash: "9B20" })), undefined);
-  assert.deepEqual(await a.result(readOf("docs/A.md:5-45", 5, 45, { hash: "9B20" })), noteOf(5, 45, 1, "docs/A.md", "9B20"));
-});
-
-test("asking for the same path right after a note returns the text, then notes again", async () => {
-  const a = agent();
-  await a.result(readOf("docs/A.md:1-50", 1, 50));
-  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
   assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
-  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
+  await a.see(chat());
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
 });
 
-test("after a note, the next read of that file returns the text whatever its selector or path", async () => {
-  for (const [what, path, from, to, over] of [
-    ["a wider range", "docs/A.md:10-41", 10, 41],
-    ["a narrower range", "docs/A.md:12-30", 12, 30],
-    ["the whole file", "docs/A.md", 1, 50],
-    ["an absolute path", "C:/work/docs/A.md:10-40", 10, 40],
-  ]) {
-    const a = agent();
-    await a.result(readOf("docs/A.md:1-50", 1, 50));
-    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
-    assert.equal(await a.result(readOf(path, from, to, over)), undefined, what);
-    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1), `${what}: notes again`);
-  }
+test("the note counts tool results since the newest line was sent, in the snapshot and after it", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  c.read("docs/A.md:51-100", 51, 100);
+  for (let i = 0; i < 3; i++) c.other();
+  const a = await seeing(c);
+  assert.deepEqual(await a.result(readOf("docs/A.md:1-100", 1, 100)), noteOf("1-100", 4));
+  const later = await seeing(c);
+  await later.result(other());
+  await later.result(other());
+  assert.deepEqual(await later.result(readOf("docs/A.md:1-100", 1, 100)), noteOf("1-100", 6), "two results since the snapshot");
 });
 
-test("the escape is spent by any read, so a read of another file brings the note back", async () => {
-  const a = agent();
-  await a.result(readOf("docs/A.md:1-50", 1, 50));
-  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
-  await a.result(readOf("docs/B.md:1-9", 1, 9, { key: "docs/B.md" }));
-  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 3));
+test("only a read with the same hash covers: a changed file is sent again", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40, { hash: "9B20" })), undefined);
+  c.read("docs/A.md:1-50", 1, 50, { hash: "9B20" });
+  await a.see(c);
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40, { hash: "9B20" })), noteOf("10-40", 1, { hash: "9B20" }));
 });
 
-test("lines sent more than 40 tool calls ago are sent again", async () => {
+test("lines sent more than 100 tool results ago are sent again", async () => {
   for (const [others, expected] of [
-    [39, noteOf(10, 40, 40)],
-    [40, undefined],
-    [41, undefined],
+    [98, noteOf("10-40", 99)],
+    [99, noteOf("10-40", 100)],
+    [100, undefined],
+    [101, undefined],
   ]) {
-    const a = agent();
-    await a.result(readOf("docs/A.md:1-50", 1, 50));
-    for (let i = 0; i < others; i++) await a.result(other());
-    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), expected, `${others} calls in between`);
+    const c = chat();
+    c.read("docs/A.md:1-50", 1, 50);
+    for (let i = 0; i < others; i++) c.other();
+    const a = await seeing(c);
+    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), expected, `${others} results in between`);
   }
 });
 
 test("one old line in the range is enough to send the whole range again", async () => {
-  const a = agent();
-  await a.result(readOf("docs/A.md:1-50", 1, 50));
-  for (let i = 0; i < 30; i++) await a.result(other());
-  await a.result(readOf("docs/A.md:51-100", 51, 100));
-  for (let i = 0; i < 20; i++) await a.result(other());
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  for (let i = 0; i < 70; i++) c.other();
+  c.read("docs/A.md:51-100", 51, 100);
+  for (let i = 0; i < 40; i++) c.other();
+  const a = await seeing(c);
   assert.equal(await a.result(readOf("docs/A.md:1-100", 1, 100)), undefined);
-  assert.deepEqual(await a.result(readOf("docs/A.md:20-80", 20, 80)), noteOf(20, 80, 1));
+  assert.equal(await a.result(readOf("docs/A.md:20-80", 20, 80)), undefined);
+  assert.deepEqual(await a.result(readOf("docs/A.md:60-100", 60, 100)), noteOf("60-100", 43));
 });
 
-test("session.compacting and session_start make the agent forget what it read", async () => {
-  setMode("ok");
-  for (const name of ["session.compacting", "session_start"]) {
-    const a = agent();
-    await a.result(readOf("docs/A.md:1-50", 1, 50));
-    await a.handlers[name][0]({ type: name }, ctx);
-    assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, name);
-    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1), `${name}: remembers again`);
-  }
-});
-
-test("a line whose text differs under the same hash keeps the original and replaces the remembered line", async () => {
-  const a = agent();
-  await a.result(readOf("docs/A.md:1-50", 1, 50));
+test("a line whose text differs under the same hash keeps the original", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
   const edited = (n) => (n === 20 ? "edited" : `line ${n}`);
   assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40, { text: edited })), undefined);
-  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40, { text: edited })), noteOf(10, 40, 1));
 });
 
-test("raw, error, non-text, short, internal-URI, header-less and other-file reads are left alone", async () => {
-  const a = agent();
-  await a.result(readOf("docs/A.md:1-50", 1, 50));
+test("raw, conflicts, error, non-text, short, internal-URI, header-less and other-file reads are left alone", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
   const withImage = readOf("docs/A.md:10-40", 10, 40);
   withImage.content.push({ type: "image", data: "" });
   for (const [what, ev] of [
     ["raw", readOf("docs/A.md:raw", 10, 40)],
-    ["error", readOf("docs/A.md:10-40", 10, 40, { isError: true })],
+    ["raw with range", readOf("docs/A.md:10-40:raw", 10, 40)],
+    ["conflicts", readOf("docs/A.md:conflicts", 10, 40)],
+    ["error", readOf("docs/A.md:10-40", 10, 40, undefined, { isError: true })],
     ["non-text part", withImage],
     ["5 lines", readOf("docs/A.md:10-14", 10, 14)],
     ["internal URI", readOf("local://A.md:10-40", 10, 40)],
@@ -405,23 +430,166 @@ test("raw, error, non-text, short, internal-URI, header-less and other-file read
   }
 });
 
-test("a read replaced by the data-file digest is not remembered", async () => {
-  writeFileSync(join(dir, "data.json"), "a\n");
-  const a = agent();
-  const big = () => readOf("data.json", 1, 200, { key: "data.json", hash: "AB12", text: () => "x".repeat(40) });
+test("a snapshot result that is not a plain numbered read of the file never covers a read", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50, undefined, { isError: true });
+  c.read("docs/A.md:raw", 1, 50);
+  c.read("docs/A.md:conflicts", 1, 50);
+  c.read("local://A.md:1-50", 1, 50);
+  c.add("write", { path: "docs/A.md" }, pageOf(1, 50));
+  c.messages.push({ role: "toolResult", toolCallId: "orphan", toolName: "read", content: [{ type: "text", text: pageOf(1, 50) }], isError: false });
+  c.read("docs/A.md:1-50", 1, 50).content.push({ type: "image", data: "" });
+  const a = await seeing(c);
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
+});
+
+test("a result that omp superseded, another extension excerpted, or a shake moved is sent again", async () => {
+  const replaced = {
+    superseded: { content: [{ type: "text", text: "[Superseded by a newer read of this file]" }], prunedAt: 1 },
+    excerpt: { content: [{ type: "text", text: "## excerpt\nline 1\nline 2\nctx_search(...) searches the whole output (9000 B)" }] },
+    shaken: { content: [{ type: "text", text: "[Output moved to local://7.log]" }] },
+  };
+  for (const [what, change] of Object.entries(replaced)) {
+    const c = chat();
+    const first = c.read("docs/A.md:1-50", 1, 50);
+    const a = await seeing(c);
+    Object.assign(first, change);
+    await a.see(c);
+    assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, what);
+  }
+  const c = chat();
+  c.add("read", { path: "docs/A.md:1-50" }, "## excerpt\nline 1\nctx_search(...) searches the whole output (9000 B)");
+  assert.equal(await (await seeing(c)).result(readOf("docs/A.md:10-40", 10, 40)), undefined, "excerpt from the start");
+});
+
+test("a result changed in the middle between two snapshots is read again", async () => {
+  const c = chat();
+  const first = c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
+  first.content[0].text = first.content[0].text.replace("20:line 20", "20:edited");
+  await a.see(c);
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
+});
+
+test("after /clear or a new conversation the lines are sent again", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
+  await a.see({ messages: [] });
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
+  await a.see(c);
+  assert.deepEqual(await a.result(readOf("docs/A.md:12-30", 12, 30)), noteOf("12-30", 1), "the snapshot is the whole truth");
+});
+
+test("the same path and selector is always read again, and so is a bare read after a range read", async () => {
+  const c = chat();
+  c.read("docs/A.md:10-40", 10, 40);
+  c.read("docs/B.md:1-50", 1, 50, { key: "docs/B.md" });
+  const a = await seeing(c);
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
+  assert.equal(await a.result(readOf("docs/B.md", 1, 50, { key: "docs/B.md" })), undefined);
+});
+
+test("a range read inside an earlier whole-file read is noted: a range never supersedes a whole read", async () => {
+  const c = chat();
+  c.read("docs/A.md", 1, 50);
+  const a = await seeing(c);
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf("10-40", 1));
+});
+
+test("the same file under another spelling of its path is a different read to omp, so it is noted", async () => {
+  const c = chat();
+  c.read("C:/work/docs/A.md", 1, 50);
+  const a = await seeing(c);
+  assert.deepEqual(await a.result(readOf("docs/A.md", 1, 50)), noteOf("1-50", 1));
+});
+
+test("after a note, the next read of that file returns the text whatever its selector or path", async () => {
+  for (const [what, path, from, to] of [
+    ["a wider range", "docs/A.md:10-41", 10, 41],
+    ["a narrower range", "docs/A.md:12-30", 12, 30],
+    ["the whole file", "docs/A.md", 1, 50],
+    ["an absolute path", "C:/work/docs/A.md:10-40", 10, 40],
+  ]) {
+    const c = chat();
+    c.read("C:/work/docs/A.md:1-50", 1, 50);
+    const a = await seeing(c);
+    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf("10-40", 1), what);
+    assert.equal(await a.result(readOf(path, from, to)), undefined, what);
+    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf("10-40", 3), `${what}: notes again`);
+  }
+});
+
+test("two files noted in one batch and read again in one batch get the text, then a fresh read is noted", async () => {
+  const c = chat();
+  c.read("C:/work/docs/A.md:1-50", 1, 50);
+  c.read("C:/work/docs/B.md:1-50", 1, 50, { key: "docs/B.md" });
+  const a = await seeing(c);
+  const readA = (from, to) => readOf(`docs/A.md:${from}-${to}`, from, to);
+  const readB = (from, to) => readOf(`docs/B.md:${from}-${to}`, from, to, { key: "docs/B.md" });
+  assert.deepEqual(await a.result(readA(10, 40)), noteOf("10-40", 2));
+  assert.deepEqual(await a.result(readB(10, 40)), noteOf("10-40", 2, { key: "docs/B.md" }));
+  assert.equal(await a.result(readA(10, 41)), undefined, "A text");
+  assert.equal(await a.result(readB(10, 41)), undefined, "B text");
+  assert.deepEqual(await a.result(readA(12, 30)), noteOf("12-30", 6), "a fresh overlapping read is noted again");
+});
+
+test("the note lists the line ranges of a gapped result and keeps omp's footer", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
+  const footer = "[Showing lines 5-41 of 300. Use :42- to continue]";
+  const rows = `${body(5, 9)}\n…\n${body(30, 41)}\n\n${footer}`;
+  assert.deepEqual(
+    await a.result(readOf("docs/A.md:5-9,30-41", 5, 41, { rows })),
+    noteOf("5-9, 30-41", 1, { footer: `\n${footer}` }),
+  );
+});
+
+test("the note gives a lone line as a number", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
+  const rows = `${body(3, 3)}\n…\n${body(10, 17)}`;
+  assert.deepEqual(await a.result(readOf("docs/A.md:3,10-17", 3, 17, { rows })), noteOf("3, 10-17", 1));
+});
+
+test("session.compacting and session_start make the agent forget what it was sent", async () => {
   setMode("ok");
-  assert.ok((await a.result(big())).content[0].text.startsWith("digest line 1"));
-  setMode("fail");
-  assert.equal(await a.result(big()), undefined);
+  for (const name of ["session.compacting", "session_start"]) {
+    const c = chat();
+    c.read("docs/A.md:1-50", 1, 50);
+    const a = await seeing(c);
+    await a.handlers[name][0]({ type: name }, ctx);
+    assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, name);
+    await a.see(c);
+    assert.deepEqual(await a.result(readOf("docs/A.md:12-30", 12, 30)), noteOf("12-30", 1), `${name}: the next snapshot brings it back`);
+  }
+});
+
+test("a read by another agent on the same runner (an advisor) is neither noted nor counted", async () => {
+  const main = { cwd: dir, agent: { kind: "main", id: "Main" } };
+  const advisor = { cwd: dir, agent: { kind: "sub", id: "advisor" } };
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = agent(main);
+  await a.see(c);
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40), advisor), undefined);
+  await a.result(other(), advisor);
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf("10-40", 1));
 });
 
 test("a read in one agent never becomes a note in another", async () => {
-  const parent = agent();
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const parent = await seeing(c);
   const child = agent();
-  await parent.result(readOf("docs/A.md:1-50", 1, 50));
   assert.equal(await child.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
-  assert.deepEqual(await child.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
-  assert.deepEqual(await parent.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
+  const own = chat();
+  own.read("docs/B.md:1-50", 1, 50, { key: "docs/B.md" });
+  await child.see(own);
+  assert.equal(await child.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
+  assert.deepEqual(await parent.result(readOf("docs/A.md:10-40", 10, 40)), noteOf("10-40", 1));
 });
 
 test("QX_READ_MEMORY=off in either case keeps every read result", async () => {
@@ -435,21 +603,8 @@ test("QX_READ_MEMORY=off in either case keeps every read result", async () => {
       if (before === undefined) delete process.env.QX_READ_MEMORY;
       else process.env.QX_READ_MEMORY = before;
     }
-    assert.equal(await a.result(readOf("docs/A.md:1-50", 1, 50)), undefined);
-    assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, value);
+    assert.equal(a.handlers.context, undefined, `${value}: no context handler, so omp makes no copy of the conversation`);
+    assert.equal(await a.result(readOf("docs/A.md:1-50", 1, 50)), undefined, value);
     assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, value);
   }
-});
-
-test("past 8 MB of remembered text the file read least recently is dropped first", async () => {
-  // 40000 lines of 80 characters: 3.2 MB per file, so three files go over the cap.
-  const wide = () => "w".repeat(80);
-  const read = (file, to) => readOf(`${file}:1-${to}`, 1, to, { key: file, text: wide });
-  const a = agent();
-  await a.result(read("A.md", 40000));
-  await a.result(read("B.md", 40000));
-  assert.deepEqual(await a.result(read("A.md", 100)), noteOf(1, 100, 2, "A.md"));
-  await a.result(read("C.md", 40000));
-  assert.equal(await a.result(read("B.md", 100)), undefined, "B went first");
-  assert.deepEqual(await a.result(read("A.md", 100)), noteOf(1, 100, 5, "A.md"), "A stayed");
 });
