@@ -84,8 +84,8 @@ fn exec_run(args: &[String], git: Option<&Path>, stdio: impl FnOnce(&mut Command
     // The child dies with this process (a kill-on-close job): Claude Code kills the hook at its timeout.
     match crate::exec::run_attached(&mut cmd, None) {
         // bash keeps 8 bits of a program's code: 258 is 2, which would block the tool call. Crash
-        // statuses (0xC0000005, -1) are outside that range and stay non-zero either way.
-        Ok(code) => (if never_block { 0 } else if (0..=0xFFFF).contains(&code) { code & 0xff } else { code }, None),
+        // statuses (0xC0000005, -1) read as negative here and stay non-zero either way.
+        Ok(code) => (if never_block { 0 } else if code >= 0 { code & 0xff } else { code }, None),
         Err(e) => (if never_block { 0 } else { 127 }, Some(format!("qx hook exec: {program}: {e}"))),
     }
 }
@@ -1534,7 +1534,7 @@ mod tests {
     #[test]
     fn exec_cuts_the_exit_code_to_eight_bits_like_bash() {
         // 258 and 514 are 2 in bash, and 2 blocks the tool call; crash statuses and the like stay as they are.
-        for (exit, want) in [("255", 255), ("256", 0), ("258", 2), ("514", 2), ("65535", 255), ("65536", 65536), ("-1", -1)] {
+        for (exit, want) in [("255", 255), ("256", 0), ("258", 2), ("514", 2), ("65535", 255), ("65536", 0), ("65538", 2), ("-1", -1)] {
             let args = argv(&["--", "cmd.exe", "/d", "/c", "exit", exit]);
             assert_eq!(exec_run(&args, None, |_| {}), (want, None), "exit {exit}");
         }
