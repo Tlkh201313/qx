@@ -33,7 +33,7 @@ pub fn run(args: &[String]) -> i32 {
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return 0;
     }
-    let out = serde_json::from_str::<Value>(&input).ok().and_then(|e| respond(&e));
+    let out = serde_json::from_str::<Value>(&input).ok().and_then(|e| respond(&e, qx_on_path));
     if let Some(out) = out {
         println!("{out}");
     }
@@ -133,7 +133,8 @@ fn msys_env(
     out
 }
 
-fn respond(event: &Value) -> Option<Value> {
+/// `qx_found` says whether the shell finds `qx` by that name; it runs only once a rewrite is on offer.
+fn respond(event: &Value, qx_found: impl FnOnce() -> bool) -> Option<Value> {
     let tool = event["tool_name"].as_str()?;
     let input = event["tool_input"].as_object()?;
     // A background command's output is read while it runs; qx would hold it until the end.
@@ -148,7 +149,7 @@ fn respond(event: &Value) -> Option<Value> {
         _ => return None,
     };
     let rules = Rules::load(event["cwd"].as_str().map(Path::new))?;
-    if rules.restricts(tool, command) || !qx_on_path() {
+    if rules.restricts(tool, command) || !qx_found() {
         return None;
     }
     let mut base = command.to_string();
