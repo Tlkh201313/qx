@@ -25,6 +25,7 @@ mod stats;
 #[cfg_attr(test, allow(dead_code))] // `mcp::serve` starts it outside tests only
 mod warmup;
 
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -144,6 +145,133 @@ fn flag_num(flag: &str, v: Option<&String>, secs: bool) -> Result<u64, String> {
         _ => (v.as_str(), 1),
     };
     num.parse::<u64>().ok().and_then(|n| n.checked_mul(scale)).ok_or_else(|| format!("{flag} needs {what} (got '{v}')"))
+}
+
+/// What a subcommand flag takes. `Text` and `Size` name the value for the error when it is missing; a bad
+/// `Size` reads `invalid --flag VALUE`, a bad `Num` or `Secs` gets the `flag_num` error.
+#[derive(Clone, Copy)]
+enum Takes {
+    Nothing,
+    Text(&'static str),
+    Num,
+    Secs,
+    Size(&'static str),
+}
+
+const CWD: (&str, Takes) = ("--cwd", Takes::Text("a directory"));
+const JSON: (&str, Takes) = ("--json", Takes::Nothing);
+const ALL: (&str, Takes) = ("--all", Takes::Nothing);
+const SCAN_FLAGS: [(&str, Takes); 5] = [("--include|-i", Takes::Text("a glob pattern")), ("--limit|-n", Takes::Num), CWD, ALL, JSON];
+
+enum Val {
+    On,
+    Text(String),
+    Num(u64),
+}
+
+/// A subcommand line: positionals in order, flags under their first spelling.
+struct Line {
+    pos: Vec<String>,
+    set: BTreeMap<&'static str, Val>,
+}
+
+impl Line {
+    fn on(&self, flag: &str) -> bool {
+        self.set.contains_key(flag)
+    }
+
+    fn text(&self, flag: &str) -> Option<&str> {
+        match self.set.get(flag) {
+            Some(Val::Text(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn num(&self, flag: &str, default: u64) -> u64 {
+        match self.set.get(flag) {
+            Some(Val::Num(n)) => *n,
+            _ => default,
+        }
+    }
+
+    fn cwd(&self) -> Option<&Path> {
+        self.text("--cwd").map(Path::new)
+    }
+
+    fn arg(&self, i: usize) -> Option<&str> {
+        self.pos.get(i).map(String::as_str)
+    }
+}
+
+/// Reads `qx NAME` flags against `flags` (`("--limit|-n", Takes::Num)`) and at most `max_pos` positionals.
+/// `-h`/`--help` prints `usage: qx NAME USAGE` and stops with exit 0; a bad line prints `qx NAME: why` and
+/// stops with exit 2. `Err` holds that exit code.
+fn parse_line(name: &str, usage: &str, flags: &[(&'static str, Takes)], max_pos: usize, rest: &[String]) -> Result<Line, i32> {
+    let mut line = Line { pos: Vec::new(), set: BTreeMap::new() };
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if a == "-h" || a == "--help" {
+            println!("usage: qx {name} {usage}");
+            return Err(0);
+        }
+        let got = match flags.iter().find(|(f, _)| f.split('|').any(|s| s == a)) {
+            Some(&(f, takes)) => match takes {
+                Takes::Nothing => Ok(Val::On),
+                Takes::Text(what) => flag_value(a, it.next(), what).map(|v| Val::Text(v.clone())),
+                Takes::Num => flag_num(a, it.next(), false).map(Val::Num),
+                Takes::Secs => flag_num(a, it.next(), true).map(Val::Num),
+                Takes::Size(what) => {
+                    flag_value(a, it.next(), what).and_then(|v| v.parse().map(Val::Num).map_err(|_| format!("invalid {a} {v}")))
+                }
+            }
+            .map(|v| {
+                line.set.insert(f.split_once('|').map_or(f, |(key, _)| key), v);
+            }),
+            None if a.starts_with('-') => Err(format!("unknown flag {a}")),
+            None if line.pos.len() < max_pos => {
+                line.pos.push(a.clone());
+                Ok(())
+            }
+            None => Err(format!("unexpected extra argument {a}")),
+        };
+        if let Err(e) = got {
+            eprintln!("qx {name}: {e}");
+            return Err(2);
+        }
+    }
+    Ok(line)
+}
+
+/// A `<file> <symbol>` or `<file>:<symbol>` pair; anything else is reported as `qx NAME`'s error.
+fn file_symbol<'a>(name: &str, pos: &'a [String]) -> Option<(&'a str, &'a str)> {
+    let pair = match pos {
+        [one] => one.rsplit_once(':').filter(|(p, s)| p.len() > 1 && !s.is_empty()),
+        [file, sym] => Some((file.as_str(), sym.as_str())),
+        _ => None,
+    };
+    if pair.is_none() {
+        eprintln!("qx {name}: needs <file> <symbol> (or <file>:<symbol>)");
+    }
+    pair
+}
+
+/// Runs a subcommand's work, prints its reply and counts it in `qx gain` (`Ok` holds raw bytes and the
+/// reply); an error goes to stderr with exit 1.
+fn finish(name: &str, work: impl FnOnce() -> Result<(usize, String), String>) -> i32 {
+    let started = Instant::now();
+    match work() {
+        Ok((raw, out)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            record_stat(name, started.elapsed().as_millis() as u64, 0, raw, out.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("qx {name}: {e}");
+            1
+        }
+    }
 }
 
 /// Seconds left until `deadline` (unix seconds): what a stage of a chained line may still use.
@@ -841,354 +969,105 @@ fn squeeze_cmd(rest: &[String]) -> i32 {
 /// `qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]`: emit structural
 /// symbols with line spans (`start-end: signature`) so agents navigate code without reading full files.
 fn outline_cmd(rest: &[String]) -> i32 {
-    let mut paths: Vec<String> = Vec::new();
-    let mut filter: Option<String> = None;
-    let mut limit: usize = 200;
-    let mut cwd: Option<PathBuf> = None;
-    let mut as_json = false;
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]");
-                return 0;
-            }
-            "--filter" | "-f" => flag_value(a, it.next(), "a filter string").map(|v| filter = Some(v.clone())),
-            "--limit" | "-n" => flag_num(a, it.next(), false).map(|n| limit = n as usize),
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ => {
-                paths.push(a.clone());
-                Ok(())
-            }
-        };
-        if let Err(e) = bad {
-            eprintln!("qx outline: {e}");
-            return 2;
-        }
-    }
-    let started = Instant::now();
-    match fsops::outline_cli(&paths, cwd.as_deref(), filter.as_deref(), limit, as_json) {
-        Ok((out, raw_bytes, _)) => {
-            if !out.is_empty() {
-                println!("{out}");
-            }
-            record_stat("outline", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
-            0
-        }
-        Err(e) => {
-            eprintln!("qx outline: {e}");
-            1
-        }
-    }
+    let flags = [("--filter|-f", Takes::Text("a filter string")), ("--limit|-n", Takes::Num), CWD, JSON];
+    let l = match parse_line("outline", "<path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]", &flags, usize::MAX, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    finish("outline", || {
+        let limit = l.num("--limit", 200) as usize;
+        fsops::outline_cli(&l.pos, l.cwd(), l.text("--filter"), limit, l.on("--json")).map(|(out, raw, _)| (raw, out))
+    })
 }
 
 /// `qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]` (or `<file>:<symbol>`):
 /// slice only the exact line span of the named symbol so agents skip full-file reads.
 fn slice_cmd(rest: &[String]) -> i32 {
-    let mut positional: Vec<String> = Vec::new();
-    let mut context: usize = 0;
-    let mut limit: usize = 500;
-    let mut cwd: Option<PathBuf> = None;
-    let mut as_json = false;
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]");
-                return 0;
-            }
-            "--context" | "-C" => flag_num(a, it.next(), false).map(|n| context = n as usize),
-            "--limit" | "-n" => flag_num(a, it.next(), false).map(|n| limit = n as usize),
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ => {
-                positional.push(a.clone());
-                Ok(())
-            }
-        };
-        if let Err(e) = bad {
-            eprintln!("qx slice: {e}");
-            return 2;
-        }
-    }
-    let (file, symbol) = match positional.as_slice() {
-        [single] => match single.rsplit_once(':').filter(|(p, s)| p.len() > 1 && !s.is_empty()) {
-            Some((p, s)) => (p.to_string(), s.to_string()),
-            None => {
-                eprintln!("qx slice: needs <file> <symbol> (or <file>:<symbol>)");
-                return 2;
-            }
-        },
-        [file, sym] => (file.clone(), sym.clone()),
-        _ => {
-            eprintln!("qx slice: needs <file> <symbol> (or <file>:<symbol>)");
-            return 2;
-        }
+    let flags = [("--context|-C", Takes::Num), ("--limit|-n", Takes::Num), CWD, JSON];
+    let l = match parse_line("slice", "<file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]", &flags, usize::MAX, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
     };
-    let started = Instant::now();
-    match fsops::slice_cli(&file, &symbol, cwd.as_deref(), context, limit, as_json) {
-        Ok((out, raw_bytes, _)) => {
-            if !out.is_empty() {
-                println!("{out}");
-            }
-            record_stat("slice", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
-            0
-        }
-        Err(e) => {
-            eprintln!("qx slice: {e}");
-            1
-        }
-    }
+    let Some((file, symbol)) = file_symbol("slice", &l.pos) else { return 2 };
+    finish("slice", || {
+        let (context, limit) = (l.num("--context", 0) as usize, l.num("--limit", 500) as usize);
+        fsops::slice_cli(file, symbol, l.cwd(), context, limit, l.on("--json")).map(|(out, raw, _)| (raw, out))
+    })
 }
 
 /// `qx orient [dir] [--json] [--cwd DIR] [--all]`: one-shot in-process repository orientation
 /// (stack, git branch/SHA, build/test commands, languages, directory clusters, entries, hotspots).
 fn orient_cmd(rest: &[String]) -> i32 {
-    let mut dir: Option<String> = None;
-    let mut cwd: Option<PathBuf> = None;
-    let mut all = false;
-    let mut as_json = false;
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx orient [dir] [--json] [--cwd DIR] [--all]");
-                return 0;
-            }
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            "--all" => {
-                all = true;
-                Ok(())
-            }
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ if dir.is_none() => {
-                dir = Some(a.clone());
-                Ok(())
-            }
-            _ => Err(format!("unexpected extra argument {a}")),
-        };
-        if let Err(e) = bad {
-            eprintln!("qx orient: {e}");
-            return 2;
-        }
-    }
-    let started = Instant::now();
-    match fsops::orient_cli(dir.as_deref(), cwd.as_deref(), all, as_json) {
-        Ok(out) => {
-            if !out.is_empty() {
-                println!("{out}");
-            }
-            record_stat("orient", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
-            0
-        }
-        Err(e) => {
-            eprintln!("qx orient: {e}");
-            1
-        }
-    }
+    let l = match parse_line("orient", "[dir] [--json] [--cwd DIR] [--all]", &[CWD, JSON, ALL], 1, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    finish("orient", || fsops::orient_cli(l.arg(0), l.cwd(), l.on("--all"), l.on("--json")).map(|out| (out.len(), out)))
 }
 
 /// `qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`:
 /// workspace-wide parallel symbol definition search (ranks exact definitions first, skips callsites).
 fn symbols_cmd(rest: &[String]) -> i32 {
-    let mut positional: Vec<String> = Vec::new();
-    let mut include: Option<String> = None;
-    let mut limit: usize = 50;
-    let mut cwd: Option<PathBuf> = None;
-    let mut all = false;
-    let mut as_json = false;
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]");
-                return 0;
-            }
-            "--include" | "-i" => flag_value(a, it.next(), "a glob pattern").map(|v| include = Some(v.clone())),
-            "--limit" | "-n" => flag_num(a, it.next(), false).map(|n| limit = n as usize),
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            "--all" => {
-                all = true;
-                Ok(())
-            }
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ => {
-                positional.push(a.clone());
-                Ok(())
-            }
-        };
-        if let Err(e) = bad {
-            eprintln!("qx symbols: {e}");
-            return 2;
-        }
-    }
-    let (query, dir) = match positional.as_slice() {
-        [] => (None, None),
-        [q] => (Some(q.as_str()), None),
-        [q, d] => (Some(q.as_str()), Some(d.as_str())),
-        _ => {
-            eprintln!("qx symbols: expected at most [query] [dir]");
-            return 2;
-        }
+    let usage = "[query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]";
+    let l = match parse_line("symbols", usage, &SCAN_FLAGS, usize::MAX, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
     };
-    let started = Instant::now();
-    match fsops::symbols_cli(query, dir, include.as_deref(), cwd.as_deref(), limit, all, as_json) {
-        Ok(out) => {
-            if !out.is_empty() {
-                println!("{out}");
-            }
-            record_stat("symbols", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
-            0
-        }
-        Err(e) => {
-            eprintln!("qx symbols: {e}");
-            1
-        }
+    if l.pos.len() > 2 {
+        eprintln!("qx symbols: expected at most [query] [dir]");
+        return 2;
     }
+    finish("symbols", || {
+        let limit = l.num("--limit", 50) as usize;
+        fsops::symbols_cli(l.arg(0), l.arg(1), l.text("--include"), l.cwd(), limit, l.on("--all"), l.on("--json")).map(|out| (out.len(), out))
+    })
 }
 
 /// `qx refs <symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`:
 /// workspace-wide whole-word reference/caller finder with enclosing symbol attribution.
 fn refs_cmd(rest: &[String]) -> i32 {
-    let mut positional: Vec<String> = Vec::new();
-    let mut include: Option<String> = None;
-    let mut limit: usize = 100;
-    let mut cwd: Option<PathBuf> = None;
-    let mut all = false;
-    let mut as_json = false;
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx refs <symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]");
-                return 0;
-            }
-            "--include" | "-i" => flag_value(a, it.next(), "a glob pattern").map(|v| include = Some(v.clone())),
-            "--limit" | "-n" => flag_num(a, it.next(), false).map(|n| limit = n as usize),
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            "--all" => {
-                all = true;
-                Ok(())
-            }
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ => {
-                positional.push(a.clone());
-                Ok(())
-            }
-        };
-        if let Err(e) = bad {
-            eprintln!("qx refs: {e}");
-            return 2;
-        }
-    }
-    let (query, dir) = match positional.as_slice() {
-        [q] => (q.as_str(), None),
-        [q, d] => (q.as_str(), Some(d.as_str())),
-        _ => {
-            eprintln!("qx refs: needs <symbol> [dir]");
-            return 2;
-        }
+    let usage = "<symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]";
+    let l = match parse_line("refs", usage, &SCAN_FLAGS, usize::MAX, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
     };
-    let started = Instant::now();
-    match fsops::refs_cli(query, dir, include.as_deref(), cwd.as_deref(), limit, all, as_json) {
-        Ok(out) => {
-            if !out.is_empty() {
-                println!("{out}");
-            }
-            record_stat("refs", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
-            0
-        }
-        Err(e) => {
-            eprintln!("qx refs: {e}");
-            1
-        }
-    }
+    let Some(query) = l.arg(0).filter(|_| l.pos.len() <= 2) else {
+        eprintln!("qx refs: needs <symbol> [dir]");
+        return 2;
+    };
+    finish("refs", || {
+        let limit = l.num("--limit", 100) as usize;
+        fsops::refs_cli(query, l.arg(1), l.text("--include"), l.cwd(), limit, l.on("--all"), l.on("--json")).map(|out| (out.len(), out))
+    })
 }
 
 /// `qx patch <file> <symbol> [--text STR | --file PATH | --stdin] [--dry-run] [--cwd DIR]`:
 /// atomically replace one uniquely matched symbol definition without passing `old_string`.
 fn patch_cmd(rest: &[String]) -> i32 {
-    let mut positional: Vec<String> = Vec::new();
-    let mut text: Option<String> = None;
-    let mut from_file: Option<PathBuf> = None;
-    let mut from_stdin = false;
-    let mut dry_run = false;
-    let mut cwd: Option<PathBuf> = None;
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx patch <file> <symbol> (--text STR | --file PATH | --stdin) [--dry-run] [--cwd DIR]");
-                return 0;
-            }
-            "--text" | "-t" => flag_value(a, it.next(), "replacement text").map(|v| text = Some(v.clone())),
-            "--file" | "-f" => flag_value(a, it.next(), "a file path").map(|v| from_file = Some(PathBuf::from(v))),
-            "--stdin" => {
-                from_stdin = true;
-                Ok(())
-            }
-            "--dry-run" => {
-                dry_run = true;
-                Ok(())
-            }
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ => {
-                positional.push(a.clone());
-                Ok(())
-            }
-        };
-        if let Err(e) = bad {
-            eprintln!("qx patch: {e}");
-            return 2;
-        }
-    }
-    let (file, symbol) = match positional.as_slice() {
-        [single] => match single.rsplit_once(':').filter(|(p, s)| p.len() > 1 && !s.is_empty()) {
-            Some((p, s)) => (p.to_string(), s.to_string()),
-            None => {
-                eprintln!("qx patch: needs <file> <symbol> (or <file>:<symbol>)");
-                return 2;
-            }
-        },
-        [file, sym] => (file.clone(), sym.clone()),
-        _ => {
-            eprintln!("qx patch: needs <file> <symbol> (or <file>:<symbol>)");
-            return 2;
-        }
+    let flags = [
+        ("--text|-t", Takes::Text("replacement text")),
+        ("--file|-f", Takes::Text("a file path")),
+        ("--stdin", Takes::Nothing),
+        ("--dry-run", Takes::Nothing),
+        CWD,
+    ];
+    let usage = "<file> <symbol> (--text STR | --file PATH | --stdin) [--dry-run] [--cwd DIR]";
+    let l = match parse_line("patch", usage, &flags, usize::MAX, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
     };
-    let replacement = if let Some(t) = text {
-        t
-    } else if let Some(p) = from_file {
-        match std::fs::read_to_string(&p) {
+    let Some((file, symbol)) = file_symbol("patch", &l.pos) else { return 2 };
+    let replacement = if let Some(t) = l.text("--text") {
+        t.to_string()
+    } else if let Some(p) = l.text("--file") {
+        match std::fs::read_to_string(p) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("qx patch: cannot read {}: {e}", p.display());
+                eprintln!("qx patch: cannot read {}: {e}", Path::new(p).display());
                 return 1;
             }
         }
-    } else if from_stdin || !std::io::stdin().is_terminal() {
+    } else if l.on("--stdin") || !std::io::stdin().is_terminal() {
         let mut buf = String::new();
         if let Err(e) = std::io::stdin().lock().read_to_string(&mut buf) {
             eprintln!("qx patch: cannot read stdin: {e}");
@@ -1199,75 +1078,32 @@ fn patch_cmd(rest: &[String]) -> i32 {
         eprintln!("qx patch: needs --text STR, --file PATH, or --stdin");
         return 2;
     };
-    let started = Instant::now();
-    match fsops::patch_cli(&file, &symbol, &replacement, cwd.as_deref(), dry_run) {
-        Ok((out, before_bytes, _)) => {
-            println!("{out}");
-            record_stat("patch", started.elapsed().as_millis() as u64, 0, before_bytes, out.len());
-            0
-        }
-        Err(e) => {
-            eprintln!("qx patch: {e}");
-            1
-        }
-    }
+    finish("patch", || fsops::patch_cli(file, symbol, &replacement, l.cwd(), l.on("--dry-run")).map(|(out, before, _)| (before, out)))
 }
 
 /// `qx verify [dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR] [--timeout SECS]`:
 /// auto-detect project verification commands, guard + run them through qx's digest/redaction/replay pipeline,
 /// and return one structured pass/fail report with `file:line` diagnostics on failure.
 fn verify_cmd(rest: &[String]) -> i32 {
-    let mut dir_arg: Option<String> = None;
-    let mut cwd: Option<PathBuf> = None;
-    let mut fast = false;
-    let mut dry_run = false;
-    let mut keep_going = false;
-    let mut fresh = std::env::var("QX_FRESH").ok().as_deref() == Some("1");
-    let mut as_json = false;
-    let mut timeout = Duration::from_secs(300);
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx verify [dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR] [--timeout SECS]");
-                return 0;
-            }
-            "--fast" => {
-                fast = true;
-                Ok(())
-            }
-            "--dry-run" => {
-                dry_run = true;
-                Ok(())
-            }
-            "--keep-going" => {
-                keep_going = true;
-                Ok(())
-            }
-            "--fresh" => {
-                fresh = true;
-                Ok(())
-            }
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            "--timeout" => flag_num(a, it.next(), true).map(|s| timeout = Duration::from_secs(s.max(1))),
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ if dir_arg.is_none() => {
-                dir_arg = Some(a.clone());
-                Ok(())
-            }
-            _ => Err(format!("unexpected extra argument {a}")),
-        };
-        if let Err(e) = bad {
-            eprintln!("qx verify: {e}");
-            return 2;
-        }
-    }
-    let base = match cwd {
-        Some(c) => c,
+    let flags = [
+        ("--fast", Takes::Nothing),
+        ("--dry-run", Takes::Nothing),
+        ("--keep-going", Takes::Nothing),
+        ("--fresh", Takes::Nothing),
+        JSON,
+        CWD,
+        ("--timeout", Takes::Secs),
+    ];
+    let usage = "[dir] [--fast] [--dry-run] [--keep-going] [--fresh] [--json] [--cwd DIR] [--timeout SECS]";
+    let l = match parse_line("verify", usage, &flags, 1, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let (fast, dry_run, keep_going, as_json) = (l.on("--fast"), l.on("--dry-run"), l.on("--keep-going"), l.on("--json"));
+    let fresh = l.on("--fresh") || std::env::var("QX_FRESH").ok().as_deref() == Some("1");
+    let timeout = Duration::from_secs(l.num("--timeout", 300).max(1));
+    let base = match l.cwd() {
+        Some(c) => c.to_path_buf(),
         None => match std::env::current_dir() {
             Ok(d) => d,
             Err(e) => {
@@ -1276,7 +1112,7 @@ fn verify_cmd(rest: &[String]) -> i32 {
             }
         },
     };
-    let target = match dir_arg.as_deref() {
+    let target = match l.arg(0) {
         Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
         Some(p) => base.join(p),
         None => base,
@@ -1470,174 +1306,53 @@ fn verify_cmd(rest: &[String]) -> i32 {
 /// `qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]`: semantic git diff mapping changed hunks
 /// to exact touched symbols and line deltas so agents review diffs at symbol granularity.
 fn diff_symbols_cmd(rest: &[String]) -> i32 {
-    let mut rev: Option<String> = None;
-    let mut staged = false;
-    let mut cwd: Option<PathBuf> = None;
-    let mut as_json = false;
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]");
-                return 0;
-            }
-            "--staged" | "--cached" => {
-                staged = true;
-                Ok(())
-            }
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ if rev.is_none() => {
-                rev = Some(a.clone());
-                Ok(())
-            }
-            _ => Err(format!("unexpected extra argument {a}")),
-        };
-        if let Err(e) = bad {
-            eprintln!("qx diff-symbols: {e}");
-            return 2;
-        }
-    }
-    let started = Instant::now();
-    match fsops::diff_symbols_cli(rev.as_deref(), staged, cwd.as_deref(), as_json) {
-        Ok((out, raw_bytes)) => {
-            if !out.is_empty() {
-                println!("{out}");
-            }
-            record_stat("diff-symbols", started.elapsed().as_millis() as u64, 0, raw_bytes, out.len());
-            0
-        }
-        Err(e) => {
-            eprintln!("qx diff-symbols: {e}");
-            1
-        }
-    }
+    let flags = [("--staged|--cached", Takes::Nothing), CWD, JSON];
+    let l = match parse_line("diff-symbols", "[rev] [--staged] [--json] [--cwd DIR]", &flags, 1, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    finish("diff-symbols", || fsops::diff_symbols_cli(l.arg(0), l.on("--staged"), l.cwd(), l.on("--json")).map(|(out, raw)| (raw, out)))
 }
 
 /// `qx context [query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]`:
 /// one-shot token-budgeted AI context packer combining definitions, slices, callers, and outline/orient.
 fn context_cmd(rest: &[String]) -> i32 {
-    let mut query: Option<String> = None;
-    let mut budget: usize = 4_096;
-    let mut include: Option<String> = None;
-    let mut cwd: Option<PathBuf> = None;
-    let mut all = false;
-    let mut as_json = false;
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx context [query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]");
-                return 0;
-            }
-            "--budget" | "--limit" => flag_value(a, it.next(), "a byte budget (512..65536)")
-                .and_then(|v| v.parse::<usize>().map_err(|_| format!("invalid {a} {v}")))
-                .map(|n| budget = n),
-            "--include" => flag_value(a, it.next(), "a glob").map(|v| include = Some(v.to_string())),
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            "--all" => {
-                all = true;
-                Ok(())
-            }
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ if query.is_none() => {
-                query = Some(a.clone());
-                Ok(())
-            }
-            _ => Err(format!("unexpected extra argument {a}")),
-        };
-        if let Err(e) = bad {
-            eprintln!("qx context: {e}");
-            return 2;
-        }
-    }
-    let started = Instant::now();
-    match fsops::context_cli(query.as_deref(), budget, include.as_deref(), cwd.as_deref(), all, as_json) {
-        Ok(out) => {
-            if !out.is_empty() {
-                println!("{out}");
-            }
-            record_stat("context", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
-            0
-        }
-        Err(e) => {
-            eprintln!("qx context: {e}");
-            1
-        }
-    }
+    let flags = [("--budget|--limit", Takes::Size("a byte budget (512..65536)")), ("--include", Takes::Text("a glob")), CWD, ALL, JSON];
+    let usage = "[query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]";
+    let l = match parse_line("context", usage, &flags, 1, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    finish("context", || {
+        let budget = l.num("--budget", 4_096) as usize;
+        fsops::context_cli(l.arg(0), budget, l.text("--include"), l.cwd(), l.on("--all"), l.on("--json")).map(|out| (out.len(), out))
+    })
 }
 
 /// `qx impact <symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]`:
 /// transitive caller blast-radius and affected test finder across workspace hops.
 fn impact_cmd(rest: &[String]) -> i32 {
-    let mut target: Option<String> = None;
-    let mut depth: usize = 2;
-    let mut limit: usize = 60;
-    let mut include: Option<String> = None;
-    let mut cwd: Option<PathBuf> = None;
-    let mut all = false;
-    let mut as_json = false;
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        let bad = match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: qx impact <symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]");
-                return 0;
-            }
-            "--depth" => flag_value(a, it.next(), "a hop depth (1..5)")
-                .and_then(|v| v.parse::<usize>().map_err(|_| format!("invalid --depth {v}")))
-                .map(|n| depth = n),
-            "--limit" => flag_value(a, it.next(), "a caller cap (1..200)")
-                .and_then(|v| v.parse::<usize>().map_err(|_| format!("invalid --limit {v}")))
-                .map(|n| limit = n),
-            "--include" => flag_value(a, it.next(), "a glob").map(|v| include = Some(v.to_string())),
-            "--cwd" => flag_value(a, it.next(), "a directory").map(|v| cwd = Some(PathBuf::from(v))),
-            "--all" => {
-                all = true;
-                Ok(())
-            }
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            s if s.starts_with('-') => Err(format!("unknown flag {s}")),
-            _ if target.is_none() => {
-                target = Some(a.clone());
-                Ok(())
-            }
-            _ => Err(format!("unexpected extra argument {a}")),
-        };
-        if let Err(e) = bad {
-            eprintln!("qx impact: {e}");
-            return 2;
-        }
-    }
-    let Some(t) = target else {
+    let flags = [
+        ("--depth", Takes::Size("a hop depth (1..5)")),
+        ("--limit", Takes::Size("a caller cap (1..200)")),
+        ("--include", Takes::Text("a glob")),
+        CWD,
+        ALL,
+        JSON,
+    ];
+    let usage = "<symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]";
+    let l = match parse_line("impact", usage, &flags, 1, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let Some(target) = l.arg(0) else {
         eprintln!("qx impact: missing <symbol|file> (try `qx impact --help`)");
         return 2;
     };
-    let started = Instant::now();
-    match fsops::impact_cli(&t, depth, limit, include.as_deref(), cwd.as_deref(), all, as_json) {
-        Ok(out) => {
-            if !out.is_empty() {
-                println!("{out}");
-            }
-            record_stat("impact", started.elapsed().as_millis() as u64, 0, out.len(), out.len());
-            0
-        }
-        Err(e) => {
-            eprintln!("qx impact: {e}");
-            1
-        }
-    }
+    finish("impact", || {
+        let (depth, limit) = (l.num("--depth", 2) as usize, l.num("--limit", 60) as usize);
+        fsops::impact_cli(target, depth, limit, l.text("--include"), l.cwd(), l.on("--all"), l.on("--json")).map(|out| (out.len(), out))
+    })
 }
 
 /// Secrets redacted and colour stripped, as for a run.
