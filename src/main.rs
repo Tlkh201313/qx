@@ -742,7 +742,11 @@ fn record_stat(label: &str, ms: u64, code: i32, bytes_in: usize, bytes_out: usiz
 /// The client the ledger files a CLI run under: `QX_CLIENT`, else `CLAUDECODE=1`. It is only read, never
 /// made the session's client, which would change how `qx cat` and friends word their output.
 fn ledger_client() -> Option<&'static str> {
-    client::Client::detect(None, |k| std::env::var(k).ok()).ledger_key()
+    ledger_client_in(|k| std::env::var(k).ok())
+}
+
+fn ledger_client_in(env: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    client::Client::detect(None, env).ledger_key()
 }
 
 /// The window in seconds (0: everything), the format and whether bench rows count, from the
@@ -1498,6 +1502,23 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_cli_run_in_omps_shell_is_filed_under_omp_not_claude_code() {
+        let with = |vars: &'static [(&'static str, &'static str)]| {
+            ledger_client_in(move |k| vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string()))
+        };
+        // omp exports CLAUDECODE=1 as well as OMPCODE=1 into its bash.
+        assert_eq!(with(&[("CLAUDECODE", "1"), ("OMPCODE", "1")]), Some("omp"));
+        assert_eq!(with(&[("OMPCODE", "1")]), Some("omp"));
+        // Claude Code alone, or an OMPCODE that is not exactly 1, stays what it was.
+        assert_eq!(with(&[("CLAUDECODE", "1")]), Some("claude-code"));
+        assert_eq!(with(&[("CLAUDECODE", "1"), ("OMPCODE", "0")]), Some("claude-code"));
+        // A client named on purpose beats both markers.
+        assert_eq!(with(&[("QX_CLIENT", "bench"), ("CLAUDECODE", "1"), ("OMPCODE", "1")]), Some("bench"));
+        assert_eq!(with(&[("QX_CLIENT", "codex"), ("OMPCODE", "1")]), Some("codex"));
+        assert_eq!(with(&[]), None);
     }
 
     #[test]
