@@ -628,6 +628,21 @@ mod tests {
         assert!(find(&above, "me/nots.txt", 3, Some(&home)).is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn home_is_home_in_any_letter_case_slash_style_or_trailing_slash() {
+        // `--cwd c:/users/user` or `cd c:/users/user && ...` names the same folder as USERPROFILE does.
+        let above = tmp("home-case");
+        let home = above.join("Me");
+        touch(&home, "notes.txt");
+        touch(&above, "other.txt");
+        let typed = format!("{}/", slash(&home).to_lowercase());
+        assert!(find(&home, "nots.txt", 3, Some(Path::new(&typed))).is_empty());
+        assert!(find(&above, "othr.txt", 3, Some(Path::new(&typed))).is_empty());
+        let typed_cwd = PathBuf::from(slash(&home).to_uppercase());
+        assert!(find(&typed_cwd, "nots.txt", 3, Some(&home)).is_empty());
+    }
+
     #[test]
     fn a_search_looks_at_no_more_files_than_the_cap() {
         let d = tmp("cap");
