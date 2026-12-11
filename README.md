@@ -465,9 +465,8 @@ Bash and PowerShell tools run through qx without the model typing `qx`:
 straight back to the model gets `qx` when qx resolves its program. A part that feeds a
 pipe, a file, a loop, a subshell or a group gets `qx --stream` (output passed through
 untouched), and only where qx starts the program faster than the shell: Python,
-npm/npx/pnpm scripts, rustup tools, PowerShell. `timeout N` becomes `--timeout N`, and
-`rtk proxy X`, `rtk python` and `rtk powershell`, which rtk only passes through, run on
-qx instead. Shell builtins, servers and watchers, background calls, the commands inside
+npm/npx/pnpm scripts, rustup tools, PowerShell. `timeout N` becomes `--timeout N`.
+Shell builtins, servers and watchers, background calls, the commands inside
 `$(...)`, and arguments Git Bash would rewrite for its own tools (`sed -n '/x/p'`) stay
 as written, and so do lines that define functions or aliases (`eval`, `source`,
 `Set-Alias`) and qx's own command names (`which`, `check`). A command a `deny` or `ask`
@@ -479,8 +478,7 @@ a line is only rewritten when allow rules approve it both before and after: with
 `git push` keeps its prompt and a read-only `ls` keeps its free pass. Add `Bash(qx:*)` and
 your usual allow rules to get rewrites outside bypass mode. Rules come from `~\.claude`,
 `CLAUDE_CONFIG_DIR`, `CLAUDE_PROJECT_DIR` and every parent of the cwd. A settings file that is
-not valid JSON(C) turns the hook off. When the rtk hook also rewrites a line, this hook
-builds on rtk's version, since Claude Code keeps only one rewrite.
+not valid JSON(C) turns the hook off.
 Inside Claude Code (`CLAUDECODE=1`), output that fits the Bash tool's own limit
 (`BASH_MAX_OUTPUT_LENGTH`, 30000 characters) is never trimmed; test, build and
 status digests still apply.
@@ -703,7 +701,6 @@ was on `PATH`:
 | `qx npm run <script>` | **~0.06-0.13 s** |
 | `npm run <script>` (PowerShell) | 0.4-0.6 s |
 | `bash -c "git --version"` | 3.0 s |
-| `rtk git --version` | 3.7 s |
 | `bash -lc "git --version"` (WSL + profile) | **63 s** |
 | `qx` MCP built-in (`ls`, `wc`, `cat`) | **0-1 ms** |
 | `qx` MCP command (`git status`) | 0.2-1.9 s |

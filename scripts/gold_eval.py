@@ -2,9 +2,9 @@
 
 usage: python scripts/gold_eval.py [--json]
   QX_EXE=<abs path>   qx binary (default ~/.cargo/bin/qx.exe)
-Imports scripts/vs_rtk.py for fixtures, cases(), token count and fact scoring.
+Imports scripts/vs_raw.py for fixtures, cases(), token count and fact scoring.
 Tools, measured as the omp extension (integrations/omp/qx.js) acts on them:
-  bash: each vs_rtk case's raw output piped through `qx squeeze --label <cmd> --code <exit code> --max-ratio 70`;
+  bash: each vs_raw case's raw output piped through `qx squeeze --label <cmd> --code <exit code> --max-ratio 70`;
         the raw output stays when the digest is not shorter.
   data reads: fixtures; raw = omp's capped `N:line` read; only results over 6000 chars are digested (`qx cat`),
         and the original stays unless the digest is under 70% of it.
@@ -15,7 +15,7 @@ Exit 0 when weighted saving >= 40% and weighted fact retention >= 95%, else 1.
 import argparse, json, os, subprocess, sys
 from pathlib import Path
 
-import vs_rtk as vs
+import vs_raw as vs
 
 GOLD = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Temp" / "gold_eval"
 # Assumed shares of omp tool-result volume, from a one-time sample of omp sessions; not re-measured here.
@@ -57,7 +57,7 @@ def squeeze(raw, label, code):
 
 
 def bash_rows():
-    """vs_rtk cases: raw tokens, tokens after `qx squeeze` (what omp's bash result becomes), facts kept."""
+    """vs_raw cases: raw tokens, tokens after `qx squeeze` (what omp's bash result becomes), facts kept."""
     if vs.FX.exists():
         vs.rmtree(vs.FX)
     vs.BASE.mkdir(parents=True, exist_ok=True)

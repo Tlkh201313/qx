@@ -1,33 +1,30 @@
-"""qx vs rtk vs raw: tokens and facts kept, per command, measured on what an agent sees.
+"""qx vs raw: tokens and facts kept, per command, measured on what an agent sees.
 
-usage: python scripts/vs_rtk.py            (stdlib only, Python 3.12)
+usage: python scripts/vs_raw.py            (stdlib only, Python 3.12)
   QX_EXE=<abs path>   qx binary (default ~/.cargo/bin/qx.exe)
-  VSRTK_ONLY=a,b      run only cases whose name contains one of these words
+  VSRAW_ONLY=a,b      run only cases whose name contains one of these words
 
 Sides per case (each starts from the same fixture state):
   raw  the bare command, stdout+stderr
-  rtk  `rtk rewrite "<cmd>"` (what the rtk hook turns it into), run directly, stdout+stderr;
-       commands rtk does not rewrite run as-is (rtk gives no compaction there)
   qx   the same command through the MCP `run` tool (default mode, exactly the reply an agent gets)
-Fixtures live under %LOCALAPPDATA%/Temp/vsrtk/ (never inside the repo: target/ and scratch/ carry a
-Low integrity label). Results: results.json there; dumps <case>.{raw,rtk,qx}.txt for every case where
-qx loses a fact, is bigger than rtk, or rtk drops a fact.
+Fixtures live under %LOCALAPPDATA%/Temp/vsraw/ (never inside the repo: target/ and scratch/ carry a
+Low integrity label). Results: results.json there; dumps <case>.{raw,qx}.txt for every case where
+qx loses a fact or is bigger than raw.
 Facts are things an agent needs (names, messages, codes, file:line). A fact counts as kept when the
-output contains it (alternatives allowed: rtk/qx may format a location differently). Facts are not
+output contains it (alternatives allowed: qx may format a location differently). Facts are not
 checked for grouping (e.g. staged vs unstaged) unless the fact says so.
 """
-import json, os, re, shlex, shutil, stat, subprocess, sys, time
+import json, os, re, shutil, stat, subprocess, sys, time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-BASE = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Temp" / "vsrtk"
+BASE = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Temp" / "vsraw"
 FX = BASE / "fx"
 QX = os.environ.get("QX_EXE") or str(Path.home() / ".cargo" / "bin" / "qx.exe")
-RTK = shutil.which("rtk") or str(Path.home() / ".cargo" / "bin" / "rtk.exe")
 # QX_HISTORY=off: a re-run in an unchanged tree would replay a "[qx] unchanged since ..." stub.
 ENV = dict(os.environ, CARGO_TARGET_DIR=str(BASE / "cargo-target"), GIT_TERMINAL_PROMPT="0",
            QX_STATS="off", QX_RUN_MEMORY="off", QX_WARM="off", QX_HISTORY="off")
-# Git Bash agents see Git usr\bin before System32 (find/sort); give raw and rtk the same PATH.
+# Git Bash agents see Git usr\bin before System32 (find/sort); give raw the same PATH.
 GITBIN = r"C:\Program Files\Git\usr\bin"
 ENV_SH = dict(ENV, PATH=GITBIN + os.pathsep + ENV.get("PATH", ""))
 TIMEOUT = 240
@@ -113,15 +110,6 @@ def run_proc(argv, cwd):
     except Exception as e:  # missing exe, timeout
         out = f"<<harness: {type(e).__name__}: {e}>>"
     return out, time.perf_counter() - t
-
-
-def rtk_argv(argv, cwd):
-    line = shlex.join(argv)
-    r = subprocess.run([RTK, "rewrite", line], cwd=cwd, env=ENV_SH, capture_output=True, text=True)
-    # exit 0 = rewritten, 3 = rewritten but hook would ask, 1 = no rtk equivalent
-    if r.returncode not in (0, 3) or not r.stdout.strip():
-        return argv, False
-    return shlex.split(r.stdout.strip()), True
 
 
 class Qx:
@@ -447,7 +435,7 @@ def main():
     if FX.exists():
         rmtree(FX)
     BASE.mkdir(parents=True, exist_ok=True)
-    only = [x for x in os.environ.get("VSRTK_ONLY", "").split(",") if x]
+    only = [x for x in os.environ.get("VSRAW_ONLY", "").split(",") if x]
     cs = [c for c in cases() if not only or any(o in c["name"] for o in only)]
     qx = Qx()
     rows = []
@@ -458,12 +446,9 @@ def main():
             raw, t_raw = run_proc(c["argv"], c["cwd"])
             facts = c["facts"](raw) if callable(c["facts"]) else c["facts"]
             pre()
-            rargv, rewritten = rtk_argv(c["argv"], c["cwd"])
-            rtk, t_rtk = run_proc(rargv, c["cwd"])
-            pre()
             qxo, t_qx = qx.run(c["argv"], c["cwd"])
-            r = dict(case=c["name"], rtk_cmd=shlex.join(rargv), rtk_rewritten=rewritten, facts_total=len(facts))
-            for k, o, t in (("raw", raw, t_raw), ("rtk", rtk, t_rtk), ("qx", qxo, t_qx)):
+            r = dict(case=c["name"], facts_total=len(facts))
+            for k, o, t in (("raw", raw, t_raw), ("qx", qxo, t_qx)):
                 nk, miss = score(facts, o)
                 r[k] = dict(tok=tok(o), tiktoken=tik(o), bytes=len(o.encode()), facts=nk, missing=miss,
                             secs=round(t, 2))
@@ -471,17 +456,14 @@ def main():
             flags = []
             if r["raw"]["facts"] < len(facts):
                 flags.append("raw-missing-facts:" + "|".join(r["raw"]["missing"]))
-            lose = (r["qx"]["facts"] < len(facts) or r["qx"]["tok"] > r["rtk"]["tok"]
-                    or r["rtk"]["facts"] < len(facts))
-            if lose:
+            if r["qx"]["facts"] < len(facts) or r["qx"]["tok"] > r["raw"]["tok"]:
                 stem = BASE / slug(c["name"])
-                for k, o in (("raw", raw), ("rtk", rtk), ("qx", qxo)):
+                for k, o in (("raw", raw), ("qx", qxo)):
                     Path(f"{stem}.{k}.txt").write_text(o, encoding="utf-8", newline="")
-                r["dump"] = str(stem) + ".{raw,rtk,qx}.txt"
+                r["dump"] = str(stem) + ".{raw,qx}.txt"
             if flags:
                 r["warn"] = flags
-            print(f"done {c['name']}: raw {r['raw']['tok']} rtk {r['rtk']['tok']} qx {r['qx']['tok']}",
-                  file=sys.stderr)
+            print(f"done {c['name']}: raw {r['raw']['tok']} qx {r['qx']['tok']}", file=sys.stderr)
     finally:
         qx.close()
     report(rows)
@@ -490,32 +472,27 @@ def main():
 def report(rows):
     tot = lambda k, f: sum(r[k][f] or 0 for r in rows)
     N = sum(r["facts_total"] for r in rows)
-    print("\n| case | raw tok | rtk tok | qx tok | rtk facts | qx facts |")
-    print("|---|--:|--:|--:|--:|--:|")
+    print("\n| case | raw tok | qx tok | raw facts | qx facts |")
+    print("|---|--:|--:|--:|--:|")
     for r in rows:
-        print(f"| {r['case']} | {r['raw']['tok']} | {r['rtk']['tok']} | {r['qx']['tok']} | "
-              f"{r['rtk']['facts']}/{r['facts_total']} | {r['qx']['facts']}/{r['facts_total']} |")
-    print(f"| **total** | {tot('raw', 'tok')} | {tot('rtk', 'tok')} | {tot('qx', 'tok')} | "
-          f"{tot('rtk', 'facts')}/{N} | {tot('qx', 'facts')}/{N} |")
+        print(f"| {r['case']} | {r['raw']['tok']} | {r['qx']['tok']} | "
+              f"{r['raw']['facts']}/{r['facts_total']} | {r['qx']['facts']}/{r['facts_total']} |")
+    print(f"| **total** | {tot('raw', 'tok')} | {tot('qx', 'tok')} | "
+          f"{tot('raw', 'facts')}/{N} | {tot('qx', 'facts')}/{N} |")
     if _enc:
-        print(f"\ntiktoken ({_enc.name}) totals: raw {tot('raw', 'tiktoken')}, rtk {tot('rtk', 'tiktoken')}, "
-              f"qx {tot('qx', 'tiktoken')}")
+        print(f"\ntiktoken ({_enc.name}) totals: raw {tot('raw', 'tiktoken')}, qx {tot('qx', 'tiktoken')}")
     print("\nTokens = ceil(utf8 bytes / 4).")
-    print("\nqx loses to rtk (more tokens, or fewer facts than rtk) / qx lost a fact:")
+    print("\nqx loses to raw (more tokens, or fewer facts than raw) / qx lost a fact:")
     for r in rows:
         why = []
-        if r["qx"]["tok"] > r["rtk"]["tok"]:
-            why.append(f"tokens {r['qx']['tok']} > {r['rtk']['tok']}")
-        if r["qx"]["facts"] < r["rtk"]["facts"]:
-            why.append(f"facts {r['qx']['facts']} < rtk {r['rtk']['facts']}")
+        if r["qx"]["tok"] > r["raw"]["tok"]:
+            why.append(f"tokens {r['qx']['tok']} > {r['raw']['tok']}")
+        if r["qx"]["facts"] < r["raw"]["facts"]:
+            why.append(f"facts {r['qx']['facts']} < raw {r['raw']['facts']}")
         if r["qx"]["missing"]:
             why.append("qx missing: " + "; ".join(r["qx"]["missing"]))
         if why:
             print(f"- {r['case']}: {' | '.join(why)}  -> {r.get('dump', '')}")
-    print("\nrtk drops facts:")
-    for r in rows:
-        if r["rtk"]["missing"]:
-            print(f"- {r['case']} ({r['rtk_cmd']}): " + "; ".join(r["rtk"]["missing"]))
     for r in rows:
         if r.get("warn"):
             print(f"WARN {r['case']}: {r['warn']}")
