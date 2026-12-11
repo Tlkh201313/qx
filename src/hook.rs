@@ -4,11 +4,8 @@
 //!
 //! A command whose output goes straight back to the model gets `qx ` (captured and compacted).
 //! A command that feeds a pipe, a file or a loop gets `qx --stream ` (its output passes through
-//! untouched) when qx starts it faster than the shell does. `rtk proxy X` and the programs rtk
-//! only passes through (Python, PowerShell) run on qx instead. Shell builtins, servers, and
-//! commands a deny or ask rule names stay exactly as written. When rtk's hook also rewrites the
-//! line, this one builds on rtk's version: Claude Code applies one hook's rewrite per call, and
-//! either result is then correct.
+//! untouched) when qx starts it faster than the shell does. Shell builtins, servers, and
+//! commands a deny or ask rule names stay exactly as written.
 
 use crate::exec::assignment_word;
 use serde_json::{json, Value};
@@ -143,7 +140,7 @@ fn respond(event: &Value, qx_found: impl FnOnce() -> bool) -> Option<Value> {
     }
     let command = input.get("command")?.as_str()?;
     let budget = Budget::from_secs(tool_budget_secs(input.get("timeout").and_then(Value::as_u64)));
-    let mut rewritten = match tool {
+    let rewritten = match tool {
         "Bash" => rewrite_bash_within(command, Some(budget))?,
         "PowerShell" => rewrite_powershell(command, Some(budget))?,
         _ => return None,
@@ -152,23 +149,10 @@ fn respond(event: &Value, qx_found: impl FnOnce() -> bool) -> Option<Value> {
     if rules.restricts(tool, command) || !qx_found() {
         return None;
     }
-    let mut base = command.to_string();
-    if tool == "Bash" && rules.rtk {
-        // rtk only swaps a program for its own wrapper, so a line this hook leaves alone stays
-        // alone after rtk: asking rtk only now keeps its cost off every other command.
-        match rtk_rewrite(command) {
-            Rtk::Keep => {}
-            Rtk::Rewritten(line) => {
-                rewritten = rewrite_bash_within(&line, Some(budget))?;
-                base = line;
-            }
-            Rtk::Unknown => return None,
-        }
-    }
     // Claude Code checks permissions on the rewritten line: `Bash(qx:*)` would auto-approve a
     // `qx git push` that used to prompt, and `qx ls` loses the read-only `ls`'s free pass.
     let bypass = event["permission_mode"].as_str() == Some("bypassPermissions");
-    if rules.restricts(tool, &rewritten) || !(bypass || rules.allows_both(tool, &base, &rewritten)) {
+    if rules.restricts(tool, &rewritten) || !(bypass || rules.allows_both(tool, command, &rewritten)) {
         return None;
     }
     let mut updated = input.clone();
@@ -215,7 +199,7 @@ const BASH_WORDS: &[&str] = &[
     "local", "logout", "mapfile", "popd", "printf", "pushd", "pwd", "read", "readarray",
     "readonly", "return", "select", "set", "shift", "shopt", "source", "suspend", "test", "then",
     "time", "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset",
-    "until", "wait", "while", "qx", "rtk",
+    "until", "wait", "while", "qx",
 ];
 
 /// Wrappers run another command qx cannot see; editors, pagers and `ssh` wait for a terminal.
@@ -618,21 +602,6 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
         timeout = Some(timeout_secs(words.next()?.1)?);
         (at, name) = words.next()?;
     }
-    // rtk runs `rtk proxy X`, and Python and PowerShell, which it has no filter for, untouched,
-    // only slower.
-    let (mut via_rtk, mut raw) = (false, false);
-    if name == "rtk" {
-        via_rtk = true;
-        let (next_at, next) = words.next()?;
-        if next == "proxy" {
-            raw = true;
-            (at, name) = words.next()?;
-        } else if python_name(next) || program_name(next).is_some_and(|n| n.eq_ignore_ascii_case("powershell")) {
-            (at, name) = (next_at, next);
-        } else {
-            return None;
-        }
-    }
     let args: Vec<&str> = words.map(|(_, w)| w).collect();
     let program = program_name(name)?;
     if BASH_WORDS.contains(&program)
@@ -642,15 +611,14 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
     {
         return None;
     }
-    // Whole: the model reads this command's own output, which qx captures and compacts. `rtk
-    // proxy` asked for the exact bytes.
-    let whole = stage.to_model && !stage.piped_in && !compound && !raw;
-    // Git Bash converts `/x/y` arguments when it starts a native program such as qx or rtk, but
+    // Whole: the model reads this command's own output, which qx captures and compacts.
+    let whole = stage.to_model && !stage.piped_in && !compound;
+    // Git Bash converts `/x/y` arguments when it starts a native program such as qx, but
     // not when it starts one of its own MSYS tools, which qx's built-ins stand in for.
     // A `$var` or `` `cmd` `` may expand to such a path, which only the shell sees.
-    let same_args = via_rtk || !msys_tool(program) || !args.iter().any(|a| msys_converts(a) || a.contains(['$', '`']));
-    // Streamed output gains only where qx starts the program faster than the shell (or rtk) does.
-    let ok = accelerated(name) || ((whole || via_rtk) && plain_name(name) && known_program(name, false) && same_args);
+    let same_args = !msys_tool(program) || !args.iter().any(|a| msys_converts(a) || a.contains(['$', '`']));
+    // Streamed output gains only where qx starts the program faster than the shell does.
+    let ok = accelerated(name) || (whole && plain_name(name) && known_program(name, false) && same_args);
     if !ok {
         return None;
     }
@@ -800,7 +768,7 @@ const POWERSHELL_WORDS: &[&str] = &[
     "history", "if", "kill", "ls", "man", "md", "measure", "mkdir", "more", "mount", "move", "mv",
     "param", "popd", "process", "ps", "pushd", "pwd", "r", "rd", "ren", "return", "rm", "rmdir", "sc",
     "select", "set", "sleep", "sort", "start", "switch", "tee", "throw", "trap", "try", "type",
-    "until", "using", "wget", "where", "while", "write", "qx", "rtk",
+    "until", "using", "wget", "where", "while", "write", "qx",
 ];
 
 /// `qx ` before each `;`/newline separated PowerShell statement that is one plain native command,
@@ -921,61 +889,11 @@ fn qx_on_path() -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| trim(&d) == want))
 }
 
-enum Rtk {
-    Keep,
-    Rewritten(String),
-    /// rtk denies the line, or its answer could not be read: rtk's own hook decides.
-    Unknown,
-}
-
-/// What rtk's hook does with this line: `rtk rewrite` exits 1 to leave it alone and otherwise
-/// prints its version (exit 0, or 3 when Claude Code should still ask).
-fn rtk_rewrite(command: &str) -> Rtk {
-    let run = Command::new("rtk")
-        .args(["rewrite", command])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = run else { return Rtk::Keep };
-    let Some(mut out) = child.stdout.take() else { return Rtk::Unknown };
-    // Read while rtk runs: a rewritten line longer than the pipe buffer would otherwise hold rtk
-    // until the deadline below.
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        out.read_to_end(&mut buf).map(|_| buf)
-    });
-    // rtk answers in ~30 ms; a hung rtk must not hold every Bash call until the hook's own timeout.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(2)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Rtk::Unknown;
-            }
-        }
-    };
-    let Ok(Ok(stdout)) = reader.join() else { return Rtk::Unknown };
-    match (status.code(), String::from_utf8(stdout)) {
-        (Some(1), _) => Rtk::Keep,
-        (Some(0 | 3), Ok(line)) if !line.trim().is_empty() => {
-            let line = line.strip_suffix('\n').unwrap_or(&line);
-            Rtk::Rewritten(line.strip_suffix('\r').unwrap_or(line).to_string())
-        }
-        _ => Rtk::Unknown,
-    }
-}
-
-/// What the user's Claude Code settings say that matters here: deny and ask rules, and whether
-/// rtk's hook also rewrites Bash commands.
+/// What the user's Claude Code settings say that matters here: deny, ask and allow rules.
 struct Rules {
     /// Deny and ask rules.
     patterns: Vec<String>,
     allow: Vec<String>,
-    rtk: bool,
 }
 
 impl Rules {
@@ -1013,10 +931,9 @@ impl Rules {
         extra.sort();
         extra.dedup();
 
-        let mut rules = Rules { patterns: Vec::new(), allow: Vec::new(), rtk: false };
+        let mut rules = Rules { patterns: Vec::new(), allow: Vec::new() };
         let texts = trusted.iter().map(|f| (true, f)).chain(extra.iter().map(|f| (false, f)));
         let mut add = |text: &str, allow: bool| -> Option<()> {
-            rules.rtk |= text.contains("rtk hook claude") || text.contains("rtk-rewrite");
             let v = serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(text)).ok()?;
             let list = |key: &str| {
                 let list = v["permissions"][key].as_array().into_iter().flatten();
@@ -1239,13 +1156,6 @@ mod tests {
             ("./v/python \"$(echo \"(\")\" $((1 + (2)))", Some("qx ./v/python \"$(echo \"(\")\" $((1 + (2)))")),
             ("head a &&\n  wc -l b", Some("qx head a &&\n  qx wc -l b")),
             ("cat a{1,2}.txt", Some("qx cat a{1,2}.txt")),
-            // rtk passes `proxy` and Python through untouched; qx does that faster.
-            ("rtk ./v/python x.py", Some("qx ./v/python x.py")),
-            ("rtk proxy ./v/python a.py | tail", Some("qx --stream ./v/python a.py | tail")),
-            ("rtk proxy cat a.txt", Some("qx --stream cat a.txt")),
-            ("timeout 60 rtk proxy cat a", Some("qx --stream --timeout 60 cat a")),
-            // rtk is native: Git Bash already converted `/x/p` for it the way it does for qx.
-            ("rtk proxy sed -n '/x/p' f | head", Some("qx --stream sed -n '/x/p' f | head")),
             // Left alone: shell words, unknown programs, output that does not reach the model.
             ("timeout -k 5 30 head a", None),
             ("if head a; then wc b; fi", None),
@@ -1258,7 +1168,6 @@ mod tests {
             ("cat a 2>/dev/null", None),
             ("cat a &", None),
             ("qx git status", None),
-            ("rtk git status", None),
             ("npm run dev", None),
             ("tail -f log.txt", None),
             ("sed -n '/x/p' f", None),
@@ -1272,7 +1181,6 @@ mod tests {
             ("cat (x)", None),
             ("f() { head a; }", None),
             ("cat <(ls)", None),
-            ("rtk proxy", None),
             ("./build.sh", None),
             ("'unterminated", None),
             // A pipe continued on the next line still feeds the next stage.
@@ -1341,7 +1249,6 @@ mod tests {
             ("{ ./v/python a; head b; } | tail", Some("{ qx --stream ./v/python a; head b; } | tail")),
             ("( ( ./v/python a ) )", Some("( ( qx --stream ./v/python a ) )")),
             ("((n++)); ./v/python a", Some("((n++)); qx ./v/python a")),
-            ("rtk ./v/python a | tail", Some("qx --stream ./v/python a | tail")),
             ("./v/python -u -m uvicorn app:app", None),
             ("./v/python run.py --device cuda | tail", Some("qx --stream ./v/python run.py --device cuda | tail")),
             ("./v/python -c 'print(\"observe start\")'", Some("qx ./v/python -c 'print(\"observe start\")'")),
@@ -1442,26 +1349,26 @@ mod tests {
 
     #[test]
     fn allow_rules_must_approve_both_lines() {
-        let qx = Rules { patterns: vec![], allow: vec!["Bash(qx:*)".into(), "Bash(git status:*)".into()], rtk: false };
+        let qx = Rules { patterns: vec![], allow: vec!["Bash(qx:*)".into(), "Bash(git status:*)".into()] };
         assert!(qx.allows_both("Bash", "git status", "qx git status"));
         assert!(!qx.allows_both("Bash", "git push", "qx git push"));
         assert!(!qx.allows_both("Bash", "FOO=1 git push", "FOO=1 qx git push"));
         assert!(!qx.allows_both("Bash", "git status && git push", "qx git status && qx git push"));
         // A redirect is part of the command an exact rule must match.
-        let exact = Rules { patterns: vec![], allow: vec!["Bash(qx:*)".into(), "Bash(git status)".into()], rtk: false };
+        let exact = Rules { patterns: vec![], allow: vec!["Bash(qx:*)".into(), "Bash(git status)".into()] };
         assert!(exact.allows_both("Bash", "git status", "qx git status"));
         assert!(!exact.allows_both("Bash", "git status > out", "qx git status > out"));
-        let plain = Rules { patterns: vec![], allow: vec!["Bash(git status *)".into()], rtk: false };
+        let plain = Rules { patterns: vec![], allow: vec!["Bash(git status *)".into()] };
         assert!(!plain.allows_both("Bash", "git status -s", "qx git status -s"));
         // No allow rules: Claude Code may approve `ls` itself, never `qx ls`.
-        let none = Rules { patterns: vec![], allow: vec![], rtk: false };
+        let none = Rules { patterns: vec![], allow: vec![] };
         assert!(!none.allows_both("Bash", "ls", "qx ls"));
-        let all = Rules { patterns: vec![], allow: vec!["Bash".into()], rtk: false };
+        let all = Rules { patterns: vec![], allow: vec!["Bash".into()] };
         assert!(all.allows_both("Bash", "git push", "qx git push"));
-        let ps = Rules { patterns: vec![], allow: vec!["PowerShell(qx:*)".into()], rtk: false };
+        let ps = Rules { patterns: vec![], allow: vec!["PowerShell(qx:*)".into()] };
         assert!(!ps.allows_both("PowerShell", "cd x; git push", "cd x; qx git push"));
         // `x:*` ends at a word: `git:*` takes `git` and `git log`, not `git-lfs`.
-        let git = Rules { patterns: vec![], allow: vec!["Bash(git:*)".into(), "PowerShell(git status:*)".into()], rtk: false };
+        let git = Rules { patterns: vec![], allow: vec!["Bash(git:*)".into(), "PowerShell(git status:*)".into()] };
         assert!(git.allows("Bash", "git") && git.allows("Bash", "git log -5"));
         assert!(!git.allows("Bash", "git-lfs pull") && !git.allows("Bash", "gitk"));
         assert!(git.allows("PowerShell", "GIT Status -s"));
@@ -1473,7 +1380,6 @@ mod tests {
         let rules = Rules {
             patterns: vec!["Bash(git push:*)".into(), "Bash(npm install *)".into(), "PowerShell(cargo publish)".into()],
             allow: vec![],
-            rtk: false,
         };
         assert!(rules.restricts("Bash", "git push origin main"));
         assert!(rules.restricts("Bash", "cd x && FOO=1 git push"));
@@ -1481,17 +1387,17 @@ mod tests {
         assert!(rules.restricts("PowerShell", "cargo publish"));
         assert!(!rules.restricts("Bash", "cargo publish"));
         assert!(!rules.restricts("Bash", "git status"));
-        let all = Rules { patterns: vec!["Bash".into()], allow: vec![], rtk: false };
+        let all = Rules { patterns: vec!["Bash".into()], allow: vec![] };
         assert!(all.restricts("Bash", "anything"));
-        let other = Rules { patterns: vec!["BashOutput".into()], allow: vec![], rtk: false };
+        let other = Rules { patterns: vec!["BashOutput".into()], allow: vec![] };
         assert!(!other.restricts("Bash", "anything"));
         // `cat .env` is held to Read rules; `qx cat .env` would not be.
-        let read = Rules { patterns: vec!["Read(./.env)".into()], allow: vec![], rtk: false };
+        let read = Rules { patterns: vec!["Read(./.env)".into()], allow: vec![] };
         assert!(read.restricts("Bash", "cat notes.txt"));
         // Windows finds `GIT` as git; a tool glob names every tool it matches.
-        let ps = Rules { patterns: vec!["PowerShell(git push:*)".into()], allow: vec![], rtk: false };
+        let ps = Rules { patterns: vec!["PowerShell(git push:*)".into()], allow: vec![] };
         assert!(ps.restricts("PowerShell", "GIT Push origin"));
-        let any = Rules { patterns: vec!["*".into()], allow: vec![], rtk: false };
+        let any = Rules { patterns: vec!["*".into()], allow: vec![] };
         assert!(any.restricts("Bash", "ls"));
     }
 

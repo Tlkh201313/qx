@@ -471,7 +471,7 @@ def run_hook(argv: list[str], stdin: dict, cwd: str) -> dict | None:
         raise Fail(f"{' '.join(argv)} exited {p.returncode}: {p.stderr.strip()[:150]}")
     out = p.stdout.strip()
     if not out:
-        raise Fail(f"{' '.join(argv)} printed nothing: the hook did not rewrite `git status` (rule, PATH or rtk decision)")
+        raise Fail(f"{' '.join(argv)} printed nothing: the hook did not rewrite `git status` (rule or PATH)")
     try:
         return json.loads(out)
     except json.JSONDecodeError:
@@ -556,11 +556,9 @@ def hook_claude(repo: str) -> str:
     t = time.perf_counter()
     argv = [h["command"], *h["args"]]
     notes = []
-    # rtk's own PreToolUse hook (same matcher) owns `git status` & co. when installed, and qx then
-    # leaves the line alone on purpose; a program rtk does not rewrite proves qx's hook instead.
-    # In default permission mode the hook also stays silent unless the user's allow rules cover both the
+    # In default permission mode the hook stays silent unless the user's allow rules cover both the
     # original and the `qx ...` line (hook.rs `allows_both`); bypassPermissions shows the rewrite itself works.
-    for mode, probe in (("default", "git status"), ("default", "cargo --version"), ("bypassPermissions", "cargo --version")):
+    for mode, probe in (("default", "git status"), ("bypassPermissions", "git status")):
         event = {"tool_name": "Bash", "tool_input": {"command": probe}, "cwd": repo, "permission_mode": mode}
         try:
             out = run_hook(argv, event, repo)
@@ -572,7 +570,7 @@ def hook_claude(repo: str) -> str:
         cmd = dig(out, "hookSpecificOutput", "updatedInput", "command") or ""
         if not is_qx_line(cmd):
             raise Fail(f"qx hook claude rewrote {probe!r} to {cmd!r}, not a `qx ...` line")
-        NOTES.extend(f"claude-code hook: {n} ({path}: rtk's hook owns rtk commands; permissions.allow lacks the rewritten line)" for n in notes)
+        NOTES.extend(f"claude-code hook: {n} ({path}: permissions.allow lacks the rewritten line)" for n in notes)
         return f"ok {(time.perf_counter() - t) * 1000:.0f}" + (" (bypass)" if mode != "default" else "")
     raise Fail(f"{path}: qx hook claude rewrote neither probe ({'; '.join(notes)})")
 

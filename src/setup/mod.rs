@@ -1432,12 +1432,12 @@ mod tests {
         let p = paths("claude-hook");
         let file = claude_settings(&p);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let rtk = r#"{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}"#;
+        let other = r#"{"matcher": "Bash", "hooks": [{"type": "command", "command": "other-tool hook claude"}]}"#;
         let stale = r#"{"matcher": "Bash", "hooks": [{"type": "command", "command": "C:/old/qx.exe", "args": ["hook", "claude"]}]}"#;
         std::fs::write(&file, format!("{{
   \"hooks\": {{
     \"PreToolUse\": [
-      {rtk},
+      {other},
       {stale}
     ]
   }},
@@ -1447,7 +1447,7 @@ mod tests {
         let exe = Path::new(r"C:
 ew\qx.exe");
         let text = changed(&edit_claude_hook(&file, exe, Action::Install)).expect("an update").to_string();
-        assert!(text.contains(rtk), "other hooks keep their bytes: {text}");
+        assert!(text.contains(other), "other hooks keep their bytes: {text}");
         let groups = jsonc::elements(&text, PRE_TOOL_USE).unwrap();
         assert_eq!(groups.len(), 2, "the stale qx hook is replaced, not duplicated");
         assert_eq!(groups[1], claude_hook(exe));
@@ -1457,7 +1457,7 @@ ew\qx.exe");
         assert!(matches!(edit_claude_hook(&file, exe, Action::Install), Edit::Unchanged));
         let removed = changed(&edit_claude_hook(&file, exe, Action::Remove)).expect("a removal").to_string();
         assert_eq!(jsonc::elements(&removed, PRE_TOOL_USE).unwrap().len(), 1);
-        assert!(removed.contains(rtk));
+        assert!(removed.contains(other));
 
         // No settings file yet: one is created holding just the hook.
         std::fs::remove_file(&file).unwrap();
