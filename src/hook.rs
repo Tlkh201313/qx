@@ -30,7 +30,7 @@ pub fn run(args: &[String]) -> i32 {
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return 0;
     }
-    let out = serde_json::from_str::<Value>(&input).ok().and_then(|e| respond(&e, qx_on_path));
+    let out = serde_json::from_str::<Value>(&input).ok().and_then(|e| respond(&e, Rules::load, qx_on_path));
     if let Some(out) = out {
         println!("{out}");
     }
@@ -130,8 +130,13 @@ fn msys_env(
     out
 }
 
-/// `qx_found` says whether the shell finds `qx` by that name; it runs only once a rewrite is on offer.
-fn respond(event: &Value, qx_found: impl FnOnce() -> bool) -> Option<Value> {
+/// `rules` reads the settings that apply from the event's cwd. `qx_found` says whether the shell
+/// finds `qx` by that name; it runs only once a rewrite is on offer.
+fn respond(
+    event: &Value,
+    rules: impl FnOnce(Option<&Path>) -> Option<Rules>,
+    qx_found: impl FnOnce() -> bool,
+) -> Option<Value> {
     let tool = event["tool_name"].as_str()?;
     let input = event["tool_input"].as_object()?;
     // A background command's output is read while it runs; qx would hold it until the end.
@@ -145,7 +150,7 @@ fn respond(event: &Value, qx_found: impl FnOnce() -> bool) -> Option<Value> {
         "PowerShell" => rewrite_powershell(command, Some(budget))?,
         _ => return None,
     };
-    let rules = Rules::load(event["cwd"].as_str().map(Path::new))?;
+    let rules = rules(event["cwd"].as_str().map(Path::new))?;
     if rules.restricts(tool, command) || !qx_found() {
         return None;
     }
@@ -931,33 +936,43 @@ impl Rules {
         extra.sort();
         extra.dedup();
 
+        let mut rules = Rules::read(&trusted, &extra)?;
+        for policy in registry_policies()? {
+            rules.add(&policy, false)?;
+        }
+        Some(rules)
+    }
+
+    /// The rules in the `trusted` settings files, which may also allow, and in the `extra` ones,
+    /// which only deny or ask. A file that does not exist is skipped; `None` when one exists but
+    /// cannot be read as JSON.
+    fn read(trusted: &[PathBuf], extra: &[PathBuf]) -> Option<Rules> {
         let mut rules = Rules { patterns: Vec::new(), allow: Vec::new() };
         let texts = trusted.iter().map(|f| (true, f)).chain(extra.iter().map(|f| (false, f)));
-        let mut add = |text: &str, allow: bool| -> Option<()> {
-            let v = serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(text)).ok()?;
-            let list = |key: &str| {
-                let list = v["permissions"][key].as_array().into_iter().flatten();
-                list.filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()
-            };
-            rules.patterns.extend(list("deny"));
-            rules.patterns.extend(list("ask"));
-            if allow {
-                rules.allow.extend(list("allow"));
-            }
-            Some(())
-        };
         for (allow, file) in texts {
             match std::fs::read(file) {
                 // Lossy, as Claude Code reads it: a stray cp1252 byte must not hide the file's rules.
-                Ok(bytes) => add(&String::from_utf8_lossy(&bytes), allow)?,
+                Ok(bytes) => rules.add(&String::from_utf8_lossy(&bytes), allow)?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return None,
             }
         }
-        for policy in registry_policies()? {
-            add(&policy, false)?;
-        }
         Some(rules)
+    }
+
+    /// Adds the deny and ask rules of one settings text, and its allow rules when `allow`.
+    fn add(&mut self, text: &str, allow: bool) -> Option<()> {
+        let v = serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(text)).ok()?;
+        let list = |key: &str| {
+            let list = v["permissions"][key].as_array().into_iter().flatten();
+            list.filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()
+        };
+        self.patterns.extend(list("deny"));
+        self.patterns.extend(list("ask"));
+        if allow {
+            self.allow.extend(list("allow"));
+        }
+        Some(())
     }
 
     /// Whether the allow rules approve each command of `base` and of `rewritten`, so the rewrite
@@ -1403,22 +1418,43 @@ mod tests {
 
     #[test]
     fn settings_that_name_rtk_do_not_change_the_rewrite() {
-        // The hook reads project settings from the event's cwd, so no process state is touched.
+        // Only the one settings file is read: not the user's own settings, policies or parent folders.
         let dir = std::env::temp_dir().join(format!("qx-hook-respond-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
         let settings = r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]}}"#;
-        std::fs::write(dir.join(".claude").join("settings.local.json"), settings).unwrap();
+        std::fs::write(&file, settings).unwrap();
         let event = json!({
             "tool_name": "Bash",
             "tool_input": {"command": "git status", "timeout": 30000},
-            "cwd": dir.to_string_lossy(),
             "permission_mode": "bypassPermissions",
         });
-        let out = respond(&event, || true);
+        let out = respond(&event, |_| Rules::read(&[], std::slice::from_ref(&file)), || true);
         let _ = std::fs::remove_dir_all(&dir);
         let out = out.expect("the hook rewrites `git status` whatever other hooks the settings name");
         assert_eq!(out["hookSpecificOutput"]["updatedInput"]["command"], "qx --timeout 28 git status");
+    }
+
+    #[test]
+    fn settings_files_feed_the_rules_as_claude_code_reads_them() {
+        let dir = std::env::temp_dir().join(format!("qx-hook-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        std::fs::write(&good, r#"{"permissions": {"deny": ["Bash(git push:*)"], "allow": ["Bash(qx:*)"]} // note
+        }"#).unwrap();
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{ not json").unwrap();
+        let missing = dir.join("missing.json");
+        let trusted = Rules::read(&[good.clone(), missing.clone()], &[]).unwrap();
+        assert!(trusted.restricts("Bash", "git push") && trusted.allows("Bash", "qx ls"));
+        // Other files only deny or ask: an allow rule there would approve what Claude Code still asks.
+        let extra = Rules::read(&[missing], &[good]).unwrap();
+        assert!(extra.restricts("Bash", "git push") && !extra.allows("Bash", "qx ls"));
+        // A file that exists but is not JSON(C) may hold a deny rule.
+        assert!(Rules::read(&[], &[bad]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn argv(list: &[&str]) -> Vec<String> {
