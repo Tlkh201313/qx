@@ -76,7 +76,7 @@ fn exec_run(args: &[String], git: Option<&Path>, stdio: impl FnOnce(&mut Command
     cmd.args(program_args).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     if let Some(git) = git {
         let cwd = std::env::current_dir().unwrap_or_default();
-        for (key, value) in msys_env(git, &|k: &str| std::env::var_os(k), &cwd, program) {
+        for (key, value) in msys_env(git, &|k: &str| std::env::var_os(k), &cwd, program, never_block) {
             cmd.env(key, value);
         }
     }
@@ -95,6 +95,7 @@ fn msys_env(
     env: &dyn Fn(&str) -> Option<OsString>,
     cwd: &Path,
     program: &str,
+    never_block: bool,
 ) -> Vec<(&'static str, OsString)> {
     let unset = |key: &str| env(key).map_or(true, |v| v.is_empty());
     let mut path = OsString::from(git.join("mingw64").join("bin"));
@@ -1572,9 +1573,9 @@ mod tests {
         let git = Path::new(r"C:\Program Files\Git");
         let cwd = Path::new(r"C:\Users\u\proj");
         let bare = env_of(&[("Path", r"C:\Windows"), ("USERPROFILE", r"C:\Users\u")]);
-        let got = msys_env(git, &bare, cwd, r"C:\b\node.exe");
+        let got = msys_env(git, &bare, cwd, r"C:\b\node.exe", false);
         let want = [
-            ("PATH", r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin;C:\Windows"),
+            ("PATH", r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin;C:\Users\u\bin;C:\Windows"),
             ("HOME", r"C:\Users\u"),
             ("TERM", "xterm-256color"),
             ("MSYSTEM", "MINGW64"),
@@ -1595,15 +1596,22 @@ mod tests {
             ("PLINK_PROTOCOL", "telnet"),
             ("USERPROFILE", r"C:\Users\u"),
         ]);
-        let got = msys_env(git, &set, cwd, "node");
+        let got = msys_env(git, &set, cwd, "node", true);
         for key in ["HOME", "TERM", "PLINK_PROTOCOL"] {
             assert_eq!(value(&got, key), None, "{key}");
         }
         assert_eq!(value(&got, "MSYSTEM").as_deref(), Some("MINGW64"));
         assert_eq!(value(&got, "_").as_deref(), Some("node"));
+        // bash drops one shell level for the last command it execs; a `|| exit 0` keeps it from doing so.
+        assert_eq!(value(&got, "SHLVL").as_deref(), Some("1"));
+        // `<HOME>\bin` follows Git's own dirs, whichever HOME is in effect.
+        assert_eq!(
+            value(&got, "PATH").as_deref(),
+            Some(r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin;D:\h\bin;C:\Windows")
+        );
         // No PATH to extend, and no USERPROFILE to take a HOME from.
         let none = env_of(&[]);
-        let got = msys_env(git, &none, cwd, "node");
+        let got = msys_env(git, &none, cwd, "node", false);
         assert_eq!(value(&got, "PATH").as_deref(), Some(r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin"));
         assert_eq!(value(&got, "HOME"), None);
     }
@@ -1614,10 +1622,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let args = argv(&["--", "cmd.exe", "/d", "/c", "set"]);
-        let run = |git: Option<&Path>, name: &str| {
+        let run = |args: &[String], git: Option<&Path>, name: &str| {
             let out = dir.join(name);
             let file = std::fs::File::create(&out).unwrap();
-            let r = exec_run(&args, git, |c| {
+            let r = exec_run(args, git, |c| {
                 c.stdout(Stdio::from(file));
             });
             assert_eq!(r, (0, None));
@@ -1625,7 +1633,7 @@ mod tests {
             text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_ascii_uppercase(), v.to_string())).collect::<Vec<_>>()
         };
         let get = |vars: &[(String, String)], key: &str| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
-        let with = run(Some(Path::new(r"C:\qxfakegit")), "with.txt");
+        let with = run(&args, Some(Path::new(r"C:\qxfakegit")), "with.txt");
         assert_eq!(get(&with, "MSYSTEM").as_deref(), Some("MINGW64"));
         assert_eq!(get(&with, "EXEPATH").as_deref(), Some(r"C:\qxfakegit\bin"));
         assert_eq!(get(&with, "SHLVL").as_deref(), Some("0"));
@@ -1638,8 +1646,11 @@ mod tests {
         );
         let cwd = std::env::current_dir().unwrap().to_string_lossy().replace('\\', "/");
         assert_eq!(get(&with, "PWD"), Some(cwd));
+        // A hook that may not block is the `|| exit 0` form, where bash keeps its shell level.
+        let blind = run(&never_block(&args), Some(Path::new(r"C:\qxfakegit")), "blind.txt");
+        assert_eq!(get(&blind, "SHLVL").as_deref(), Some("1"));
         // No Git found: the environment is Claude Code's, untouched.
-        let without = run(None, "without.txt");
+        let without = run(&args, None, "without.txt");
         assert_ne!(get(&without, "EXEPATH").as_deref(), Some(r"C:\qxfakegit\bin"));
         assert!(!get(&without, "PATH").unwrap_or_default().starts_with(r"C:\qxfakegit"));
         let _ = std::fs::remove_dir_all(&dir);
