@@ -739,13 +739,18 @@ fn record_stat(label: &str, ms: u64, code: i32, bytes_in: usize, bytes_out: usiz
     });
 }
 
-/// The client the ledger files a CLI run under: `QX_CLIENT`, else `CLAUDECODE=1`. It is only read, never
-/// made the session's client, which would change how `qx cat` and friends word their output.
+/// The client the ledger files a CLI run under: `QX_CLIENT`, else `OMPCODE=1`, else `CLAUDECODE=1`. It is
+/// only read, never made the session's client, which would change how `qx cat` and friends word their output.
 fn ledger_client() -> Option<&'static str> {
     ledger_client_in(|k| std::env::var(k).ok())
 }
 
 fn ledger_client_in(env: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    // omp exports CLAUDECODE=1 into its bash as well, so `OMPCODE=1` has to be asked first.
+    let named = env("QX_CLIENT").as_deref().and_then(client::Client::from_key).is_some();
+    if !named && env("OMPCODE").as_deref() == Some("1") {
+        return client::Client::Omp.ledger_key();
+    }
     client::Client::detect(None, env).ledger_key()
 }
 
