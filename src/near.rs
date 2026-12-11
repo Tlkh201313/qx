@@ -586,8 +586,44 @@ mod tests {
         let cwd = tmp("home-bare-cwd");
         touch(&cwd, "notes.txt");
         // `~/notes.txt` is missing and its nearest folder is home: the search falls back to the cwd, not the whole home.
-        assert_eq!(find(&cwd, "~/notes.txt", 3, Some(&home)), ["notes.txt"]);
+        assert!(find(&cwd, "~/notes.txt", 3, Some(&home)).is_empty());
         assert!(find(&cwd, "~/junk.bin", 3, Some(&home)).is_empty());
+    }
+
+    #[test]
+    fn a_path_outside_the_folder_searched_gets_nothing() {
+        let cwd = tmp("outside");
+        touch(&cwd, "notes.txt");
+        // Under no folder of the cwd (a drive root is the nearest one that exists): a file of that name here is a stranger.
+        assert!(find(&cwd, "/qx-no-such-dir/notes.txt", 3, None).is_empty());
+        assert!(find(&cwd, "/qx-no-such-dir/nots.txt", 3, None).is_empty());
+    }
+
+    #[test]
+    fn a_relative_cwd_is_read_against_the_process_folder() {
+        // `qx squeeze --cwd .` hands the cwd over as typed. Tests run in the package root.
+        assert_eq!(find(Path::new("."), "src/nera.rs", 3, None), ["src/near.rs"]);
+    }
+
+    #[test]
+    fn an_internal_url_is_not_a_path() {
+        let d = tree("url");
+        assert!(sug(&d, "memory://root/MAIN.md").is_empty());
+        assert!(sug(&d, "local://README.md").is_empty());
+        assert!(sug(&d, "HTTPS://example.com/src/main.rs").is_empty());
+    }
+
+    #[test]
+    fn another_extension_counts_only_in_the_missing_path_s_folder_or_its_nearest_existing_one() {
+        let d = tree("stem");
+        touch(&d, "scripts/build.sh");
+        touch(&d, "src/index.rs");
+        touch(&d, "node_modules/x/other.js");
+        assert!(sug(&d, "scripts/main.py").is_empty());
+        assert!(sug(&d, "docs/index.md").is_empty());
+        assert!(sug(&d, "node_modules/x/index.js").is_empty());
+        assert_eq!(sug(&d, "src/main.txt"), ["src/main.rs"]);
+        assert_eq!(sug(&d, "src/fsops/old/read.md"), ["src/fsops/read.rs"]);
     }
 
     #[test]
@@ -670,8 +706,8 @@ mod tests {
         for (i, row) in d.iter_mut().enumerate() {
             row[0] = i;
         }
-        for j in 0..=b.len() {
-            d[0][j] = j;
+        for (j, cell) in d[0].iter_mut().enumerate() {
+            *cell = j;
         }
         for i in 1..=a.len() {
             for j in 1..=b.len() {
@@ -801,6 +837,16 @@ mod tests {
     fn a_path_with_nothing_near_it_gets_nothing() {
         let d = small();
         assert_eq!(notes("cat zzz/qqqq.xyz", Some(&d), 1, &["cat: zzz/qqqq.xyz: No such file or directory\n"]), "");
+    }
+
+    #[test]
+    fn a_path_the_output_already_has_a_line_for_gets_no_second_one() {
+        let d = small();
+        let said = format!("{CAT}{CAT_NOTE}");
+        assert_eq!(notes("cat src/raed.rs", Some(&d), 1, &[&said]), "");
+        // Another path in the same output still gets its own.
+        let two = format!("{said}cat: src/wirte.rs: No such file or directory\n");
+        assert_eq!(notes("cat src/raed.rs src/wirte.rs", Some(&d), 1, &[&two]), "[qx] src/wirte.rs not found; did you mean: src/write.rs\n");
     }
 
     #[test]

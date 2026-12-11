@@ -515,6 +515,22 @@ mod tests {
         // Nothing near it: the message is what it was.
         let r = invoke(&dir, "read", json!({"path": "zzz/qqqq.xyz"}));
         assert_eq!(first(&r), "Error: cannot access \"zzz/qqqq.xyz\": not found");
+        // The command line says it too.
+        let e = outline_cli(&["src/raed.rs".to_string()], Some(&dir), None, 10, false).unwrap_err();
+        assert_eq!(e, "cannot access \"src/raed.rs\": not found; did you mean: src/read.rs");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_probe_for_a_path_that_is_not_there_never_looks_for_suggestions() {
+        // `context parse_line` asks whether `parse_line` is a file and drops the answer: a search per call is waste.
+        let dir = tmp("probe-no-suggest");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/read.rs"), "x\n").unwrap();
+        let root = Root::new(&json!({"cwd": dir.to_string_lossy()})).unwrap();
+        for e in [root.resolve_read("src/raed.rs").unwrap_err(), root.resolve_existing("src/raed.rs").unwrap_err()] {
+            assert_eq!(e.message, "cannot access \"src/raed.rs\": not found");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

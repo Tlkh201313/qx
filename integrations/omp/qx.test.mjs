@@ -850,3 +850,29 @@ process.stdout.write(input + "\\n[qx] src/raed.rs not found; did you mean: src/r
     writeFileSync(join(dir, "squeeze"), original);
   }
 });
+
+test("tool_result gives an internal URL no suggestions", async () => {
+  setMode("ok");
+  clearRan();
+  for (const p of ["memory://root/MAIN.md", "local://README.md", "HTTPS://example.com/a.md"]) {
+    assert.equal(await fire("tool_result", readError(`Path '${p}' not found`, p), ctx), undefined, p);
+  }
+  assert.equal(ran(), "", "qx near must not run");
+});
+
+test("tool_result adds no second copy of a did-you-mean line the output already has", async () => {
+  const original = readFileSync(join(dir, "squeeze"), "utf8");
+  const note = "[qx] src/raed.rs not found; did you mean: src/read.rs";
+  writeFileSync(
+    join(dir, "squeeze"),
+    `const input = require("node:fs").readFileSync(0, "utf8");
+process.stdout.write(input + "\\n${note}\\n");`,
+  );
+  try {
+    const body = `cat: src/raed.rs: No such file or directory\n${note}`;
+    const ev = bashEvent("qx cat src/raed.rs", { content: [{ type: "text", text: body + TRAILER }] });
+    assert.equal(await fire("tool_result", ev, ctx), undefined);
+  } finally {
+    writeFileSync(join(dir, "squeeze"), original);
+  }
+});
