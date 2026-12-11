@@ -83,7 +83,9 @@ fn exec_run(args: &[String], git: Option<&Path>, stdio: impl FnOnce(&mut Command
     stdio(&mut cmd);
     // The child dies with this process (a kill-on-close job): Claude Code kills the hook at its timeout.
     match crate::exec::run_attached(&mut cmd, None) {
-        Ok(code) => (if never_block { 0 } else { code }, None),
+        // bash keeps 8 bits of a program's code: 258 is 2, which would block the tool call. Crash
+        // statuses (0xC0000005, -1) are outside that range and stay non-zero either way.
+        Ok(code) => (if never_block { 0 } else if (0..=0xFFFF).contains(&code) { code & 0xff } else { code }, None),
         Err(e) => (if never_block { 0 } else { 127 }, Some(format!("qx hook exec: {program}: {e}"))),
     }
 }
@@ -100,7 +102,7 @@ fn msys_env(
     never_block: bool,
 ) -> Vec<(&'static str, OsString)> {
     let unset = |key: &str| env(key).is_none_or(|v| v.is_empty());
-    let home = env("HOME").filter(|h| !h.is_empty()).or_else(|| env("USERPROFILE").filter(|h| !h.is_empty()));
+    let home = crate::setup::fast_hooks::bash_home(env);
     // Git's profile puts `<HOME>\bin` there whether or not the folder exists.
     let mut path = OsString::from(git.join("mingw64").join("bin"));
     path.push(";");
@@ -115,7 +117,7 @@ fn msys_env(
     }
     let mut out = vec![("PATH", path)];
     if unset("HOME") {
-        out.extend(home.map(|home| ("HOME", home)));
+        out.extend(home.map(|home| ("HOME", home.into_os_string())));
     }
     if unset("TERM") {
         out.push(("TERM", "xterm-256color".into()));

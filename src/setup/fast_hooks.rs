@@ -111,7 +111,7 @@ fn inside(path: &Path, root: &Path) -> bool {
 
 /// The home Git Bash uses: `HOME` when set and not empty, else `USERPROFILE`.
 pub fn bash_home(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    todo!()
+    ["HOME", "USERPROFILE"].iter().find_map(|key| env(key).filter(|v| !v.is_empty())).map(PathBuf::from)
 }
 
 /// [`git_bash_program`] for this machine.
@@ -119,20 +119,35 @@ pub fn resolve_program(word: &str) -> Result<PathBuf, &'static str> {
     git_bash_program(
         word,
         crate::resolve::git_root_dir().as_deref(),
-        crate::resolve::home_dir().as_deref(),
+        bash_home(&|key: &str| std::env::var_os(key)).as_deref(),
         crate::resolve::path_dirs(),
     )
 }
 
 /// Whether Git Bash would rewrite `arg` before a native program sees it: a POSIX path (`/c/x`,
-/// `--file=/c/x`, `-I/c/inc`, a list with a `/`-led element) becomes a Windows one. A URL, a
-/// drive path (`C:/x`) and a relative path are left as they are.
+/// `--file=/c/x`, `-I/c/inc`, `@/tmp/y`, a list with a `/`-led element) becomes a Windows one, and
+/// two backslashes become one. A URL, a drive path (`C:/x`) and a relative path are left as they
+/// are. This errs toward rewriting: a word Git Bash would leave alone may be refused, never the reverse.
 fn msys_rewrites(arg: &str) -> bool {
+    if arg.contains(r"\\") {
+        return true;
+    }
     if arg.contains("://") {
         return false;
     }
     let b = arg.as_bytes();
-    if b.first() == Some(&b'/') || (b.len() > 2 && b[0] == b'-' && b[1].is_ascii_alphabetic() && b[2] == b'/') {
+    if b.len() > 2 && b[0] == b'-' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+        return true;
+    }
+    // A `/` that follows nothing but punctuation starts a path (`/x`, `@/x`, `+/x`, `__/x`), counted
+    // from the start of the word and from after its last `=`. A letter, a digit, `.`, `-`, `~`, `*` or `[`
+    // before it makes the word something else (`a/b`, `./x`, `~/x`, `-/x`).
+    let word_char = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'~' | b'*' | b'[');
+    let path_after_punctuation = |from: usize| {
+        let rest = &b[from..];
+        rest.iter().position(|&c| c == b'/').is_some_and(|slash| !rest[..slash].iter().any(word_char))
+    };
+    if path_after_punctuation(0) || b.iter().rposition(|&c| c == b'=').is_some_and(|eq| path_after_punctuation(eq + 1)) {
         return true;
     }
     // `X:` before the slash is a drive when the letter stands alone in its element.
