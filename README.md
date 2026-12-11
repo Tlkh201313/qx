@@ -239,9 +239,10 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    - `go test -v` → failing tests with their log lines, no `=== RUN` chatter
    - `rg` / `grep` → matches grouped per file, shown breadth first (25 per file, 380
      lines overall with the file names): every file shows its first match before any
-     shows a second, a line that defines the searched name (`fn foo`, `class Foo`,
-     `foo = 1`) comes first in its file, repeated lines fold to one `(xN)` line, and a
-     capped file still shows its true count. `rg` without line numbers works too
+     shows a second, a line that defines the searched name (`pub fn foo`, `class Foo`,
+     `let mut foo`, or `foo = 1` in a config file) comes first in its file, repeated
+     lines fold to one `(xN)` line, and a capped file still shows its true count. `rg`
+     without line numbers works too
    - `find` / `git ls-files` / `rg -l` / `rg --files` → lossless
      `dir/{a,b,c}` grouping
    - Python tracebacks and Node stacks → traceback + exception, not logs

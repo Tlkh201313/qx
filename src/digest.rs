@@ -1980,11 +1980,23 @@ const GREP_LINES: usize = 380;
 /// Matches of one file a search digest looks at: the rest only count.
 const GREP_PER_FILE: usize = 25;
 
+/// Files a search digest names: with the line each of them gets, they fill the whole budget.
+const GREP_NAMES: usize = GREP_LINES / 2;
+
 /// One line a search digest shows for a file: the same text on several lines of the file (a `#[cfg]`
 /// twin, a repeated call) is one line holding every line number, `12,40:text (x2)`. Without line
 /// numbers there is nothing to tell repeats apart by, so only a repeat right after its twin folds.
 struct Hit<'a> {
-    nums: String,
+    /// Line numbers of the matches that share the text; empty without them.
+    nums: Vec<&'a str>,
+    text: &'a str,
+    /// Matches that share the text.
+    count: usize,
+}
+
+/// A match of a file, or the run of matches without line numbers that repeat it right after each other.
+struct Run<'a> {
+    num: &'a str,
     text: &'a str,
     count: usize,
 }
@@ -1993,28 +2005,46 @@ struct Found<'a> {
     path: &'a str,
     /// Every match of the file, shown or not.
     seen: usize,
+    /// Empty for a file past the names the digest gives.
     hits: Vec<Hit<'a>>,
     /// How many of `hits`, from the first, the digest shows.
     shown: usize,
 }
 
-fn fold<'a>(found: Vec<(&'a str, &'a str)>) -> Vec<Hit<'a>> {
-    let mut hits: Vec<Hit> = Vec::new();
+/// The matches of a file in the order they were found, the repeats of a line without numbers that
+/// follow it directly folded into one run.
+fn runs<'a>(found: Vec<(&'a str, &'a str)>) -> Vec<Run<'a>> {
+    let mut runs: Vec<Run> = Vec::new();
     for (num, text) in found {
-        let twin = if num.is_empty() {
-            hits.last_mut().filter(|h| h.nums.is_empty() && h.text == text)
-        } else {
-            hits.iter_mut().find(|h| !h.nums.is_empty() && h.text == text)
-        };
-        match twin {
+        match runs.last_mut() {
+            Some(r) if num.is_empty() && r.num.is_empty() && r.text == text => r.count += 1,
+            _ => runs.push(Run { num, text, count: 1 }),
+        }
+    }
+    runs
+}
+
+/// The first `GREP_PER_FILE` matches of `runs`: the run that reaches past them is cut short.
+fn cap(mut runs: Vec<Run>) -> Vec<Run> {
+    let mut room = GREP_PER_FILE;
+    runs.retain_mut(|r| {
+        r.count = r.count.min(room);
+        room -= r.count;
+        r.count > 0
+    });
+    runs
+}
+
+/// The lines to show for `runs`: the same text on several numbered matches is one line.
+fn fold(runs: Vec<Run>) -> Vec<Hit> {
+    let mut hits: Vec<Hit> = Vec::new();
+    for r in runs {
+        match hits.iter_mut().find(|h| !r.num.is_empty() && !h.nums.is_empty() && h.text == r.text) {
             Some(h) => {
-                if !num.is_empty() {
-                    h.nums.push(',');
-                    h.nums.push_str(num);
-                }
+                h.nums.push(r.num);
                 h.count += 1;
             }
-            None => hits.push(Hit { nums: num.to_string(), text, count: 1 }),
+            None => hits.push(Hit { nums: if r.num.is_empty() { Vec::new() } else { vec![r.num] }, text: r.text, count: r.count }),
         }
     }
     hits
@@ -2041,36 +2071,39 @@ fn grep(text: &str, names: &Names) -> Option<(String, usize, bool)> {
     if parsed < 3 {
         return None;
     }
-    let mut by_file: Vec<(&str, Vec<(&str, &str)>)> = Vec::new();
+    // (path, matches, the matches themselves): only the files that get named keep theirs, the rest count.
+    type Group<'a> = (&'a str, usize, Vec<(&'a str, &'a str)>);
+    let mut by_file: Vec<Group> = Vec::new();
     let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (path, num, content) in matches {
         let g = *index.entry(path).or_insert_with(|| {
-            by_file.push((path, Vec::new()));
+            by_file.push((path, 0, Vec::new()));
             by_file.len() - 1
         });
-        // Indentation is nesting depth, not content: the match keeps its text and its line number.
-        by_file[g].1.push((num, content.trim()));
+        by_file[g].1 += 1;
+        if g < GREP_NAMES {
+            // Indentation is nesting depth, not content: the match keeps its text and its line number.
+            by_file[g].2.push((num, content.trim()));
+        }
     }
     let mut files: Vec<Found> = by_file
         .into_iter()
-        .map(|(path, found)| {
-            let seen = found.len();
-            // A file with 60 calls must not push its one definition past the per-file cap.
-            let mut ordered = if names.words.is_empty() {
-                found
-            } else {
-                let (mut defs, calls): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, t)| defines(t, names));
+        .map(|(path, seen, found)| {
+            let mut found = runs(found);
+            if !names.words.is_empty() {
+                // A file with 60 calls must not push its one definition past the per-file cap.
+                let config = config_file(path);
+                let (mut defs, calls): (Vec<_>, Vec<_>) = found.into_iter().partition(|r| defines(r.text, names, config));
                 defs.extend(calls);
-                defs
-            };
-            ordered.truncate(GREP_PER_FILE);
-            Found { path, seen, hits: fold(ordered), shown: 0 }
+                found = defs;
+            }
+            Found { path, seen, hits: fold(cap(found)), shown: 0 }
         })
         .collect();
 
     // Every file is named while that takes at most half the budget (the file list is the map of the
     // answer); the lines get the rest, which always covers one line for each file named.
-    let named = files.len().min(GREP_LINES / 2);
+    let named = files.len().min(GREP_NAMES);
     let mut budget = GREP_LINES - named;
     'rounds: for round in 0..GREP_PER_FILE {
         for f in files.iter_mut().take(named).filter(|f| f.hits.len() > round) {
@@ -2099,7 +2132,7 @@ fn grep(text: &str, names: &Names) -> Option<(String, usize, bool)> {
             if h.nums.is_empty() {
                 out.push_str("  ");
             } else {
-                out.push_str(&h.nums);
+                out.push_str(&h.nums.join(","));
                 out.push(':');
             }
             // A minified line is cut in the middle, not at the end: its tail (where a stack, a path or the
@@ -2131,10 +2164,16 @@ fn grep(text: &str, names: &Names) -> Option<(String, usize, bool)> {
     Some((out, hidden, hidden > 0 || cut_lines > 0))
 }
 
-/// Words that start a definition in most languages.
+/// Words that define the name after them, in most languages.
 const DEFINERS: &[&str] = &[
-    "fn", "def", "class", "struct", "enum", "trait", "impl", "interface", "type", "function", "const", "let", "var", "static", "module",
-    "macro_rules!", "#define",
+    "fn", "func", "fun", "def", "class", "struct", "enum", "trait", "impl", "interface", "type", "function", "const", "let", "var", "static",
+    "module", "macro_rules!", "#define",
+];
+
+/// Words that may come between the start of a line and its definer (`pub(crate)` is one too).
+const MODIFIERS: &[&str] = &[
+    "pub", "export", "async", "static", "const", "unsafe", "extern", "default", "abstract", "final", "private", "public", "protected", "override",
+    "inline",
 ];
 
 /// What a search looks for, as far as its command line shows it.
@@ -2144,37 +2183,91 @@ struct Names {
     ignore_case: bool,
 }
 
-/// Whether a line defines one of `names`, whatever the language: a definer and then the name
-/// (`pub fn foo<T>(`, `class Foo:`, `#define FOO`), or the name opening the line with `=` or `:`
-/// after it (a config key, a Python global). Calls, uses and paths (`let foo::Bar(x) = y`) are not
-/// definitions, and `foo` is not `Foo` unless the search ignores case.
-fn defines(text: &str, names: &Names) -> bool {
-    // A definition sits near the start of its line: a minified line is not scanned to its end.
-    let t = &text.as_bytes()[..text.len().min(200)];
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let at = |i: usize, w: &str, ignore_case: bool| {
-        t.get(i..i + w.len()).is_some_and(|s| if ignore_case { s.eq_ignore_ascii_case(w.as_bytes()) } else { s == w.as_bytes() })
-    };
-    names.words.iter().any(|name| {
-        let named = |i: usize| {
-            at(i, name, names.ignore_case) && !t.get(i + name.len()).copied().is_some_and(word) && !at(i + name.len(), "::", true)
-        };
-        let key = named(0) && {
-            // `foo = 1` and `foo: 1`, not `foo == 1`.
-            let rest = t[name.len()..].trim_ascii_start();
-            matches!(rest.first(), Some(b'=' | b':')) && rest.get(1) != rest.first()
-        };
-        key || (0..t.len()).any(|i| {
-            (i == 0 || !word(t[i - 1]))
-                && DEFINERS.iter().any(|d| {
-                    let end = i + d.len();
-                    at(i, d, true) && {
-                        let name_at = end + t[end..].iter().take_while(|b| b.is_ascii_whitespace()).count();
-                        name_at > end && named(name_at)
-                    }
-                })
+impl Names {
+    /// Where the name of the search that starts at `at` ends: `foo` in `foo(`, not in `foobar` or `foo::bar`.
+    fn at(&self, t: &[u8], at: usize) -> Option<usize> {
+        self.words.iter().find_map(|n| {
+            let end = at + n.len();
+            let s = t.get(at..end)?;
+            let same = if self.ignore_case { s.eq_ignore_ascii_case(n.as_bytes()) } else { s == n.as_bytes() };
+            let more = t.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') || t[end..].starts_with(b"::");
+            (same && !more).then_some(end)
         })
-    })
+    }
+}
+
+/// Files whose lines are `name = value` or `name: value` settings.
+fn config_file(path: &str) -> bool {
+    const ENDINGS: &[&str] = &[".toml", ".yaml", ".yml", ".json", ".jsonc", ".ini", ".cfg", ".conf", ".env", ".properties"];
+    let p = path.as_bytes();
+    ENDINGS.iter().any(|e| p.len() >= e.len() && p[p.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes()))
+}
+
+/// Where the modifier that starts at `at` (a word ending at `end`) ends: `pub`, `pub(in a::b)`, `extern "C"`.
+fn modifier_end(t: &[u8], at: usize, end: usize) -> Option<usize> {
+    let word = &t[at..end];
+    if word.starts_with(b"pub(") {
+        return t[at..].iter().position(|&b| b == b')').map(|p| at + p + 1);
+    }
+    if !MODIFIERS.iter().any(|m| m.as_bytes() == word) {
+        return None;
+    }
+    if word == b"extern" {
+        let abi = end + t[end..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if t.get(abi) == Some(&b'"') {
+            return t[abi + 1..].iter().position(|&b| b == b'"').map(|p| abi + p + 2);
+        }
+    }
+    Some(end)
+}
+
+/// Whether a line defines one of `names`, whatever the language: after only modifiers (`pub(crate) async`)
+/// comes a definer and then the name (`fn foo<T>(`, `let mut foo`, `class Foo:`, `#define FOO`). In a
+/// `config` file the name opening the line with `=` or `:` after it is a definition too (`foo = 1`,
+/// `"foo": 1`). Calls, uses, comments and paths (`let foo::Bar(x) = y`) are not definitions, and `foo`
+/// is not `Foo` unless the search ignores case.
+fn defines(text: &str, names: &Names, config: bool) -> bool {
+    // A definition sits at the start of its line: a minified line is not scanned to its end.
+    let t = &text.as_bytes()[..text.len().min(200)];
+    let skip = |mut i: usize| {
+        while t.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let mut at = 0;
+    loop {
+        let end = at + t[at..].iter().take_while(|b| !b.is_ascii_whitespace()).count();
+        let word = &t[at..end];
+        if DEFINERS.iter().any(|d| d.as_bytes() == word) {
+            let mut name = skip(end);
+            if name > end && matches!(word, b"let" | b"static") && t[name..].starts_with(b"mut ") {
+                name = skip(name + 3);
+            }
+            if name > end && names.at(t, name).is_some() {
+                return true;
+            }
+        }
+        // `const` and `static` define a name and modify a definition: `const fn foo`.
+        match modifier_end(t, at, end) {
+            Some(next) => at = skip(next),
+            None => break,
+        }
+    }
+    config && {
+        let quote = usize::from(matches!(t.first(), Some(b'"' | b'\'')));
+        names.at(t, quote).is_some_and(|end| {
+            // `"foo": 1` closes its quote; `foo = 1` and `foo: 1`, not `foo == 1`, `foo => 1` or `foo::x`.
+            let after = if quote == 1 { (t.get(end) == t.first()).then_some(end + 1) } else { Some(end) };
+            let rest = after.map_or(&[][..], |a| &t[skip(a)..]);
+            match rest {
+                [b'=', next, ..] => !matches!(next, b'=' | b'>'),
+                [b':', next, ..] => *next != b':',
+                [b'=' | b':'] => true,
+                _ => false,
+            }
+        })
+    }
 }
 
 /// The names a search looks for: the pattern of `grep -rn foo src`, `rg -n "fn foo(" .` or
@@ -2185,7 +2278,7 @@ fn search_names(label: &str) -> Names {
     let Some(at) = words.iter().position(|w| matches!(w.as_str(), "grep" | "rg" | "findstr")) else {
         return Names::default();
     };
-    let findstr = words[at] == "findstr";
+    let (rg, findstr) = (words[at] == "rg", words[at] == "findstr");
     let ignore_case = words[at + 1..].iter().any(|w| {
         w == "--ignore-case" || (w.starts_with('-') && !w.starts_with("--") && w.contains('i')) || (findstr && w.eq_ignore_ascii_case("/i"))
     });
@@ -2194,10 +2287,7 @@ fn search_names(label: &str) -> Names {
     while let Some(w) = args.next() {
         match w.as_str() {
             "-e" | "--regexp" => explicit.extend(args.next().map(String::as_str)),
-            // Options that take a value: a glob, a count or a file, not the pattern.
-            "-g" | "--glob" | "-t" | "--type" | "-T" | "--type-not" | "-A" | "-B" | "-C" | "-m" | "-j" | "-M" | "-d" | "-f" | "--max-count"
-            | "--max-depth" | "--file" | "--threads" | "--max-columns" | "--include" | "--exclude" | "--exclude-dir" | "--context"
-            | "--after-context" | "--before-context" => {
+            w if takes_value(w, rg) => {
                 args.next();
             }
             w if w.starts_with("--regexp=") => explicit.push(&w[9..]),
@@ -2212,7 +2302,6 @@ fn search_names(label: &str) -> Names {
     if explicit.is_empty() {
         explicit.extend(first);
     }
-    const MODIFIERS: &[&str] = &["pub", "export", "async", "public", "private", "protected", "abstract", "final", "unsafe", "extern"];
     let words = explicit
         .into_iter()
         .flat_map(|pattern| pattern.split('|'))
@@ -2227,6 +2316,22 @@ fn search_names(label: &str) -> Names {
         })
         .collect();
     Names { words, ignore_case }
+}
+
+/// Whether `grep` (or `rg`) reads the next word as the value of option `w`, which makes it no pattern.
+/// `-r` and `-E` are flags of `grep` but `rg`'s replacement and encoding.
+fn takes_value(w: &str, rg: bool) -> bool {
+    const BOTH: &[&str] = &[
+        "-f", "--file", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "-d", "--include", "--exclude",
+        "--exclude-dir",
+    ];
+    const RG: &[&str] = &[
+        "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "--type-add", "--type-clear", "-r", "--replace", "--sort", "--sortr",
+        "--pre", "--pre-glob", "-E", "--encoding", "--max-depth", "--max-filesize", "--color", "--colour", "-j", "--threads", "-M",
+        "--max-columns", "--ignore-file", "--path-separator", "--context-separator", "--engine",
+    ];
+    const GREP: &[&str] = &["--directories", "-D", "--devices", "--binary-files", "--label", "--exclude-from"];
+    BOTH.contains(&w) || if rg { RG.contains(&w) } else { GREP.contains(&w) }
 }
 
 /// The words of a command line with their quotes removed: `rg -n "fn foo" src` is `rg`, `-n`, `fn foo`, `src`.
@@ -3919,6 +4024,18 @@ mod tests {
             let d = digest(label, &raw, "", 0).unwrap_or_else(|| panic!("{label}"));
             assert_eq!(search_files(&d.stdout)[0].1[0], "70:pub fn foo(x: u32) -> u32 {", "{label}\n{}", d.stdout);
         }
+    }
+
+    #[test]
+    fn a_line_repeated_late_in_a_file_does_not_use_up_the_lines_of_its_first_25_matches() {
+        let mut raw = String::from("src/deep/a.rs:1:    }\n");
+        raw.extend((2..=25).map(|n| format!("src/deep/a.rs:{n}:    let v{n} = {n};\n")));
+        raw.extend((26..=50).map(|n| format!("src/deep/a.rs:{n}:    }}\n")));
+        raw.push_str("src/deep/b.rs:1:}\nsrc/deep/b.rs:2:{\nsrc/deep/b.rs:3:;\n");
+        let d = digest("rg -n .", &raw, "", 0).unwrap();
+        let first = &search_files(&d.stdout)[0];
+        assert_eq!(first.0, "src/deep/a.rs (25 of 50)", "{}", d.stdout);
+        assert_eq!(first.1.len(), 25, "{}", d.stdout);
     }
 
     #[test]
