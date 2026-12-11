@@ -662,7 +662,89 @@ test("a snapshot of only part of the conversation does not make the agent forget
   assert.ok(await a.see(afterCompaction(c, 2)), "the count starts over whenever the note is seen");
   const gone = await notedChat();
   for (let i = 0; i < 3; i++) await gone.a.see({ messages: [] });
-  assert.equal(await gone.a.see(afterCompaction(gone.c, 2)), undefined, "three snapshots without the note");
+  const out = await gone.a.see(afterCompaction(gone.c, 2));
+  assert.equal(out.messages[2].content[0].text, rereadOf("10-40"), "three snapshots without the note: only the instruction is left");
+});
+
+// The conversation on disk keeps a note as the extension returned it, and a new process has no memory
+// of the text behind it. A note found without its lines is turned into an instruction to read again.
+const noteText = (ranges, opts) => noteOf(ranges, 1, opts).content[0].text;
+const rereadOf = (ranges, { key = "docs/A.md", hash = "71CF", path = `docs/A.md:${ranges.replaceAll(", ", ",")}`, footer = "" } = {}) =>
+  `[${key}#${hash}]\n[qx] lines ${ranges} were sent earlier and are no longer in this conversation; read ${path} again to get the text.${footer}`;
+const resumed = async () => {
+  const a = agent();
+  await a.handlers.session_start[0]({ type: "session_start" }, ctx);
+  return a;
+};
+const summary = { role: "compactionSummary", summary: "earlier work", timestamp: 1 };
+
+test("after a restart, a saved note whose lines are gone becomes an instruction to read the file again", async () => {
+  const c = chat();
+  c.add("read", { path: "docs/A.md:10-40" }, noteText("10-40"));
+  const saved = { messages: [summary, ...c.messages] };
+  const a = await resumed();
+  const out = await a.see(saved);
+  assert.deepEqual(out.messages.slice(0, 2), saved.messages.slice(0, 2), "nothing else is touched");
+  assert.deepEqual(out.messages[2].content, [{ type: "text", text: rereadOf("10-40") }]);
+  assert.deepEqual(await a.see(saved), out, "the same bytes on every request");
+  assert.deepEqual(await (await resumed()).see(saved), out, "and in every process");
+});
+
+test("a saved note is left alone while reads in the conversation hold its lines", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-25", 1, 25);
+  c.read("docs/A.md:20-50", 20, 50);
+  c.add("read", { path: "docs/A.md:10-40" }, noteText("10-40"));
+  const a = await resumed();
+  assert.equal(await a.see(c), undefined);
+  const out = await a.see({ messages: [...c.messages.slice(0, 2), ...c.messages.slice(4)] });
+  assert.equal(out.messages[3].content[0].text, rereadOf("10-40"), "lines 26-40 are held by nothing now");
+});
+
+test("a saved note keeps its ranges and footer, names the call's path, and needs the same file version", async () => {
+  const footer = "[Showing lines 30-41 of 60. Use :42- to continue]";
+  const c = chat();
+  c.read("docs/A.md:1-20", 1, 20);
+  c.add("read", { path: "C:/work/docs/A.md:5-9,30-41" }, noteText("5-9, 30-41", { footer: `\n${footer}` }));
+  const a = await resumed();
+  const out = await a.see(c);
+  assert.equal(out.messages[3].content[0].text, rereadOf("5-9, 30-41", { path: "C:/work/docs/A.md:5-9,30-41", footer: `\n${footer}` }));
+  const changed = chat();
+  changed.read("docs/A.md:1-50", 1, 50, { hash: "9B20" });
+  changed.add("read", { path: "docs/A.md:10-40" }, noteText("10-40"));
+  const edited = await (await resumed()).see(changed);
+  assert.equal(edited.messages[3].content[0].text, rereadOf("10-40"), "the file changed since: lines 10-40 are not those");
+});
+
+test("a saved note whose call is gone names the file and ranges from its header", async () => {
+  const c = chat();
+  c.messages.push({ role: "toolResult", toolCallId: "orphan", toolName: "read", content: [{ type: "text", text: noteText("5-9, 30-41") }], isError: false });
+  const out = await (await resumed()).see({ messages: [summary, ...c.messages] });
+  assert.equal(out.messages[1].content[0].text, rereadOf("5-9, 30-41", { path: "docs/A.md:5-9,30-41" }));
+});
+
+test("only a note in exactly the shape qx makes is rewritten", async () => {
+  const lookalikes = [
+    ["another wording", noteText("10-40").replace("unchanged since", "same since")],
+    ["a row after the note that is not a footer", `${noteText("10-40")}\nline 11`],
+    ["no header", noteText("10-40").split("\n").slice(1).join("\n")],
+    ["a range list gone wrong", noteText("10-40").replace("10-40", "10-")],
+  ];
+  for (const [what, text] of lookalikes) {
+    const c = chat();
+    c.add("read", { path: "docs/A.md:10-40" }, text);
+    assert.equal(await (await resumed()).see({ messages: [summary, ...c.messages] }), undefined, what);
+  }
+  const c = chat();
+  c.add("grep", { pattern: "x" }, noteText("10-40"));
+  assert.equal(await (await resumed()).see({ messages: [summary, ...c.messages] }), undefined, "a result of another tool");
+});
+
+test("live steering that drops the note from memory leaves the saved-note rule to say the text is gone", async () => {
+  const { c, a } = await notedChat();
+  for (let i = 0; i < 3; i++) await a.see({ messages: [{ role: "user", content: [{ type: "text", text: "steer" }] }] });
+  const out = await a.see(afterCompaction(c, 2));
+  assert.equal(out.messages[2].content[0].text, rereadOf("10-40"));
 });
 
 test("a bare data-file read keeps its text while an earlier read of that file is in the conversation", async () => {
