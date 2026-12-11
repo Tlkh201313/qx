@@ -8,6 +8,8 @@
 //! A trailing `|| exit 0` (or `|| true`) means "never block the tool call": direct exec cannot
 //! say that, so those hooks run through `qx hook exec`, which exits 0 whatever the program does.
 
+use super::jsonc::{self, Member};
+use crate::client::Client;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -31,20 +33,107 @@ pub struct Hook {
     pub command: String,
     /// The `"command"` member's bytes, from its key through its value.
     member: Range<usize>,
+    /// Where that member's value starts: what lies between the key and it is the file's colon style.
+    value_start: usize,
     pub verdict: Result<Conversion, &'static str>,
 }
 
 impl Hook {
     /// `PreToolUse[Bash]`: the event and its matcher, empty when the group has none.
     pub fn label(&self) -> String {
-        todo!()
+        format!("{}[{}]", self.event, self.matcher)
     }
 }
 
-/// The program a hook's first word names, as an absolute path to something that starts without a
-/// shell, or `None`.
+/// The program a hook's first word names, as a path to an existing file, or `None`.
 pub fn resolve_program(word: &str) -> Option<PathBuf> {
-    todo!()
+    let path = if word.contains(['/', '\\']) { PathBuf::from(word) } else { crate::resolve::find_on_path(word)? };
+    path.is_file().then_some(path)
+}
+
+/// The shell's never-block endings: a failing hook then exits 0, which Claude Code never reads as a block.
+const NEVER_BLOCK: [&str; 2] = ["|| exit 0", "|| true"];
+
+/// Why a character outside quotes means something to a shell, or `None` for a plain one.
+fn shell_syntax(c: char, next: Option<&char>) -> Option<&'static str> {
+    Some(match c {
+        '$' if next == Some(&'(') => "command substitution",
+        '$' => "uses $VAR",
+        '`' => "backticks",
+        '~' => "uses ~",
+        '*' | '?' | '[' | ']' => "glob",
+        '{' | '}' => "braces",
+        ';' => "uses ;",
+        '&' => "uses &",
+        '|' if next == Some(&'|') => "uses ||",
+        '|' => "pipe",
+        '<' | '>' => "redirect",
+        '(' | ')' => "parens",
+        '#' => "comment",
+        '\\' => "backslash",
+        _ => return None,
+    })
+}
+
+/// The words of `command` as a shell would pass them, and whether it ended in a never-block suffix.
+/// Only plain words and quoted runs are understood; anything else is the reason to leave the hook.
+fn tokenize(command: &str) -> Result<(Vec<String>, bool), &'static str> {
+    if command.contains(['\n', '\r']) {
+        return Err("multi-line");
+    }
+    let trimmed = command.trim_end_matches([' ', '\t']);
+    let suffix = NEVER_BLOCK.iter().find_map(|s| trimmed.strip_suffix(s));
+    let mut chars = suffix.unwrap_or(trimmed).chars().peekable();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    // A quoted run makes a word even when it is empty (`""`).
+    let mut open = false;
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if open {
+                    words.push(std::mem::take(&mut word));
+                    open = false;
+                }
+            }
+            '\'' => {
+                open = true;
+                loop {
+                    match chars.next() {
+                        None => return Err("unbalanced quote"),
+                        Some('\'') => break,
+                        Some(c) => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                open = true;
+                loop {
+                    match chars.next() {
+                        None => return Err("unbalanced quote"),
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(e @ ('"' | '\\')) => word.push(e),
+                            _ => return Err("backslash"),
+                        },
+                        Some(c @ ('$' | '`')) => return Err(shell_syntax(c, chars.peek()).unwrap_or("uses $VAR")),
+                        Some(c) => word.push(c),
+                    }
+                }
+            }
+            c => {
+                if let Some(reason) = shell_syntax(c, chars.peek()) {
+                    return Err(reason);
+                }
+                open = true;
+                word.push(c);
+            }
+        }
+    }
+    if open {
+        words.push(word);
+    }
+    Ok((words, suffix.is_some()))
 }
 
 /// The exec form of a shell-form `command`, or why a shell has to keep it.
@@ -53,22 +142,120 @@ pub fn convert_command(
     qx: &Path,
     resolve: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Result<Conversion, &'static str> {
-    todo!()
+    let (words, never_block) = tokenize(command)?;
+    let Some((program, rest)) = words.split_first() else { return Err("empty command") };
+    if program.is_empty() {
+        return Err("empty program");
+    }
+    let path = resolve(program).ok_or("program not found")?;
+    if !path.is_absolute() {
+        return Err("program path is relative");
+    }
+    // A script (`.cmd`, `.bat`) needs a shell to start; only an executable runs the way it was meant to.
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com")) {
+        return Err("program is not an .exe");
+    }
+    let program = path.to_string_lossy().into_owned();
+    Ok(if never_block {
+        let mut args: Vec<String> = ["hook", "exec", "--"].iter().map(|s| s.to_string()).collect();
+        args.push(program.clone());
+        args.extend_from_slice(rest);
+        Conversion { command: qx.to_string_lossy().into_owned(), args, program, wrapper: true }
+    } else {
+        Conversion { command: program.clone(), args: rest.to_vec(), program, wrapper: false }
+    })
+}
+
+/// The members of the object at `start`; none when the value there is not an object.
+fn object_members(text: &str, start: usize) -> Result<Vec<Member>, String> {
+    if text.as_bytes().get(start) != Some(&b'{') {
+        return Ok(Vec::new());
+    }
+    Ok(jsonc::members(text, start)?.0)
+}
+
+/// The elements of the array at `start`; none when the value there is not an array.
+fn array_items(text: &str, start: usize) -> Result<Vec<Range<usize>>, String> {
+    if text.as_bytes().get(start) != Some(&b'[') {
+        return Ok(Vec::new());
+    }
+    Ok(jsonc::array_at(text, start)?.1)
+}
+
+fn string_at(text: &str, m: &Member) -> Option<String> {
+    serde_json::from_str(&text[m.value_start..m.value_end]).ok()
 }
 
 /// Every shell-form hook in the settings `text`, in file order.
 pub fn scan(text: &str, qx: &Path, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Result<Vec<Hook>, String> {
-    todo!()
+    let mut found = Vec::new();
+    let Some(hooks) = jsonc::member(text, &["hooks"])? else { return Ok(found) };
+    for event in object_members(text, hooks.start)? {
+        for group in array_items(text, event.value_start)? {
+            let group = object_members(text, group.start)?;
+            let Some(list) = group.iter().find(|m| m.key == "hooks") else { continue };
+            let matcher = group.iter().find(|m| m.key == "matcher").and_then(|m| string_at(text, m)).unwrap_or_default();
+            for item in array_items(text, list.value_start)? {
+                let hook = object_members(text, item.start)?;
+                found.extend(shell_hook(text, &hook, &event.key, &matcher, qx, resolve));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The hook when its members make it a shell-form command hook: `"type": "command"`, a string
+/// `command`, and neither `args` nor `shell`.
+fn shell_hook(
+    text: &str,
+    members: &[Member],
+    event: &str,
+    matcher: &str,
+    qx: &Path,
+    resolve: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Option<Hook> {
+    let keys = ["type", "command", "args", "shell"];
+    // A repeated key leaves it to the reader which value counts; qx does not guess.
+    if keys.iter().any(|k| members.iter().filter(|m| m.key == *k).count() > 1) {
+        return None;
+    }
+    let find = |key: &str| members.iter().find(|m| m.key == key);
+    if find("args").is_some() || find("shell").is_some() || string_at(text, find("type")?)? != "command" {
+        return None;
+    }
+    let command = find("command")?;
+    let line = string_at(text, command)?;
+    Some(Hook {
+        event: event.to_string(),
+        matcher: matcher.to_string(),
+        member: command.key_start..command.value_end,
+        value_start: command.value_start,
+        verdict: convert_command(&line, qx, resolve),
+        command: line,
+    })
 }
 
 /// `text` with every convertible hook in exec form; the other bytes are the ones they were.
+/// The new `args` member copies the file's own spacing: the line break and indent before the
+/// `command` key, and the way it writes a colon.
 pub fn rewrite(text: &str, hooks: &[Hook]) -> String {
-    todo!()
-}
-
-/// Where Claude Code keeps the hooks `qx setup claude` already edits.
-pub fn settings_file(p: &super::Paths) -> PathBuf {
-    todo!()
+    let json = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let mut out = String::with_capacity(text.len() + 256);
+    let mut at = 0;
+    for hook in hooks {
+        let Ok(c) = &hook.verdict else { continue };
+        let before = text[..hook.member.start].trim_end();
+        let lead = &text[before.len()..hook.member.start];
+        let sep = if before.ends_with([',', '{']) { format!(",{lead}") } else { ", ".to_string() };
+        let upto = text[..hook.value_start].trim_end();
+        let colon = if upto.ends_with(':') { &text[upto.len() - 1..hook.value_start] } else { ": " };
+        let items = c.args.iter().map(|a| json(a)).collect::<Vec<_>>().join(if colon.contains(' ') { ", " } else { "," });
+        out.push_str(&text[at..hook.member.start]);
+        out.push_str(&format!("\"command\"{colon}{}{sep}\"args\"{colon}[{items}]", json(&c.command)));
+        at = hook.member.end;
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 /// Convert the shell-form hooks in `file`; one report line per converted hook. `dry` writes nothing.
@@ -78,12 +265,52 @@ pub fn convert_file(
     resolve: &dyn Fn(&str) -> Option<PathBuf>,
     dry: bool,
 ) -> Result<Vec<String>, String> {
-    todo!()
+    let Some(text) = super::read_optional(file)? else { return Ok(Vec::new()) };
+    let hooks = scan(&text, qx, resolve).map_err(|e| format!("{}: {e}", file.display()))?;
+    let lines: Vec<String> = hooks
+        .iter()
+        .filter_map(|h| {
+            let c = h.verdict.as_ref().ok()?;
+            Some(format!("claude: hook {}: {} -> exec {}", h.label(), h.command, c.program))
+        })
+        .collect();
+    if lines.is_empty() || dry {
+        return Ok(lines);
+    }
+    // A hook pointed at a qx.exe that is not there would fail on every tool call.
+    if !qx.is_file() && hooks.iter().any(|h| h.verdict.as_ref().is_ok_and(|c| c.wrapper)) {
+        return Err(format!("{} does not exist: run `qx deploy` first", qx.display()));
+    }
+    let edited = rewrite(&text, &hooks);
+    if super::parse_strict(&edited).is_none() {
+        return Err(format!("the edit would leave {} unparseable; edit it by hand", file.display()));
+    }
+    let change = super::Change { client: Client::ClaudeCode, file: file.to_path_buf(), edit: super::Edit::Changed(edited) };
+    super::apply(&change).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    Ok(lines)
 }
 
 /// `qx setup claude --fast-hooks [--dry-run]`.
 pub fn run(paths: &super::Paths, dry: bool) -> i32 {
-    todo!()
+    let Some(qx) = crate::deploy::canonical() else {
+        eprintln!("qx setup: no cargo bin directory (set CARGO_HOME or USERPROFILE)");
+        return 2;
+    };
+    let file = super::claude_settings(paths);
+    match convert_file(&file, &qx, &resolve_program, dry) {
+        Ok(lines) => {
+            for line in &lines {
+                println!("{line}");
+            }
+            let (verb, note) = if dry { ("would convert", " (dry run, nothing written)") } else { ("converted", "") };
+            println!("claude: {verb} {} hook(s) to exec form in {}{note}", lines.len(), file.display());
+            0
+        }
+        Err(e) => {
+            println!("claude: refused: {e}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -369,17 +596,5 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), FOUR);
         assert!(convert_file(&file, &dir.join("qx.exe"), &fake, true).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn settings_file_is_the_one_qx_setup_edits() {
-        let p = super::super::Paths::from_lookup(|k| (k == "USERPROFILE").then(|| r"C:\u".into()));
-        assert_eq!(settings_file(&p), PathBuf::from(r"C:\u\.claude\settings.json"));
-        let q = super::super::Paths::from_lookup(|k| match k {
-            "USERPROFILE" => Some(r"C:\u".into()),
-            "CLAUDE_CONFIG_DIR" => Some(r"D:\cfg".into()),
-            _ => None,
-        });
-        assert_eq!(settings_file(&q), PathBuf::from(r"D:\cfg\settings.json"));
     }
 }

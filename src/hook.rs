@@ -18,10 +18,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub fn run(args: &[String]) -> i32 {
-    if args.first().map(String::as_str) != Some("claude") {
-        eprintln!("usage: qx hook claude   (Claude Code PreToolUse hook; reads the event on stdin)");
-        // Not 2: Claude Code reads exit 2 as "block this tool call", so a typo would stop every command.
-        return 0;
+    match args.first().map(String::as_str) {
+        Some("claude") => {}
+        Some("exec") => return exec(&args[1..]),
+        _ => {
+            eprintln!("usage: qx hook claude   (Claude Code PreToolUse hook; reads the event on stdin)");
+            eprintln!("       {EXEC_USAGE}");
+            // Not 2: Claude Code reads exit 2 as "block this tool call", so a typo would stop every command.
+            return 0;
+        }
     }
     // A broken hook must never block the tool call: on any doubt, print nothing and exit 0.
     let mut input = String::new();
@@ -38,13 +43,26 @@ pub fn run(args: &[String]) -> i32 {
 /// `qx hook exec -- <program> [args...]`: run `program` as a hook's command without a shell and
 /// exit 0 whatever it does, which is what a shell-form hook's trailing `|| exit 0` said.
 fn exec(args: &[String]) -> i32 {
-    todo!()
+    if let Err(line) = exec_in(args, |_| {}) {
+        eprintln!("{line}");
+    }
+    0
 }
+
+const EXEC_USAGE: &str = "usage: qx hook exec -- <program> [args...]   (run a hook without a shell; always exits 0)";
 
 /// `exec` without the printing: `Err` is the one line to print on stderr. `stdio` may redirect the
 /// child's handles; it inherits all three otherwise.
 fn exec_in(args: &[String], stdio: impl FnOnce(&mut Command)) -> Result<(), String> {
-    todo!()
+    let [dashes, program, rest @ ..] = args else { return Err(EXEC_USAGE.to_string()) };
+    if dashes != "--" {
+        return Err(EXEC_USAGE.to_string());
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(rest).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    stdio(&mut cmd);
+    // The child dies with this process (a kill-on-close job): Claude Code kills the hook at its timeout.
+    crate::exec::run_attached(&mut cmd, None).map(drop).map_err(|e| format!("qx hook exec: {program}: {e}"))
 }
 
 fn respond(event: &Value) -> Option<Value> {

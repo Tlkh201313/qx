@@ -126,6 +126,7 @@ pub fn run() -> i32 {
 
     install_section();
     clients_section();
+    claude_hooks_section();
 
     if ms >= 600 {
         println!("\nWhat to do:");
@@ -229,12 +230,51 @@ fn clients_section() {
 
 /// Windows: Claude Code starts Git Bash for every hook written in shell form.
 fn claude_hooks_section() {
-    todo!()
+    if !cfg!(windows) {
+        return;
+    }
+    let paths = crate::setup::Paths::from_env();
+    if paths.home.as_os_str().is_empty() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(crate::setup::claude_settings(&paths)) else { return };
+    // Only the wrapper form names qx, and which hooks qualify does not depend on where it is.
+    let qx = crate::deploy::canonical().unwrap_or_default();
+    let lines = claude_hooks_report(&text, &qx, &crate::setup::fast_hooks::resolve_program);
+    if !lines.is_empty() {
+        println!();
+        for line in lines {
+            println!("{line}");
+        }
+    }
 }
 
 /// The `[claude hooks]` lines for the settings `text`; none when no hook runs in shell form.
 fn claude_hooks_report(text: &str, qx: &Path, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<String> {
-    todo!()
+    use crate::setup::fast_hooks::scan;
+    let Ok(hooks) = scan(text, qx, resolve) else { return Vec::new() };
+    if hooks.is_empty() {
+        return Vec::new();
+    }
+    let fixable = hooks.iter().filter(|h| h.verdict.is_ok()).count();
+    let mut lines = vec![
+        "[claude hooks]".to_string(),
+        format!("  {} hook(s) run in shell form: Claude Code starts Git Bash for each run", hooks.len()),
+    ];
+    if fixable > 0 {
+        lines.push(format!("  {fixable} can skip it: run `qx setup claude --fast-hooks`"));
+    }
+    for hook in &hooks {
+        if let Err(reason) = &hook.verdict {
+            let command = if hook.command.chars().count() > 60 {
+                format!("{}...", hook.command.chars().take(57).collect::<String>())
+            } else {
+                hook.command.clone()
+            };
+            lines.push(format!("    {} {command}: {reason}", hook.label()));
+        }
+    }
+    lines
 }
 
 struct ImportTime {

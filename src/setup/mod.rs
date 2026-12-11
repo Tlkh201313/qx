@@ -269,7 +269,7 @@ fn claude_file(p: &Paths) -> PathBuf {
 }
 
 /// The hooks live in the user settings, not next to the MCP servers in `.claude.json`.
-fn claude_settings(p: &Paths) -> PathBuf {
+pub(crate) fn claude_settings(p: &Paths) -> PathBuf {
     claude_dir(p).join("settings.json")
 }
 
@@ -1119,11 +1119,13 @@ pub fn run(args: &[String]) -> i32 {
     let mut action = Action::Install;
     let mut dry = false;
     let mut all = false;
+    let mut fast_hooks = false;
     let mut clients: Vec<Client> = Vec::new();
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry = true,
             "--remove" => action = Action::Remove,
+            "--fast-hooks" => fast_hooks = true,
             "all" => all = true,
             other if other.starts_with('-') => {
                 eprintln!("qx setup: unknown flag {other}");
@@ -1138,11 +1140,18 @@ pub fn run(args: &[String]) -> i32 {
             },
         }
     }
+    if fast_hooks && (all || action == Action::Remove || clients.is_empty() || clients.iter().any(|c| *c != Client::ClaudeCode)) {
+        eprintln!("qx setup: --fast-hooks takes the claude client alone, and no --remove: qx setup claude --fast-hooks [--dry-run]");
+        return 2;
+    }
     let paths = Paths::from_env();
     if paths.home.as_os_str().is_empty() {
         // Every client config lives under the home directory; a relative path would land in the cwd.
         eprintln!("qx setup: neither USERPROFILE nor HOME is set, so the client configs cannot be found");
         return 2;
+    }
+    if fast_hooks {
+        return fast_hooks::run(&paths, dry);
     }
     if all || clients.is_empty() {
         // `all` means every client this machine has: a config for a tool that is not installed

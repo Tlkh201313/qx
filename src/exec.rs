@@ -2116,11 +2116,14 @@ pub fn run_chain(cmds: Vec<Command>, timeout: Option<Duration>) -> std::io::Resu
 }
 
 pub fn run_stream(cmd: &mut Command, timeout: Option<Duration>) -> std::io::Result<i32> {
-    let mut child = cmd
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+    cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    run_attached(cmd, timeout)
+}
+
+/// Start `cmd` with the handles it was given and wait. Its process tree dies with qx (a kill-on-close
+/// job), so a caller that is killed on a timeout does not leave the command running.
+pub fn run_attached(cmd: &mut Command, timeout: Option<Duration>) -> std::io::Result<i32> {
+    let mut child = cmd.spawn()?;
     let job = job::Job::assign(&child);
     Ok(wait_or_kill(&mut child, job, timeout)?.0)
 }
