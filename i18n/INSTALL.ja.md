@@ -146,7 +146,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    または、ダウンロードした zip をインストーラー スクリプトでインストールします。この手順はスクリプトが行います。
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex; Remove-Item Env:QX_ZIP
    ```
 
 **オフラインの PC:** リリースから zip、`SHA256SUMS`、`install.ps1` をその PC の 1 つのフォルダーにコピーし、
@@ -155,6 +155,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```powershell
 $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+Remove-Item Env:QX_ZIP
 ```
 
 ## cargo install

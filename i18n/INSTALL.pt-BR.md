@@ -146,7 +146,7 @@ Cada versão também inclui uma cópia de `install.ps1`, listada no `SHA256SUMS`
    ou deixe o script do instalador instalar o zip que você baixou, o que faz essa etapa:
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex; Remove-Item Env:QX_ZIP
    ```
 
 **PC offline:** copie o zip, `SHA256SUMS` e `install.ps1` de uma versão para uma única pasta dele,
@@ -155,6 +155,7 @@ abra o PowerShell nessa pasta e execute:
 ```powershell
 $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+Remove-Item Env:QX_ZIP
 ```
 
 ## cargo install

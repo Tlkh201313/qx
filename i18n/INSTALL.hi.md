@@ -146,7 +146,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    या इंस्टॉलर स्क्रिप्ट से अपनी डाउनलोड की हुई ज़िप इंस्टॉल करें, जो यह चरण कर देती है:
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex; Remove-Item Env:QX_ZIP
    ```
 
 **ऑफ़लाइन PC:** किसी रिलीज़ से ज़िप, `SHA256SUMS` और `install.ps1` को उस PC के एक फ़ोल्डर में कॉपी करें,
@@ -155,6 +155,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```powershell
 $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+Remove-Item Env:QX_ZIP
 ```
 
 ## cargo install

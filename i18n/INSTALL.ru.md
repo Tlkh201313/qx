@@ -146,7 +146,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    или установите скачанный ZIP-архив через скрипт установщика: он выполняет этот шаг:
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex; Remove-Item Env:QX_ZIP
    ```
 
 **ПК без сети:** скопируйте ZIP-архив, `SHA256SUMS` и `install.ps1` из релиза в одну папку на этом ПК,
@@ -155,6 +155,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```powershell
 $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+Remove-Item Env:QX_ZIP
 ```
 
 ## cargo install

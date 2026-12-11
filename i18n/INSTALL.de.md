@@ -146,7 +146,7 @@ Jedes Release enthält außerdem eine Kopie von `install.ps1`, die in seiner `SH
    oder lassen Sie das Installer-Skript die heruntergeladene ZIP-Datei installieren; es übernimmt diesen Schritt:
 
    ```powershell
-   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
+   $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"; irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex; Remove-Item Env:QX_ZIP
    ```
 
 **PC ohne Internetverbindung:** Kopieren Sie die ZIP-Datei, `SHA256SUMS` und `install.ps1` aus einem Release in einen Ordner auf dem PC,
@@ -155,6 +155,7 @@ Jedes Release enthält außerdem eine Kopie von `install.ps1`, die in seiner `SH
 ```powershell
 $env:QX_ZIP = "$PWD\qx-x86_64-pc-windows-msvc.zip"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+Remove-Item Env:QX_ZIP
 ```
 
 ## cargo install
