@@ -3820,7 +3820,8 @@ mod tests {
             let d = digest("grep -rni foo src", &raw, "", 0).unwrap_or_else(|| panic!("{def}"));
             assert_eq!(search_files(&d.stdout)[0].1[0], format!("9:{def}"), "{def}\n{}", d.stdout);
         }
-        let calls = ["foo();", "return foo;", "x.foo = 1;", "foo::bar();", "foo == 2", "// see fn bar and foo"];
+        // `let foo::Bar(x) = y` destructures a path, it defines no `foo`.
+        let calls = ["foo();", "return foo;", "x.foo = 1;", "foo::bar();", "foo == 2", "// see fn bar and foo", "if let foo::Bar(x) = y {"];
         let raw: String = calls.iter().enumerate().map(|(i, c)| format!("src/engine/shape_case.rs:{}:{c}\n", i + 1)).collect();
         let d = digest("grep -rn foo src", &raw, "", 0).unwrap();
         let lines = &search_files(&d.stdout)[0].1;
@@ -3828,6 +3829,15 @@ mod tests {
         for (i, c) in calls.iter().enumerate() {
             assert_eq!(lines[i], format!("{}:{c}", i + 1), "a call is not a definition");
         }
+    }
+
+    #[test]
+    fn a_search_tells_cases_apart_unless_it_ignores_case() {
+        let raw = "src/engine/deep/core.rs:1:let foo: Foo = make();\nsrc/engine/deep/core.rs:2:fn make() -> Foo {\nsrc/engine/deep/core.rs:3:struct Foo {\nsrc/engine/deep/util.rs:7:use Foo;\n";
+        let d = digest("grep -rn Foo src", raw, "", 0).unwrap();
+        assert_eq!(search_files(&d.stdout)[0].1, ["3:struct Foo {", "1:let foo: Foo = make();", "2:fn make() -> Foo {"], "{}", d.stdout);
+        let d = digest("grep -rni Foo src", raw, "", 0).unwrap();
+        assert_eq!(search_files(&d.stdout)[0].1, ["1:let foo: Foo = make();", "3:struct Foo {", "2:fn make() -> Foo {"], "{}", d.stdout);
     }
 
     #[test]
