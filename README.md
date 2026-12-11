@@ -619,15 +619,17 @@ real server and prints `pi bridge ok`.
 
 Besides the MCP entry, `qx setup omp` writes `~\.omp\agent\extensions\qx.js`, which runs after omp's
 own tools and never replaces them. Big `bash` results go through `qx squeeze`, big data-file reads
-(`.json`, `.log`, `.csv`) through `qx cat`, and a `read` of lines the model was already sent from an
-unchanged file (same `[path#hash]` header, within its last 100 tool results) comes back as a
+(`.json`, `.log`, `.csv`) through `qx cat` (not when the conversation already holds a read of that
+file, which omp would blank in favour of the digest), and a `read` of lines the model was already sent
+from an unchanged file (same `[path#hash]` header, within its last 100 tool results) comes back as a
 one-line note instead of the text. What the model holds is read from the messages omp is about to
 send, so a result omp blanked or shook out, another extension cut down, or a `/clear`, `/new`, branch or
-compaction dropped is sent again. A read with the same path and selector as the one holding the lines
-(and a whole-file read of a path read in ranges) always returns the text, because omp would
-otherwise replace the older read with the note. Reading a noted file again right away returns the
-text too. Each agent, subagents included, keeps its own memory. `QX_READ_MEMORY=off` turns the note
-off, the same switch as for the repeat-read notes of `qx fs read`.
+compaction dropped is sent again, and a note whose lines leave the conversation later (a compaction
+summarizes them but keeps the note) is sent as the text it replaced. A read with the same path and
+selector as the one holding the lines (and a whole-file read of a path read in ranges) always returns
+the text, because omp would otherwise replace the older read with the note. Reading a noted file again
+right away returns the text too. Each agent, subagents included, keeps its own memory.
+`QX_READ_MEMORY=off` turns the note off, the same switch as for the repeat-read notes of `qx fs read`.
 
 ### The `run` tool
 
