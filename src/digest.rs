@@ -3825,9 +3825,14 @@ mod tests {
             "static FOO: u8 = 1;",
             "#define FOO 1",
             "macro_rules! foo {",
-            "foo = 3",
-            "foo: 3",
-            "FOO=1",
+            "func foo() {",
+            "fun foo() {",
+            "let mut foo = 1;",
+            "static mut FOO: u8 = 1;",
+            "const fn foo() {",
+            "pub(in crate::x) unsafe extern \"C\" fn foo() {",
+            "export default async function foo() {",
+            "public static final class Foo {",
         ];
         for def in defs {
             let raw = format!(
@@ -3837,7 +3842,7 @@ mod tests {
             assert_eq!(search_files(&d.stdout)[0].1[0], format!("9:{def}"), "{def}\n{}", d.stdout);
         }
         // `let foo::Bar(x) = y` destructures a path, it defines no `foo`.
-        let calls = ["foo();", "return foo;", "x.foo = 1;", "foo::bar();", "foo == 2", "// see fn bar and foo", "if let foo::Bar(x) = y {"];
+        let calls = ["foo();", "return foo;", "x.foo = 1;", "foo::bar();", "foo == 2", "// see fn bar and foo", "if let foo::Bar(x) = y {", "fn foobar() {"];
         let raw: String = calls.iter().enumerate().map(|(i, c)| format!("src/engine/shape_case.rs:{}:{c}\n", i + 1)).collect();
         let d = digest("grep -rn foo src", &raw, "", 0).unwrap();
         let lines = &search_files(&d.stdout)[0].1;
@@ -3845,6 +3850,86 @@ mod tests {
         for (i, c) in calls.iter().enumerate() {
             assert_eq!(lines[i], format!("{}:{c}", i + 1), "a call is not a definition");
         }
+    }
+
+    #[test]
+    fn a_line_that_only_looks_like_a_definition_keeps_its_place() {
+        let raw = "src/b/x.rs:1:    foo(1);\nsrc/b/x.rs:2:fn new(p: *const foo) -> Self {\nsrc/b/x.rs:3:fn make() -> impl foo {\nsrc/b/x.rs:4:fn get() -> &'static foo {\nsrc/b/x.rs:5:// TODO: fn foo should move\nsrc/b/x.rs:6:foo => 1,\nsrc/b/x.rs:7:foo = foo + 1;\nsrc/b/x.rs:8:Let foo be the answer.\nsrc/b/x.rs:9:foo: 5,\nsrc/b/x.rs:10:/// The type foo is ...\nsrc/b/x.rs:11:struct foo {\nsrc/b/x.rs:12:    foo(2);\nsrc/b/y.rs:1:foo\nsrc/b/y.rs:2:foo\n";
+        let d = digest("grep -rn foo src", raw, "", 0).unwrap();
+        // Only the one real definition moves; the lookalikes and the calls stay in raw order.
+        let want = [
+            "11:struct foo {",
+            "1:foo(1);",
+            "2:fn new(p: *const foo) -> Self {",
+            "3:fn make() -> impl foo {",
+            "4:fn get() -> &'static foo {",
+            "5:// TODO: fn foo should move",
+            "6:foo => 1,",
+            "7:foo = foo + 1;",
+            "8:Let foo be the answer.",
+            "9:foo: 5,",
+            "10:/// The type foo is ...",
+            "12:foo(2);",
+        ];
+        assert_eq!(search_files(&d.stdout)[0].1, want, "{}", d.stdout);
+    }
+
+    #[test]
+    fn a_key_is_a_definition_only_in_a_config_file() {
+        let numbered = |path: &str, lines: &[&str]| -> String { lines.iter().enumerate().map(|(i, l)| format!("{path}:{}:{l}\n", i + 1)).collect() };
+        let lines = ["x = foo", "foo => 1", "foo == 2", "foo = 3", "foo(1)"];
+        for ext in ["toml", "yaml", "yml", "ini", "cfg", "conf", "env", "properties", "TOML"] {
+            let d = digest("grep -rn foo cfg", &numbered(&format!("cfg/deep/app.{ext}"), &lines), "", 0).unwrap_or_else(|| panic!("{ext}"));
+            let want = ["4:foo = 3", "1:x = foo", "2:foo => 1", "3:foo == 2", "5:foo(1)"];
+            assert_eq!(search_files(&d.stdout)[0].1, want, "{ext}\n{}", d.stdout);
+        }
+        let json = ["\"x\": \"foo\",", "\"foo\": 3,", "foo(1)", "foo(2)"];
+        let d = digest("grep -rn foo cfg", &numbered("cfg/deep/app.json", &json), "", 0).unwrap();
+        assert_eq!(search_files(&d.stdout)[0].1[0], "2:\"foo\": 3,", "{}", d.stdout);
+        // The same lines in source code are assignments and fields, not definitions.
+        let d = digest("grep -rn foo src", &numbered("src/deep/app.rs", &lines), "", 0).unwrap();
+        assert_eq!(search_files(&d.stdout)[0].1, ["1:x = foo", "2:foo => 1", "3:foo == 2", "4:foo = 3", "5:foo(1)"], "{}", d.stdout);
+    }
+
+    #[test]
+    fn options_that_take_a_value_do_not_hide_the_searched_name() {
+        let mut raw: String = (1..=40).map(|n| format!("src/engine/core.rs:{n}:    foo({n});\n")).collect();
+        raw.push_str("src/engine/core.rs:70:pub fn foo(x: u32) -> u32 {\nsrc/engine/util.rs:3:    foo(1)\n");
+        for label in [
+            "rg -n --color never foo src",
+            "rg --colour never -n foo",
+            "rg -n --iglob '*.rs' foo",
+            "rg -n -g '*.rs' -T py foo",
+            "rg -n -r bar foo src",
+            "rg -n --replace bar foo src",
+            "rg -n --sort path foo",
+            "rg -n --type-add 'web:*.html' -t web foo",
+            "rg -n --pre cat foo",
+            "rg -n -E utf-8 foo",
+            "rg -n -m 5 -A 2 foo",
+            "rg -n --max-depth 3 --max-filesize 1M foo",
+            "grep -rn --include *.rs foo src",
+            "grep -rn --exclude-dir target foo .",
+            "grep -rn -d recurse foo",
+            "grep -rn --binary-files text foo",
+            // `-r` is a flag for grep: it must not swallow the pattern as it does `rg`'s replacement.
+            "grep -r -n foo src",
+            "grep -n -r -E foo src",
+        ] {
+            let d = digest(label, &raw, "", 0).unwrap_or_else(|| panic!("{label}"));
+            assert_eq!(search_files(&d.stdout)[0].1[0], "70:pub fn foo(x: u32) -> u32 {", "{label}\n{}", d.stdout);
+        }
+    }
+
+    #[test]
+    fn a_repeat_folds_before_a_definition_moves_to_the_front() {
+        // Bare output: the 12 and the 3 braces are not neighbours in the raw output, so they stay two lines.
+        let brace = std::iter::repeat("    }");
+        let raw: String = (0..2)
+            .flat_map(|f| brace.clone().take(12).chain(["fn foo() {"]).chain(brace.clone().take(3)).map(move |t| format!("src/b{f}.rs:{t}\n")))
+            .collect();
+        let d = digest("rg foo src", &raw, "", 0).unwrap();
+        assert_eq!(search_files(&d.stdout)[0].1, ["  fn foo() {", "  } (x12)", "  } (x3)"], "{}", d.stdout);
     }
 
     #[test]
