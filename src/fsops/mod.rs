@@ -363,7 +363,7 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
 }
 
 /// CLI form of a workspace scan op: its reply text, or with `--json` its structured value plus
-/// `duration_ms`. `symbols` and `refs` print without `op` and `bytes`, as they always have.
+/// `duration_ms`. The `symbols` and `refs` CLI JSON carries no `op` or `bytes` key.
 pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Result<String, String> {
     let started = Instant::now();
     let base = match cwd {

@@ -1691,7 +1691,7 @@ mod tests {
             .map(|s| (*s).to_string())
             .collect();
         assert_eq!(dispatch(&args), 0);
-        let inc: Vec<String> = ["symbols", "orient_cli", "--include", "*.rs", "--limit", "5"]
+        let inc: Vec<String> = ["symbols", "collect_orient", "--include", "*.rs", "--limit", "5"]
             .iter()
             .map(|s| (*s).to_string())
             .collect();
