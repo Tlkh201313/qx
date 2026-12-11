@@ -202,7 +202,7 @@ pub fn remove_elements(text: &str, path: &[&str], drop: impl Fn(&Value) -> bool)
 /// `text` without the member or element at `start..end` of the object or array opening at
 /// `open`, and one adjacent comma, so the rest stays valid JSON. One alone on its line goes
 /// with the line, which gives back the bytes from before it was added.
-fn cut(text: &str, open: usize, start: usize, end: usize) -> String {
+pub(super) fn cut(text: &str, open: usize, start: usize, end: usize) -> String {
     let b = text.as_bytes();
     let mut after = end;
     skip(b, &mut after);

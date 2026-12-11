@@ -2,11 +2,14 @@
 //!
 //! Claude Code runs a hook whose JSON entry has no `args` ("shell form") as
 //! `bash.exe -c "<command>"`, which costs a Git Bash start on every hook run. The exec form
-//! (`command` + `args`) starts the program directly. This module turns the shell-form hooks
-//! whose command a shell would not change into exec form; everything else is left alone.
+//! (`command` + `args`) starts the program directly. A shell-form hook converts only when Git
+//! Bash would have started the very same native program with the very same arguments: the
+//! program is looked up the way Git Bash looks it up, and a command that leans on the shell
+//! (builtins, expansion, pipes, POSIX paths it rewrites) is left alone.
 //!
-//! A trailing `|| exit 0` (or `|| true`) means "never block the tool call": direct exec cannot
-//! say that, so those hooks run through `qx hook exec`, which exits 0 whatever the program does.
+//! Every converted hook runs through `qx hook exec`, which gives the program the environment
+//! Git Bash would have (`PATH`, `HOME`, `MSYSTEM`, ...) and, for a trailing `|| exit 0` or
+//! `|| true`, never blocks the tool call. `qx setup --remove` turns them back into shell form.
 
 use super::jsonc::{self, Member};
 use crate::client::Client;
@@ -16,13 +19,11 @@ use std::path::{Path, PathBuf};
 /// How a shell-form hook runs once it is converted.
 #[derive(Debug, PartialEq)]
 pub struct Conversion {
-    /// The new `command`: the program itself, or qx when the hook needs `qx hook exec`.
+    /// The new `command`: qx, which starts the program.
     pub command: String,
     pub args: Vec<String>,
     /// The program the hook starts (an absolute path), for the report line.
     pub program: String,
-    /// Whether `command` is qx, so the file points at an exe that must exist.
-    pub wrapper: bool,
 }
 
 /// One shell-form hook in the settings file, and what converting it would do.
@@ -48,15 +49,57 @@ impl Hook {
 /// Finds the program a hook's first word names, or says why the hook has to keep its shell.
 pub type Resolve<'a> = &'a dyn Fn(&str) -> Result<PathBuf, &'static str>;
 
-/// The program Git Bash would start for `word`: its lookup order is `<git>\mingw64\bin`,
-/// `<git>\usr\bin`, `<home>\bin`, then the Windows PATH.
+/// The program Git Bash would start for `word`. Its lookup order is `<git>\mingw64\bin`,
+/// `<git>\usr\bin`, `<home>\bin`, then the Windows PATH (absolute entries only: a relative one
+/// means another folder for every cwd). A word with a slash is a path and is used as written.
 pub fn git_bash_program(
     word: &str,
     git: Option<&Path>,
     home: Option<&Path>,
     path: &[PathBuf],
 ) -> Result<PathBuf, &'static str> {
-    todo!()
+    // Without Git, Claude Code runs the hook through whatever shell it finds, which qx cannot predict.
+    let Some(git) = git else { return Err("Git Bash not found") };
+    if word.contains(['/', '\\']) {
+        let program = PathBuf::from(word);
+        return if program.is_file() { Ok(program) } else { Err("program not found") };
+    }
+    let git_dirs = [git.join("mingw64").join("bin"), git.join("usr").join("bin")];
+    let dirs = git_dirs
+        .iter()
+        .cloned()
+        .chain(home.map(|h| h.join("bin")))
+        .chain(path.iter().filter(|d| d.is_absolute()).cloned());
+    for dir in dirs {
+        let exact = dir.join(word);
+        let hit = if exact.is_file() {
+            // bash starts a file by its exact name: only a native one runs without it.
+            if !is_native(&exact) {
+                return Err("script on PATH");
+            }
+            exact
+        } else {
+            let exe = dir.join(format!("{word}.exe"));
+            if !exe.is_file() {
+                continue;
+            }
+            exe
+        };
+        // What Git ships (`bash`, `find`, `sort`, `curl`, `git` itself) is built to run inside Git Bash.
+        return if inside(&hit, git) { Err("Git Bash tool") } else { Ok(hit) };
+    }
+    Err("program not found")
+}
+
+fn is_native(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"))
+}
+
+/// Whether `path` lies under `root`, the way Windows compares paths.
+fn inside(path: &Path, root: &Path) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let root = lower(root);
+    lower(path).strip_prefix(root.trim_end_matches('\\')).is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// [`git_bash_program`] for this machine.
@@ -70,15 +113,37 @@ pub fn resolve_program(word: &str) -> Result<PathBuf, &'static str> {
 }
 
 /// Whether Git Bash would rewrite `arg` before a native program sees it: a POSIX path (`/c/x`,
-/// `--file=/c/x`, `/a:/b`) becomes a Windows one.
+/// `--file=/c/x`, `-I/c/inc`, a list with a `/`-led element) becomes a Windows one. A URL, a
+/// drive path (`C:/x`) and a relative path are left as they are.
 fn msys_rewrites(arg: &str) -> bool {
-    todo!()
+    if arg.contains("://") {
+        return false;
+    }
+    let b = arg.as_bytes();
+    if b.first() == Some(&b'/') || (b.len() > 2 && b[0] == b'-' && b[1].is_ascii_alphabetic() && b[2] == b'/') {
+        return true;
+    }
+    // `X:` before the slash is a drive when the letter stands alone in its element.
+    let drive = |colon: usize| {
+        colon >= 1 && b[colon - 1].is_ascii_alphabetic() && (colon == 1 || matches!(b[colon - 2], b'=' | b':' | b',' | b';'))
+    };
+    b.windows(2).enumerate().any(|(i, w)| match (w[0], w[1]) {
+        (b'=' | b',', b'/') => true,
+        (b':', b'/') => !drive(i),
+        _ => false,
+    })
 }
 
-/// `text` with every hook that `qx setup --fast-hooks` converted back in shell form.
-pub fn restore(text: &str) -> Result<String, String> {
-    todo!()
-}
+/// Bash's builtins and reserved words: a command that starts with one is the shell's own, whatever
+/// program of that name exists.
+const SHELL_WORDS: &[&str] = &[
+    "!", ".", ":", "[", "[[", "alias", "bg", "bind", "break", "builtin", "caller", "case", "cd", "command", "compgen",
+    "complete", "compopt", "continue", "coproc", "declare", "dirs", "disown", "do", "done", "echo", "elif", "else",
+    "enable", "esac", "eval", "exec", "exit", "export", "false", "fc", "fg", "fi", "for", "function", "getopts", "hash",
+    "help", "history", "if", "in", "jobs", "kill", "let", "local", "logout", "mapfile", "popd", "printf", "pushd", "pwd",
+    "read", "readarray", "readonly", "return", "select", "set", "shift", "shopt", "source", "suspend", "test", "then",
+    "time", "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset", "until", "wait", "while",
+];
 
 /// The shell's never-block endings: a failing hook then exits 0, which Claude Code never reads as a block.
 const NEVER_BLOCK: [&str; 2] = ["|| exit 0", "|| true"];
@@ -172,23 +237,29 @@ pub fn convert_command(command: &str, qx: &Path, resolve: Resolve) -> Result<Con
     if program.is_empty() {
         return Err("empty program");
     }
+    if SHELL_WORDS.contains(&program.as_str()) {
+        return Err("shell builtin");
+    }
     let path = resolve(program)?;
     if !path.is_absolute() {
         return Err("program path is relative");
     }
     // A script (`.cmd`, `.bat`) needs a shell to start; only an executable runs the way it was meant to.
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com")) {
+    if !is_native(&path) {
         return Err("program is not an .exe");
     }
+    if rest.iter().any(|arg| msys_rewrites(arg)) {
+        return Err("POSIX path argument");
+    }
     let program = path.to_string_lossy().into_owned();
-    Ok(if never_block {
-        let mut args: Vec<String> = ["hook", "exec", "--"].iter().map(|s| s.to_string()).collect();
-        args.push(program.clone());
-        args.extend_from_slice(rest);
-        Conversion { command: qx.to_string_lossy().into_owned(), args, program, wrapper: true }
-    } else {
-        Conversion { command: program.clone(), args: rest.to_vec(), program, wrapper: false }
-    })
+    let mut args: Vec<String> = vec!["hook".into(), "exec".into()];
+    if never_block {
+        args.push("--never-block".into());
+    }
+    args.push("--".into());
+    args.push(program.clone());
+    args.extend_from_slice(rest);
+    Ok(Conversion { command: qx.to_string_lossy().into_owned(), args, program })
 }
 
 /// The members of the object at `start`; none when the value there is not an object.
@@ -211,8 +282,16 @@ fn string_at(text: &str, m: &Member) -> Option<String> {
     serde_json::from_str(&text[m.value_start..m.value_end]).ok()
 }
 
-/// Every shell-form hook in the settings `text`, in file order.
-pub fn scan(text: &str, qx: &Path, resolve: Resolve) -> Result<Vec<Hook>, String> {
+/// A hook object in the settings file: the event and matcher it sits under, where it opens, and its members.
+struct HookObject {
+    event: String,
+    matcher: String,
+    start: usize,
+    members: Vec<Member>,
+}
+
+/// Every object in a `hooks.<event>[].hooks[]` list, in file order.
+fn hook_objects(text: &str) -> Result<Vec<HookObject>, String> {
     let mut found = Vec::new();
     let Some(hooks) = jsonc::member(text, &["hooks"])? else { return Ok(found) };
     for event in object_members(text, hooks.start)? {
@@ -221,38 +300,44 @@ pub fn scan(text: &str, qx: &Path, resolve: Resolve) -> Result<Vec<Hook>, String
             let Some(list) = group.iter().find(|m| m.key == "hooks") else { continue };
             let matcher = group.iter().find(|m| m.key == "matcher").and_then(|m| string_at(text, m)).unwrap_or_default();
             for item in array_items(text, list.value_start)? {
-                let hook = object_members(text, item.start)?;
-                found.extend(shell_hook(text, &hook, &event.key, &matcher, qx, resolve));
+                found.push(HookObject {
+                    event: event.key.clone(),
+                    matcher: matcher.clone(),
+                    start: item.start,
+                    members: object_members(text, item.start)?,
+                });
             }
         }
     }
     Ok(found)
 }
 
+/// Whether one of `keys` appears twice in the object: which value counts is then up to the reader,
+/// and qx does not guess.
+fn repeats_a_key(members: &[Member], keys: &[&str]) -> bool {
+    keys.iter().any(|k| members.iter().filter(|m| m.key == *k).count() > 1)
+}
+
+/// Every shell-form hook in the settings `text`, in file order.
+pub fn scan(text: &str, qx: &Path, resolve: Resolve) -> Result<Vec<Hook>, String> {
+    Ok(hook_objects(text)?.iter().filter_map(|o| shell_hook(text, o, qx, resolve)).collect())
+}
+
 /// The hook when its members make it a shell-form command hook: `"type": "command"`, a string
 /// `command`, and neither `args` nor `shell`.
-fn shell_hook(
-    text: &str,
-    members: &[Member],
-    event: &str,
-    matcher: &str,
-    qx: &Path,
-    resolve: Resolve,
-) -> Option<Hook> {
-    let keys = ["type", "command", "args", "shell"];
-    // A repeated key leaves it to the reader which value counts; qx does not guess.
-    if keys.iter().any(|k| members.iter().filter(|m| m.key == *k).count() > 1) {
+fn shell_hook(text: &str, hook: &HookObject, qx: &Path, resolve: Resolve) -> Option<Hook> {
+    if repeats_a_key(&hook.members, &["type", "command", "args", "shell"]) {
         return None;
     }
-    let find = |key: &str| members.iter().find(|m| m.key == key);
+    let find = |key: &str| hook.members.iter().find(|m| m.key == key);
     if find("args").is_some() || find("shell").is_some() || string_at(text, find("type")?)? != "command" {
         return None;
     }
     let command = find("command")?;
     let line = string_at(text, command)?;
     Some(Hook {
-        event: event.to_string(),
-        matcher: matcher.to_string(),
+        event: hook.event.clone(),
+        matcher: hook.matcher.clone(),
         member: command.key_start..command.value_end,
         value_start: command.value_start,
         verdict: convert_command(&line, qx, resolve),
@@ -283,7 +368,101 @@ pub fn rewrite(text: &str, hooks: &[Hook]) -> String {
     out
 }
 
+/// A hook `--fast-hooks` wrote: qx's `hook exec` entry, and the shell line it came from.
+struct ExecHook {
+    /// Where its object opens.
+    start: usize,
+    /// The `command` value, and the `args` member from its key through its value.
+    command: Range<usize>,
+    args: Range<usize>,
+    shell: String,
+}
+
+/// A word the shell passes on as it stands: double-quoted, with what the quotes would act on escaped.
+fn quote(word: &str) -> String {
+    let mut out = String::with_capacity(word.len() + 2);
+    out.push('"');
+    for c in word.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+fn exec_hook(text: &str, hook: &HookObject) -> Option<ExecHook> {
+    if repeats_a_key(&hook.members, &["command", "args"]) {
+        return None;
+    }
+    let find = |key: &str| hook.members.iter().find(|m| m.key == key);
+    let (command, args) = (find("command")?, find("args")?);
+    let exe = string_at(text, command)?;
+    if !Path::new(&exe).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("qx")) {
+        return None;
+    }
+    let list: Vec<String> = serde_json::from_str(&jsonc::to_strict_json(&text[args.value_start..args.value_end])).ok()?;
+    let [verb, sub, rest @ ..] = list.as_slice() else { return None };
+    if verb != "hook" || sub != "exec" {
+        return None;
+    }
+    let (never_block, rest) = match rest {
+        [flag, rest @ ..] if flag == "--never-block" => (true, rest),
+        _ => (false, rest),
+    };
+    let [dashes, words @ ..] = rest else { return None };
+    if dashes != "--" || words.is_empty() {
+        return None;
+    }
+    let mut shell = words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
+    if never_block {
+        shell.push_str(" || exit 0");
+    }
+    Some(ExecHook {
+        start: hook.start,
+        command: command.value_start..command.value_end,
+        args: args.key_start..args.value_end,
+        shell,
+    })
+}
+
+/// `text` with every hook `--fast-hooks` converted back in shell form: each word double-quoted,
+/// ` || exit 0` where it never blocked. Other hooks, qx's own among them, stay as they are.
+pub fn restore(text: &str) -> Result<String, String> {
+    let mut text = text.to_string();
+    loop {
+        // Each edit moves what follows it, so the hooks are looked up again after every one.
+        let objects = hook_objects(&text)?;
+        let found = objects.iter().find_map(|o| exec_hook(&text, o));
+        let Some(hook) = found else { return Ok(text) };
+        let shell = serde_json::to_string(&hook.shell).unwrap_or_default();
+        let (command, args) = (hook.command, hook.args);
+        // The member that comes later in the file goes first, so the other one's offsets still hold.
+        let edited = if args.start > command.start {
+            let cut = jsonc::cut(&text, hook.start, args.start, args.end);
+            format!("{}{shell}{}", &cut[..command.start], &cut[command.end..])
+        } else {
+            let swapped = format!("{}{shell}{}", &text[..command.start], &text[command.end..]);
+            jsonc::cut(&swapped, hook.start, args.start, args.end)
+        };
+        if edited == text {
+            return Err("a qx hook exec entry could not be rewritten".into());
+        }
+        text = edited;
+    }
+}
+
+/// The file beside `file` that holds it as it was before the last conversion.
+fn backup_path(file: &Path) -> PathBuf {
+    let mut name = file.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".fast-hooks.qx-bak");
+    file.with_file_name(name)
+}
+
 /// Convert the shell-form hooks in `file`; one report line per converted hook. `dry` writes nothing.
+/// A conversion first copies the file to `backup_path`: the `.qx-bak` of `qx setup` is the first one
+/// ever made, long before this edit.
 pub fn convert_file(file: &Path, qx: &Path, resolve: Resolve, dry: bool) -> Result<Vec<String>, String> {
     let Some(text) = super::read_optional(file)? else { return Ok(Vec::new()) };
     let hooks = scan(&text, qx, resolve).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -298,13 +477,15 @@ pub fn convert_file(file: &Path, qx: &Path, resolve: Resolve, dry: bool) -> Resu
         return Ok(lines);
     }
     // A hook pointed at a qx.exe that is not there would fail on every tool call.
-    if !qx.is_file() && hooks.iter().any(|h| h.verdict.as_ref().is_ok_and(|c| c.wrapper)) {
+    if !qx.is_file() {
         return Err(format!("{} does not exist: run `qx deploy` first", qx.display()));
     }
     let edited = rewrite(&text, &hooks);
     if super::parse_strict(&edited).is_none() {
         return Err(format!("the edit would leave {} unparseable; edit it by hand", file.display()));
     }
+    let backup = backup_path(file);
+    std::fs::copy(file, &backup).map_err(|e| format!("cannot write {}: {e}", backup.display()))?;
     let change = super::Change { client: Client::ClaudeCode, file: file.to_path_buf(), edit: super::Edit::Changed(edited) };
     super::apply(&change).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
     Ok(lines)
@@ -322,8 +503,18 @@ pub fn run(paths: &super::Paths, dry: bool) -> i32 {
             for line in &lines {
                 println!("{line}");
             }
-            let (verb, note) = if dry { ("would convert", " (dry run, nothing written)") } else { ("converted", "") };
-            println!("claude: {verb} {} hook(s) to exec form in {}{note}", lines.len(), file.display());
+            let n = lines.len();
+            if dry {
+                println!("claude: would convert {n} hook(s) to exec form in {} (dry run, nothing written)", file.display());
+            } else if n > 0 {
+                println!(
+                    "claude: converted {n} hook(s) to exec form in {} (the file before: {})",
+                    file.display(),
+                    backup_path(&file).display()
+                );
+            } else {
+                println!("claude: converted 0 hook(s) to exec form in {}", file.display());
+            }
             0
         }
         Err(e) => {

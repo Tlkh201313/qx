@@ -41,10 +41,11 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 fn usage() -> String {
-    format!("usage: qx hook claude   (Claude Code PreToolUse hook; reads the event on stdin)\n       {EXEC_USAGE}")
+    format!("usage: qx hook claude   (Claude Code PreToolUse hook; reads the event on stdin)\n       qx {EXEC_USAGE}")
 }
 
-/// `qx hook exec [--never-block] -- <program> [args...]`: run a hook's program without a shell.
+/// `qx hook exec [--never-block] -- <program> [args...]`: start a hook's program without a shell,
+/// in the environment Git Bash would have given it.
 fn exec(args: &[String]) -> i32 {
     let git = crate::resolve::git_root_dir();
     let (code, line) = exec_run(args, git.as_deref(), |_| {});
@@ -54,13 +55,37 @@ fn exec(args: &[String]) -> i32 {
     code
 }
 
-const EXEC_USAGE: &str = "usage: qx hook exec -- <program> [args...]   (run a hook without a shell; always exits 0)";
+const EXEC_USAGE: &str =
+    "hook exec [--never-block] -- <program> [args...]   (run a hook's program without a shell; exits with its code, 0 with --never-block)";
 
-/// The exit code `qx hook exec` ends with and the line it prints on stderr, if any. `git` is the
+/// The exit code `qx hook exec` ends with and the line it prints on stderr, if any. The code is the
+/// program's, or 127 when it cannot start (what bash says), and 0 with `--never-block` (a shell's
+/// `|| exit 0`); a usage mistake is 0, since a hook must never block on qx's own error. `git` is the
 /// Git for Windows root whose Git Bash environment the program gets; `stdio` may redirect the
 /// program's handles (all three are inherited otherwise).
 fn exec_run(args: &[String], git: Option<&Path>, stdio: impl FnOnce(&mut Command)) -> (i32, Option<String>) {
-    todo!()
+    let (never_block, rest) = match args {
+        [flag, rest @ ..] if flag == "--never-block" => (true, rest),
+        _ => (false, args),
+    };
+    let [dashes, program, program_args @ ..] = rest else { return (0, Some(format!("usage: qx {EXEC_USAGE}"))) };
+    if dashes != "--" {
+        return (0, Some(format!("usage: qx {EXEC_USAGE}")));
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(program_args).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    if let Some(git) = git {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        for (key, value) in msys_env(git, &|k: &str| std::env::var_os(k), &cwd, program) {
+            cmd.env(key, value);
+        }
+    }
+    stdio(&mut cmd);
+    // The child dies with this process (a kill-on-close job): Claude Code kills the hook at its timeout.
+    match crate::exec::run_attached(&mut cmd, None) {
+        Ok(code) => (if never_block { 0 } else { code }, None),
+        Err(e) => (if never_block { 0 } else { 127 }, Some(format!("qx hook exec: {program}: {e}"))),
+    }
 }
 
 /// What Git Bash adds to the environment of a native program that Claude Code's own lacks.
@@ -71,7 +96,30 @@ fn msys_env(
     cwd: &Path,
     program: &str,
 ) -> Vec<(&'static str, OsString)> {
-    todo!()
+    let unset = |key: &str| env(key).map_or(true, |v| v.is_empty());
+    let mut path = OsString::from(git.join("mingw64").join("bin"));
+    path.push(";");
+    path.push(git.join("usr").join("bin"));
+    if let Some(rest) = env("PATH").filter(|p| !p.is_empty()) {
+        path.push(";");
+        path.push(rest);
+    }
+    let mut out = vec![("PATH", path)];
+    if unset("HOME") {
+        out.extend(env("USERPROFILE").filter(|h| !h.is_empty()).map(|home| ("HOME", home)));
+    }
+    if unset("TERM") {
+        out.push(("TERM", "xterm-256color".into()));
+    }
+    out.push(("MSYSTEM", "MINGW64".into()));
+    out.push(("EXEPATH", git.join("bin").into_os_string()));
+    if unset("PLINK_PROTOCOL") {
+        out.push(("PLINK_PROTOCOL", "ssh".into()));
+    }
+    out.push(("SHLVL", "0".into()));
+    out.push(("PWD", cwd.to_string_lossy().replace('\\', "/").into()));
+    out.push(("_", program.replace('\\', "/").into()));
+    out
 }
 
 fn respond(event: &Value) -> Option<Value> {

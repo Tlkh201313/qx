@@ -487,13 +487,19 @@ status digests still apply.
 
 Claude Code starts a hook written as one command string (shell form) through Git Bash,
 about 90-130 ms on every run, and hooks run on every tool call. `qx setup claude --fast-hooks
-[--dry-run]` rewrites the shell-form hooks in `~\.claude\settings.json` whose command a
-shell would not change (plain words and quoted strings: no `$VAR`, `~`, pipe, `;`, `&&`,
-redirect or glob) into the exec form (`command` + `args`), which starts the program
-directly. A trailing `|| exit 0` or `|| true` ("never block the tool call") becomes
-`qx hook exec -- <program> ...`, which runs the program and exits 0 whatever it does. Every
-other byte of the file stays as it was, and the first run keeps a `.qx-bak`. `qx doctor`
-lists the hooks still in shell form under `[claude hooks]`.
+[--dry-run]` rewrites the shell-form hooks in `~\.claude\settings.json` that Git Bash would
+have run as a plain native program: plain words and quoted strings (no `$VAR`, `~`, pipe,
+`;`, `&&`, redirect or glob), a program that Git Bash finds outside its own install and that
+is not a script or a builtin (`bash`, `find`, `sort`, `curl`, `echo` stay in the shell), and
+no POSIX path argument (`/c/x`) that Git Bash would rewrite. Each becomes
+`qx hook exec [--never-block] -- <program> ...`: qx starts the program without a shell, in the
+environment Git Bash would have given it (`PATH` with Git's `mingw64\bin` and `usr\bin` first,
+`HOME`, `MSYSTEM`, ...), and exits with its code. A trailing `|| exit 0` or `|| true`
+becomes `--never-block`, which exits 0 whatever the program does. Every other byte of the
+file stays as it was. The file as it was before the conversion is kept as
+`settings.json.fast-hooks.qx-bak`; `qx setup claude --remove` gives the converted hooks their
+shell form back (every word double-quoted). `qx doctor` lists the hooks still in shell form,
+with the reason, under `[claude hooks]`.
 
 ### Codex
 

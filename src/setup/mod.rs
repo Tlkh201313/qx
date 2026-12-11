@@ -451,6 +451,14 @@ fn edit_claude_settings(file: &Path, exe: &Path, script: &Path, sidecar: Option<
     } else {
         current
     };
+    // `--fast-hooks` moved hooks to `qx hook exec`; removing qx gives them their shell back.
+    let staged = match a {
+        Action::Remove => match fast_hooks::restore(&staged) {
+            Ok(text) => text,
+            Err(e) => return Edit::Refuse(format!("{}: {e}", file.display())),
+        },
+        Action::Install => staged,
+    };
     match claude_hook_edit(file, &staged, exe, a) {
         Edit::Unchanged if original.as_deref() == Some(staged.as_str()) => Edit::Unchanged,
         Edit::Unchanged if parse_strict(&staged).is_some() => Edit::Changed(staged),

@@ -1394,8 +1394,8 @@ USAGE
   qx setup claude --fast-hooks [--dry-run]
                                      start Claude Code's shell-form hooks without Git Bash
   qx hook claude                     Claude Code PreToolUse hook (`qx setup` registers it)
-  qx hook exec -- <program> [args...]
-                                     run a hook program without a shell; always exits 0
+  qx hook exec [--never-block] -- <program> [args...]
+                                     run a hook program without a shell, in Git Bash's environment
   qx which <command>...              show the real binary that will run
   qx squeeze --label "<cmd line>" [--code N] [--cwd DIR] [--max-ratio PCT]
                                      digest stdin as the output of that command, which exited N (a search, path list, test or build run shrinks, cuts name the full text); else stdin with secrets redacted and colour stripped. Counted in `qx gain`; --cwd DIR also lists the command in `qx history`
