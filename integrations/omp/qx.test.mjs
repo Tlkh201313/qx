@@ -297,7 +297,7 @@ const chat = () => {
   const messages = [];
   let seq = 0;
   const add = (name, args, text, over = {}) => {
-    const id = `call_${++seq}`;
+    const id = over.toolCallId ?? `call_${++seq}`;
     messages.push({ role: "assistant", content: [{ type: "text", text: "ok" }, { type: "toolCall", id, name, arguments: args }] });
     messages.push({ role: "toolResult", toolCallId: id, toolName: name, content: [{ type: "text", text }], isError: false, timestamp: 1, ...over });
     return messages[messages.length - 1];
@@ -554,17 +554,26 @@ test("the note gives a lone line as a number", async () => {
   assert.deepEqual(await a.result(readOf("docs/A.md:3,10-17", 3, 17, { rows })), noteOf("3, 10-17", 1));
 });
 
-test("session.compacting and session_start make the agent forget what it was sent", async () => {
+test("session_start makes the agent forget what it was sent", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
+  await a.handlers.session_start[0]({ type: "session_start" }, ctx);
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
+  await a.see(c);
+  assert.deepEqual(await a.result(readOf("docs/A.md:12-30", 12, 30)), noteOf("12-30", 1), "the next snapshot brings it back");
+});
+
+test("session.compacting forgets nothing: omp may drop that compaction, and the snapshot shows a committed one", async () => {
   setMode("ok");
-  for (const name of ["session.compacting", "session_start"]) {
-    const c = chat();
-    c.read("docs/A.md:1-50", 1, 50);
-    const a = await seeing(c);
-    await a.handlers[name][0]({ type: name }, ctx);
-    assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, name);
-    await a.see(c);
-    assert.deepEqual(await a.result(readOf("docs/A.md:12-30", 12, 30)), noteOf("12-30", 1), `${name}: the next snapshot brings it back`);
-  }
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
+  const compacting = () => a.handlers["session.compacting"][0]({ type: "session.compacting" }, ctx);
+  await compacting();
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf("10-40", 1), "the memory is kept");
+  await compacting();
+  assert.equal(await a.result(readOf("docs/A.md:12-30", 12, 30)), undefined, "the answer to a note still gets the text");
 });
 
 test("a read by another agent on the same runner (an advisor) is neither noted nor counted", async () => {
@@ -590,6 +599,83 @@ test("a read in one agent never becomes a note in another", async () => {
   await child.see(own);
   assert.equal(await child.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
   assert.deepEqual(await parent.result(readOf("docs/A.md:10-40", 10, 40)), noteOf("10-40", 1));
+});
+
+// A note leans on lines sent earlier. omp compacts after the turn that made the note, keeping the
+// recent tail and summarizing what came before, so the lines can be gone while the note stays.
+const noted = async (a, c, id = "note1") => {
+  const note = await a.result(readOf("docs/A.md:10-40", 10, 40, undefined, { toolCallId: id }));
+  assert.deepEqual(note, noteOf("10-40", 1));
+  return c.add("read", { path: "docs/A.md:10-40" }, note.content[0].text, { toolCallId: id });
+};
+const afterCompaction = (c, keep) => ({
+  messages: [{ role: "compactionSummary", summary: "earlier work", timestamp: 1 }, ...c.messages.slice(-keep)],
+});
+const notedChat = async () => {
+  const c = chat();
+  c.read("docs/A.md:1-50", 1, 50);
+  const a = await seeing(c);
+  const note = await noted(a, c);
+  return { c, a, note };
+};
+
+test("a note whose source a compaction summarized is sent as the text it replaced", async () => {
+  const { c, a } = await notedChat();
+  assert.equal(await a.see(c), undefined, "while the source is there there is nothing to repair");
+  const tail = afterCompaction(c, 2);
+  const out = await a.see(tail);
+  assert.deepEqual(out.messages.map((m) => m.role), ["compactionSummary", "assistant", "toolResult"]);
+  assert.deepEqual(out.messages[2].content, [{ type: "text", text: pageOf(10, 40) }]);
+  assert.deepEqual(out.messages.slice(0, 2), tail.messages.slice(0, 2), "nothing else is touched");
+  assert.deepEqual(await a.see(tail), out, "the next request gets the same repair");
+});
+
+test("a note is sent as text when only some of its lines are still held, not when another read holds them", async () => {
+  const c = chat();
+  c.read("docs/A.md:1-25", 1, 25);
+  c.read("docs/A.md:20-50", 20, 50);
+  const a = await seeing(c);
+  await noted(a, c);
+  const part = await a.see(afterCompaction(c, 4));
+  assert.deepEqual(part.messages[4].content, [{ type: "text", text: pageOf(10, 40) }], "lines 10-19 went with the first read");
+  c.read("docs/A.md:5-45", 5, 45);
+  assert.equal(await a.see(afterCompaction(c, 6)), undefined, "a later read holds lines 10-40");
+});
+
+test("a note omp blanked, or a result that merely shares its id, is left as it is", async () => {
+  const blank = await notedChat();
+  blank.note.content = [{ type: "text", text: "[Superseded by a newer read of this file]" }];
+  assert.equal(await blank.a.see(afterCompaction(blank.c, 2)), undefined);
+  const clash = await notedChat();
+  clash.note.content = [{ type: "text", text: pageOf(1, 20) }];
+  assert.equal(await clash.a.see(afterCompaction(clash.c, 2)), undefined);
+});
+
+test("a snapshot of only part of the conversation does not make the agent forget a note, several in a row do", async () => {
+  const { c, a } = await notedChat();
+  await a.see({ messages: c.messages.slice(0, 2) });
+  await a.see({ messages: [] });
+  assert.ok(await a.see(afterCompaction(c, 2)), "two snapshots without the note");
+  await a.see(c);
+  await a.see({ messages: [] });
+  await a.see({ messages: [] });
+  assert.ok(await a.see(afterCompaction(c, 2)), "the count starts over whenever the note is seen");
+  const gone = await notedChat();
+  for (let i = 0; i < 3; i++) await gone.a.see({ messages: [] });
+  assert.equal(await gone.a.see(afterCompaction(gone.c, 2)), undefined, "three snapshots without the note");
+});
+
+test("a bare data-file read keeps its text while an earlier read of that file is in the conversation", async () => {
+  setMode("ok");
+  writeFileSync(join(dir, "data.json"), "a\n");
+  writeFileSync(join(dir, "other.json"), "a\n");
+  // omp counts the digest as a complete read of the file and blanks the earlier range reads for it.
+  const c = chat();
+  c.read("data.json:1-50", 1, 50, { key: "data.json" });
+  const a = await seeing(c);
+  assert.equal(await a.result(readEvent("data.json")), undefined);
+  assert.ok((await a.result(readEvent("other.json"))).content[0].text.startsWith("digest line 1"));
+  assert.ok((await agent().result(readEvent("data.json"))).content[0].text.startsWith("digest line 1"));
 });
 
 test("QX_READ_MEMORY=off in either case keeps every read result", async () => {
