@@ -126,6 +126,7 @@ pub fn run() -> i32 {
 
     install_section();
     clients_section();
+    claude_hooks_section();
 
     if ms >= 600 {
         println!("\nWhat to do:");
@@ -225,6 +226,55 @@ fn clients_section() {
     if drift > 0 {
         println!("  {drift} client(s) point at a binary that is not the canonical one: run `qx setup all`");
     }
+}
+
+/// Windows: Claude Code starts Git Bash for every hook written in shell form.
+fn claude_hooks_section() {
+    if !cfg!(windows) {
+        return;
+    }
+    let paths = crate::setup::Paths::from_env();
+    if paths.home.as_os_str().is_empty() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(crate::setup::claude_settings(&paths)) else { return };
+    // Only the wrapper form names qx, and which hooks qualify does not depend on where it is.
+    let qx = crate::deploy::canonical().unwrap_or_default();
+    let lines = claude_hooks_report(&text, &qx, &crate::setup::fast_hooks::resolve_program);
+    if !lines.is_empty() {
+        println!();
+        for line in lines {
+            println!("{line}");
+        }
+    }
+}
+
+/// The `[claude hooks]` lines for the settings `text`; none when no hook runs in shell form.
+fn claude_hooks_report(text: &str, qx: &Path, resolve: crate::setup::fast_hooks::Resolve) -> Vec<String> {
+    use crate::setup::fast_hooks::scan;
+    let Ok(hooks) = scan(text, qx, resolve) else { return Vec::new() };
+    if hooks.is_empty() {
+        return Vec::new();
+    }
+    let fixable = hooks.iter().filter(|h| h.verdict.is_ok()).count();
+    let mut lines = vec![
+        "[claude hooks]".to_string(),
+        format!("  {} hook(s) run in shell form: Claude Code starts Git Bash for each run", hooks.len()),
+    ];
+    if fixable > 0 {
+        lines.push(format!("  {fixable} can skip it: run `qx setup claude --fast-hooks`"));
+    }
+    for hook in &hooks {
+        if let Err(reason) = &hook.verdict {
+            let command = if hook.command.chars().count() > 60 {
+                format!("{}...", hook.command.chars().take(57).collect::<String>())
+            } else {
+                hook.command.clone()
+            };
+            lines.push(format!("    {} {command}: {reason}", hook.label()));
+        }
+    }
+    lines
 }
 
 struct ImportTime {
@@ -596,5 +646,41 @@ mod tests {
         let stale = stale_dsh_binaries(&p);
         assert_eq!(stale, vec![bin.join("qx-1a2b3c4d5e6f.exe")]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_hooks_report_counts_shell_form_hooks_and_names_what_stays() {
+        let fake = |w: &str| match w {
+            "rtk" | "node" => Ok(PathBuf::from(format!(r"C:\bin\{w}.exe"))),
+            _ => Err("program not found"),
+        };
+        let qx = Path::new(r"C:\qx\qx.exe");
+        let text = r#"{"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": "node \"C:/x/y.cjs\" stop || exit 0"},
+            {"type": "command", "command": "rtk hook claude"},
+            {"type": "command", "command": "rtk a | tee b"},
+            {"type": "command", "command": "rtk $HOME"},
+            {"type": "command", "command": "echo hi"},
+            {"type": "command", "command": "C:\\bin\\rtk.exe", "args": ["hook"]}
+        ]}]}}"#;
+        let lines = claude_hooks_report(text, qx, &fake);
+        assert_eq!(lines[0], "[claude hooks]");
+        let body = lines[1..].join("\n");
+        assert!(body.contains("5 hook(s) run in shell form"), "{body}");
+        assert!(body.contains("2 can skip it"), "{body}");
+        assert!(body.contains("qx setup claude --fast-hooks"), "{body}");
+        assert!(body.contains("Stop[] rtk a | tee b: pipe"), "{body}");
+        assert!(body.contains("Stop[] rtk $HOME: uses $VAR"), "{body}");
+        assert!(body.contains("Stop[] echo hi: shell builtin"), "{body}");
+        assert!(!body.contains("rtk hook claude"), "{body}");
+
+        // No shell-form hook, or none that can convert: no fix to offer.
+        let none = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "rtk a | tee b"}]}]}}"#;
+        let body = claude_hooks_report(none, qx, &fake).join("\n");
+        assert!(body.contains("1 hook(s) run in shell form") && !body.contains("--fast-hooks"), "{body}");
+        for quiet in ["{}", r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "rtk", "args": []}]}]}}"#] {
+            assert!(claude_hooks_report(quiet, qx, &fake).is_empty(), "{quiet}");
+        }
+        assert!(claude_hooks_report("{ not json", qx, &fake).is_empty());
     }
 }

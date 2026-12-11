@@ -4,6 +4,7 @@
 //! module owns the mapping; each format lives in its own submodule so a comments-aware
 //! JSONC editor, a TOML block editor and a YAML block editor never share scope.
 
+pub mod fast_hooks;
 pub mod jsonc;
 pub mod pi;
 pub mod toml;
@@ -268,7 +269,7 @@ fn claude_file(p: &Paths) -> PathBuf {
 }
 
 /// The hooks live in the user settings, not next to the MCP servers in `.claude.json`.
-fn claude_settings(p: &Paths) -> PathBuf {
+pub(crate) fn claude_settings(p: &Paths) -> PathBuf {
     claude_dir(p).join("settings.json")
 }
 
@@ -449,6 +450,14 @@ fn edit_claude_settings(file: &Path, exe: &Path, script: &Path, sidecar: Option<
         }
     } else {
         current
+    };
+    // `--fast-hooks` moved hooks to `qx hook exec`; removing qx gives them their shell back.
+    let staged = match a {
+        Action::Remove => match fast_hooks::restore(&staged) {
+            Ok(text) => text,
+            Err(e) => return Edit::Refuse(format!("{}: {e}", file.display())),
+        },
+        Action::Install => staged,
     };
     match claude_hook_edit(file, &staged, exe, a) {
         Edit::Unchanged if original.as_deref() == Some(staged.as_str()) => Edit::Unchanged,
@@ -1118,11 +1127,13 @@ pub fn run(args: &[String]) -> i32 {
     let mut action = Action::Install;
     let mut dry = false;
     let mut all = false;
+    let mut fast_hooks = false;
     let mut clients: Vec<Client> = Vec::new();
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry = true,
             "--remove" => action = Action::Remove,
+            "--fast-hooks" => fast_hooks = true,
             "all" => all = true,
             other if other.starts_with('-') => {
                 eprintln!("qx setup: unknown flag {other}");
@@ -1137,11 +1148,18 @@ pub fn run(args: &[String]) -> i32 {
             },
         }
     }
+    if fast_hooks && (all || action == Action::Remove || clients.is_empty() || clients.iter().any(|c| *c != Client::ClaudeCode)) {
+        eprintln!("qx setup: --fast-hooks takes the claude client alone, and no --remove: qx setup claude --fast-hooks [--dry-run]");
+        return 2;
+    }
     let paths = Paths::from_env();
     if paths.home.as_os_str().is_empty() {
         // Every client config lives under the home directory; a relative path would land in the cwd.
         eprintln!("qx setup: neither USERPROFILE nor HOME is set, so the client configs cannot be found");
         return 2;
+    }
+    if fast_hooks {
+        return fast_hooks::run(&paths, dry);
     }
     if all || clients.is_empty() {
         // `all` means every client this machine has: a config for a tool that is not installed
@@ -1296,6 +1314,43 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "second edit");
         assert_eq!(std::fs::read_to_string(p.home.join("config.toml.qx-bak")).unwrap(), "mine");
+    }
+
+    /// What `qx setup claude --fast-hooks` wrote: the `qx hook exec` entries.
+    const FAST: &str = r#"{"hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": "C:\\q\\qx.exe", "args": ["hook", "exec", "--never-block", "--", "C:\\bin\\node.exe", "C:/x/y.cjs", "stop"], "timeout": 10},
+        {"type": "command", "command": "C:\\q\\qx.exe", "args": ["hook", "exec", "--", "C:\\bin\\tool.exe", "a b"]}
+    ]}]}}"#;
+
+    #[test]
+    fn remove_gives_the_fast_hooks_back_their_shell() {
+        let p = paths("fastremove");
+        let settings = claude_settings(&p);
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, FAST).unwrap();
+        let exe = Path::new(r"C:\q\qx.exe");
+        let changes = plan(Client::ClaudeCode, &p, exe, Action::Remove).unwrap();
+        let change = changes.iter().find(|c| c.file == settings).unwrap();
+        let text = changed(&change.edit).expect("remove edits the settings");
+        let v: Value = serde_json::from_str(text).unwrap();
+        let hooks = &v["hooks"]["Stop"][0]["hooks"];
+        assert_eq!(hooks[0]["command"], r#""C:\\bin\\node.exe" "C:/x/y.cjs" "stop" || exit 0"#);
+        assert_eq!(hooks[1]["command"], r#""C:\\bin\\tool.exe" "a b""#);
+        assert!(hooks[0].get("args").is_none() && hooks[1].get("args").is_none(), "{text}");
+        assert_eq!(hooks[0]["timeout"], 10);
+    }
+
+    #[test]
+    fn install_leaves_the_fast_hooks_alone() {
+        let p = paths("fastinstall");
+        let settings = claude_settings(&p);
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, FAST).unwrap();
+        let changes = plan(Client::ClaudeCode, &p, Path::new(r"C:\q\qx.exe"), Action::Install).unwrap();
+        let change = changes.iter().find(|c| c.file == settings).unwrap();
+        let text = changed(&change.edit).expect("install adds qx's own hook");
+        let (old, new): (Value, Value) = (serde_json::from_str(FAST).unwrap(), serde_json::from_str(text).unwrap());
+        assert_eq!(new["hooks"]["Stop"], old["hooks"]["Stop"]);
     }
 
     #[test]

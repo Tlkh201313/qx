@@ -109,16 +109,21 @@ type Array = (Range<usize>, Vec<Range<usize>>);
 /// The array at `path`, or `None` when the member is absent.
 fn array(text: &str, path: &[&str]) -> Result<Option<Array>, String> {
     let Some(range) = member(text, path)? else { return Ok(None) };
-    let b = text.as_bytes();
-    if b.get(range.start) != Some(&b'[') {
+    if text.as_bytes().get(range.start) != Some(&b'[') {
         return Err(format!("{}: not an array", path.join(".")));
     }
-    let mut i = range.start + 1;
+    array_at(text, range.start).map(Some)
+}
+
+/// The array whose `[` is at byte `open`.
+pub(super) fn array_at(text: &str, open: usize) -> Result<Array, String> {
+    let b = text.as_bytes();
+    let mut i = open + 1;
     let mut items = Vec::new();
     loop {
         skip(b, &mut i);
         if b.get(i) == Some(&b']') {
-            return Ok(Some((range.start..i, items)));
+            return Ok((open..i, items));
         }
         let start = i;
         value(b, &mut i)?;
@@ -126,7 +131,7 @@ fn array(text: &str, path: &[&str]) -> Result<Option<Array>, String> {
         skip(b, &mut i);
         match b.get(i) {
             Some(b',') => i += 1,
-            Some(b']') => return Ok(Some((range.start..i, items))),
+            Some(b']') => return Ok((open..i, items)),
             _ => return Err("expected ',' or ']'".into()),
         }
     }
@@ -197,7 +202,7 @@ pub fn remove_elements(text: &str, path: &[&str], drop: impl Fn(&Value) -> bool)
 /// `text` without the member or element at `start..end` of the object or array opening at
 /// `open`, and one adjacent comma, so the rest stays valid JSON. One alone on its line goes
 /// with the line, which gives back the bytes from before it was added.
-fn cut(text: &str, open: usize, start: usize, end: usize) -> String {
+pub(super) fn cut(text: &str, open: usize, start: usize, end: usize) -> String {
     let b = text.as_bytes();
     let mut after = end;
     skip(b, &mut after);
@@ -294,11 +299,11 @@ pub fn to_strict_json(text: &str) -> String {
     out
 }
 
-struct Member {
-    key: String,
-    key_start: usize,
-    value_start: usize,
-    value_end: usize,
+pub(super) struct Member {
+    pub key: String,
+    pub key_start: usize,
+    pub value_start: usize,
+    pub value_end: usize,
 }
 
 fn first_value(text: &str) -> Result<usize, String> {
@@ -313,7 +318,7 @@ fn first_value(text: &str) -> Result<usize, String> {
 }
 
 /// Every member of the object starting at `start`, plus the offset of its `}`.
-fn members(text: &str, start: usize) -> Result<(Vec<Member>, usize), String> {
+pub(super) fn members(text: &str, start: usize) -> Result<(Vec<Member>, usize), String> {
     let b = text.as_bytes();
     let mut i = start;
     if b.get(i) != Some(&b'{') {
@@ -449,7 +454,7 @@ fn insert_into_object(text: &str, path: &[&str], value: &Value) -> Result<String
 }
 
 /// The leading whitespace of the line `pos` sits on.
-fn line_indent(text: &str, pos: usize) -> String {
+pub(super) fn line_indent(text: &str, pos: usize) -> String {
     let bytes = text.as_bytes();
     let mut start = pos.min(bytes.len());
     while start > 0 && bytes[start - 1] != b'\n' {
@@ -462,7 +467,7 @@ fn line_indent(text: &str, pos: usize) -> String {
 }
 
 /// `\r\n` when the document uses it, else `\n`: new lines match the ones around them.
-fn eol(text: &str) -> &'static str {
+pub(super) fn eol(text: &str) -> &'static str {
     if text.contains("\r\n") {
         "\r\n"
     } else {

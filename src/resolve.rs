@@ -189,7 +189,7 @@ fn msys_exe(name: &str) -> Option<PathBuf> {
 
 /// The Git for Windows root: the nearest ancestor (up to three levels) of the `git`
 /// on PATH that holds `usr\bin`, else the root implied by `git_bash()`.
-fn git_root_dir() -> Option<PathBuf> {
+pub(crate) fn git_root_dir() -> Option<PathBuf> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
     ROOT.get_or_init(|| {
         if let Some(root) = find_on_path("git").and_then(|git| git_root_above(&git)) {
