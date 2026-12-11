@@ -1,5 +1,7 @@
 """Time qx MCP calls end to end over stdio. Read-only calls only.
 usage: python bench_mcp.py <abs path to qx.exe> <repo cwd> [client]
+qx runs with QX_STATS=off: the calls stay out of the ledger, and QX_CLIENT=bench is not used because
+it would beat [client] and change the reply shape being timed.
 QX_BENCH_MAX_INPROC_MS=<ms>: exit 1 when an in-process median is over it and the miss
 is at least the spread (p90 - median), or the median is twice the cap. CI sets 10.
 """
@@ -29,7 +31,8 @@ exe, cwd = sys.argv[1], sys.argv[2]
 client = sys.argv[3] if len(sys.argv) > 3 else "claude-code"
 t_spawn = time.perf_counter()
 p = subprocess.Popen([exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                     stderr=subprocess.DEVNULL)  # default buffering, never bufsize=0
+                     stderr=subprocess.DEVNULL,  # default buffering, never bufsize=0
+                     env={**os.environ, "QX_STATS": "off"})
 nid = 0
 
 

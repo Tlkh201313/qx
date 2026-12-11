@@ -4,7 +4,8 @@
 For each client it reads the config exactly as the client would, spawns the configured
 command with the configured args and env, runs an MCP session (initialize, tools/list,
 one `run`, one `fs` read), then checks the client's hook where setup writes one.
-It never writes to a config. Exit 1 on any failure.
+It never writes to a config. Exit 1 on any failure. The qx it starts runs with QX_STATS=off, so its
+calls never reach the ledger under the client's name.
 
     python scripts/check_clients.py [--only omp,codex] [--timeout 30] [--repo PATH]
 """
@@ -322,6 +323,9 @@ class Session:
     def __init__(self, sp: Spawn, timeout: float):
         env = {k: v for k, v in os.environ.items() if k not in ("QX_CLIENT", "CLAUDECODE")}
         env.update(sp.env)
+        # The client's own QX_CLIENT picks the reply shape under test, so the ledger cannot be told
+        # these calls are not that client's: keep them out of it.
+        env["QX_STATS"] = "off"
         self.timeout = timeout
         self.proc = subprocess.Popen(
             [sp.command, *sp.args],
@@ -508,7 +512,7 @@ def hook_omp(repo: str) -> str:
     p = subprocess.run(
         [exe, "squeeze", "--label", "git log -n 30", "--max-ratio", "70"],
         input=log.stdout, capture_output=True, text=True, timeout=15,
-        env={**os.environ, "QX_HISTORY": "off"},
+        env={**os.environ, "QX_HISTORY": "off", "QX_CLIENT": "bench"},
     )
     if p.returncode != 0:
         raise Fail(f"qx squeeze exited {p.returncode}: {p.stderr.strip()[:150]}")

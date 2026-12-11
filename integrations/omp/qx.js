@@ -39,13 +39,14 @@ function renderBox(raw) {
 }
 
 // Runs `EXE args`, resolving to its stdout, or null on any error or timeout. Never rejects.
+// QX_CLIENT names omp to qx, so `qx gain --by client` can tell these calls from other agents'.
 function run(args, opts, input) {
   return new Promise((done) => {
     try {
       const child = execFile(
         EXE,
         args,
-        { windowsHide: true, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, ...opts },
+        { windowsHide: true, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: { ...process.env, QX_CLIENT: "omp" }, ...opts },
         (err, stdout) => done(err ? null : String(stdout)),
       );
       if (input !== undefined) {
