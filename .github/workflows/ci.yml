@@ -34,10 +34,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: pi bridge
+      - name: pi bridge and omp extension
         run: |
           cargo build --release --locked
           node integrations/pi/bridge.test.mjs
+          node integrations/omp/qx.test.mjs
           node integrations/pi/smoke.mjs target/release/qx.exe
       # Spawned timings are printed only. An in-process median over 10 ms fails the job when that miss is at least the row's spread, or the median is twice the cap.
       - name: Bench table
