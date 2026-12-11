@@ -270,3 +270,172 @@ test("session.compacting returns nothing when qx prints nothing or fails", async
     assert.equal(await fire("session.compacting", { type: "session.compacting" }, ctx), undefined);
   }
 });
+
+// Re-read memory. omp's `read` result is a `[path#hash]` header, then `N:text` lines.
+const body = (from, to, text = (n) => `line ${n}`) =>
+  Array.from({ length: to - from + 1 }, (_, i) => `${from + i}:${text(from + i)}`).join("\n");
+const readOf = (path, from, to, { key = "docs/A.md", hash = "71CF", text, ...over } = {}) =>
+  readEvent(path, { content: [{ type: "text", text: `[${key}#${hash}]\n${body(from, to, text)}` }], ...over });
+const noteOf = (from, to, ago, key = "docs/A.md", hash = "71CF") => ({
+  content: [
+    {
+      type: "text",
+      text: `[${key}#${hash}]\n[qx] lines ${from}-${to} unchanged since your read ${ago} calls ago; the text is above in this conversation. Read the same range again to get it.`,
+    },
+  ],
+});
+const other = () => ({ toolName: "grep", input: {}, content: [{ type: "text", text: "x" }], isError: false });
+
+// One omp agent: its own factory run, so its own read memory.
+const agent = () => {
+  const { handlers } = load();
+  return { handlers, result: (ev) => handlers.tool_result[0](ev, ctx) };
+};
+
+test("a read of lines the agent already has becomes a note that keeps the header", async () => {
+  const a = agent();
+  assert.equal(await a.result(readOf("docs/A.md:1-50", 1, 50)), undefined);
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
+});
+
+test("the note counts tool calls since the newest of the lines was sent", async () => {
+  const a = agent();
+  await a.result(readOf("docs/A.md:1-50", 1, 50));
+  assert.equal(await a.result(readOf("docs/A.md:51-100", 51, 100)), undefined);
+  for (let i = 0; i < 3; i++) await a.result(other());
+  assert.deepEqual(await a.result(readOf("docs/A.md:1-100", 1, 100)), noteOf(1, 100, 4));
+});
+
+test("a changed file hash keeps the original and forgets the lines of the old version", async () => {
+  const a = agent();
+  await a.result(readOf("docs/A.md:1-50", 1, 50));
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40, { hash: "9B20" })), undefined);
+  assert.equal(await a.result(readOf("docs/A.md:1-50", 1, 50, { hash: "9B20" })), undefined);
+  assert.deepEqual(await a.result(readOf("docs/A.md:5-45", 5, 45, { hash: "9B20" })), noteOf(5, 45, 1, "docs/A.md", "9B20"));
+});
+
+test("asking for the same path right after a note returns the text, then notes again", async () => {
+  const a = agent();
+  await a.result(readOf("docs/A.md:1-50", 1, 50));
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
+});
+
+test("the escape hatch covers the same path only, and only for the next read", async () => {
+  const a = agent();
+  await a.result(readOf("docs/A.md:1-50", 1, 50));
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
+  assert.deepEqual(await a.result(readOf("docs/A.md:12-30", 12, 30)), noteOf(12, 30, 2));
+  await a.result(readOf("docs/B.md:1-9", 1, 9, { key: "docs/B.md" }));
+  assert.deepEqual(await a.result(readOf("docs/A.md:12-30", 12, 30)), noteOf(12, 30, 4));
+});
+
+test("lines sent more than 40 tool calls ago are sent again", async () => {
+  for (const [others, expected] of [
+    [39, noteOf(10, 40, 40)],
+    [40, undefined],
+    [41, undefined],
+  ]) {
+    const a = agent();
+    await a.result(readOf("docs/A.md:1-50", 1, 50));
+    for (let i = 0; i < others; i++) await a.result(other());
+    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), expected, `${others} calls in between`);
+  }
+});
+
+test("one old line in the range is enough to send the whole range again", async () => {
+  const a = agent();
+  await a.result(readOf("docs/A.md:1-50", 1, 50));
+  for (let i = 0; i < 30; i++) await a.result(other());
+  await a.result(readOf("docs/A.md:51-100", 51, 100));
+  for (let i = 0; i < 20; i++) await a.result(other());
+  assert.equal(await a.result(readOf("docs/A.md:1-100", 1, 100)), undefined);
+  assert.deepEqual(await a.result(readOf("docs/A.md:20-80", 20, 80)), noteOf(20, 80, 1));
+});
+
+test("session.compacting and session_start make the agent forget what it read", async () => {
+  setMode("ok");
+  for (const name of ["session.compacting", "session_start"]) {
+    const a = agent();
+    await a.result(readOf("docs/A.md:1-50", 1, 50));
+    await a.handlers[name][0]({ type: name }, ctx);
+    assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, name);
+    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1), `${name}: remembers again`);
+  }
+});
+
+test("a line whose text differs under the same hash keeps the original and replaces the remembered line", async () => {
+  const a = agent();
+  await a.result(readOf("docs/A.md:1-50", 1, 50));
+  const edited = (n) => (n === 20 ? "edited" : `line ${n}`);
+  assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40, { text: edited })), undefined);
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40, { text: edited })), noteOf(10, 40, 1));
+});
+
+test("raw, error, non-text, short, internal-URI, header-less and other-file reads are left alone", async () => {
+  const a = agent();
+  await a.result(readOf("docs/A.md:1-50", 1, 50));
+  const withImage = readOf("docs/A.md:10-40", 10, 40);
+  withImage.content.push({ type: "image", data: "" });
+  for (const [what, ev] of [
+    ["raw", readOf("docs/A.md:raw", 10, 40)],
+    ["error", readOf("docs/A.md:10-40", 10, 40, { isError: true })],
+    ["non-text part", withImage],
+    ["5 lines", readOf("docs/A.md:10-14", 10, 14)],
+    ["internal URI", readOf("local://A.md:10-40", 10, 40)],
+    ["no header", readEvent("docs/A.md:10-40", { content: [{ type: "text", text: body(10, 40) }] })],
+    ["other file", readOf("docs/B.md:10-40", 10, 40, { key: "docs/B.md" })],
+  ]) {
+    assert.equal(await a.result(ev), undefined, what);
+  }
+});
+
+test("a read replaced by the data-file digest is not remembered", async () => {
+  writeFileSync(join(dir, "data.json"), "a\n");
+  const a = agent();
+  const big = () => readOf("data.json", 1, 200, { key: "data.json", hash: "AB12", text: () => "x".repeat(40) });
+  setMode("ok");
+  assert.ok((await a.result(big())).content[0].text.startsWith("digest line 1"));
+  setMode("fail");
+  assert.equal(await a.result(big()), undefined);
+});
+
+test("a read in one agent never becomes a note in another", async () => {
+  const parent = agent();
+  const child = agent();
+  await parent.result(readOf("docs/A.md:1-50", 1, 50));
+  assert.equal(await child.result(readOf("docs/A.md:10-40", 10, 40)), undefined);
+  assert.deepEqual(await child.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
+  assert.deepEqual(await parent.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
+});
+
+test("QX_READ_MEMORY=off in either case keeps every read result", async () => {
+  for (const value of ["off", "OFF"]) {
+    const before = process.env.QX_READ_MEMORY;
+    process.env.QX_READ_MEMORY = value;
+    let a;
+    try {
+      a = agent();
+    } finally {
+      if (before === undefined) delete process.env.QX_READ_MEMORY;
+      else process.env.QX_READ_MEMORY = before;
+    }
+    assert.equal(await a.result(readOf("docs/A.md:1-50", 1, 50)), undefined);
+    assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, value);
+    assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, value);
+  }
+});
+
+test("past 8 MB of remembered text the file read least recently is dropped first", async () => {
+  // 40000 lines of 80 characters: 3.2 MB per file, so three files go over the cap.
+  const wide = () => "w".repeat(80);
+  const read = (file, to) => readOf(`${file}:1-${to}`, 1, to, { key: file, text: wide });
+  const a = agent();
+  await a.result(read("A.md", 40000));
+  await a.result(read("B.md", 40000));
+  assert.deepEqual(await a.result(read("A.md", 100)), noteOf(1, 100, 2, "A.md"));
+  await a.result(read("C.md", 40000));
+  assert.equal(await a.result(read("B.md", 100)), undefined, "B went first");
+  assert.deepEqual(await a.result(read("A.md", 100)), noteOf(1, 100, 5, "A.md"), "A stayed");
+});
