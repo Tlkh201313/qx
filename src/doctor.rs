@@ -250,7 +250,7 @@ fn claude_hooks_section() {
 }
 
 /// The `[claude hooks]` lines for the settings `text`; none when no hook runs in shell form.
-fn claude_hooks_report(text: &str, qx: &Path, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<String> {
+fn claude_hooks_report(text: &str, qx: &Path, resolve: crate::setup::fast_hooks::Resolve) -> Vec<String> {
     use crate::setup::fast_hooks::scan;
     let Ok(hooks) = scan(text, qx, resolve) else { return Vec::new() };
     if hooks.is_empty() {
@@ -650,23 +650,28 @@ mod tests {
 
     #[test]
     fn claude_hooks_report_counts_shell_form_hooks_and_names_what_stays() {
-        let fake = |w: &str| (w == "rtk" || w == "node").then(|| PathBuf::from(format!(r"C:\bin\{w}.exe")));
+        let fake = |w: &str| match w {
+            "rtk" | "node" => Ok(PathBuf::from(format!(r"C:\bin\{w}.exe"))),
+            _ => Err("program not found"),
+        };
         let qx = Path::new(r"C:\qx\qx.exe");
         let text = r#"{"hooks": {"Stop": [{"hooks": [
             {"type": "command", "command": "node \"C:/x/y.cjs\" stop || exit 0"},
             {"type": "command", "command": "rtk hook claude"},
             {"type": "command", "command": "rtk a | tee b"},
             {"type": "command", "command": "rtk $HOME"},
+            {"type": "command", "command": "echo hi"},
             {"type": "command", "command": "C:\\bin\\rtk.exe", "args": ["hook"]}
         ]}]}}"#;
         let lines = claude_hooks_report(text, qx, &fake);
         assert_eq!(lines[0], "[claude hooks]");
         let body = lines[1..].join("\n");
-        assert!(body.contains("4 hook(s) run in shell form"), "{body}");
+        assert!(body.contains("5 hook(s) run in shell form"), "{body}");
         assert!(body.contains("2 can skip it"), "{body}");
         assert!(body.contains("qx setup claude --fast-hooks"), "{body}");
         assert!(body.contains("Stop[] rtk a | tee b: pipe"), "{body}");
         assert!(body.contains("Stop[] rtk $HOME: uses $VAR"), "{body}");
+        assert!(body.contains("Stop[] echo hi: shell builtin"), "{body}");
         assert!(!body.contains("rtk hook claude"), "{body}");
 
         // No shell-form hook, or none that can convert: no fix to offer.

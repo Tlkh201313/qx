@@ -12,6 +12,7 @@
 
 use crate::exec::assignment_word;
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -22,8 +23,7 @@ pub fn run(args: &[String]) -> i32 {
         Some("claude") => {}
         Some("exec") => return exec(&args[1..]),
         _ => {
-            eprintln!("usage: qx hook claude   (Claude Code PreToolUse hook; reads the event on stdin)");
-            eprintln!("       {EXEC_USAGE}");
+            eprintln!("{}", usage());
             // Not 2: Claude Code reads exit 2 as "block this tool call", so a typo would stop every command.
             return 0;
         }
@@ -40,29 +40,38 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// `qx hook exec -- <program> [args...]`: run `program` as a hook's command without a shell and
-/// exit 0 whatever it does, which is what a shell-form hook's trailing `|| exit 0` said.
+fn usage() -> String {
+    format!("usage: qx hook claude   (Claude Code PreToolUse hook; reads the event on stdin)\n       {EXEC_USAGE}")
+}
+
+/// `qx hook exec [--never-block] -- <program> [args...]`: run a hook's program without a shell.
 fn exec(args: &[String]) -> i32 {
-    if let Err(line) = exec_in(args, |_| {}) {
+    let git = crate::resolve::git_root_dir();
+    let (code, line) = exec_run(args, git.as_deref(), |_| {});
+    if let Some(line) = line {
         eprintln!("{line}");
     }
-    0
+    code
 }
 
 const EXEC_USAGE: &str = "usage: qx hook exec -- <program> [args...]   (run a hook without a shell; always exits 0)";
 
-/// `exec` without the printing: `Err` is the one line to print on stderr. `stdio` may redirect the
-/// child's handles; it inherits all three otherwise.
-fn exec_in(args: &[String], stdio: impl FnOnce(&mut Command)) -> Result<(), String> {
-    let [dashes, program, rest @ ..] = args else { return Err(EXEC_USAGE.to_string()) };
-    if dashes != "--" {
-        return Err(EXEC_USAGE.to_string());
-    }
-    let mut cmd = Command::new(program);
-    cmd.args(rest).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    stdio(&mut cmd);
-    // The child dies with this process (a kill-on-close job): Claude Code kills the hook at its timeout.
-    crate::exec::run_attached(&mut cmd, None).map(drop).map_err(|e| format!("qx hook exec: {program}: {e}"))
+/// The exit code `qx hook exec` ends with and the line it prints on stderr, if any. `git` is the
+/// Git for Windows root whose Git Bash environment the program gets; `stdio` may redirect the
+/// program's handles (all three are inherited otherwise).
+fn exec_run(args: &[String], git: Option<&Path>, stdio: impl FnOnce(&mut Command)) -> (i32, Option<String>) {
+    todo!()
+}
+
+/// What Git Bash adds to the environment of a native program that Claude Code's own lacks.
+/// `env` reads the current environment: a variable the user has set is theirs.
+fn msys_env(
+    git: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    cwd: &Path,
+    program: &str,
+) -> Vec<(&'static str, OsString)> {
+    todo!()
 }
 
 fn respond(event: &Value) -> Option<Value> {
@@ -1430,13 +1439,19 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    fn never_block(args: &[String]) -> Vec<String> {
+        let mut out = vec!["--never-block".to_string()];
+        out.extend_from_slice(args);
+        out
+    }
+
     #[test]
-    fn exec_exits_zero_whatever_the_program_exits_with() {
-        for code in ["0", "1", "2", "5"] {
-            let r = exec_in(&argv(&["--", "cmd.exe", "/d", "/c", "exit", code]), |_| {});
-            assert_eq!(r, Ok(()), "exit {code}");
+    fn exec_ends_with_the_programs_exit_code_unless_it_may_not_block() {
+        for code in [0, 1, 2, 5] {
+            let args = argv(&["--", "cmd.exe", "/d", "/c", "exit", &code.to_string()]);
+            assert_eq!(exec_run(&args, None, |_| {}), (code, None), "exit {code}");
+            assert_eq!(exec_run(&never_block(&args), None, |_| {}), (0, None), "exit {code}, never block");
         }
-        assert_eq!(exec(&argv(&["--", "cmd.exe", "/d", "/c", "exit", "2"])), 0);
     }
 
     #[test]
@@ -1448,30 +1463,138 @@ mod tests {
         std::fs::write(&input, "alpha\r\nbeta\r\n").unwrap();
         let (i, o) = (std::fs::File::open(&input).unwrap(), std::fs::File::create(&output).unwrap());
         // `findstr ^` copies every line of stdin; the child exits 1 when the text has no match.
-        let r = exec_in(&argv(&["--", "findstr", "^"]), |c| {
+        let r = exec_run(&argv(&["--", "findstr", "^"]), None, |c| {
             c.stdin(Stdio::from(i)).stdout(Stdio::from(o));
         });
-        assert_eq!(r, Ok(()));
+        assert_eq!(r, (0, None));
         let text = std::fs::read_to_string(&output).unwrap();
         assert_eq!(text.lines().collect::<Vec<_>>(), ["alpha", "beta"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn exec_reports_a_program_that_cannot_start_and_still_exits_zero() {
-        let line = exec_in(&argv(&["--", "qx-no-such-program-4f1c"]), |_| {}).unwrap_err();
-        assert!(line.starts_with("qx hook exec: qx-no-such-program-4f1c: "), "{line}");
-        assert_eq!(exec(&argv(&["--", "qx-no-such-program-4f1c"])), 0);
+    fn exec_says_so_when_the_program_cannot_start_and_ends_127_like_bash() {
+        let args = argv(&["--", "qx-no-such-program-4f1c"]);
+        let (code, line) = exec_run(&args, None, |_| {});
+        assert_eq!(code, 127);
+        assert!(line.as_deref().is_some_and(|l| l.starts_with("qx hook exec: qx-no-such-program-4f1c: ")), "{line:?}");
+        let (code, line) = exec_run(&never_block(&args), None, |_| {});
+        assert_eq!(code, 0);
+        assert!(line.is_some());
     }
 
     #[test]
-    fn exec_usage_errors_are_printed_not_blocking() {
-        let cases: [&[&str]; 5] = [&[], &["--"], &["rtk"], &["rtk", "--", "x"], &["-x", "--", "rtk"]];
+    fn exec_usage_errors_are_printed_and_never_block() {
+        let cases: [&[&str]; 8] = [
+            &[],
+            &["--"],
+            &["tool"],
+            &["tool", "--", "x"],
+            &["-x", "--", "tool"],
+            &["--never-block"],
+            &["--never-block", "--"],
+            &["--never-block", "tool"],
+        ];
         for bad in cases {
-            let line = exec_in(&argv(bad), |_| {}).unwrap_err();
-            assert!(line.starts_with("usage: qx hook exec -- "), "{bad:?}: {line}");
-            assert_eq!(exec(&argv(bad)), 0);
+            let (code, line) = exec_run(&argv(bad), None, |_| {});
+            assert_eq!(code, 0, "{bad:?}");
+            assert!(line.as_deref().is_some_and(|l| l.starts_with("usage: qx hook exec ")), "{bad:?}: {line:?}");
         }
+    }
+
+    #[test]
+    fn the_usage_text_says_usage_once() {
+        let text = usage();
+        assert_eq!(text.matches("usage:").count(), 1, "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("qx hook exec [--never-block] -- <program>"), "{text}");
+        assert!(!text.contains("always exits 0"), "{text}");
+    }
+
+    fn env_of(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |key: &str| vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| OsString::from(*v))
+    }
+
+    fn value(vars: &[(&'static str, OsString)], key: &str) -> Option<String> {
+        vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn msys_env_is_what_git_bash_adds_to_claude_codes_environment() {
+        let git = Path::new(r"C:\Program Files\Git");
+        let cwd = Path::new(r"C:\Users\u\proj");
+        let bare = env_of(&[("Path", r"C:\Windows"), ("USERPROFILE", r"C:\Users\u")]);
+        let got = msys_env(git, &bare, cwd, r"C:\b\node.exe");
+        let want = [
+            ("PATH", r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin;C:\Windows"),
+            ("HOME", r"C:\Users\u"),
+            ("TERM", "xterm-256color"),
+            ("MSYSTEM", "MINGW64"),
+            ("EXEPATH", r"C:\Program Files\Git\bin"),
+            ("PLINK_PROTOCOL", "ssh"),
+            ("SHLVL", "0"),
+            ("PWD", "C:/Users/u/proj"),
+            ("_", "C:/b/node.exe"),
+        ];
+        for (key, expected) in want {
+            assert_eq!(value(&got, key).as_deref(), Some(expected), "{key}");
+        }
+        // A variable the user has set stays theirs; the ones bash always sets are still set.
+        let set = env_of(&[
+            ("PATH", r"C:\Windows"),
+            ("HOME", r"D:\h"),
+            ("TERM", "dumb"),
+            ("PLINK_PROTOCOL", "telnet"),
+            ("USERPROFILE", r"C:\Users\u"),
+        ]);
+        let got = msys_env(git, &set, cwd, "node");
+        for key in ["HOME", "TERM", "PLINK_PROTOCOL"] {
+            assert_eq!(value(&got, key), None, "{key}");
+        }
+        assert_eq!(value(&got, "MSYSTEM").as_deref(), Some("MINGW64"));
+        assert_eq!(value(&got, "_").as_deref(), Some("node"));
+        // No PATH to extend, and no USERPROFILE to take a HOME from.
+        let none = env_of(&[]);
+        let got = msys_env(git, &none, cwd, "node");
+        assert_eq!(value(&got, "PATH").as_deref(), Some(r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin"));
+        assert_eq!(value(&got, "HOME"), None);
+    }
+
+    #[test]
+    fn exec_gives_the_program_git_bashs_environment_when_there_is_a_git() {
+        let dir = std::env::temp_dir().join(format!("qx-hookexec-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = argv(&["--", "cmd.exe", "/d", "/c", "set"]);
+        let run = |git: Option<&Path>, name: &str| {
+            let out = dir.join(name);
+            let file = std::fs::File::create(&out).unwrap();
+            let r = exec_run(&args, git, |c| {
+                c.stdout(Stdio::from(file));
+            });
+            assert_eq!(r, (0, None));
+            let text = std::fs::read_to_string(&out).unwrap();
+            text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_ascii_uppercase(), v.to_string())).collect::<Vec<_>>()
+        };
+        let get = |vars: &[(String, String)], key: &str| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let with = run(Some(Path::new(r"C:\qxfakegit")), "with.txt");
+        assert_eq!(get(&with, "MSYSTEM").as_deref(), Some("MINGW64"));
+        assert_eq!(get(&with, "EXEPATH").as_deref(), Some(r"C:\qxfakegit\bin"));
+        assert_eq!(get(&with, "SHLVL").as_deref(), Some("0"));
+        assert_eq!(get(&with, "_").as_deref(), Some("cmd.exe"));
+        assert!(get(&with, "HOME").is_some());
+        assert!(
+            get(&with, "PATH").is_some_and(|p| p.starts_with(r"C:\qxfakegit\mingw64\bin;C:\qxfakegit\usr\bin;")),
+            "{:?}",
+            get(&with, "PATH")
+        );
+        let cwd = std::env::current_dir().unwrap().to_string_lossy().replace('\\', "/");
+        assert_eq!(get(&with, "PWD"), Some(cwd));
+        // No Git found: the environment is Claude Code's, untouched.
+        let without = run(None, "without.txt");
+        assert_ne!(get(&without, "EXEPATH").as_deref(), Some(r"C:\qxfakegit\bin"));
+        assert!(!get(&without, "PATH").unwrap_or_default().starts_with(r"C:\qxfakegit"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Replays real commands (`QX_HOOK_CORPUS`: a JSON list of `{"tool", "command"}`) and writes

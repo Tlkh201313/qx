@@ -1308,6 +1308,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p.home.join("config.toml.qx-bak")).unwrap(), "mine");
     }
 
+    /// What `qx setup claude --fast-hooks` wrote: the `qx hook exec` entries.
+    const FAST: &str = r#"{"hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": "C:\\q\\qx.exe", "args": ["hook", "exec", "--never-block", "--", "C:\\bin\\node.exe", "C:/x/y.cjs", "stop"], "timeout": 10},
+        {"type": "command", "command": "C:\\q\\qx.exe", "args": ["hook", "exec", "--", "C:\\bin\\tool.exe", "a b"]}
+    ]}]}}"#;
+
+    #[test]
+    fn remove_gives_the_fast_hooks_back_their_shell() {
+        let p = paths("fastremove");
+        let settings = claude_settings(&p);
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, FAST).unwrap();
+        let exe = Path::new(r"C:\q\qx.exe");
+        let changes = plan(Client::ClaudeCode, &p, exe, Action::Remove).unwrap();
+        let change = changes.iter().find(|c| c.file == settings).unwrap();
+        let text = changed(&change.edit).expect("remove edits the settings");
+        let v: Value = serde_json::from_str(text).unwrap();
+        let hooks = &v["hooks"]["Stop"][0]["hooks"];
+        assert_eq!(hooks[0]["command"], r#""C:\\bin\\node.exe" "C:/x/y.cjs" "stop" || exit 0"#);
+        assert_eq!(hooks[1]["command"], r#""C:\\bin\\tool.exe" "a b""#);
+        assert!(hooks[0].get("args").is_none() && hooks[1].get("args").is_none(), "{text}");
+        assert_eq!(hooks[0]["timeout"], 10);
+    }
+
+    #[test]
+    fn install_leaves_the_fast_hooks_alone() {
+        let p = paths("fastinstall");
+        let settings = claude_settings(&p);
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, FAST).unwrap();
+        let changes = plan(Client::ClaudeCode, &p, Path::new(r"C:\q\qx.exe"), Action::Install).unwrap();
+        let change = changes.iter().find(|c| c.file == settings).unwrap();
+        let text = changed(&change.edit).expect("install adds qx's own hook");
+        let (old, new): (Value, Value) = (serde_json::from_str(FAST).unwrap(), serde_json::from_str(text).unwrap());
+        assert_eq!(new["hooks"]["Stop"], old["hooks"]["Stop"]);
+    }
+
     #[test]
     fn json_entries_keep_the_keys_qx_does_not_own() {
         let exe = Path::new(r"C:\q\qx.exe");

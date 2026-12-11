@@ -45,10 +45,39 @@ impl Hook {
     }
 }
 
-/// The program a hook's first word names, as a path to an existing file, or `None`.
-pub fn resolve_program(word: &str) -> Option<PathBuf> {
-    let path = if word.contains(['/', '\\']) { PathBuf::from(word) } else { crate::resolve::find_on_path(word)? };
-    path.is_file().then_some(path)
+/// Finds the program a hook's first word names, or says why the hook has to keep its shell.
+pub type Resolve<'a> = &'a dyn Fn(&str) -> Result<PathBuf, &'static str>;
+
+/// The program Git Bash would start for `word`: its lookup order is `<git>\mingw64\bin`,
+/// `<git>\usr\bin`, `<home>\bin`, then the Windows PATH.
+pub fn git_bash_program(
+    word: &str,
+    git: Option<&Path>,
+    home: Option<&Path>,
+    path: &[PathBuf],
+) -> Result<PathBuf, &'static str> {
+    todo!()
+}
+
+/// [`git_bash_program`] for this machine.
+pub fn resolve_program(word: &str) -> Result<PathBuf, &'static str> {
+    git_bash_program(
+        word,
+        crate::resolve::git_root_dir().as_deref(),
+        crate::resolve::home_dir().as_deref(),
+        crate::resolve::path_dirs(),
+    )
+}
+
+/// Whether Git Bash would rewrite `arg` before a native program sees it: a POSIX path (`/c/x`,
+/// `--file=/c/x`, `/a:/b`) becomes a Windows one.
+fn msys_rewrites(arg: &str) -> bool {
+    todo!()
+}
+
+/// `text` with every hook that `qx setup --fast-hooks` converted back in shell form.
+pub fn restore(text: &str) -> Result<String, String> {
+    todo!()
 }
 
 /// The shell's never-block endings: a failing hook then exits 0, which Claude Code never reads as a block.
@@ -137,17 +166,13 @@ fn tokenize(command: &str) -> Result<(Vec<String>, bool), &'static str> {
 }
 
 /// The exec form of a shell-form `command`, or why a shell has to keep it.
-pub fn convert_command(
-    command: &str,
-    qx: &Path,
-    resolve: &dyn Fn(&str) -> Option<PathBuf>,
-) -> Result<Conversion, &'static str> {
+pub fn convert_command(command: &str, qx: &Path, resolve: Resolve) -> Result<Conversion, &'static str> {
     let (words, never_block) = tokenize(command)?;
     let Some((program, rest)) = words.split_first() else { return Err("empty command") };
     if program.is_empty() {
         return Err("empty program");
     }
-    let path = resolve(program).ok_or("program not found")?;
+    let path = resolve(program)?;
     if !path.is_absolute() {
         return Err("program path is relative");
     }
@@ -187,7 +212,7 @@ fn string_at(text: &str, m: &Member) -> Option<String> {
 }
 
 /// Every shell-form hook in the settings `text`, in file order.
-pub fn scan(text: &str, qx: &Path, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Result<Vec<Hook>, String> {
+pub fn scan(text: &str, qx: &Path, resolve: Resolve) -> Result<Vec<Hook>, String> {
     let mut found = Vec::new();
     let Some(hooks) = jsonc::member(text, &["hooks"])? else { return Ok(found) };
     for event in object_members(text, hooks.start)? {
@@ -212,7 +237,7 @@ fn shell_hook(
     event: &str,
     matcher: &str,
     qx: &Path,
-    resolve: &dyn Fn(&str) -> Option<PathBuf>,
+    resolve: Resolve,
 ) -> Option<Hook> {
     let keys = ["type", "command", "args", "shell"];
     // A repeated key leaves it to the reader which value counts; qx does not guess.
@@ -259,12 +284,7 @@ pub fn rewrite(text: &str, hooks: &[Hook]) -> String {
 }
 
 /// Convert the shell-form hooks in `file`; one report line per converted hook. `dry` writes nothing.
-pub fn convert_file(
-    file: &Path,
-    qx: &Path,
-    resolve: &dyn Fn(&str) -> Option<PathBuf>,
-    dry: bool,
-) -> Result<Vec<String>, String> {
+pub fn convert_file(file: &Path, qx: &Path, resolve: Resolve, dry: bool) -> Result<Vec<String>, String> {
     let Some(text) = super::read_optional(file)? else { return Ok(Vec::new()) };
     let hooks = scan(&text, qx, resolve).map_err(|e| format!("{}: {e}", file.display()))?;
     let lines: Vec<String> = hooks
@@ -316,18 +336,20 @@ pub fn run(paths: &super::Paths, dry: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     const QX: &str = r"C:\qx\qx.exe";
 
-    /// A fixed PATH: the table tests do not depend on what this machine has installed.
-    fn fake(word: &str) -> Option<PathBuf> {
+    /// A fixed lookup: the table tests do not depend on what this machine has installed.
+    fn fake(word: &str) -> Result<PathBuf, &'static str> {
         match word {
-            "rtk" => Some(r"C:\bin\rtk.exe".into()),
-            "node" => Some(r"C:\bin\node.exe".into()),
-            "x" => Some(r"C:\bin\x.exe".into()),
-            "npx" => Some(r"C:\bin\npx.cmd".into()),
-            w if w.starts_with("C:/") && w.ends_with(".exe") => Some(w.into()),
-            _ => None,
+            "mytool" => Ok(r"C:\bin\mytool.exe".into()),
+            "node" => Ok(r"C:\bin\node.exe".into()),
+            "x" => Ok(r"C:\bin\x.exe".into()),
+            "npx" => Ok(r"C:\bin\npx.cmd".into()),
+            "find" => Err("Git Bash tool"),
+            w if w.starts_with("C:") && w.ends_with(".exe") => Ok(w.into()),
+            _ => Err("program not found"),
         }
     }
 
@@ -340,16 +362,18 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_command_runs_directly() {
-        let c = convert("rtk hook claude").unwrap();
-        assert_eq!((c.command.as_str(), words(&c), c.wrapper), (r"C:\bin\rtk.exe", vec!["hook", "claude"], false));
-        assert_eq!(c.program, r"C:\bin\rtk.exe");
+    fn every_conversion_runs_through_the_wrapper() {
+        let c = convert("mytool hook claude").unwrap();
+        assert_eq!(c.command, QX);
+        assert_eq!(words(&c), ["hook", "exec", "--", r"C:\bin\mytool.exe", "hook", "claude"]);
+        assert_eq!(c.program, r"C:\bin\mytool.exe");
         let c = convert(r#""C:/Program Files/nodejs/node.exe" "C:/h/a b.mjs""#).unwrap();
-        assert_eq!((c.command.as_str(), words(&c)), ("C:/Program Files/nodejs/node.exe", vec!["C:/h/a b.mjs"]));
+        assert_eq!(c.command, QX);
+        assert_eq!(words(&c), ["hook", "exec", "--", "C:/Program Files/nodejs/node.exe", "C:/h/a b.mjs"]);
     }
 
     #[test]
-    fn never_block_suffix_goes_through_the_wrapper() {
+    fn never_block_suffix_keeps_the_hook_from_blocking() {
         for command in [
             r#"node "C:/x/y.cjs" pre-bash || exit 0"#,
             r#"node "C:/x/y.cjs" pre-bash || true"#,
@@ -359,14 +383,13 @@ mod tests {
             assert_eq!(c.command, QX, "{command}");
             assert_eq!(
                 words(&c),
-                ["hook", "exec", "--", r"C:\bin\node.exe", "C:/x/y.cjs", "pre-bash"],
+                ["hook", "exec", "--never-block", "--", r"C:\bin\node.exe", "C:/x/y.cjs", "pre-bash"],
                 "{command}"
             );
-            assert!(c.wrapper);
             assert_eq!(c.program, r"C:\bin\node.exe");
         }
         let c = convert("x || true").unwrap();
-        assert_eq!(words(&c), ["hook", "exec", "--", r"C:\bin\x.exe"]);
+        assert_eq!(words(&c), ["hook", "exec", "--never-block", "--", r"C:\bin\x.exe"]);
         // Only the exact suffix means "never block"; any other `||` is the shell's.
         assert_eq!(convert("x ||  true").unwrap_err(), "uses ||");
         assert_eq!(convert("x || exit 1").unwrap_err(), "uses ||");
@@ -374,53 +397,146 @@ mod tests {
 
     #[test]
     fn quotes_group_words_and_keep_their_text() {
-        let c = convert(r#"rtk 'a $b' "c \"d\" \\ e" "" plain"#).unwrap();
-        assert_eq!(words(&c), ["a $b", r#"c "d" \ e"#, "", "plain"]);
-        let c = convert(r#"rtk a"b c"d"#).unwrap();
-        assert_eq!(words(&c), ["ab cd"]);
-        let c = convert("rtk\ta   b").unwrap();
-        assert_eq!(words(&c), ["a", "b"]);
+        let c = convert(r#"mytool 'a $b' "c \"d\" \\ e" "" plain"#).unwrap();
+        assert_eq!(&words(&c)[4..], ["a $b", r#"c "d" \ e"#, "", "plain"]);
+        let c = convert(r#"mytool a"b c"d"#).unwrap();
+        assert_eq!(&words(&c)[4..], ["ab cd"]);
+        let c = convert("mytool\ta   b").unwrap();
+        assert_eq!(&words(&c)[4..], ["a", "b"]);
     }
 
     #[test]
     fn what_a_shell_would_change_is_left_alone() {
         let cases: &[(&str, &str)] = &[
-            ("rtk $HOME", "uses $VAR"),
-            (r#"rtk "$HOME""#, "uses $VAR"),
-            (r#"rtk "${CLAUDE_PLUGIN_ROOT}/hook.mjs""#, "uses $VAR"),
-            ("rtk $(x)", "command substitution"),
-            ("rtk `x`", "backticks"),
-            (r#"rtk "`x`""#, "backticks"),
-            ("rtk a | x", "pipe"),
-            ("rtk a || x", "uses ||"),
-            ("rtk a; x", "uses ;"),
-            ("rtk a && x", "uses &"),
-            ("rtk a & x", "uses &"),
-            ("rtk > f", "redirect"),
-            ("rtk < f", "redirect"),
+            ("mytool $HOME", "uses $VAR"),
+            (r#"mytool "$HOME""#, "uses $VAR"),
+            (r#"mytool "${CLAUDE_PLUGIN_ROOT}/hook.mjs""#, "uses $VAR"),
+            ("mytool $(x)", "command substitution"),
+            ("mytool `x`", "backticks"),
+            (r#"mytool "`x`""#, "backticks"),
+            ("mytool a | x", "pipe"),
+            ("mytool a || x", "uses ||"),
+            ("mytool a; x", "uses ;"),
+            ("mytool a && x", "uses &"),
+            ("mytool a & x", "uses &"),
+            ("mytool > f", "redirect"),
+            ("mytool < f", "redirect"),
             ("~/bin/x", "uses ~"),
-            ("rtk *.json", "glob"),
-            ("rtk a?", "glob"),
-            ("rtk [a]", "glob"),
-            ("rtk {a,b}", "braces"),
-            ("rtk (a)", "parens"),
-            ("rtk a # b", "comment"),
-            (r"rtk a\ b", "backslash"),
-            (r#"rtk "C:\x""#, "backslash"),
-            (r#"rtk "oops"#, "unbalanced quote"),
-            ("rtk 'oops", "unbalanced quote"),
-            ("rtk a\nrtk b", "multi-line"),
+            ("mytool *.json", "glob"),
+            ("mytool a?", "glob"),
+            ("mytool [a]", "glob"),
+            ("mytool {a,b}", "braces"),
+            ("mytool (a)", "parens"),
+            ("mytool a # b", "comment"),
+            (r"mytool a\ b", "backslash"),
+            (r#"mytool "C:\x""#, "backslash"),
+            (r#"mytool "oops"#, "unbalanced quote"),
+            ("mytool 'oops", "unbalanced quote"),
+            ("mytool a\ntool b", "multi-line"),
             ("", "empty command"),
             ("   ", "empty command"),
             ("|| exit 0", "empty command"),
             (r#""" a"#, "empty program"),
             ("nope a", "program not found"),
             ("npx tsc", "program is not an .exe"),
-            ("rtk 'a || exit 0", "unbalanced quote"),
+            ("mytool 'a || exit 0", "unbalanced quote"),
+            // What the lookup says about the program is the reason.
+            ("find . -name x.txt", "Git Bash tool"),
+            // Bash builtins and keywords are the shell's own: no program starts them.
+            ("echo hi", "shell builtin"),
+            ("echo hi || exit 0", "shell builtin"),
+            ("pwd", "shell builtin"),
+            ("printf x", "shell builtin"),
+            ("true", "shell builtin"),
+            ("test -f x", "shell builtin"),
+            ("exit 1", "shell builtin"),
+            ("cd /x", "shell builtin"),
+            (". x", "shell builtin"),
+            ("source x", "shell builtin"),
+            ("export A=1", "shell builtin"),
+            ("kill 1", "shell builtin"),
+            ("command x", "shell builtin"),
+            ("if x", "shell builtin"),
+            ("time x", "shell builtin"),
+            ("! x", "shell builtin"),
+            // Git Bash rewrites a POSIX path for a native program; direct exec would not.
+            ("mytool /c/x", "POSIX path argument"),
+            ("mytool //x", "POSIX path argument"),
+            ("x --file=/c/x", "POSIX path argument"),
+            ("node /c/Users/USER/hook.js || exit 0", "POSIX path argument"),
+            ("mytool a /tmp/x", "POSIX path argument"),
         ];
         for (command, reason) in cases {
             assert_eq!(convert(command).unwrap_err(), *reason, "{command:?}");
         }
+    }
+
+    #[test]
+    fn windows_paths_and_urls_are_not_posix_paths() {
+        let c = convert(r#"mytool C:/x "C:\\x" --f=C:/x https://x ./x a/b -x --y=z"#).unwrap();
+        assert_eq!(&words(&c)[4..], ["C:/x", r"C:\x", "--f=C:/x", "https://x", "./x", "a/b", "-x", "--y=z"]);
+    }
+
+    #[test]
+    fn git_bash_rewrites_these_arguments_and_only_these() {
+        for rewritten in ["/c/x", "/tmp/x", "//x", "/", "--file=/c/x", "a,/b", "-I/c/inc", "PATH=/a:/b", "/usr/bin:/bin"] {
+            assert!(msys_rewrites(rewritten), "{rewritten}");
+        }
+        for kept in ["C:/x", r"C:\x", "--f=C:/x", "https://x", "a=https://x/y", "./x", "a/b", "x:y", "-x", "--flag", "", "a=b", "C:/a;C:/b"] {
+            assert!(!msys_rewrites(kept), "{kept}");
+        }
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("qx-fasthooks-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn programs_are_found_the_way_git_bash_finds_them() {
+        let root = temp("lookup");
+        for file in [
+            "git/cmd/git.exe",
+            "git/usr/bin/find.exe",
+            "git/usr/bin/bash.exe",
+            "git/mingw64/bin/curl.exe",
+            "tools/node.exe",
+            "tools/npx",
+            "tools/npx.cmd",
+            "tools/find.exe",
+            "tools/bash.exe",
+            "tools/dup.exe",
+            "home/bin/dup.exe",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let (git, home) = (root.join("git"), root.join("home"));
+        let path = vec![git.join("cmd"), root.join("tools")];
+        let find = |word: &str| git_bash_program(word, Some(&git), Some(&home), &path);
+        let node = root.join("tools").join("node.exe");
+        assert_eq!(find("node"), Ok(node.clone()));
+        assert_eq!(find("node.exe"), Ok(node.clone()));
+        // `<home>\bin` comes before the Windows PATH.
+        assert_eq!(find("dup"), Ok(root.join("home").join("bin").join("dup.exe")));
+        // What Git ships wins over a Windows tool of the same name, and runs differently outside Git Bash.
+        for word in ["find", "bash", "curl", "git"] {
+            assert_eq!(find(word), Err("Git Bash tool"), "{word}");
+        }
+        // bash runs an extensionless script before it would look at npx.cmd.
+        assert_eq!(find("npx"), Err("script on PATH"));
+        assert_eq!(find("nothere"), Err("program not found"));
+        // A path is used as written.
+        assert_eq!(find(&node.to_string_lossy()), Ok(node));
+        assert_eq!(find(&root.join("tools").join("gone.exe").to_string_lossy()), Err("program not found"));
+        // Without Git, Claude Code picks some other shell: nothing is known.
+        assert_eq!(git_bash_program("node", None, Some(&home), &path), Err("Git Bash not found"));
+        // A relative PATH entry means a different folder for every cwd.
+        assert_eq!(git_bash_program("node", Some(&git), None, &[PathBuf::from("tools")]), Err("program not found"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     const MIXED: &str = r#"{
@@ -433,10 +549,10 @@ mod tests {
     ],
     "PreToolUse": [
       { "matcher": "Bash", "hooks": [
-        { "type": "command", "command": "rtk hook claude" },
-        { "type": "command", "command": "x | rtk", "shell": "bash" },
-        { "type": "command", "command": "rtk a | x" },
-        { "type": "prompt", "prompt": "rtk hook claude" },
+        { "type": "command", "command": "mytool hook claude" },
+        { "type": "command", "command": "x | mytool", "shell": "bash" },
+        { "type": "command", "command": "mytool a | x" },
+        { "type": "prompt", "prompt": "mytool hook claude" },
         { "type": "command", "command": 7 }
       ] }
     ]
@@ -452,8 +568,8 @@ mod tests {
             seen,
             [
                 ("Stop[]".to_string(), r#"node "C:/x/y.cjs" stop || exit 0"#, true),
-                ("PreToolUse[Bash]".to_string(), "rtk hook claude", true),
-                ("PreToolUse[Bash]".to_string(), "rtk a | x", false),
+                ("PreToolUse[Bash]".to_string(), "mytool hook claude", true),
+                ("PreToolUse[Bash]".to_string(), "mytool a | x", false),
             ]
         );
         assert_eq!(hooks[2].verdict.as_ref().unwrap_err(), &"pipe");
@@ -478,10 +594,10 @@ mod tests {
                         "command": "node \"C:/x/y.cjs\" pre-bash || exit 0",
                         "timeout": 5
                     },
-                    { "type": "command", "command": "rtk hook claude" },
+                    { "type": "command", "command": "mytool hook claude" },
                     {
                         "type": "command",
-                        "command": "rtk a | x"
+                        "command": "mytool a | x"
                     }
                 ]
             }
@@ -501,13 +617,13 @@ mod tests {
                     {
                         "type": "command",
                         "command": "C:\\qx\\qx.exe",
-                        "args": ["hook", "exec", "--", "C:\\bin\\node.exe", "C:/x/y.cjs", "pre-bash"],
+                        "args": ["hook", "exec", "--never-block", "--", "C:\\bin\\node.exe", "C:/x/y.cjs", "pre-bash"],
                         "timeout": 5
                     },
-                    { "type": "command", "command": "C:\\bin\\rtk.exe", "args": ["hook", "claude"] },
+                    { "type": "command", "command": "C:\\qx\\qx.exe", "args": ["hook", "exec", "--", "C:\\bin\\mytool.exe", "hook", "claude"] },
                     {
                         "type": "command",
-                        "command": "rtk a | x"
+                        "command": "mytool a | x"
                     }
                 ]
             }
@@ -523,8 +639,7 @@ mod tests {
             let hooks = scan(&src, Path::new(QX), &fake).unwrap();
             let out = rewrite(&src, &hooks);
             assert_eq!(out, want);
-            let (old, new): (serde_json::Value, serde_json::Value) =
-                (serde_json::from_str(&src).unwrap(), serde_json::from_str(&out).unwrap());
+            let (old, new): (Value, Value) = (serde_json::from_str(&src).unwrap(), serde_json::from_str(&out).unwrap());
             assert_eq!((&old["model"], &old["theme"]), (&new["model"], &new["theme"]));
             assert_eq!(old["hooks"]["PreToolUse"][0]["hooks"][2], new["hooks"]["PreToolUse"][0]["hooks"][2]);
             assert_eq!(new["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 5);
@@ -536,52 +651,90 @@ mod tests {
 
     #[test]
     fn rewrite_keeps_comments_and_trailing_commas_and_compact_style() {
-        let src = "{\n  // mine\n  \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\":\"command\",\"command\":\"rtk x\",},],},],},\n}\n";
+        let src = "{\n  // mine\n  \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\":\"command\",\"command\":\"mytool x\",},],},],},\n}\n";
         let hooks = scan(src, Path::new(QX), &fake).unwrap();
         let out = rewrite(src, &hooks);
         assert_eq!(
             out,
-            "{\n  // mine\n  \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\":\"command\",\"command\":\"C:\\\\bin\\\\rtk.exe\",\"args\":[\"x\"],},],},],},\n}\n"
+            "{\n  // mine\n  \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\":\"command\",\"command\":\"C:\\\\qx\\\\qx.exe\",\"args\":[\"hook\",\"exec\",\"--\",\"C:\\\\bin\\\\mytool.exe\",\"x\"],},],},],},\n}\n"
         );
     }
 
-    fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("qx-fasthooks-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    #[test]
+    fn restore_turns_converted_hooks_back_into_equivalent_shell_form() {
+        for src in [FOUR.to_string(), crlf(FOUR)] {
+            let fast = rewrite(&src, &scan(&src, Path::new(QX), &fake).unwrap());
+            let back = restore(&fast).unwrap();
+            let (old, new): (Value, Value) = (serde_json::from_str(&src).unwrap(), serde_json::from_str(&back).unwrap());
+            let (old, new) = (&old["hooks"]["PreToolUse"][0]["hooks"], &new["hooks"]["PreToolUse"][0]["hooks"]);
+            assert_eq!(new[2], old[2]);
+            assert_eq!(new[0]["timeout"], old[0]["timeout"]);
+            for i in [0, 1] {
+                assert!(new[i].get("args").is_none(), "{back}");
+                assert_eq!(new[i]["type"], "command");
+            }
+            // Every word double-quoted, `\` escaped, and a hook that never blocked still does not.
+            assert_eq!(
+                new[0]["command"],
+                r#""C:\\bin\\node.exe" "C:/x/y.cjs" "pre-bash" || exit 0"#
+            );
+            assert_eq!(new[1]["command"], r#""C:\\bin\\mytool.exe" "hook" "claude""#);
+            // The same program with the same words: converting the shell form again gives the same hooks.
+            assert_eq!(rewrite(&back, &scan(&back, Path::new(QX), &fake).unwrap()), fast);
+            // Nothing else moved: line ends, indentation and the other members.
+            assert_eq!(back.contains("\r\n"), src.contains("\r\n"));
+            assert_eq!(back.lines().count(), src.lines().count());
+        }
     }
 
     #[test]
-    fn a_dry_run_writes_nothing_and_the_backup_is_made_once() {
+    fn restore_leaves_every_other_hook_alone() {
+        let text = r#"{"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": "C:\\q\\qx.exe", "args": ["hook", "claude"], "timeout": 10},
+            {"type": "command", "command": "C:\\Windows\\System32\\cmd.exe", "args": ["hook", "exec", "--", "x"]},
+            {"type": "command", "command": "C:\\q\\qx.exe", "args": ["hook", "exec"]},
+            {"type": "command", "command": "mytool a"}
+        ]}]}}"#;
+        assert_eq!(restore(text).unwrap(), text);
+        assert_eq!(restore("{}").unwrap(), "{}");
+        assert!(restore("{ nope").is_err());
+    }
+
+    #[test]
+    fn a_dry_run_writes_nothing_and_each_conversion_keeps_the_file_it_replaced() {
         let dir = temp("file");
         let file = dir.join("settings.json");
-        let qx = dir.join("qx.exe");
+        let (qx, fast_bak) = (dir.join("qx.exe"), dir.join("settings.json.fast-hooks.qx-bak"));
         std::fs::write(&qx, b"x").unwrap();
         std::fs::write(&file, FOUR).unwrap();
+        // The first `.qx-bak` ever written is some other day's file; it never holds this conversion's input.
+        std::fs::write(dir.join("settings.json.qx-bak"), r#"{"old":"october"}"#).unwrap();
 
         let dry = convert_file(&file, &qx, &fake, true).unwrap();
         assert_eq!(dry.len(), 2);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), FOUR);
-        assert!(!dir.join("settings.json.qx-bak").exists());
+        assert!(!fast_bak.exists());
 
         let lines = convert_file(&file, &qx, &fake, false).unwrap();
         assert_eq!(lines, dry);
-        assert_eq!(
-            lines[1],
-            r#"claude: hook PreToolUse[Bash]: rtk hook claude -> exec C:\bin\rtk.exe"#
+        assert_eq!(lines[1], r#"claude: hook PreToolUse[Bash]: mytool hook claude -> exec C:\bin\mytool.exe"#);
+        assert!(
+            lines[0].starts_with(r#"claude: hook PreToolUse[Bash]: node "C:/x/y.cjs" pre-bash || exit 0 -> exec "#),
+            "{lines:?}"
         );
-        assert!(lines[0].starts_with(r#"claude: hook PreToolUse[Bash]: node "C:/x/y.cjs" pre-bash || exit 0 -> exec "#), "{lines:?}");
         let converted = std::fs::read_to_string(&file).unwrap();
         assert_ne!(converted, FOUR);
-        assert_eq!(std::fs::read_to_string(dir.join("settings.json.qx-bak")).unwrap(), FOUR);
+        assert_eq!(std::fs::read_to_string(&fast_bak).unwrap(), FOUR);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.qx-bak")).unwrap(), r#"{"old":"october"}"#);
 
-        // Nothing left: no write, and a hook added later does not replace the user's first backup.
+        // Nothing left to convert: no write, so the restore point stays the file before the last conversion.
         assert!(convert_file(&file, &qx, &fake, false).unwrap().is_empty());
-        let later = converted.replace("rtk a | x", "rtk b");
+        assert_eq!(std::fs::read_to_string(&fast_bak).unwrap(), FOUR);
+        // A hook added later is a new conversion with its own restore point.
+        let later = converted.replace("mytool a | x", "mytool b");
         std::fs::write(&file, &later).unwrap();
         assert_eq!(convert_file(&file, &qx, &fake, false).unwrap().len(), 1);
-        assert_eq!(std::fs::read_to_string(dir.join("settings.json.qx-bak")).unwrap(), FOUR);
+        assert_eq!(std::fs::read_to_string(&fast_bak).unwrap(), later);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -594,6 +747,7 @@ mod tests {
         let err = convert_file(&file, &dir.join("qx.exe"), &fake, false).unwrap_err();
         assert!(err.contains("qx deploy"), "{err}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), FOUR);
+        assert!(!dir.join("settings.json.fast-hooks.qx-bak").exists());
         assert!(convert_file(&file, &dir.join("qx.exe"), &fake, true).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
