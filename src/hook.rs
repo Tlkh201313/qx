@@ -89,7 +89,9 @@ fn exec_run(args: &[String], git: Option<&Path>, stdio: impl FnOnce(&mut Command
 }
 
 /// What Git Bash adds to the environment of a native program that Claude Code's own lacks.
-/// `env` reads the current environment: a variable the user has set is theirs.
+/// `env` reads the current environment: a variable the user has set is theirs. A bash that ends
+/// on a lone command execs it one shell level down (`SHLVL=0`); a `|| exit 0` (`never_block`) leaves
+/// it at 1.
 fn msys_env(
     git: &Path,
     env: &dyn Fn(&str) -> Option<OsString>,
@@ -98,16 +100,22 @@ fn msys_env(
     never_block: bool,
 ) -> Vec<(&'static str, OsString)> {
     let unset = |key: &str| env(key).map_or(true, |v| v.is_empty());
+    let home = env("HOME").filter(|h| !h.is_empty()).or_else(|| env("USERPROFILE").filter(|h| !h.is_empty()));
+    // Git's profile puts `<HOME>\bin` there whether or not the folder exists.
     let mut path = OsString::from(git.join("mingw64").join("bin"));
     path.push(";");
     path.push(git.join("usr").join("bin"));
+    if let Some(home) = &home {
+        path.push(";");
+        path.push(Path::new(home).join("bin"));
+    }
     if let Some(rest) = env("PATH").filter(|p| !p.is_empty()) {
         path.push(";");
         path.push(rest);
     }
     let mut out = vec![("PATH", path)];
     if unset("HOME") {
-        out.extend(env("USERPROFILE").filter(|h| !h.is_empty()).map(|home| ("HOME", home)));
+        out.extend(home.map(|home| ("HOME", home)));
     }
     if unset("TERM") {
         out.push(("TERM", "xterm-256color".into()));
@@ -117,7 +125,7 @@ fn msys_env(
     if unset("PLINK_PROTOCOL") {
         out.push(("PLINK_PROTOCOL", "ssh".into()));
     }
-    out.push(("SHLVL", "0".into()));
+    out.push(("SHLVL", if never_block { "1" } else { "0" }.into()));
     out.push(("PWD", cwd.to_string_lossy().replace('\\', "/").into()));
     out.push(("_", program.replace('\\', "/").into()));
     out
