@@ -27,12 +27,12 @@ fn find(cwd: &Path, missing: &str, max: usize, home: Option<&Path>) -> Vec<Strin
         return Vec::new();
     }
     let cwd = plain(cwd);
-    let Some(target) = target_path(&cwd, missing, home) else { return Vec::new() };
+    let Some(target) = target_path(cwd, missing, home) else { return Vec::new() };
     if fs::symlink_metadata(&target).is_ok() {
         return Vec::new();
     }
     let deep = target.ancestors().skip(1).find(|d| d.is_dir());
-    let root = search_root(deep, &cwd, home);
+    let root = search_root(deep, cwd, home);
     let rel = target
         .strip_prefix(&root)
         .ok()
@@ -56,15 +56,15 @@ fn find(cwd: &Path, missing: &str, max: usize, home: Option<&Path>) -> Vec<Strin
     hits.sort_by(|a, b| a.rel.cmp(&b.rel).then(a.score.cmp(&b.score)));
     hits.dedup_by(|later, earlier| later.rel == earlier.rel);
     hits.sort_by(|a, b| a.score.cmp(&b.score).then_with(|| a.rel.cmp(&b.rel)));
-    hits.into_iter().take(max).map(|h| show(&root.join(&h.rel), &cwd)).collect()
+    hits.into_iter().take(max).map(|h| show(&root.join(&h.rel), cwd)).collect()
 }
 
-/// `\\?\C:\dir` as `C:\dir`: the form that compares with a path typed by hand.
-fn plain(p: &Path) -> PathBuf {
-    let s = p.as_os_str().to_string_lossy();
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => p.to_path_buf(),
+/// `\\?\C:\dir` as `C:\dir`: the form that compares with a path typed by hand. The cwd of `fs` and the paths
+/// of the workspace index come this way.
+fn plain(p: &Path) -> &Path {
+    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => Path::new(rest),
+        _ => p,
     }
 }
 
@@ -171,7 +171,7 @@ impl<'a> Probe<'a> {
         if seen.fetch_add(1, Ordering::Relaxed) >= MAX_FILES {
             return;
         }
-        let Ok(rel) = path.strip_prefix(root) else { return };
+        let Ok(rel) = plain(path).strip_prefix(root) else { return };
         let mut buf = std::mem::take(&mut part.rel);
         buf.clear();
         buf.extend(rel.to_string_lossy().chars().map(|c| if c == '\\' { '/' } else { c }));
@@ -606,6 +606,19 @@ mod tests {
         // Two of four letters wrong is a different name, not a typo.
         assert!(sug(&d, "src/fsops/near.rs").is_empty());
         assert!(sug(&d, "build/output.bin").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_cwd_and_the_index_s_verbatim_paths_are_read_as_plain_ones() {
+        let d = tree("verbatim");
+        let verbatim = PathBuf::from(format!(r"\\?\{}", d.display()));
+        assert_eq!(find(&verbatim, "src/fsops/raed.rs", 3, None), ["src/fsops/read.rs"]);
+        // The workspace index holds its files by their verbatim paths.
+        let probe = Probe::new("src/fsops/raed.rs");
+        let mut part = Part::default();
+        probe.visit(&mut part, Path::new(r"C:\w"), Path::new(r"\\?\C:\w\src\fsops\read.rs"), &AtomicUsize::new(0));
+        assert_eq!(part.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), ["src/fsops/read.rs"]);
     }
 
     #[test]
