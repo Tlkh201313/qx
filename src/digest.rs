@@ -103,7 +103,7 @@ pub fn digest(label: &str, stdout: &str, stderr: &str, code: i32) -> Option<Dige
         let (o, n) = paths(stdout, !sorted)?;
         ("paths", o, None, n, false)
     } else if is_search(&l) {
-        let (o, n, c) = grep(stdout, &search_names(&l))?;
+        let (o, n, c) = grep(stdout, &search_names(&core_label(label)))?;
         ("search", o, None, n, c)
     } else if is_test(&l) {
         if verbatim(&l) {
@@ -2025,7 +2025,7 @@ fn fold<'a>(found: Vec<(&'a str, &'a str)>) -> Vec<Hit<'a>> {
 /// before any shows a second, so a long file cannot hide the files after it. Within a file the lines
 /// that define one of `names` come first. A file whose matches were not all shown says how many it
 /// had (`path (25 of 40)`).
-fn grep(text: &str, names: &[String]) -> Option<(String, usize, bool)> {
+fn grep(text: &str, names: &Names) -> Option<(String, usize, bool)> {
     let mut matches = Vec::new();
     for line in text.lines() {
         match split_match(line) {
@@ -2056,7 +2056,7 @@ fn grep(text: &str, names: &[String]) -> Option<(String, usize, bool)> {
         .map(|(path, found)| {
             let seen = found.len();
             // A file with 60 calls must not push its one definition past the per-file cap.
-            let mut ordered = if names.is_empty() {
+            let mut ordered = if names.words.is_empty() {
                 found
             } else {
                 let (mut defs, calls): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, t)| defines(t, names));
@@ -2137,18 +2137,30 @@ const DEFINERS: &[&str] = &[
     "macro_rules!", "#define",
 ];
 
-/// Whether a line defines one of `names` (lowercase), whatever the language: a definer and then the
-/// name (`pub fn foo<T>(`, `class Foo:`, `#define FOO`), or the name opening the line with `=` or `:`
-/// after it (a config key, a Python global). Calls and uses are not definitions.
-fn defines(text: &str, names: &[String]) -> bool {
+/// What a search looks for, as far as its command line shows it.
+#[derive(Default)]
+struct Names {
+    words: Vec<String>,
+    ignore_case: bool,
+}
+
+/// Whether a line defines one of `names`, whatever the language: a definer and then the name
+/// (`pub fn foo<T>(`, `class Foo:`, `#define FOO`), or the name opening the line with `=` or `:`
+/// after it (a config key, a Python global). Calls, uses and paths (`let foo::Bar(x) = y`) are not
+/// definitions, and `foo` is not `Foo` unless the search ignores case.
+fn defines(text: &str, names: &Names) -> bool {
     // A definition sits near the start of its line: a minified line is not scanned to its end.
     let t = &text.as_bytes()[..text.len().min(200)];
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let at = |i: usize, w: &str| t.get(i..i + w.len()).is_some_and(|s| s.eq_ignore_ascii_case(w.as_bytes()));
-    names.iter().any(|name| {
-        let named = |i: usize| at(i, name) && !t.get(i + name.len()).copied().is_some_and(word);
+    let at = |i: usize, w: &str, ignore_case: bool| {
+        t.get(i..i + w.len()).is_some_and(|s| if ignore_case { s.eq_ignore_ascii_case(w.as_bytes()) } else { s == w.as_bytes() })
+    };
+    names.words.iter().any(|name| {
+        let named = |i: usize| {
+            at(i, name, names.ignore_case) && !t.get(i + name.len()).copied().is_some_and(word) && !at(i + name.len(), "::", true)
+        };
         let key = named(0) && {
-            // `foo = 1` and `foo: 1`, not `foo == 1` or `foo::bar`.
+            // `foo = 1` and `foo: 1`, not `foo == 1`.
             let rest = t[name.len()..].trim_ascii_start();
             matches!(rest.first(), Some(b'=' | b':')) && rest.get(1) != rest.first()
         };
@@ -2156,7 +2168,7 @@ fn defines(text: &str, names: &[String]) -> bool {
             (i == 0 || !word(t[i - 1]))
                 && DEFINERS.iter().any(|d| {
                     let end = i + d.len();
-                    at(i, d) && {
+                    at(i, d, true) && {
                         let name_at = end + t[end..].iter().take_while(|b| b.is_ascii_whitespace()).count();
                         name_at > end && named(name_at)
                     }
@@ -2165,15 +2177,18 @@ fn defines(text: &str, names: &[String]) -> bool {
     })
 }
 
-/// The names a search looks for, lowercase: the pattern of `grep -rn foo src`, `rg -n "fn foo(" .` or
+/// The names a search looks for: the pattern of `grep -rn foo src`, `rg -n "fn foo(" .` or
 /// `rg -e a -e b`, one per `|` alternative. A pattern that is not a name between anchors, a `(` and
 /// definers (`\bfoo\b`, `fn foo`, `foo(`) gives none.
-fn search_names(label: &str) -> Vec<String> {
+fn search_names(label: &str) -> Names {
     let words = shell_words(label);
     let Some(at) = words.iter().position(|w| matches!(w.as_str(), "grep" | "rg" | "findstr")) else {
-        return Vec::new();
+        return Names::default();
     };
     let findstr = words[at] == "findstr";
+    let ignore_case = words[at + 1..].iter().any(|w| {
+        w == "--ignore-case" || (w.starts_with('-') && !w.starts_with("--") && w.contains('i')) || (findstr && w.eq_ignore_ascii_case("/i"))
+    });
     let mut args = words[at + 1..].iter();
     let (mut explicit, mut first): (Vec<&str>, Option<&str>) = (Vec::new(), None);
     while let Some(w) = args.next() {
@@ -2198,7 +2213,7 @@ fn search_names(label: &str) -> Vec<String> {
         explicit.extend(first);
     }
     const MODIFIERS: &[&str] = &["pub", "export", "async", "public", "private", "protected", "abstract", "final", "unsafe", "extern"];
-    explicit
+    let words = explicit
         .into_iter()
         .flat_map(|pattern| pattern.split('|'))
         .filter_map(|alt| {
@@ -2208,9 +2223,10 @@ fn search_names(label: &str) -> Vec<String> {
             let name = parts.next()?;
             let simple = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 && parts.all(|p| DEFINERS.contains(&p) || MODIFIERS.contains(&p));
-            simple.then(|| name.to_ascii_lowercase())
+            simple.then(|| name.to_string())
         })
-        .collect()
+        .collect();
+    Names { words, ignore_case }
 }
 
 /// The words of a command line with their quotes removed: `rg -n "fn foo" src` is `rg`, `-n`, `fn foo`, `src`.
@@ -2502,7 +2518,7 @@ mod tests {
             .map(|n| format!("src/a.rs:{n}:{}", "€".repeat(400)))
             .collect::<Vec<_>>()
             .join("\n");
-        let (out, _, _) = grep(&raw, &[]).unwrap();
+        let (out, _, _) = grep(&raw, &Names::default()).unwrap();
         assert!(out.contains('…'));
     }
 
@@ -2667,7 +2683,7 @@ mod tests {
     #[test]
     fn grep_states_the_total_match_count() {
         let raw = "src/a.rs:12:let x = 1;\nsrc/a.rs:40:let y = 2;\nsrc/b.rs:7:fn z() {}\n";
-        let (out, _, _) = grep(raw, &[]).unwrap();
+        let (out, _, _) = grep(raw, &Names::default()).unwrap();
         assert!(out.starts_with("3 matches in 2 files\n"), "{out}");
     }
 
@@ -2934,7 +2950,7 @@ mod tests {
     #[test]
     fn grep_groups_by_file() {
         let raw = "src/a.rs:12:let x = 1;\nsrc/a.rs:40:let y = 2;\nsrc/b.rs:7:fn z() {}\n";
-        let (out, _, _) = grep(raw, &[]).unwrap();
+        let (out, _, _) = grep(raw, &Names::default()).unwrap();
         assert_eq!(out.matches("src/a.rs").count(), 1);
         assert!(out.contains("\n12:let x = 1;\n"), "{out}");
         assert!(out.contains("src/b.rs\n7:fn z() {}\n"), "{out}");
@@ -3000,12 +3016,12 @@ mod tests {
             raw.push_str(&format!("big.rs:{i}:hit {i}\n"));
         }
         raw.push_str("late.rs:3:needle\nlate2.rs:9:needle\n");
-        let (out, hidden, clipped) = grep(&raw, &[]).unwrap();
+        let (out, hidden, clipped) = grep(&raw, &Names::default()).unwrap();
         assert!(clipped && hidden == 15, "{out}");
         assert!(out.contains("big.rs (25 of 40)") && out.contains("\nlate.rs\n3:needle\n") && out.contains("9:needle"), "{out}");
         // The cap counts file names too, so the digest stays under the 400-line bound that would cut its middle.
         let many: String = (0..400).map(|i| format!("f{i}.rs:1:x\n")).collect();
-        let (out, hidden, _) = grep(&many, &[]).unwrap();
+        let (out, hidden, _) = grep(&many, &Names::default()).unwrap();
         assert_eq!(hidden, 400 - GREP_LINES / 2);
         assert!(out.contains(&format!("\nf{}.rs\n1:x\n[qx] +{hidden} more files with matches (cap reached)\n", GREP_LINES / 2 - 1)), "{out}");
         assert!(out.lines().count() < 400, "{out}");
@@ -3014,18 +3030,18 @@ mod tests {
     #[test]
     fn grep_leaves_context_binary_and_separator_output_to_generic_compaction() {
         let m = "a.txt:1:foo\na.txt:2:foo\nb.txt:3:foo\n";
-        assert!(grep(m, &[]).is_some());
+        assert!(grep(m, &Names::default()).is_some());
         for extra in ["a.txt-4-context line\n", "Binary file c.bin matches\n", "--\n"] {
             let raw = format!("{m}{extra}");
             // `--` alone is a harmless group separator; context and binary lines would be dropped silently
-            assert_eq!(grep(&raw, &[]).is_some(), extra == "--\n", "{extra:?}");
+            assert_eq!(grep(&raw, &Names::default()).is_some(), extra == "--\n", "{extra:?}");
         }
     }
 
     #[test]
     fn grep_groups_rg_output_without_line_numbers() {
         let raw = "src\\a.rs:let x = 1; // a: b\nsrc\\a.rs:let y = 2;\nC:\\w\\b.rs:fn z() {}\nsrc\\a.rs:  \n";
-        let (out, _, _) = grep(raw, &[]).unwrap();
+        let (out, _, _) = grep(raw, &Names::default()).unwrap();
         assert_eq!(out.matches("src\\a.rs\n").count(), 1, "{out}");
         assert!(out.contains("  let x = 1; // a: b") && out.contains("C:\\w\\b.rs\n  fn z() {}\n"), "{out}");
         // `grep -c` / `-l` / prose are not matches
@@ -3038,7 +3054,7 @@ mod tests {
         let (p, n, c) = split_match("a.log:2024-01-01 12:30:45 ERROR x").unwrap();
         assert_eq!((p, n, c), ("a.log", "", "2024-01-01 12:30:45 ERROR x"));
         let raw: String = (0..100).map(|i| format!("logs/app.log:2024-01-01 12:{:02}:45 ERROR x\n", i % 60)).collect();
-        let (out, _, _) = grep(&raw, &[]).unwrap();
+        let (out, _, _) = grep(&raw, &Names::default()).unwrap();
         assert!(out.contains("logs/app.log (25 of 100)") && !out.contains(".log:2024-01-01 12"), "{out}");
     }
 
@@ -3101,7 +3117,7 @@ mod tests {
     fn a_bare_timestamp_is_not_a_grep_location() {
         assert!(split_match("2024-01-01 12:30:45 ERROR x").is_none());
         let raw: String = (0..60).map(|i| format!("2024-01-01 12:{i:02}:45 ERROR x\n")).collect();
-        assert!(grep(&raw, &[]).is_none_or(|(o, _, _)| !o.contains("2024-01-01 12 (")));
+        assert!(grep(&raw, &Names::default()).is_none_or(|(o, _, _)| !o.contains("2024-01-01 12 (")));
         // a path with a space and a separator is still a path
         assert_eq!(split_match("My Docs/a.txt:3:x").map(|m| m.0), Some("My Docs/a.txt"));
     }
@@ -3483,18 +3499,18 @@ mod tests {
     #[test]
     fn grep_drops_the_indentation_of_a_match_but_keeps_its_line_number() {
         let raw = "src/a.rs:12:        let x = 1;\nsrc/a.rs:40:\tlet y = 2;\nsrc/b.rs:7:    fn z() {}\n";
-        let (out, _, _) = grep(raw, &[]).unwrap();
+        let (out, _, _) = grep(raw, &Names::default()).unwrap();
         assert!(out.contains("\n12:let x = 1;\n") && out.contains("\n40:let y = 2;\n") && out.contains("\n7:fn z() {}\n"), "{out}");
     }
 
     #[test]
     fn grep_shows_the_same_text_of_one_file_once_with_every_line_number() {
         let raw = "src/a.rs:3:fn twin() {\nsrc/a.rs:9:let x = 1;\nsrc/a.rs:20:    fn twin() {\nsrc/b.rs:4:fn twin() {\nsrc/a.rs:31:fn twin() {\n";
-        let (out, hidden, clipped) = grep(raw, &[]).unwrap();
+        let (out, hidden, clipped) = grep(raw, &Names::default()).unwrap();
         assert_eq!(out, "5 matches in 2 files\nsrc/a.rs\n3,20,31:fn twin() { (x3)\n9:let x = 1;\nsrc/b.rs\n4:fn twin() {\n");
         assert!(hidden == 0 && !clipped);
         // Without line numbers only a repeat right after its twin folds: a line between them keeps the order.
-        let (out, _, _) = grep("a.txt:dup\na.txt:dup\na.txt:other\na.txt:dup\n", &[]).unwrap();
+        let (out, _, _) = grep("a.txt:dup\na.txt:dup\na.txt:other\na.txt:dup\n", &Names::default()).unwrap();
         assert_eq!(out, "4 matches in 1 files\na.txt\n  dup (x2)\n  other\n  dup\n");
     }
 
@@ -3585,7 +3601,7 @@ mod tests {
     fn a_search_hit_cut_at_500_chars_is_flagged_and_keeps_its_tail() {
         let hit = |n: usize| format!("src/a.rs:{n}:{}needle_here{}", "x".repeat(1215), "y".repeat(300));
         let raw = format!("{}\n{}\nsrc/b.rs:3:short\n", hit(1), hit(2));
-        let (out, _, clipped) = grep(&raw, &[]).unwrap();
+        let (out, _, clipped) = grep(&raw, &Names::default()).unwrap();
         assert!(clipped, "a cut hit must make the digest lossy so it is spooled");
         assert!(out.contains(&"x".repeat(200)) && out.contains(&"y".repeat(200)) && out.contains(" … "), "head and tail stay: {out}");
         assert!(out.contains("long lines cut") && !out.contains("full text"), "{out}");
