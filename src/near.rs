@@ -40,10 +40,16 @@ fn find(cwd: &Path, missing: &str, max: usize, home: Option<&Path>) -> Vec<Strin
         .unwrap_or_else(|| Path::new(target.file_name().unwrap_or_default()));
     let rel = slash(rel);
     let probe = Probe::new(&rel);
-    let seen = AtomicUsize::new(0);
-    let (parts, _) = crate::fsops::walk_files(&root, false, Part::default, |part, path, _| probe.visit(part, &root, path, &seen));
-
-    let mut hits: Vec<Hit> = parts.into_iter().flat_map(|p| p.hits).collect();
+    let scan = |from: &Path| -> Vec<Hit> {
+        let seen = AtomicUsize::new(0);
+        let (parts, _) = crate::fsops::walk_files(from, false, Part::default, |part, path, _| probe.visit(part, &root, path, &seen));
+        parts.into_iter().flat_map(|p| p.hits).collect()
+    };
+    // Most mistakes are in a folder that exists: read that one first, the whole tree only when it has nothing.
+    let mut hits = deep.filter(|d| *d != root && d.starts_with(&root)).map_or_else(Vec::new, &scan);
+    if hits.is_empty() {
+        hits = scan(&root);
+    }
     // A file of the same name with another extension counts only in the nearest folder that has one.
     let nearest = hits.iter().filter(|h| h.same_stem).map(|h| h.score).min();
     hits.retain(|h| !h.same_stem || Some(h.score) == nearest);
@@ -133,8 +139,8 @@ struct Probe<'a> {
     dir: &'a str,
     name: &'a str,
     stem: &'a str,
-    /// Most edits a path may differ by: a fifth of its length (two at least), and no more than half the
-    /// letters of its name, so a short name never matches a stranger.
+    /// Most edits a path may differ by: a fifth of its length (two at least), and no more than a third of
+    /// the letters of its name, so a short name never matches a stranger.
     limit: usize,
 }
 
@@ -157,7 +163,7 @@ impl<'a> Probe<'a> {
     fn new(rel: &'a str) -> Self {
         let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
         let stem = split_ext(name).0;
-        let limit = std::cmp::min((rel.len() / 5).max(2), stem.chars().count() / 2);
+        let limit = std::cmp::min((rel.len() / 5).max(2), stem.chars().count() / 3);
         Probe { rel, dir, name, stem, limit }
     }
 
@@ -286,10 +292,13 @@ pub fn notes(label: &str, cwd: Option<&Path>, code: i32, outputs: &[&str]) -> St
     'scan: for text in outputs {
         for line in text.lines() {
             match not_found_in(line) {
-                Some(Found::Path(p)) if !named.iter().any(|n| n == p) => {
-                    named.push(p.to_string());
-                    if named.len() == MAX_LOOKUPS {
-                        break 'scan;
+                Some(Found::Path(p)) => {
+                    let p = unescape(p);
+                    if !named.contains(&p) {
+                        named.push(p);
+                        if named.len() == MAX_LOOKUPS {
+                            break 'scan;
+                        }
                     }
                 }
                 Some(Found::Unnamed) => unnamed = true,
@@ -314,6 +323,15 @@ pub fn notes(label: &str, cwd: Option<&Path>, code: i32, outputs: &[&str]) -> St
         }
     }
     out
+}
+
+/// Python prints a Windows path with every backslash doubled; a UNC path, which starts with two, is left alone.
+fn unescape(p: &str) -> String {
+    if p.starts_with(r"\\") {
+        p.to_string()
+    } else {
+        p.replace(r"\\", r"\")
+    }
 }
 
 /// A cheap test that any line may be a not-found message, so a failing run without one costs almost nothing.
@@ -585,7 +603,18 @@ mod tests {
         let d = tree("unrelated");
         assert!(sug(&d, "zzz/qqqq.xyz").is_empty());
         assert!(sug(&d, "src/fsops/x.rs").is_empty());
+        // Two of four letters wrong is a different name, not a typo.
+        assert!(sug(&d, "src/fsops/near.rs").is_empty());
         assert!(sug(&d, "build/output.bin").is_empty());
+    }
+
+    #[test]
+    fn a_hit_in_the_nearest_existing_folder_ends_the_search() {
+        let d = tree("nearest-first");
+        touch(&d, "other/raed.rs");
+        assert_eq!(sug(&d, "src/fsops/raed.rs"), ["src/fsops/read.rs"]);
+        // With nothing near it there, the whole tree is read.
+        assert_eq!(sug(&d, "src/util/raed.rs"), ["other/raed.rs"]);
     }
 
     #[test]
@@ -770,6 +799,17 @@ mod tests {
             got,
             "[qx] src/raed.rs not found; did you mean: src/read.rs\n[qx] src/wirte.rs not found; did you mean: src/write.rs\n"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn python_s_doubled_backslashes_are_read_as_single() {
+        let d = tmp("pyslash");
+        touch(&d, "src/read.py");
+        let path = d.join("src").join("raed.py");
+        let err = format!("python: can't open file '{}': [Errno 2] No such file or directory\n", path.display().to_string().replace('\\', r"\\"));
+        let got = notes("python src/raed.py", Some(&d), 2, &[&err]);
+        assert_eq!(got, format!("[qx] {} not found; did you mean: src/read.py\n", path.display()));
     }
 
     #[test]
