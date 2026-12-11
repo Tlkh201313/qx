@@ -29,7 +29,7 @@ pub use mutate::patch_cli;
 use orient::*;
 pub use orient::detect_verify_plan;
 use outline::*;
-pub use outline::{diff_symbols_cli, outline_cli, slice_cli};
+pub use outline::{outline_cli, slice_cli};
 use path::*;
 use read::*;
 use search::*;
@@ -362,8 +362,6 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
     }
 }
 
-/// CLI form of a workspace scan op: its reply text, or with `--json` its structured value plus
-/// `duration_ms`. The `symbols` and `refs` CLI JSON carries no `op` or `bytes` key.
 pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Result<String, String> {
     let started = Instant::now();
     let base = match cwd {
@@ -375,7 +373,7 @@ pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Resu
     if !as_json {
         return Ok(reply.text);
     }
-    let map = reply.structured.as_object_mut().expect("scan ops reply with an object");
+    let map = reply.structured.as_object_mut().expect("fs ops reply with an object");
     if matches!(op, "symbols" | "refs") {
         map.remove("op");
         map.remove("bytes");

@@ -974,10 +974,8 @@ fn outline_cmd(rest: &[String]) -> i32 {
         Ok(l) => l,
         Err(code) => return code,
     };
-    finish("outline", || {
-        let limit = l.num("--limit", 200) as usize;
-        fsops::outline_cli(&l.pos, l.cwd(), l.text("--filter"), limit, l.on("--json")).map(|(out, raw, _)| (raw, out))
-    })
+    let limit = l.num("--limit", 200) as usize;
+    finish("outline", || fsops::outline_cli(&l.pos, l.cwd(), l.text("--filter"), limit, l.on("--json")))
 }
 
 /// `qx slice <file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]` (or `<file>:<symbol>`):
@@ -989,10 +987,8 @@ fn slice_cmd(rest: &[String]) -> i32 {
         Err(code) => return code,
     };
     let Some((file, symbol)) = file_symbol("slice", &l.pos) else { return 2 };
-    finish("slice", || {
-        let (context, limit) = (l.num("--context", 0) as usize, l.num("--limit", 500) as usize);
-        fsops::slice_cli(file, symbol, l.cwd(), context, limit, l.on("--json")).map(|(out, raw, _)| (raw, out))
-    })
+    let (context, limit) = (l.num("--context", 0) as usize, l.num("--limit", 500) as usize);
+    finish("slice", || fsops::slice_cli(file, symbol, l.cwd(), context, limit, l.on("--json")))
 }
 
 /// `qx orient [dir] [--json] [--cwd DIR] [--all]`: one-shot in-process repository orientation
@@ -1315,7 +1311,10 @@ fn diff_symbols_cmd(rest: &[String]) -> i32 {
         Ok(l) => l,
         Err(code) => return code,
     };
-    finish("diff-symbols", || fsops::diff_symbols_cli(l.arg(0), l.on("--staged"), l.cwd(), l.on("--json")).map(|(out, raw)| (raw, out)))
+    let rev = if l.on("--staged") { Some("--staged") } else { l.arg(0) };
+    finish("diff-symbols", || {
+        fsops::cli("diff_symbols", l.cwd(), serde_json::json!({ "pattern": rev }), l.on("--json")).map(|out| (stats::take_raw(), out))
+    })
 }
 
 /// `qx context [query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]`:

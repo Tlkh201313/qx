@@ -74,13 +74,7 @@ fn outline_dir(
     max_files: usize,
     all: bool,
 ) -> Result<Reply, FsError> {
-    let (buckets, _skipped, _capped) = walk_live(dir, all, Vec::new, |acc, p, _| {
-        if lang_for(p).is_some() {
-            acc.push(p.to_path_buf());
-        }
-    });
-    let mut files: Vec<PathBuf> = buckets.into_iter().flatten().collect();
-    files.sort_by_key(|a| root.display(a));
+    let files = outlinable_files(root, dir, all);
     let mut out = String::new();
     let mut file_objs = Vec::new();
     let mut total_symbols = 0usize;
@@ -136,6 +130,17 @@ fn outline_dir(
     })
 }
 
+fn outlinable_files(root: &Root, dir: &Path, all: bool) -> Vec<PathBuf> {
+    let (buckets, _, _) = walk_live(dir, all, Vec::new, |acc, p, _| {
+        if lang_for(p).is_some() {
+            acc.push(p.to_path_buf());
+        }
+    });
+    let mut files: Vec<PathBuf> = buckets.into_iter().flatten().collect();
+    files.sort_by_key(|a| root.display(a));
+    files
+}
+
 /// CLI entrypoint backing `qx outline <path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]`.
 pub fn outline_cli(
     paths: &[String],
@@ -143,7 +148,7 @@ pub fn outline_cli(
     filter: Option<&str>,
     limit: usize,
     as_json: bool,
-) -> Result<(String, usize, usize), String> {
+) -> Result<(usize, String), String> {
     let started = Instant::now();
     let base = match cwd {
         Some(c) => c.to_path_buf(),
@@ -158,14 +163,7 @@ pub fn outline_cli(
         let resolved = root.resolve_read(raw).map_err(|e| e.message)?;
         let md = fs::metadata(&resolved).map_err(|e| format!("cannot read \"{raw}\": {e}"))?;
         if md.is_dir() {
-            let (buckets, _, _) = walk_live(&resolved, false, Vec::new, |acc, p, _| {
-                if lang_for(p).is_some() {
-                    acc.push(p.to_path_buf());
-                }
-            });
-            let mut dir_files: Vec<PathBuf> = buckets.into_iter().flatten().collect();
-            dir_files.sort_by_key(|a| root.display(a));
-            for p in dir_files.into_iter().take(MAX_OUTLINE_FILES) {
+            for p in outlinable_files(&root, &resolved, false).into_iter().take(MAX_OUTLINE_FILES) {
                 let disp = root.display(&p);
                 if let Some(fo) = outline_single_file(&root, &p, &disp, filter, limit)
                     .ok()
@@ -210,7 +208,7 @@ pub fn outline_cli(
         }
         s
     };
-    Ok((rendered, raw_bytes, total_symbols))
+    Ok((raw_bytes, rendered))
 }
 
 fn outline_single_file(
@@ -391,7 +389,7 @@ pub fn slice_cli(
     context: usize,
     limit: usize,
     as_json: bool,
-) -> Result<(String, usize, usize), String> {
+) -> Result<(usize, String), String> {
     let started = Instant::now();
     let base = match cwd {
         Some(c) => c.to_path_buf(),
@@ -483,7 +481,7 @@ pub fn slice_cli(
     } else {
         out.trim_end().to_string()
     };
-    Ok((rendered, bytes.len(), matches.len()))
+    Ok((bytes.len(), rendered))
 }
 
 // ------------------------------------------------------------ workspace symbols
@@ -1310,38 +1308,8 @@ pub(super) fn diff_symbols(root: &Root, args: &Value) -> Result<Reply, FsError> 
     let res = collect_diff_symbols(&root.cwd, rev, scope)?;
     crate::stats::note_raw(res.raw_diff_bytes);
     let text = render_diff_symbols(&res);
-    let structured = diff_symbols_json(&res, None);
+    let structured = diff_symbols_json(&res);
     Ok(Reply { text, structured, is_error: false })
-}
-
-/// CLI entrypoint backing `qx diff-symbols [rev] [--staged] [--json] [--cwd DIR]`.
-pub fn diff_symbols_cli(
-    rev: Option<&str>,
-    staged: bool,
-    cwd: Option<&Path>,
-    as_json: bool,
-) -> Result<(String, usize), String> {
-    let started = Instant::now();
-    let base = match cwd {
-        Some(c) => c.to_path_buf(),
-        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
-    };
-    let effective_rev = if staged {
-        Some("--staged")
-    } else {
-        rev.map(str::trim).filter(|s| !s.is_empty())
-    };
-    if let Some(r) = effective_rev {
-        validate_diff_rev(r).map_err(|e| e.message)?;
-    }
-    let res = collect_diff_symbols(&base, effective_rev, None).map_err(|e| e.message)?;
-    let rendered = if as_json {
-        serde_json::to_string(&diff_symbols_json(&res, Some(started.elapsed().as_millis() as u64)))
-            .map_err(|e| format!("json error: {e}"))?
-    } else {
-        render_diff_symbols(&res)
-    };
-    Ok((rendered, res.raw_diff_bytes))
 }
 
 fn run_git_capture(cwd: &Path, args: &[&str]) -> Result<String, FsError> {
@@ -1631,7 +1599,7 @@ fn render_diff_symbols(r: &DiffSymbolsResult) -> String {
     out.trim_end().to_string()
 }
 
-fn diff_symbols_json(r: &DiffSymbolsResult, duration_ms: Option<u64>) -> Value {
+fn diff_symbols_json(r: &DiffSymbolsResult) -> Value {
     let items: Vec<Value> = r
         .files
         .iter()
@@ -1660,7 +1628,7 @@ fn diff_symbols_json(r: &DiffSymbolsResult, duration_ms: Option<u64>) -> Value {
             })
         })
         .collect();
-    let mut obj = json!({
+    json!({
         "op": "diff_symbols",
         "rev": r.rev,
         "files": r.files.len(),
@@ -1669,11 +1637,7 @@ fn diff_symbols_json(r: &DiffSymbolsResult, duration_ms: Option<u64>) -> Value {
         "removed": r.total_removed,
         "bytes": r.raw_diff_bytes,
         "items": items,
-    });
-    if let (Some(ms), Value::Object(map)) = (duration_ms, &mut obj) {
-        map.insert("duration_ms".to_string(), json!(ms));
-    }
-    obj
+    })
 }
 
 // ------------------------------------------------------------ token-budgeted context packer

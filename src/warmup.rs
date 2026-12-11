@@ -5,20 +5,25 @@
 //! `QX_WARM=off` turns all of it off.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const TOOLS: &[&str] = &["git", "node", "cargo", "rg"];
 const IDLE_TICK: Duration = Duration::from_secs(10);
 
-/// `QX_WARM=off`: no warm-up of any kind, including the workspace read a call's `cwd` would start.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// No warm-up of any kind, including the workspace read a call's `cwd` would start: `QX_WARM=off`,
+/// or a process that never started it, such as a one-shot CLI call that exits before the read pays off.
 pub fn off() -> bool {
-    std::env::var("QX_WARM").ok().as_deref() == Some("off")
+    !STARTED.load(Ordering::Relaxed)
 }
 
 pub fn start() {
-    if off() {
+    if std::env::var("QX_WARM").ok().as_deref() == Some("off") {
         return;
     }
+    STARTED.store(true, Ordering::Relaxed);
     #[cfg(windows)]
     os::boost_process();
     let _ = std::thread::Builder::new().name("qx-warm".into()).spawn(|| {
