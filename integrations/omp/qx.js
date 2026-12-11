@@ -13,7 +13,10 @@
 // sent, so a result omp superseded, shook out or another extension cut down is never counted, and a
 // read omp would treat as a newer copy of the one holding the lines (same path and selector) is never
 // noted, because omp would then delete the text. A note whose lines later leave the conversation (a
-// compaction summarized them) is sent again as the text it replaced. `QX_READ_MEMORY=off` turns that off.
+// compaction summarized them) is sent as the text it replaced. That text is kept in this process only,
+// so a note found without it (the session was resumed, or qx lost track of the note) whose lines are
+// gone is sent as "lines ... were sent earlier and are no longer in this conversation; read <path>
+// again to get the text". `QX_READ_MEMORY=off` turns all of that off.
 // `session.compacting` adds `qx history --brief` to omp's compaction prompt, so a summary names the
 // commands already run. A live savings box below the editor shows `qx gain --line`.
 // Every path fails open: on any error or timeout omp keeps the original result.
@@ -114,6 +117,9 @@ async function digestRead(event, ctx, reads) {
 const READ_HEADER = /^\[([^\]\r\n]+)#[0-9A-Fa-f]{2,}\]$/;
 const NUMBERED_LINE = /^(\d+):(.*)$/s;
 const FOOTER_ROW = /^\[.*\]$/;
+// The second row of a note `check` writes, which is all that tells a saved note from any other read.
+const NOTE_ROW =
+  /^\[qx\] lines (\d+(?:-\d+)?(?:, \d+(?:-\d+)?)*) unchanged since your read \d+ calls ago; the text is above in this conversation\. Read it again to get the text\.$/;
 const INTERNAL_URI = /^[a-z][a-z0-9+.-]+:\/\//i;
 const REREAD_MIN_LINES = 8;
 const REREAD_MAX_CALLS = 100;
@@ -173,6 +179,26 @@ function parseRead(text) {
   return lines.size ? { file, header, lines, footer } : null;
 }
 
+// A note as `check` writes it: the read's header, the note row, then footer rows. Its file, header,
+// line ranges ("5-9, 30") and footer rows, or null when `text` is anything else.
+function parseNote(text) {
+  if (!text.includes("[qx] lines ")) return null;
+  const rows = text.split("\n");
+  const file = READ_HEADER.exec(rows[0])?.[1];
+  const ranges = rows.length > 1 ? NOTE_ROW.exec(rows[1])?.[1] : undefined;
+  if (file === undefined || ranges === undefined || !rows.slice(2).every((row) => FOOTER_ROW.test(row))) return null;
+  return { file, header: rows[0], ranges, footer: rows.slice(2) };
+}
+
+// Whether `has` holds for every line number in `ranges`, as `rangesOf` writes them.
+function everyLine(ranges, has) {
+  for (const part of ranges.split(", ")) {
+    const [from, to = from] = part.split("-").map(Number);
+    for (let n = from; n <= to; n++) if (!has(n)) return false;
+  }
+  return true;
+}
+
 // The reads in `held` (one file's, oldest first) that between them hold every line of `read`
 // identically, none sent before position `floor`, and the position of the newest; or null.
 function covering(held, read, floor) {
@@ -217,7 +243,9 @@ function rangesOf(numbers) {
 //
 // A note is checked against the snapshot before its request, but omp compacts when the turn ends and
 // keeps the recent tail, so the note can outlive the lines it points at. The next snapshot shows
-// that, and the note is then sent as the text it replaced.
+// that, and the note is then sent as the text it replaced. That text lives only in this process, so
+// a note found without it (the session was resumed, or the note outlived `RESTORE_MISSES` snapshots
+// of a prefix) whose lines are gone is turned into an instruction to read the file again instead.
 function readMemory() {
   // toolCallId -> { print, read } for the latest snapshot's plain reads, so a result that did not
   // change since the previous snapshot is not parsed again. `print` is a cheap fingerprint of its text.
@@ -243,7 +271,8 @@ function readMemory() {
 
   return {
     // Rebuilds the memory from the messages. Returns them with every note whose lines are no longer
-    // held put back to its text, or undefined when none needs it.
+    // held put back to its text (or, with no text to put back, made an instruction to read the file
+    // again), or undefined when none needs it.
     observe(messages, ctx) {
       if (!Array.isArray(messages)) return undefined;
       const calls = new Map();
@@ -251,6 +280,7 @@ function readMemory() {
       const nextByFile = new Map();
       const nextBases = new Set();
       const notes = new Map();
+      let saved;
       let at = 0;
       for (const m of messages) {
         if (m?.role === "assistant" && Array.isArray(m.content)) {
@@ -264,16 +294,26 @@ function readMemory() {
         if (m?.role !== "toolResult") continue;
         const here = at++;
         if (restores.has(m.toolCallId)) notes.set(m.toolCallId, m);
+        if (m.toolName !== "read" || m.isError) continue;
         const path = calls.get(m.toolCallId);
-        const plain = path === undefined || m.isError ? null : plainRead(path);
-        const text = plain ? textOf(m.content) : null;
+        const plain = path === undefined ? undefined : plainRead(path);
+        if (plain === null) continue;
+        const text = textOf(m.content);
         if (text === null) continue;
         const print = `${text.length}:${text.slice(0, 40)}:${text.slice(-40)}`;
         let hit = parsed.get(m.toolCallId);
-        if (hit?.print !== print) hit = { print, read: parseRead(text) };
+        if (hit?.print !== print) {
+          const read = parseRead(text);
+          hit = { print, read, note: read === null ? parseNote(text) : null };
+        }
         nextParsed.set(m.toolCallId, hit);
+        if (hit.note !== null) {
+          if (!restores.has(m.toolCallId)) (saved ??= []).push({ m, note: hit.note, path });
+          continue;
+        }
         const read = hit.read;
-        if (read === null) continue;
+        // A read whose call is not in the snapshot cannot be named or keyed, so it is no source.
+        if (read === null || plain === undefined) continue;
         read.at = here;
         read.sup = supersedeKey(plain);
         read.base = plain.base;
@@ -290,6 +330,13 @@ function readMemory() {
       owner = ctx?.agent?.id;
 
       let repaired;
+      for (const { m, note, path } of saved ?? []) {
+        const held = nextByFile.get(note.file) ?? [];
+        if (everyLine(note.ranges, (n) => held.some((r) => r.header === note.header && r.lines.has(n)))) continue;
+        const where = path ?? `${note.file}:${note.ranges.replaceAll(", ", ",")}`;
+        const gone = `[qx] lines ${note.ranges} were sent earlier and are no longer in this conversation; read ${where} again to get the text.`;
+        (repaired ??= new Map()).set(m, [{ type: "text", text: [note.header, gone, ...note.footer].join("\n") }]);
+      }
       for (const [id, made] of restores) {
         const m = notes.get(id);
         if (m === undefined) {
