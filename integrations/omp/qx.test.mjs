@@ -280,7 +280,7 @@ const noteOf = (from, to, ago, key = "docs/A.md", hash = "71CF") => ({
   content: [
     {
       type: "text",
-      text: `[${key}#${hash}]\n[qx] lines ${from}-${to} unchanged since your read ${ago} calls ago; the text is above in this conversation. Read the same range again to get it.`,
+      text: `[${key}#${hash}]\n[qx] lines ${from}-${to} unchanged since your read ${ago} calls ago; the text is above in this conversation. Read it again to get the text.`,
     },
   ],
 });
@@ -322,13 +322,27 @@ test("asking for the same path right after a note returns the text, then notes a
   assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
 });
 
-test("the escape hatch covers the same path only, and only for the next read", async () => {
+test("after a note, the next read of that file returns the text whatever its selector or path", async () => {
+  for (const [what, path, from, to, over] of [
+    ["a wider range", "docs/A.md:10-41", 10, 41],
+    ["a narrower range", "docs/A.md:12-30", 12, 30],
+    ["the whole file", "docs/A.md", 1, 50],
+    ["an absolute path", "C:/work/docs/A.md:10-40", 10, 40],
+  ]) {
+    const a = agent();
+    await a.result(readOf("docs/A.md:1-50", 1, 50));
+    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
+    assert.equal(await a.result(readOf(path, from, to, over)), undefined, what);
+    assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1), `${what}: notes again`);
+  }
+});
+
+test("the escape is spent by any read, so a read of another file brings the note back", async () => {
   const a = agent();
   await a.result(readOf("docs/A.md:1-50", 1, 50));
   assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 1));
-  assert.deepEqual(await a.result(readOf("docs/A.md:12-30", 12, 30)), noteOf(12, 30, 2));
   await a.result(readOf("docs/B.md:1-9", 1, 9, { key: "docs/B.md" }));
-  assert.deepEqual(await a.result(readOf("docs/A.md:12-30", 12, 30)), noteOf(12, 30, 4));
+  assert.deepEqual(await a.result(readOf("docs/A.md:10-40", 10, 40)), noteOf(10, 40, 3));
 });
 
 test("lines sent more than 40 tool calls ago are sent again", async () => {
