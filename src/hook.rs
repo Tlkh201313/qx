@@ -1530,6 +1530,15 @@ mod tests {
     }
 
     #[test]
+    fn exec_cuts_the_exit_code_to_eight_bits_like_bash() {
+        // 258 and 514 are 2 in bash, and 2 blocks the tool call; crash statuses and the like stay as they are.
+        for (exit, want) in [("255", 255), ("256", 0), ("258", 2), ("514", 2), ("65535", 255), ("65536", 65536), ("-1", -1)] {
+            let args = argv(&["--", "cmd.exe", "/d", "/c", "exit", exit]);
+            assert_eq!(exec_run(&args, None, |_| {}), (want, None), "exit {exit}");
+        }
+    }
+
+    #[test]
     fn exec_says_so_when_the_program_cannot_start_and_ends_127_like_bash() {
         let args = argv(&["--", "qx-no-such-program-4f1c"]);
         let (code, line) = exec_run(&args, None, |_| {});

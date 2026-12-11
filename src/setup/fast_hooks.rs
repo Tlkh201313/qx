@@ -13,6 +13,7 @@
 
 use super::jsonc::{self, Member};
 use crate::client::Client;
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -106,6 +107,11 @@ fn inside(path: &Path, root: &Path) -> bool {
     let lower = |p: &Path| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
     let root = lower(root);
     lower(path).strip_prefix(root.trim_end_matches('\\')).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// The home Git Bash uses: `HOME` when set and not empty, else `USERPROFILE`.
+pub fn bash_home(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    todo!()
 }
 
 /// [`git_bash_program`] for this machine.
@@ -662,6 +668,10 @@ mod tests {
             ("x --file=/c/x", "POSIX path argument"),
             ("node /c/Users/USER/hook.js || exit 0", "POSIX path argument"),
             ("mytool a /tmp/x", "POSIX path argument"),
+            ("mytool @/tmp/y", "POSIX path argument"),
+            ("mytool x=@/tmp/y", "POSIX path argument"),
+            (r"mytool '\\server\share'", "POSIX path argument"),
+            (r"mytool 'a\\b'", "POSIX path argument"),
         ];
         for (command, reason) in cases {
             assert_eq!(convert(command).unwrap_err(), *reason, "{command:?}");
@@ -675,11 +685,48 @@ mod tests {
     }
 
     #[test]
+    fn bash_looks_in_the_bin_folder_of_home_before_userprofile() {
+        let root = temp("home");
+        for file in ["git/usr/bin/x.exe", "ha/bin/dup.exe", "hb/bin/dup.exe"] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let (git, ha, hb) = (root.join("git"), root.join("ha"), root.join("hb"));
+        let env = |pairs: Vec<(&'static str, PathBuf)>| {
+            move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone().into_os_string())
+        };
+        let both = env(vec![("HOME", ha.clone()), ("USERPROFILE", hb.clone())]);
+        assert_eq!(bash_home(&both), Some(ha.clone()));
+        assert_eq!(bash_home(&env(vec![("USERPROFILE", hb.clone())])), Some(hb.clone()));
+        assert_eq!(bash_home(&env(vec![("HOME", PathBuf::new()), ("USERPROFILE", hb.clone())])), Some(hb.clone()));
+        assert_eq!(bash_home(&env(vec![])), None);
+        // The lookup goes by that home, so a hook finds the program bash would.
+        let find = |home: Option<PathBuf>| git_bash_program("dup", Some(&git), home.as_deref(), &[]);
+        assert_eq!(find(bash_home(&both)), Ok(ha.join("bin").join("dup.exe")));
+        assert_eq!(find(Some(hb.clone())), Ok(hb.join("bin").join("dup.exe")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn git_bash_rewrites_these_arguments_and_only_these() {
-        for rewritten in ["/c/x", "/tmp/x", "//x", "/", "--file=/c/x", "a,/b", "-I/c/inc", "PATH=/a:/b", "/usr/bin:/bin"] {
+        for rewritten in [
+            "/c/x", "/tmp/x", "//x", "/", "--file=/c/x", "a,/b", "-I/c/inc", "PATH=/a:/b", "/usr/bin:/bin",
+            // A path that starts after punctuation, from the start of the word or after the last `=`.
+            "@/tmp/y", "+/x", "!/x", "%/x", "^/x", "_/x", "#/x", "$/x", "&/x", "(/x", "{/x", "|/x", ";/x", "</x", "\"/x",
+            "__/x", "!!/x", "x=@/tmp/y", "--f=+/x", "a=b=@/y",
+            // Two backslashes become one.
+            r"\\server\share", r"a\\b", r"C:\\x", r"--f=\\y", r"\\",
+            // Punctuation only: Git Bash leaves `@@/x` alone, but the rule is simpler than that exception.
+            "@@/x",
+        ] {
             assert!(msys_rewrites(rewritten), "{rewritten}");
         }
-        for kept in ["C:/x", r"C:\x", "--f=C:/x", "https://x", "a=https://x/y", "./x", "a/b", "x:y", "-x", "--flag", "", "a=b", "C:/a;C:/b"] {
+        for kept in [
+            "C:/x", r"C:\x", "--f=C:/x", "https://x", "a=https://x/y", "./x", "a/b", "x:y", "-x", "--flag", "", "a=b", "C:/a;C:/b",
+            "-/x", "0/x", "a/x", "~/x", "*/x", "[/x", "a@/x", "-o@/x", "x=a/b", "--include/x", "-ab/x", "-1/x", "D:/x",
+            "x:/y", "a;/b", "file:///x", r"a\b", r"--f=C:\y",
+        ] {
             assert!(!msys_rewrites(kept), "{kept}");
         }
     }
