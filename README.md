@@ -485,6 +485,16 @@ Inside Claude Code (`CLAUDECODE=1`), output that fits the Bash tool's own limit
 (`BASH_MAX_OUTPUT_LENGTH`, 30000 characters) is never trimmed; test, build and
 status digests still apply.
 
+Claude Code starts a hook written as one command string (shell form) through Git Bash,
+about 90-130 ms on every run, and hooks run on every tool call. `qx setup claude --fast-hooks
+[--dry-run]` rewrites the shell-form hooks in `~\.claude\settings.json` whose command a
+shell would not change (plain words and quoted strings: no `$VAR`, `~`, pipe, `;`, `&&`,
+redirect or glob) into the exec form (`command` + `args`), which starts the program
+directly. A trailing `|| exit 0` or `|| true` ("never block the tool call") becomes
+`qx hook exec -- <program> ...`, which runs the program and exits 0 whatever it does. Every
+other byte of the file stays as it was, and the first run keeps a `.qx-bak`. `qx doctor`
+lists the hooks still in shell form under `[claude hooks]`.
+
 ### Codex
 
 `qx setup codex` writes `[mcp_servers.qx]` into `%CODEX_HOME%\config.toml`
