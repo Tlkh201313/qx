@@ -15,6 +15,7 @@ mod history;
 mod hook;
 mod index;
 mod mcp;
+mod near;
 mod npm;
 mod python;
 mod redact;
@@ -1006,12 +1007,11 @@ fn squeeze_cmd(rest: &[String]) -> i32 {
     }
     let started = Instant::now();
     let text = clean_text(String::from_utf8_lossy(&raw).into_owned());
-    let digest = squeeze(&label, &text, ratio, code);
-    let printed = digest.as_deref().unwrap_or(&text);
-    write_out(printed, "");
+    let printed = squeeze_reply(&label, &text, ratio, code, cwd.as_deref().map(Path::new));
+    write_out(&printed, "");
     record_stat(&label, started.elapsed().as_millis() as u64, code, raw.len(), printed.len());
     if let Some(dir) = cwd {
-        history::record_output(Path::new(&dir), &label, code, 0, &text, printed, None);
+        history::record_output(Path::new(&dir), &label, code, 0, &text, &printed, None);
     }
     0
 }
@@ -1386,6 +1386,14 @@ fn impact_cmd(rest: &[String]) -> i32 {
     })
 }
 
+/// What `qx squeeze` prints for `text`: its digest, or the text as it is.
+fn squeeze_reply<'a>(label: &str, text: &'a str, ratio: u64, code: i32, _cwd: Option<&Path>) -> std::borrow::Cow<'a, str> {
+    match squeeze(label, text, ratio, code) {
+        Some(d) => d.into(),
+        None => text.into(),
+    }
+}
+
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
     let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
@@ -1679,6 +1687,42 @@ mod tests {
         let green = squeeze("cargo test", &text, 100, 0).expect("the same text still shrinks");
         assert!(red.contains("panicked at") && green.contains("panicked at"), "{red}\n{green}");
         assert!(red.contains("seed_marker_7") && !green.contains("seed_marker_7"), "{red}\n{green}");
+    }
+
+    #[test]
+    fn squeeze_adds_a_did_you_mean_line_for_a_missing_path_of_a_failed_command() {
+        let d = std::env::temp_dir().join(format!("qx-squeeze-near-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::write(d.join("src/read.rs"), "x").unwrap();
+        let label = format!("cd \"{}\" && cat src/raed.rs", d.display());
+        let text = "cat: src/raed.rs: No such file or directory\n";
+        let note = "[qx] src/raed.rs not found; did you mean: src/read.rs\n";
+        assert_eq!(squeeze_reply(&label, text, 70, 1, None), format!("{text}{note}"));
+        assert_eq!(squeeze_reply(&label, text, 70, 0, None), text);
+        // The line comes whether or not the rest was digested, after it.
+        let hits: String = (1..=60).map(|n| format!("src/mod{}/file.rs:{n}:    let value = compute_something({n}, other_argument);\n", n % 4)).collect();
+        let text = format!("{hits}rg: src/raed.rs: No such file or directory\n");
+        let out = squeeze_reply("rg -n compute_something src src/raed.rs", &text, 100, 2, Some(&d));
+        assert!(out.len() < text.len() && out.contains("[qx] full output: ") && out.ends_with(note), "{out}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn near_prints_what_was_meant_and_exits_by_whether_anything_was_found() {
+        assert!(SUBCOMMANDS.contains(&"near"));
+        let d = std::env::temp_dir().join(format!("qx-near-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::write(d.join("src/read.rs"), "x").unwrap();
+        let dir = d.to_string_lossy().to_string();
+        assert_eq!(dispatch(&s(&["near", "src/raed.rs", "--cwd", &dir])), 0);
+        assert_eq!(dispatch(&s(&["near", "zzz/none.xyz", "--cwd", &dir])), 1);
+        assert_eq!(dispatch(&s(&["near", "src/read.rs", "--cwd", &dir])), 1);
+        for bad in [&["near"][..], &["near", "a", "b"], &["near", "a", "--max"], &["near", "a", "--bogus"]] {
+            assert_eq!(dispatch(&s(bad)), 2, "{bad:?}");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

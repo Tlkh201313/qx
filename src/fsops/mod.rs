@@ -502,6 +502,23 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_path_names_the_nearest_existing_ones() {
+        let dir = tmp("did-you-mean");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/read.rs"), "x\n").unwrap();
+        let first = |r: &Reply| r.text.lines().next().unwrap_or_default().to_string();
+        let r = invoke(&dir, "read", json!({"path": "src/raed.rs"}));
+        assert!(r.is_error && r.structured["code"] == "FS_NOT_FOUND", "{}", r.text);
+        assert_eq!(first(&r), "Error: cannot access \"src/raed.rs\": not found; did you mean: src/read.rs");
+        let r = invoke(&dir, "edit", json!({"path": "src/raed.rs", "old_string": "a", "new_string": "b"}));
+        assert_eq!(first(&r), "Error: cannot access \"src/raed.rs\": not found; did you mean: src/read.rs");
+        // Nothing near it: the message is what it was.
+        let r = invoke(&dir, "read", json!({"path": "zzz/qqqq.xyz"}));
+        assert_eq!(first(&r), "Error: cannot access \"zzz/qqqq.xyz\": not found");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_batch_cut_at_the_output_cap_names_the_ops_it_did_not_run_first() {
         let dir = tmp("batch-cap");
         fs::write(dir.join("big.txt"), ("x".repeat(60) + "\n").repeat(800)).unwrap();

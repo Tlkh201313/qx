@@ -776,3 +776,77 @@ test("QX_READ_MEMORY=off in either case keeps every read result", async () => {
     assert.equal(await a.result(readOf("docs/A.md:10-40", 10, 40)), undefined, value);
   }
 });
+
+// Stub `qx near <path> --cwd D`: it records its args; mode "ok" prints two paths, "many" prints five.
+writeFileSync(
+  join(dir, "near"),
+  `const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(join(dir, "ran"))}, "near\\n");
+fs.writeFileSync(${JSON.stringify(join(dir, "near.json"))}, JSON.stringify(process.argv.slice(2)));
+const m = fs.readFileSync(${JSON.stringify(join(dir, "mode"))}, "utf8");
+if (m === "fail") process.exit(1);
+if (m === "ok") process.stdout.write("src/read.rs\\nsrc/fsops/read.rs\\n");
+if (m === "many") process.stdout.write("a\\nb\\nc\\nd\\ne\\n");
+`,
+);
+const readError = (text, path = "src/raed.rs", over = {}) => ({
+  toolName: "read",
+  toolCallId: "t3",
+  input: { path },
+  content: [{ type: "text", text }],
+  isError: true,
+  ...over,
+});
+const nearArgs = () => JSON.parse(readFileSync(join(dir, "near.json"), "utf8"));
+
+test("tool_result adds the paths close to a read of a missing file", async () => {
+  setMode("ok");
+  const r = await fire("tool_result", readError("Path 'src/raed.rs' not found"), ctx);
+  assert.deepEqual(r, {
+    content: [{ type: "text", text: "Path 'src/raed.rs' not found\nDid you mean: src/read.rs, src/fsops/read.rs" }],
+  });
+  assert.deepEqual(nearArgs(), ["src/raed.rs", "--cwd", dir]);
+  // The path comes from the error text; failing that, from the input without its line selector.
+  await fire("tool_result", readError("File not found: src/other.rs", "src/raed.rs:10-20"), ctx);
+  assert.deepEqual(nearArgs(), ["src/other.rs", "--cwd", dir]);
+  await fire("tool_result", readError("ENOENT: no such file or directory, open 'x'", "src/raed.rs:raw"), ctx);
+  assert.deepEqual(nearArgs(), ["src/raed.rs", "--cwd", dir]);
+  setMode("many");
+  const r2 = await fire("tool_result", readError("Path 'x' not found", "x"), ctx);
+  assert.equal(r2.content[0].text, "Path 'x' not found\nDid you mean: a, b, c");
+});
+
+test("tool_result leaves a read that worked, any other error and a failing qx near alone", async () => {
+  setMode("ok");
+  clearRan();
+  for (const ev of [
+    readError("Path 'x' not found", "x", { isError: false }),
+    readError("Permission denied: x", "x"),
+    readError("Path 'x' not found", "x", { toolName: "write" }),
+    readError("Path 'x' not found", "x", { content: [{ type: "image", data: "" }] }),
+  ]) {
+    assert.equal(await fire("tool_result", ev, ctx), undefined, JSON.stringify(ev.content));
+  }
+  assert.equal(ran(), "", "qx near must not run");
+  for (const m of ["fail", "empty"]) {
+    setMode(m);
+    assert.equal(await fire("tool_result", readError("Path 'x' not found", "x"), ctx), undefined, m);
+  }
+});
+
+test("tool_result keeps the did-you-mean line qx squeeze adds to output it did not shrink", async () => {
+  const original = readFileSync(join(dir, "squeeze"), "utf8");
+  writeFileSync(
+    join(dir, "squeeze"),
+    `const input = require("node:fs").readFileSync(0, "utf8");
+process.stdout.write(input + "\\n[qx] src/raed.rs not found; did you mean: src/read.rs\\n");`,
+  );
+  try {
+    const body = "cat: src/raed.rs: No such file or directory";
+    const ev = bashEvent("cat src/raed.rs", { content: [{ type: "text", text: body + TRAILER }] });
+    const r = await fire("tool_result", ev, ctx);
+    assert.equal(r.content[0].text, `${body}\n[qx] src/raed.rs not found; did you mean: src/read.rs${TRAILER}`);
+  } finally {
+    writeFileSync(join(dir, "squeeze"), original);
+  }
+});

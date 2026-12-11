@@ -1836,6 +1836,21 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_command_naming_a_missing_path_gets_a_did_you_mean_line() {
+        let d = std::env::temp_dir().join(format!("qx-render-near-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/read.rs"), "x").unwrap();
+        let err = "cat: src/raed.rs: No such file or directory\n";
+        let t = render_text("cat src/raed.rs", &d, 1, "", err);
+        assert_eq!(t, format!("exit_code: 1\n[stderr]\n{err}[qx] src/raed.rs not found; did you mean: src/read.rs\n"));
+        // A passing run, and a missing path with nothing near it, get nothing.
+        assert!(!render_text("cat src/raed.rs", &d, 0, "", err).contains("did you mean"));
+        assert!(!render_text("cat zzz/qqqq.xyz", &d, 1, "", "cat: zzz/qqqq.xyz: No such file or directory\n").contains("did you mean"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn failing_stdout_only_has_no_stream_header() {
         let d = std::env::temp_dir();
         let t = render_text("somecmd --render-hdr-a", &d, 1, "only out a\n", "");
