@@ -62,7 +62,13 @@ pub fn git_bash_program(
     let Some(git) = git else { return Err("Git Bash not found") };
     if word.contains(['/', '\\']) {
         let program = PathBuf::from(word);
-        return if program.is_file() { Ok(program) } else { Err("program not found") };
+        return if !program.is_file() {
+            Err("program not found")
+        } else if inside(&program, git) {
+            Err("Git Bash tool")
+        } else {
+            Ok(program)
+        };
     }
     let git_dirs = [git.join("mingw64").join("bin"), git.join("usr").join("bin")];
     let dirs = git_dirs
@@ -723,6 +729,8 @@ mod tests {
         // A path is used as written.
         assert_eq!(find(&node.to_string_lossy()), Ok(node));
         assert_eq!(find(&root.join("tools").join("gone.exe").to_string_lossy()), Err("program not found"));
+        // Named by its path, a Git tool is still one: started outside Git Bash it globs its own arguments.
+        assert_eq!(find(&git.join("usr").join("bin").join("find.exe").to_string_lossy()), Err("Git Bash tool"));
         // Without Git, Claude Code picks some other shell: nothing is known.
         assert_eq!(git_bash_program("node", None, Some(&home), &path), Err("Git Bash not found"));
         // A relative PATH entry means a different folder for every cwd.

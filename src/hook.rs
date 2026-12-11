@@ -99,7 +99,7 @@ fn msys_env(
     program: &str,
     never_block: bool,
 ) -> Vec<(&'static str, OsString)> {
-    let unset = |key: &str| env(key).map_or(true, |v| v.is_empty());
+    let unset = |key: &str| env(key).is_none_or(|v| v.is_empty());
     let home = env("HOME").filter(|h| !h.is_empty()).or_else(|| env("USERPROFILE").filter(|h| !h.is_empty()));
     // Git's profile puts `<HOME>\bin` there whether or not the folder exists.
     let mut path = OsString::from(git.join("mingw64").join("bin"));
