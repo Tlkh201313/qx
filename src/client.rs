@@ -103,7 +103,10 @@ impl Client {
 
     /// The name the ledger files this client's calls under; `None` when qx cannot tell who called.
     pub fn ledger_key(self) -> Option<&'static str> {
-        None
+        match self {
+            Client::Generic => None,
+            c => Some(c.key()),
+        }
     }
 
     pub fn from_key(key: &str) -> Option<Client> {

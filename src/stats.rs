@@ -1,8 +1,9 @@
 //! The call ledger: one JSON line per `run`/`fs` call in `%LOCALAPPDATA%\qx\stats.jsonl`, read back by
 //! `qx gain`. It exists so decisions about speed and tokens come from real calls, not guesses.
 //!
-//! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes.
-//! Never arguments, paths or output. Writes happen on a background thread, so a call never waits for disk.
+//! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes,
+//! and the name of the client that called (`c`, absent when unknown). Never arguments, paths or output.
+//! Writes happen on a background thread, so a call never waits for disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
 
 use std::cell::Cell;
@@ -201,6 +202,9 @@ fn line(e: &Entry) -> String {
     if !e.flags.is_empty() {
         v["flags"] = serde_json::json!(e.flags);
     }
+    if let Some(c) = e.client {
+        v["c"] = serde_json::json!(c);
+    }
     format!("{v}\n")
 }
 
@@ -268,7 +272,7 @@ impl Row {
             code: v["code"].as_i64().unwrap_or(0),
             reply,
             unchanged: v["flags"] == "unchanged",
-            client: None,
+            client: v["c"].as_str().map(str::to_string),
         })
     }
 
@@ -399,7 +403,11 @@ fn scan(data: &str, floor: u64, all: bool) -> Scan {
             continue;
         }
         s.t.add(&r);
-        let c = s.clients.entry(r.client.clone().unwrap_or_else(|| UNKNOWN.to_string())).or_default();
+        let name = r.client.as_deref().unwrap_or(UNKNOWN);
+        let c = match s.clients.get_mut(name) {
+            Some(c) => c,
+            None => s.clients.entry(name.to_string()).or_default(),
+        };
         c.calls += 1;
         c.raw += r.raw;
         c.reply += r.reply;
@@ -419,8 +427,9 @@ fn sidecar(ledger: &std::path::Path) -> PathBuf {
 }
 
 /// Sidecar format. 2: `SCANS` claim no savings; an older sidecar still holds the bytes they scanned,
-/// so it reads as missing and the next append rebuilds it from the ledger.
-const TOTALS_V: u64 = 2;
+/// so it reads as missing and the next append rebuilds it from the ledger. 3: bench rows are totalled
+/// apart from the rest, which a version 2 sidecar mixes.
+const TOTALS_V: u64 = 3;
 
 fn read_totals(ledger: &std::path::Path) -> Option<Split> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar(ledger)).ok()?).ok()?;

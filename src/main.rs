@@ -463,7 +463,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
                         raw: text.len(),
                         reply: text.len(),
                         flags: "replay",
-                        client: None,
+                        client: ledger_client(),
                     });
                     return code;
                 }
@@ -735,19 +735,30 @@ fn record_stat(label: &str, ms: u64, code: i32, bytes_in: usize, bytes_out: usiz
         raw: bytes_in,
         reply: bytes_out,
         flags: "",
-        client: None,
+        client: ledger_client(),
     });
+}
+
+/// The client the ledger files a CLI run under: `QX_CLIENT`, else `CLAUDECODE=1`. It is only read, never
+/// made the session's client, which would change how `qx cat` and friends word their output.
+fn ledger_client() -> Option<&'static str> {
+    client::Client::detect(None, |k| std::env::var(k).ok()).ledger_key()
 }
 
 /// The window in seconds (0: everything), the format and whether bench rows count, from the
 /// arguments of `qx gain`.
 fn parse_gain(rest: &[String]) -> Option<(u64, stats::Format, bool)> {
-    let (mut since, mut fmt, mut bad) = (None, stats::Format::Text, false);
+    let (mut since, mut fmt, mut all, mut by_client, mut bad) = (None, stats::Format::Text, false, false, false);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--line" => fmt = stats::Format::Line,
             "--json" => fmt = stats::Format::Json,
+            "--all" => all = true,
+            "--by" => match it.next().map(String::as_str) {
+                Some("client") => by_client = true,
+                _ => bad = true,
+            },
             "--since" => match it.next().and_then(|s| stats::parse_since(s)) {
                 Some(s) => since = Some(s),
                 None => bad = true,
@@ -755,10 +766,14 @@ fn parse_gain(rest: &[String]) -> Option<(u64, stats::Format, bool)> {
             _ => bad = true,
         }
     }
+    // The per-client table is a text report: it has no one-line or JSON form.
+    if by_client && fmt != stats::Format::Text {
+        bad = true;
+    }
     if bad {
         return None;
     }
-    Some((since.unwrap_or(0), fmt, false))
+    Some((since.unwrap_or(0), if by_client { stats::Format::Clients } else { fmt }, all))
 }
 
 /// `qx gain [--since 7d] [--line|--json] [--all] [--by client]`: what the ledger holds, per tool and
@@ -1416,7 +1431,7 @@ USAGE
         println!("  qx {name} {usage}\n{:37}{about}", "");
     }
     println!(
-        r#"  qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
+        r#"  qx gain [--since 7d] [--line|--json] [--all] [--by client]  calls, timings and output savings per tool; --line: one-line summary; --by client: one row per agent CLI; --all: count qx's own benchmark rows (QX_CLIENT=bench) too (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
   qx check <program|command>         dry-run the safety gate
