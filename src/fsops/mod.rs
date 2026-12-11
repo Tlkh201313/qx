@@ -1419,4 +1419,20 @@ fn test_compute() {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn refs_find_a_word_beside_non_ascii_bytes_or_split_by_a_late_nul_but_not_inside_a_word() {
+        let dir = tmp("refs-non-ascii");
+        fs::write(dir.join("a.rs"), "pub fn target() {}\n").unwrap();
+        fs::write(dir.join("utf8.rs"), "fn one() { x·target(); }\nfn two() { étarget(); }\n").unwrap();
+        fs::write(dir.join("latin1.rs"), b"fn three() { x\xB7target(); }\n").unwrap();
+        let past_sniff = format!("// {}\n", "p".repeat(80)).repeat(110);
+        fs::write(dir.join("nul.rs"), format!("{past_sniff}fn four() {{ tar\0get(); }}\n")).unwrap();
+        let r = invoke(&dir, "refs", json!({ "pattern": "target" }));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["references"], 3, "{}", r.text);
+        assert!(r.text.contains("in one") && r.text.contains("in three") && r.text.contains("in four"), "{}", r.text);
+        assert!(!r.text.contains("in two"), "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -926,6 +926,13 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
     } else {
         fs_threads().min(files.len())
     };
+    let ascii_idents: HashMap<&[u8], usize> = needles
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(is_ascii_ident))
+        .map(|(i, n)| (n.as_bytes(), i))
+        .collect();
+    let ident_lens = ascii_idents.keys().fold(0u64, |m, k| m | 1 << k.len().min(63));
 
     let scan_one = |path: &Path| -> (usize, Vec<RefHit>) {
         let Some(lang) = lang_for(path) else {
@@ -945,9 +952,8 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
         if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
             return (0, Vec::new());
         }
-        // Fast exact-byte pre-filter skips >95% of non-matching files before symbol parsing.
         let found: Vec<usize> =
-            (0..needles.len()).filter(|&i| is_utf16 || contains_exact_bytes(&bytes, needles[i].as_bytes())).collect();
+            if is_utf16 { (0..needles.len()).collect() } else { needles_in(&bytes, needles, &ascii_idents, ident_lens) };
         if found.is_empty() {
             return (raw_len, Vec::new());
         }
@@ -1059,6 +1065,35 @@ fn contains_exact_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+fn is_ascii_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn needles_in(bytes: &[u8], needles: &[&str], ascii_idents: &HashMap<&[u8], usize>, ident_lens: u64) -> Vec<usize> {
+    // `decode_text` drops NULs (one can sit past the binary sniff), so the scan sees a word they split.
+    let joined: Vec<u8>;
+    let bytes = if bytes.contains(&0) {
+        joined = bytes.iter().copied().filter(|&b| b != 0).collect();
+        &joined[..]
+    } else {
+        bytes
+    };
+    let mut hit = vec![false; needles.len()];
+    if !ascii_idents.is_empty() {
+        for token in bytes.split(|&b| !is_ascii_ident(b)) {
+            if (ident_lens >> token.len().min(63)) & 1 == 0 {
+                continue;
+            }
+            if let Some(&i) = ascii_idents.get(token) {
+                hit[i] = true;
+            }
+        }
+    }
+    (0..needles.len())
+        .filter(|&i| hit[i] || (!ascii_idents.contains_key(needles[i].as_bytes()) && contains_exact_bytes(bytes, needles[i].as_bytes())))
+        .collect()
 }
 
 fn is_ident_char(c: char) -> bool {
