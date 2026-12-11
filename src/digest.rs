@@ -3330,11 +3330,11 @@ mod tests {
     fn grep_shows_the_same_text_of_one_file_once_with_every_line_number() {
         let raw = "src/a.rs:3:fn twin() {\nsrc/a.rs:9:let x = 1;\nsrc/a.rs:20:    fn twin() {\nsrc/b.rs:4:fn twin() {\nsrc/a.rs:31:fn twin() {\n";
         let (out, hidden, clipped) = grep(raw).unwrap();
-        assert_eq!(out, "5 matches in 2 files\nsrc/a.rs\n3,20,31:fn twin() {\n9:let x = 1;\nsrc/b.rs\n4:fn twin() {\n");
+        assert_eq!(out, "5 matches in 2 files\nsrc/a.rs\n3,20,31:fn twin() { (x3)\n9:let x = 1;\nsrc/b.rs\n4:fn twin() {\n");
         assert!(hidden == 0 && !clipped);
-        // Without line numbers there is nothing to merge into: each repeat stays a line.
-        let (out, _, _) = grep("a.txt:dup\na.txt:dup\na.txt:other\n").unwrap();
-        assert_eq!(out, "3 matches in 1 files\na.txt\n  dup\n  dup\n  other\n");
+        // Without line numbers only a repeat right after its twin folds: a line between them keeps the order.
+        let (out, _, _) = grep("a.txt:dup\na.txt:dup\na.txt:other\na.txt:dup\n").unwrap();
+        assert_eq!(out, "4 matches in 1 files\na.txt\n  dup (x2)\n  other\n  dup\n");
     }
 
     /// What the caller sees: the digest's two streams, or `None` (generic compaction keeps the text).
@@ -3575,5 +3575,134 @@ mod tests {
             assert!(file.lines().take_while(|x| !x.starts_with("tools\\")).any(|x| x == format!("{num}:{}", text.trim())), "{l}\n{}", d.stdout);
         }
         assert!(d.stdout.len() * 10 < raw.len() * 8, "{} of {}", d.stdout.len(), raw.len());
+    }
+
+    /// A search digest as `(header, lines under it)` per file, in the order printed.
+    fn search_files(out: &str) -> Vec<(&str, Vec<&str>)> {
+        let mut files: Vec<(&str, Vec<&str>)> = Vec::new();
+        for l in out.lines().skip(1).filter(|l| !l.starts_with("[qx]")) {
+            if l.starts_with("  ") || l.as_bytes()[0].is_ascii_digit() {
+                files.last_mut().expect(l).1.push(l);
+            } else {
+                files.push((l, Vec::new()));
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn a_search_digest_shows_every_file_before_any_file_shows_a_second_line() {
+        let raw: String = (0..30)
+            .flat_map(|f| (1..=50).map(move |n| format!("src/mod{f}/file{f}.rs:{n}:    let v{f}_{n} = {n};\n")))
+            .collect();
+        let d = digest("rg -n let", &raw, "", 0).unwrap();
+        assert!(d.stdout.starts_with("1500 matches in 30 files\n"), "{}", d.stdout);
+        let files = search_files(&d.stdout);
+        assert_eq!(files.len(), 30, "{}", d.stdout);
+        let counts: Vec<usize> = files.iter().map(|(_, lines)| lines.len()).collect();
+        let (most, least) = (counts.iter().max().unwrap(), counts.iter().min().unwrap());
+        assert!(*least >= 1 && most - least <= 1, "lines per file {counts:?}");
+        // Files keep their order, each says how many of its 50 matches show, and the trailer adds up.
+        for (f, (head, lines)) in files.iter().enumerate() {
+            assert_eq!(*head, format!("src/mod{f}/file{f}.rs ({} of 50)", lines.len()), "{}", d.stdout);
+            assert_eq!(lines[0], format!("1:let v{f}_1 = 1;"), "a file starts with its first match");
+        }
+        let shown: usize = counts.iter().sum();
+        assert!(d.stdout.contains(&format!("[qx] match cap reached: {} matches not shown\n", 1500 - shown)), "{}", d.stdout);
+        assert!(d.clipped && d.lossy());
+    }
+
+    #[test]
+    fn a_line_that_defines_the_searched_name_comes_first_in_its_file() {
+        let mut raw: String = (1..=60).map(|n| format!("src/engine/core.rs:{n}:    foo({n});\n")).collect();
+        raw.push_str("src/engine/core.rs:70:pub fn foo(x: u32) -> u32 {\n");
+        raw.push_str("src/engine/util.rs:3:    foo(1)\nsrc/engine/util.rs:9:    let y = foo(2);\nsrc/engine/util.rs:12:fn foo() {}\n");
+        for label in ["grep -rn foo src", "rg -n 'foo' src", "rg -n \"foo\\(\" src", "rg -n \\bfoo\\b", "grep -rnw foo .", "rg -n -e foo src", "rg -n -g *.rs foo", "grep -rn \"foo\\|bar\" src"] {
+            let d = digest(label, &raw, "", 0).unwrap_or_else(|| panic!("{label}"));
+            let files = search_files(&d.stdout);
+            assert_eq!(files[0].1[0], "70:pub fn foo(x: u32) -> u32 {", "{label}\n{}", d.stdout);
+            assert_eq!(files[0].0, "src/engine/core.rs (25 of 61)", "{label}");
+            assert_eq!(files[1].1[0], "12:fn foo() {}", "{label}\n{}", d.stdout);
+            assert_eq!(files[1].1[1..], ["3:foo(1)", "9:let y = foo(2);"], "{label}: the other lines keep their order");
+        }
+        // Not a plain name: nothing is a definition, so the file order stays.
+        for label in ["rg -n \"fo+\" src", "grep -rn \"foo.*bar\" src", "grep -rn . src"] {
+            let d = digest(label, &raw, "", 0).unwrap();
+            assert_eq!(search_files(&d.stdout)[0].1[0], "1:foo(1);", "{label}");
+        }
+    }
+
+    #[test]
+    fn definition_shapes_are_language_neutral_and_calls_are_not_definitions() {
+        let defs = [
+            "def foo(self):",
+            "pub(crate) async fn foo<T>(x: T) {",
+            "class Foo(Base):",
+            "export const foo = () => {",
+            "function foo(a, b) {",
+            "struct Foo {",
+            "interface Foo {",
+            "type Foo = u8;",
+            "impl Foo {",
+            "let foo = 1;",
+            "static FOO: u8 = 1;",
+            "#define FOO 1",
+            "macro_rules! foo {",
+            "foo = 3",
+            "foo: 3",
+            "FOO=1",
+        ];
+        for def in defs {
+            let raw = format!(
+                "src/engine/shape_case.rs:1:    foo(1);\nsrc/engine/shape_case.rs:2:    let r = foo(2);\nsrc/engine/shape_case.rs:3:    x.foo = 4;\nsrc/engine/shape_case.rs:9:{def}\nsrc/engine/other_case.rs:4:foo()\n"
+            );
+            let d = digest("grep -rni foo src", &raw, "", 0).unwrap_or_else(|| panic!("{def}"));
+            assert_eq!(search_files(&d.stdout)[0].1[0], format!("9:{def}"), "{def}\n{}", d.stdout);
+        }
+        let calls = ["foo();", "return foo;", "x.foo = 1;", "foo::bar();", "foo == 2", "// see fn bar and foo"];
+        let raw: String = calls.iter().enumerate().map(|(i, c)| format!("src/engine/shape_case.rs:{}:{c}\n", i + 1)).collect();
+        let d = digest("grep -rn foo src", &raw, "", 0).unwrap();
+        let lines = &search_files(&d.stdout)[0].1;
+        assert_eq!(lines.len(), calls.len(), "{}", d.stdout);
+        for (i, c) in calls.iter().enumerate() {
+            assert_eq!(lines[i], format!("{}:{c}", i + 1), "a call is not a definition");
+        }
+    }
+
+    #[test]
+    fn identical_consecutive_lines_of_a_file_fold_to_one_line_with_a_count() {
+        let mut bare = String::from("src/deep/a.rs:fn start() {\n");
+        for _ in 0..10 {
+            bare.push_str("src/deep/a.rs:    todo!()\n");
+        }
+        bare.push_str("src/deep/a.rs:fn end() {\nsrc/deep/b.rs:todo!()\n");
+        let d = digest("rg todo", &bare, "", 0).unwrap();
+        assert_eq!(d.stdout, "13 matches in 2 files\nsrc/deep/a.rs\n  fn start() {\n  todo!() (x10)\n  fn end() {\nsrc/deep/b.rs\n  todo!()\n");
+        // With line numbers the lines keep theirs, and every match still counts as shown.
+        let mut numbered = String::from("src/deep/a.rs:3:fn start() {\n");
+        for n in 11..=20 {
+            numbered.push_str(&format!("src/deep/a.rs:{n}:    }}\n"));
+        }
+        numbered.push_str("src/deep/b.rs:4:}\n");
+        let d = digest("rg -n }", &numbered, "", 0).unwrap();
+        assert_eq!(d.stdout, "12 matches in 2 files\nsrc/deep/a.rs\n3:fn start() {\n11,12,13,14,15,16,17,18,19,20:} (x10)\nsrc/deep/b.rs\n4:}\n");
+        assert!(!d.lossy(), "a fold hides nothing, so nothing is spooled");
+    }
+
+    #[test]
+    fn files_past_the_one_line_each_budget_are_counted_and_say_how_many_got_no_line() {
+        let raw: String = (0..300)
+            .flat_map(|f| (1..=3).map(move |n| format!("src/m{f}/f{f}.rs:{n}:fn f{f}_{n}() {{}}\n")))
+            .collect();
+        let d = digest("rg -n fn", &raw, "", 0).unwrap();
+        let files = search_files(&d.stdout);
+        let named = GREP_LINES / 2;
+        assert_eq!(files.len(), named, "{}", d.stdout);
+        assert!(files.iter().all(|(_, lines)| !lines.is_empty()), "a named file with no line: {}", d.stdout);
+        let shown: usize = files.iter().map(|(_, lines)| lines.len()).sum();
+        assert!(d.stdout.starts_with("900 matches in 300 files\n"), "{}", d.stdout);
+        assert!(d.stdout.contains(&format!("[qx] +{} more files with matches (cap reached)\n", 300 - named)), "{}", d.stdout);
+        assert!(d.stdout.contains(&format!("[qx] match cap reached: {} matches not shown\n", 900 - shown)), "{}", d.stdout);
+        assert!(d.stdout.lines().count() < 400, "{}", d.stdout.lines().count());
     }
 }
