@@ -463,6 +463,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
                         raw: text.len(),
                         reply: text.len(),
                         flags: "replay",
+                        client: ledger_client(),
                     });
                     return code;
                 }
@@ -734,18 +735,39 @@ fn record_stat(label: &str, ms: u64, code: i32, bytes_in: usize, bytes_out: usiz
         raw: bytes_in,
         reply: bytes_out,
         flags: "",
+        client: ledger_client(),
     });
 }
 
-/// `qx gain [--since 7d] [--line|--json]`: what the ledger holds, per tool and command; `--line` is the
-/// one-line summary for agent-CLI widgets, `--json` the same figures as an object.
-fn gain(rest: &[String]) -> i32 {
-    let (mut since, mut fmt, mut bad) = (None, stats::Format::Text, false);
+/// The client the ledger files a CLI run under: `QX_CLIENT`, else `OMPCODE=1`, else `CLAUDECODE=1`. It is
+/// only read, never made the session's client, which would change how `qx cat` and friends word their output.
+fn ledger_client() -> Option<&'static str> {
+    ledger_client_in(|k| std::env::var(k).ok())
+}
+
+fn ledger_client_in(env: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    // omp exports CLAUDECODE=1 into its bash as well, so `OMPCODE=1` has to be asked first.
+    let named = env("QX_CLIENT").as_deref().and_then(client::Client::from_key).is_some();
+    if !named && env("OMPCODE").as_deref() == Some("1") {
+        return client::Client::Omp.ledger_key();
+    }
+    client::Client::detect(None, env).ledger_key()
+}
+
+/// The window in seconds (0: everything), the format and whether bench rows count, from the
+/// arguments of `qx gain`.
+fn parse_gain(rest: &[String]) -> Option<(u64, stats::Format, bool)> {
+    let (mut since, mut fmt, mut all, mut by_client, mut bad) = (None, stats::Format::Text, false, false, false);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--line" => fmt = stats::Format::Line,
             "--json" => fmt = stats::Format::Json,
+            "--all" => all = true,
+            "--by" => match it.next().map(String::as_str) {
+                Some("client") => by_client = true,
+                _ => bad = true,
+            },
             "--since" => match it.next().and_then(|s| stats::parse_since(s)) {
                 Some(s) => since = Some(s),
                 None => bad = true,
@@ -753,11 +775,24 @@ fn gain(rest: &[String]) -> i32 {
             _ => bad = true,
         }
     }
-    if bad {
-        eprintln!("usage: qx gain [--since 7d|12h|30m] [--line|--json]");
-        return 2;
+    // The per-client table is a text report: it has no one-line or JSON form.
+    if by_client && fmt != stats::Format::Text {
+        bad = true;
     }
-    stats::report(since.unwrap_or(0), fmt)
+    if bad {
+        return None;
+    }
+    Some((since.unwrap_or(0), if by_client { stats::Format::Clients } else { fmt }, all))
+}
+
+/// `qx gain [--since 7d] [--line|--json] [--all] [--by client]`: what the ledger holds, per tool and
+/// command; `--line` is the one-line summary for agent-CLI widgets, `--json` the same figures as an object.
+fn gain(rest: &[String]) -> i32 {
+    let Some((since, fmt, all)) = parse_gain(rest) else {
+        eprintln!("usage: qx gain [--since 7d|12h|30m] [--line|--json] [--all] [--by client]");
+        return 2;
+    };
+    stats::report(since, fmt, all)
 }
 
 /// `qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]`: what ran in this repo and what
@@ -1405,7 +1440,7 @@ USAGE
         println!("  qx {name} {usage}\n{:37}{about}", "");
     }
     println!(
-        r#"  qx gain [--since 7d] [--line|--json]  calls, timings and output savings per tool; --line: one-line summary (QX_STATS=off stops recording)
+        r#"  qx gain [--since 7d] [--line|--json] [--all] [--by client]  calls, timings and output savings per tool; --line: one-line summary; --by client: one row per agent CLI; --all: count qx's own benchmark rows (QX_CLIENT=bench) too (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
                                      commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
   qx check <program|command>         dry-run the safety gate
@@ -1472,6 +1507,34 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_cli_run_in_omps_shell_is_filed_under_omp_not_claude_code() {
+        let with = |vars: &'static [(&'static str, &'static str)]| {
+            ledger_client_in(move |k| vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string()))
+        };
+        // omp exports CLAUDECODE=1 as well as OMPCODE=1 into its bash.
+        assert_eq!(with(&[("CLAUDECODE", "1"), ("OMPCODE", "1")]), Some("omp"));
+        assert_eq!(with(&[("OMPCODE", "1")]), Some("omp"));
+        // Claude Code alone, or an OMPCODE that is not exactly 1, stays what it was.
+        assert_eq!(with(&[("CLAUDECODE", "1")]), Some("claude-code"));
+        assert_eq!(with(&[("CLAUDECODE", "1"), ("OMPCODE", "0")]), Some("claude-code"));
+        // A client named on purpose beats both markers.
+        assert_eq!(with(&[("QX_CLIENT", "bench"), ("CLAUDECODE", "1"), ("OMPCODE", "1")]), Some("bench"));
+        assert_eq!(with(&[("QX_CLIENT", "codex"), ("OMPCODE", "1")]), Some("codex"));
+        assert_eq!(with(&[]), None);
+    }
+
+    #[test]
+    fn gain_takes_all_and_by_client_and_keeps_the_one_line_formats_to_the_totals() {
+        assert_eq!(parse_gain(&s(&[])), Some((0, stats::Format::Text, false)));
+        assert_eq!(parse_gain(&s(&["--all", "--since", "7d", "--line"])), Some((7 * 86_400, stats::Format::Line, true)));
+        assert_eq!(parse_gain(&s(&["--by", "client"])), Some((0, stats::Format::Clients, false)));
+        assert_eq!(parse_gain(&s(&["--by", "client", "--since", "12h"])), Some((12 * 3_600, stats::Format::Clients, false)));
+        for bad in [&["--by"][..], &["--by", "project"], &["--by", "client", "--line"], &["--json", "--by", "client"]] {
+            assert_eq!(parse_gain(&s(bad)), None, "{bad:?}");
+        }
     }
 
     #[test]

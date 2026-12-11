@@ -1,8 +1,9 @@
 //! The call ledger: one JSON line per `run`/`fs` call in `%LOCALAPPDATA%\qx\stats.jsonl`, read back by
 //! `qx gain`. It exists so decisions about speed and tokens come from real calls, not guesses.
 //!
-//! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes.
-//! Never arguments, paths or output. Writes happen on a background thread, so a call never waits for disk.
+//! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes,
+//! and the name of the client that called (`c`, absent when unknown). Never arguments, paths or output.
+//! Writes happen on a background thread, so a call never waits for disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
 
 use std::cell::Cell;
@@ -24,6 +25,8 @@ pub struct Entry {
     pub raw: usize,
     pub reply: usize,
     pub flags: &'static str,
+    /// The client behind the call, from `Client::ledger_key`; `None` when qx cannot tell.
+    pub client: Option<&'static str>,
 }
 
 thread_local! {
@@ -163,7 +166,7 @@ fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
         let mut data = Vec::new();
         if f.read_to_end(&mut data).is_ok() {
             if totals.is_none() {
-                totals = Some(scan(&String::from_utf8_lossy(&data), 0).t);
+                totals = Some(scan(&String::from_utf8_lossy(&data), 0, true).t);
             }
             if rotate {
                 let from = data.len() / 2;
@@ -198,6 +201,9 @@ fn line(e: &Entry) -> String {
     });
     if !e.flags.is_empty() {
         v["flags"] = serde_json::json!(e.flags);
+    }
+    if let Some(c) = e.client {
+        v["c"] = serde_json::json!(c);
     }
     format!("{v}\n")
 }
@@ -246,6 +252,7 @@ struct Row {
     raw: u64,
     reply: u64,
     unchanged: bool,
+    client: Option<String>,
 }
 
 impl Row {
@@ -265,7 +272,13 @@ impl Row {
             code: v["code"].as_i64().unwrap_or(0),
             reply,
             unchanged: v["flags"] == "unchanged",
+            client: v["c"].as_str().map(str::to_string),
         })
+    }
+
+    /// qx's own benchmark and test traffic, which `qx gain` leaves out unless asked.
+    fn is_bench(&self) -> bool {
+        self.client.as_deref() == Some("bench")
     }
 }
 
@@ -295,6 +308,16 @@ impl Totals {
         self.stub_reads += u64::from(r.unchanged);
     }
 
+    fn merge(&mut self, o: &Totals) {
+        self.calls += o.calls;
+        self.failed += o.failed;
+        self.raw_bytes += o.raw_bytes;
+        self.reply_bytes += o.reply_bytes;
+        self.cmd_raw_bytes += o.cmd_raw_bytes;
+        self.cmd_reply_bytes += o.cmd_reply_bytes;
+        self.stub_reads += o.stub_reads;
+    }
+
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "calls": self.calls, "failed": self.failed, "raw_bytes": self.raw_bytes, "reply_bytes": self.reply_bytes,
@@ -316,15 +339,63 @@ impl Totals {
     }
 }
 
+/// Totals of the traffic agents sent and of qx's own benchmark traffic, kept apart so the default
+/// figures can leave the second out. The sidecar holds both.
+#[derive(Default, Clone, PartialEq, Debug)]
+struct Split {
+    agents: Totals,
+    bench: Totals,
+}
+
+impl Split {
+    fn add(&mut self, r: &Row) {
+        let side = if r.is_bench() { &mut self.bench } else { &mut self.agents };
+        side.add(r);
+    }
+
+    /// The figures `qx gain` shows: agent traffic, plus the bench rows with `--all`.
+    fn shown(&self, all: bool) -> Totals {
+        let mut t = self.agents.clone();
+        if all {
+            t.merge(&self.bench);
+        }
+        t
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let mut v = self.agents.to_json();
+        v["bench"] = self.bench.to_json();
+        v
+    }
+
+    fn from_json(v: &serde_json::Value) -> Option<Split> {
+        Some(Split { agents: Totals::from_json(v)?, bench: Totals::from_json(&v["bench"])? })
+    }
+}
+
+/// What one client sent, for `qx gain --by client`.
+#[derive(Default)]
+struct Tally {
+    calls: u64,
+    raw: u64,
+    reply: u64,
+}
+
+/// What `--by client` calls a row that names no client.
+const UNKNOWN: &str = "unknown";
+
 /// Everything one pass over the ledger yields; the text report, `--line` and `--json` all read it.
 #[derive(Default)]
 struct Scan {
+    /// Per command, without the bench rows unless the scan was asked for them.
     groups: std::collections::HashMap<(String, String), Group>,
-    t: Totals,
+    clients: std::collections::HashMap<String, Tally>,
+    t: Split,
 }
 
-/// Aggregate every line at or after `floor` (unix seconds). Bad lines are skipped.
-fn scan(data: &str, floor: u64) -> Scan {
+/// Aggregate every line at or after `floor` (unix seconds). Bad lines are skipped. `all` keeps the
+/// bench rows in `groups`; `t` and `clients` always count them.
+fn scan(data: &str, floor: u64, all: bool) -> Scan {
     let mut s = Scan::default();
     for l in data.lines() {
         let Some(r) = Row::parse(l) else { continue };
@@ -332,6 +403,17 @@ fn scan(data: &str, floor: u64) -> Scan {
             continue;
         }
         s.t.add(&r);
+        let name = r.client.as_deref().unwrap_or(UNKNOWN);
+        let c = match s.clients.get_mut(name) {
+            Some(c) => c,
+            None => s.clients.entry(name.to_string()).or_default(),
+        };
+        c.calls += 1;
+        c.raw += r.raw;
+        c.reply += r.reply;
+        if r.is_bench() && !all {
+            continue;
+        }
         let g = s.groups.entry((r.tool, r.cmd)).or_default();
         g.ms.push(r.ms);
         g.raw += r.raw;
@@ -345,20 +427,21 @@ fn sidecar(ledger: &std::path::Path) -> PathBuf {
 }
 
 /// Sidecar format. 2: `SCANS` claim no savings; an older sidecar still holds the bytes they scanned,
-/// so it reads as missing and the next append rebuilds it from the ledger.
-const TOTALS_V: u64 = 2;
+/// so it reads as missing and the next append rebuilds it from the ledger. 3: bench rows are totalled
+/// apart from the rest, which a version 2 sidecar mixes.
+const TOTALS_V: u64 = 3;
 
-fn read_totals(ledger: &std::path::Path) -> Option<Totals> {
+fn read_totals(ledger: &std::path::Path) -> Option<Split> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar(ledger)).ok()?).ok()?;
     if v["v"] != TOTALS_V {
         return None;
     }
-    Totals::from_json(&v)
+    Split::from_json(&v)
 }
 
 /// Write the sidecar through a temp file and a rename, so a reader never sees half of it. Errors are
 /// ignored: totals are a convenience, never a reason to fail a call.
-fn write_totals(ledger: &std::path::Path, t: &Totals) {
+fn write_totals(ledger: &std::path::Path, t: &Split) {
     let side = sidecar(ledger);
     let tmp = side.with_extension("tmp");
     let mut v = t.to_json();
@@ -377,11 +460,13 @@ fn write_totals(ledger: &std::path::Path, t: &Totals) {
 }
 
 /// What `qx gain` prints.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Format {
     Text,
     Line,
     Json,
+    /// The text report's per-client table.
+    Clients,
 }
 
 fn now_secs() -> u64 {
@@ -438,18 +523,40 @@ fn format_json(t: &Totals, since_secs: u64) -> String {
     v.to_string()
 }
 
-/// Read the ledger from `since_secs` ago (0: everything) and print it as `fmt`. Returns the exit code.
-/// `Line` and `Json` never fail: a missing ledger reads as no calls. With no window they read only the
-/// sidecar of running totals (cheap, and not cut by rotation); a missing sidecar falls back to a scan.
-pub fn report(since_secs: u64, fmt: Format) -> i32 {
+/// Unix seconds a window of `since_secs` starts at (0: the whole ledger).
+fn floor_of(since_secs: u64) -> u64 {
+    if since_secs == 0 { 0 } else { now_secs().saturating_sub(since_secs) }
+}
+
+/// The figures behind `--line` and `--json`. With no window they come from the sidecar of running
+/// totals (cheap, and not cut by rotation); a missing sidecar falls back to a scan.
+fn totals_for(ledger: Option<&std::path::Path>, since_secs: u64, all: bool) -> Totals {
+    let side = if since_secs == 0 { ledger.and_then(read_totals) } else { None };
+    side.unwrap_or_else(|| {
+        let data = ledger.and_then(|p| std::fs::read_to_string(p).ok());
+        scan(data.as_deref().unwrap_or(""), floor_of(since_secs), all).t
+    })
+    .shown(all)
+}
+
+/// One row per client, the benchmark's last, as the `--by client` table.
+fn format_clients(clients: &std::collections::HashMap<String, Tally>) -> String {
+    let mut rows: Vec<_> = clients.iter().collect();
+    rows.sort_by(|(an, a), (bn, b)| (*an == "bench").cmp(&(*bn == "bench")).then(b.calls.cmp(&a.calls)).then(an.cmp(bn)));
+    let mut out = format!("  {:<14} {:>7} {:>12} {:>12} {:>6}\n", "client", "calls", "bytes in", "bytes out", "saved");
+    for (name, t) in rows {
+        let saved = if t.raw == 0 { 0 } else { (i128::from(t.raw) - i128::from(t.reply)) * 100 / i128::from(t.raw) };
+        out += &format!("  {:<14} {:>7} {:>12} {:>12} {:>5}%\n", name, t.calls, t.raw, t.reply, saved);
+    }
+    out
+}
+
+/// Read the ledger from `since_secs` ago (0: everything) and print it as `fmt`; `all` counts the
+/// bench rows too. Returns the exit code. `Line` and `Json` never fail: a missing ledger reads as no calls.
+pub fn report(since_secs: u64, fmt: Format, all: bool) -> i32 {
     let ledger = path();
-    let floor = if since_secs == 0 { 0 } else { now_secs().saturating_sub(since_secs) };
-    if fmt != Format::Text {
-        let side = if since_secs == 0 { ledger.as_deref().and_then(read_totals) } else { None };
-        let t = side.unwrap_or_else(|| {
-            let data = ledger.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
-            scan(data.as_deref().unwrap_or(""), floor).t
-        });
+    if matches!(fmt, Format::Line | Format::Json) {
+        let t = totals_for(ledger.as_deref(), since_secs, all);
         println!("{}", if fmt == Format::Line { format_line(&t) } else { format_json(&t, since_secs) });
         return 0;
     }
@@ -461,14 +568,24 @@ pub fn report(since_secs: u64, fmt: Format) -> i32 {
         println!("no stats yet: the qx server records every call from now on (QX_STATS=off stops it)");
         return 0;
     };
-    let Scan { groups, t: Totals { calls, failed, raw_bytes: raw, reply_bytes: reply, stub_reads: unchanged, .. } } = scan(&data, floor);
+    let Scan { groups, clients, t } = scan(&data, floor_of(since_secs), all);
+    let window = if since_secs == 0 { String::new() } else { format!(" (last {})", human(since_secs)) };
+    if fmt == Format::Clients {
+        println!("qx gain by client{window}");
+        print!("{}", format_clients(&clients));
+        return 0;
+    }
+    let Totals { calls, failed, raw_bytes: raw, reply_bytes: reply, stub_reads: unchanged, .. } = t.shown(all);
     let total_ms: u64 = groups.values().map(|g| g.ms.iter().sum::<u64>()).sum();
-    println!("qx gain{}", if since_secs == 0 { String::new() } else { format!(" (last {})", human(since_secs)) });
+    println!("qx gain{window}");
     println!("  calls      : {calls} ({failed} non-zero)");
     println!("  exec time  : {:.1}s", total_ms as f64 / 1000.0);
     println!("  output     : {} KiB -> {} KiB ({}% saved)", raw / 1024, reply / 1024, ((raw.saturating_sub(reply)) * 100).checked_div(raw).unwrap_or(0));
     if unchanged > 0 {
         println!("  re-reads   : {unchanged} answered with a one-line stub");
+    }
+    if !all && t.bench.calls > 0 {
+        println!("  bench      : {} calls of qx's own benchmarks left out (--all counts them)", t.bench.calls);
     }
     let mut rows: Vec<_> = groups.into_iter().collect();
     // Most reply bytes first: that is what the model pays for.
@@ -537,7 +654,7 @@ mod tests {
 
     #[test]
     fn a_line_carries_sizes_and_timings_but_nothing_else() {
-        let l = line(&Entry { tool: "run", key: "git".into(), ms: 12, code: 0, raw: 900, reply: 80, flags: "" });
+        let l = line(&Entry { tool: "run", key: "git".into(), ms: 12, code: 0, raw: 900, reply: 80, flags: "", client: None });
         let v: serde_json::Value = serde_json::from_str(l.trim()).unwrap();
         assert_eq!(v["tool"], "run");
         assert_eq!(v["cmd"], "git");
@@ -575,6 +692,11 @@ mod tests {
         dir.join("stats.jsonl")
     }
 
+    /// Every row of `data`, bench ones included.
+    fn totals(data: &str, floor: u64) -> Totals {
+        scan(data, floor, true).t.shown(true)
+    }
+
     #[test]
     fn counts_are_humanized() {
         assert_eq!(humanize(999), "999");
@@ -587,22 +709,22 @@ mod tests {
     #[test]
     fn the_line_shows_savings_and_hides_zero_stub_reads() {
         let data = ledger_row("run", 4000, 1000, "", 1) + &ledger_row("fs", 4000, 4000, "unchanged", 1);
-        let line = format_line(&scan(&data, 0).t);
+        let line = format_line(&totals(&data, 0));
         assert_eq!(line, "qx \u{25b8} \u{2212}38% \u{b7} 2k\u{2192}1.2k tok \u{b7} cmds \u{2212}75% \u{b7} 1 stub reads \u{b7} 2 calls");
-        let none = format_line(&scan(&ledger_row("run", 4000, 1000, "", 1), 0).t);
+        let none = format_line(&totals(&ledger_row("run", 4000, 1000, "", 1), 0));
         assert_eq!(none, "qx \u{25b8} \u{2212}75% \u{b7} 1k\u{2192}250 tok \u{b7} cmds \u{2212}75% \u{b7} 1 calls");
     }
 
     #[test]
     fn an_empty_ledger_has_no_calls_yet() {
-        assert_eq!(format_line(&scan("", 0).t), "qx \u{25b8} no calls yet");
-        assert_eq!(format_line(&scan("not json\n", 0).t), "qx \u{25b8} no calls yet");
+        assert_eq!(format_line(&totals("", 0)), "qx \u{25b8} no calls yet");
+        assert_eq!(format_line(&totals("not json\n", 0)), "qx \u{25b8} no calls yet");
     }
 
     #[test]
     fn since_drops_older_lines() {
         let data = ledger_row("run", 100, 10, "", 50) + &ledger_row("run", 200, 20, "", 150);
-        let t = scan(&data, 100).t;
+        let t = totals(&data, 100);
         assert_eq!((t.calls, t.raw_bytes, t.reply_bytes), (1, 200, 20));
     }
 
@@ -612,7 +734,7 @@ mod tests {
         std::fs::write(&p, ledger_row("run", 100, 10, "", 1)).unwrap();
         append(&p, ledger_row("run", 200, 20, "", 2).as_bytes());
         append(&p, ledger_row("fs", 300, 30, "unchanged", 3).as_bytes());
-        let t = read_totals(&p).unwrap();
+        let t = read_totals(&p).unwrap().shown(true);
         assert_eq!((t.calls, t.raw_bytes, t.reply_bytes, t.cmd_raw_bytes, t.stub_reads), (3, 600, 60, 300, 1));
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
@@ -624,7 +746,7 @@ mod tests {
         for _ in 0..10 {
             append_limited(&p, row.as_bytes(), 500);
         }
-        let t = read_totals(&p).unwrap();
+        let t = read_totals(&p).unwrap().shown(true);
         assert_eq!((t.calls, t.raw_bytes), (10, 1000));
         assert!(std::fs::metadata(&p).unwrap().len() < 10 * row.len() as u64, "the ledger was not cut");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
@@ -640,7 +762,7 @@ mod tests {
         let data = scan_row("cli", "impact", 7_000_000, 2000) + &scan_row("fs", "refs", 50_000, 100) + &ledger_row("run", 4000, 1000, "", 1);
         // A `run` of a program that happens to be called `context` (ConTeXt) keeps its savings.
         let data = data + &scan_row("run", "context", 50_000, 2000);
-        let t = scan(&data, 0).t;
+        let t = totals(&data, 0);
         assert_eq!((t.raw_bytes, t.reply_bytes, t.cmd_raw_bytes, t.cmd_reply_bytes), (56_100, 5100, 56_000, 5000));
     }
 
@@ -651,15 +773,102 @@ mod tests {
         let old = r#"{"calls":1,"failed":0,"raw_bytes":7000000,"reply_bytes":2000,"cmd_raw_bytes":7000000,"cmd_reply_bytes":2000,"stub_reads":0}"#;
         std::fs::write(sidecar(&p), old).unwrap();
         append(&p, ledger_row("run", 400, 100, "", 2).as_bytes());
-        let t = read_totals(&p).unwrap();
+        let t = read_totals(&p).unwrap().shown(true);
         assert_eq!((t.calls, t.raw_bytes, t.reply_bytes), (2, 2400, 2100));
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]
     fn a_json_object_carries_the_window() {
-        let v: serde_json::Value = serde_json::from_str(&format_json(&scan(&ledger_row("run", 8, 4, "", 1), 0).t, 604_800)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&format_json(&totals(&ledger_row("run", 8, 4, "", 1), 0), 604_800)).unwrap();
         assert_eq!((v["calls"].as_u64(), v["raw_bytes"].as_u64(), v["since_secs"].as_u64()), (Some(1), Some(8), Some(604_800)));
+    }
+
+    fn client_row(client: Option<&str>, tool: &str, raw: u64, reply: u64) -> String {
+        let c = client.map(|c| format!(",\"c\":\"{c}\"")).unwrap_or_default();
+        format!("{{\"ts\":1,\"tool\":\"{tool}\",\"cmd\":\"x\",\"ms\":1,\"code\":0,\"in\":{raw},\"out\":{reply}{c}}}\n")
+    }
+
+    /// Two bench reads, two Claude Code calls, one omp call and one row from before rows had a client.
+    fn mixed_ledger() -> String {
+        client_row(Some("bench"), "fs", 48_001, 48_001)
+            + &client_row(Some("bench"), "fs", 48_001, 48_001)
+            + &client_row(Some("claude-code"), "fs", 3000, 1000)
+            + &client_row(Some("claude-code"), "run", 1000, 500)
+            + &client_row(Some("omp"), "run", 1000, 200)
+            + &client_row(None, "run", 500, 100)
+    }
+
+    fn figures(t: Totals) -> (u64, u64, u64) {
+        (t.calls, t.raw_bytes, t.reply_bytes)
+    }
+
+    #[test]
+    fn a_line_names_the_client_only_when_it_is_known() {
+        let row = |client| {
+            let e = Entry { tool: "run", key: "git".into(), ms: 1, code: 0, raw: 9, reply: 3, flags: "", client };
+            serde_json::from_str::<serde_json::Value>(line(&e).trim()).unwrap()
+        };
+        assert_eq!(row(Some("bench"))["c"], "bench");
+        assert_eq!(row(Some("claude-code"))["c"], "claude-code");
+        assert!(row(None).get("c").is_none());
+    }
+
+    #[test]
+    fn totals_leave_bench_out_and_all_puts_it_back() {
+        let s = scan(&mixed_ledger(), 0, false);
+        // The old row has no client and stays in the default figures.
+        assert_eq!(figures(s.t.shown(false)), (4, 5500, 1800));
+        assert_eq!(figures(s.t.shown(true)), (6, 101_502, 97_802));
+        let rows = |s: &Scan| s.groups.values().map(|g| g.ms.len()).sum::<usize>();
+        assert_eq!(rows(&s), 4);
+        assert_eq!(rows(&scan(&mixed_ledger(), 0, true)), 6);
+    }
+
+    #[test]
+    fn by_client_has_a_row_per_client_with_unknown_in_order_and_bench_last() {
+        let table = format_clients(&scan(&mixed_ledger(), 0, false).clients);
+        let rows: Vec<Vec<&str>> = table.lines().skip(1).map(|l| l.split_whitespace().collect()).collect();
+        assert_eq!(
+            rows,
+            [
+                ["claude-code", "2", "4000", "1500", "62%"],
+                ["omp", "1", "1000", "200", "80%"],
+                ["unknown", "1", "500", "100", "80%"],
+                ["bench", "2", "96002", "96002", "0%"],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_widget_and_json_figures_leave_bench_out_unless_asked() {
+        let p = temp_ledger("widget");
+        std::fs::write(&p, mixed_ledger()).unwrap();
+        append(&p, client_row(Some("bench"), "run", 100, 100).as_bytes());
+        let (default, all) = (totals_for(Some(&p), 0, false), totals_for(Some(&p), 0, true));
+        assert_eq!(figures(default.clone()), (4, 5500, 1800));
+        assert_eq!(figures(all.clone()), (7, 101_602, 97_902));
+        assert!(format_line(&default).ends_with("4 calls"));
+        // Without the sidecar the same figures come from a scan of the ledger.
+        std::fs::remove_file(sidecar(&p)).unwrap();
+        assert_eq!((totals_for(Some(&p), 0, false), totals_for(Some(&p), 0, true)), (default, all));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_sidecar_from_before_the_bench_split_is_rebuilt_from_the_ledger() {
+        let p = temp_ledger("split");
+        std::fs::write(&p, mixed_ledger()).unwrap();
+        append(&p, client_row(Some("omp"), "run", 10, 10).as_bytes());
+        // Format 2 held one set of totals for every row; this stands in for it, with wrong figures.
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar(&p)).unwrap()).unwrap();
+        v["v"] = 2.into();
+        v["calls"] = 999.into();
+        std::fs::write(sidecar(&p), v.to_string()).unwrap();
+        append(&p, client_row(Some("bench"), "run", 5, 5).as_bytes());
+        let t = read_totals(&p).unwrap();
+        assert_eq!((t.agents.calls, t.bench.calls), (5, 3));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]

@@ -43,7 +43,9 @@ const extension = {};
 const { default: register } = await import("./qx.js");
 register({ registerTool: (tool) => (extension[tool.name.replace("mcp__qx__", "")] = tool) });
 
-const bridge = new QxBridge(exe);
+// QX_CLIENT=bench files the smoke run's calls apart from pi's in `qx gain`. The checks below read argument
+// names and the in-process tool list, which the client's wording does not change.
+const bridge = new QxBridge(exe, { QX_CLIENT: "bench" });
 const dir = mkdtempSync(join(tmpdir(), "qx-pi-smoke-"));
 try {
   const run = await bridge.call("run", { program: "pwd" });

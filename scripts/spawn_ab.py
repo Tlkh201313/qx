@@ -7,7 +7,8 @@ git status --short, python -c pass, node -e 1, and echo hi. echo has no
 exe on Windows, so the bare side is %COMSPEC% /c echo hi and the qx side
 is the in-process echo. Prints the SHA, the exe, per-case medians, min,
 max, qx-bare delta, error count, and captured byte count. qx runs with
-QX_FRESH=1 and QX_RUN_MEMORY=off so a replay cannot skip the child.
+QX_FRESH=1 and QX_RUN_MEMORY=off so a replay cannot skip the child, and
+QX_CLIENT=bench so its ledger rows stay out of `qx gain`.
 
 Exit 2 when --exe is missing or not a file, or git rev-parse HEAD fails.
 Exit 0 when every cell was attempted. A non-zero child is an error counted
@@ -86,11 +87,12 @@ def main():
         return 2
     print(f"sha {sha}", flush=True)
     print(f"exe {exe}", flush=True)
-    print("qx env QX_FRESH=1 QX_RUN_MEMORY=off", flush=True)
+    print("qx env QX_FRESH=1 QX_RUN_MEMORY=off QX_CLIENT=bench", flush=True)
     print(f"rule TAX when qx median - bare median >= {TAX_MS:.0f} and qx median > bare max", flush=True)
     qx_env = dict(os.environ)
     qx_env["QX_FRESH"] = "1"
     qx_env["QX_RUN_MEMORY"] = "off"
+    qx_env["QX_CLIENT"] = "bench"
     totals = {"errors": 0, "bare_bytes": 0, "qx_bytes": 0}
     print(
         f"{'case':22} {'bare':>8} {'bare_rng':>13} {'qx':>8} {'qx_rng':>13} {'delta':>8} {'err':>4} {'verdict':8}",

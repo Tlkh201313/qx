@@ -411,7 +411,17 @@ qx which npm                            # show the real binary / shim bypass
 qx doctor                               # why is this machine slow?
 $env:QX_STATS = 1; qx <cmd>             # record savings (captured runs)
 qx gain                                 # savings report
+qx gain --by client                     # the same, one row per agent CLI
 ```
+
+`qx gain` leaves qx's own benchmark traffic out of its totals and its `--line` summary. Every
+ledger row names the client that made the call when qx knows it (`claude-code`, `codex`, `omp`, `pi`,
+and so on, taken from `QX_CLIENT`, then the client's own name, then `CLAUDECODE=1`), and a run started
+with `QX_CLIENT=bench` is filed as `bench`: set it when you benchmark or test qx (`scripts/spawn_ab.py`
+does; the other scripts keep their calls out of the ledger with `QX_STATS=off`). `--by client` prints one row per client with its
+calls, bytes in, bytes out and percent saved, `bench` last; `--all` counts the bench rows in the
+totals too. Rows written before the client was recorded name none: `--by client` lists them as
+`unknown`, and they stay in the default totals.
 
 Flags: `--max-lines`, `--head`, `--tail`, `--timeout SECS`, `--cwd DIR`,
 `--shell cmd|bash|powershell`, `--capture`. `auto` picks the shell that can parse
