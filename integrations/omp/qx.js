@@ -12,7 +12,8 @@
 // returns the text. What the model holds is taken from omp's `context` event, the messages about to be
 // sent, so a result omp superseded, shook out or another extension cut down is never counted, and a
 // read omp would treat as a newer copy of the one holding the lines (same path and selector) is never
-// noted, because omp would then delete the text. `QX_READ_MEMORY=off` turns that off.
+// noted, because omp would then delete the text. A note whose lines later leave the conversation (a
+// compaction summarized them) is sent again as the text it replaced. `QX_READ_MEMORY=off` turns that off.
 // `session.compacting` adds `qx history --brief` to omp's compaction prompt, so a summary names the
 // commands already run. A live savings box below the editor shows `qx gain --line`.
 // Every path fails open: on any error or timeout omp keeps the original result.
@@ -82,10 +83,13 @@ function textOf(content) {
 }
 
 // The digest replacing a big data-file read result, or undefined to keep the original.
-async function digestRead(event, ctx) {
+async function digestRead(event, ctx, reads) {
   if (event?.toolName !== "read" || event.isError) return undefined;
   const path = event.input?.path;
   if (typeof path !== "string" || !DATA_FILE.test(path)) return undefined;
+  // omp counts a digest as a complete read of the file and blanks the earlier range reads of it in
+  // the digest's favour, so with one in the conversation the digest would delete exact text.
+  if (reads.holds(path, ctx)) return undefined;
   const original = textOf(event.content);
   if (original === null || original.length <= DATA_MIN_CHARS) return undefined;
   const cwd = ctx?.cwd || process.cwd();
@@ -113,6 +117,7 @@ const FOOTER_ROW = /^\[.*\]$/;
 const INTERNAL_URI = /^[a-z][a-z0-9+.-]+:\/\//i;
 const REREAD_MIN_LINES = 8;
 const REREAD_MAX_CALLS = 100;
+const RESTORE_MISSES = 3;
 
 // omp's read-selector grammar (`splitReadSelector` in pi-agent-core's compaction/utils.ts), so
 // `supersedeKey` is the key omp's `compaction.supersedeReads` groups results by.
@@ -168,6 +173,23 @@ function parseRead(text) {
   return lines.size ? { file, header, lines, footer } : null;
 }
 
+// The reads in `held` (one file's, oldest first) that between them hold every line of `read`
+// identically, none sent before position `floor`, and the position of the newest; or null.
+function covering(held, read, floor) {
+  const sources = new Set();
+  let newest = -1;
+  for (const [n, line] of read.lines) {
+    let src;
+    for (let i = held.length - 1; i >= 0 && src === undefined; i--) {
+      if (held[i].header === read.header && held[i].lines.has(n)) src = held[i];
+    }
+    if (src === undefined || src.lines.get(n) !== line || src.at < floor) return null;
+    sources.add(src);
+    newest = Math.max(newest, src.at);
+  }
+  return { sources, newest };
+}
+
 // "5-9, 30, 33-41" for the numbers given in file order.
 function rangesOf(numbers) {
   const parts = [];
@@ -192,6 +214,10 @@ function rangesOf(numbers) {
 // the read results the model will see: one that omp blanked or shook out, that another extension cut
 // down, or that a `/clear`, `/new`, branch or compaction dropped is not in it. A `tool_result` only
 // checks against the latest snapshot and never adds to it.
+//
+// A note is checked against the snapshot before its request, but omp compacts when the turn ends and
+// keeps the recent tail, so the note can outlive the lines it points at. The next snapshot shows
+// that, and the note is then sent as the text it replaced.
 function readMemory() {
   // toolCallId -> { print, read } for the latest snapshot's plain reads, so a result that did not
   // change since the previous snapshot is not parsed again. `print` is a cheap fingerprint of its text.
@@ -205,16 +231,26 @@ function readMemory() {
   // Header files that got a note and have not been read since: the next read of one returns the text,
   // whatever its selector, so a model answering a note is never sent a second one.
   const noted = new Set();
+  // Paths of the reads in the snapshot, for the digest of a data file to check.
+  let bases = new Set();
+  // toolCallId -> { note, content, read, missed } for every note made: its text as sent, the result it
+  // replaced, that result parsed, and the snapshots in a row without it. Side requests fire `context`
+  // with only a prefix of the conversation, so a note is forgotten only after several misses.
+  const restores = new Map();
   // The agent the snapshot is of. An advisor shares the runner and its tool calls reach the same
   // handlers, but its conversation is not the one in the snapshot.
   let owner;
 
   return {
+    // Rebuilds the memory from the messages. Returns them with every note whose lines are no longer
+    // held put back to its text, or undefined when none needs it.
     observe(messages, ctx) {
-      if (!Array.isArray(messages)) return;
+      if (!Array.isArray(messages)) return undefined;
       const calls = new Map();
       const nextParsed = new Map();
       const nextByFile = new Map();
+      const nextBases = new Set();
+      const notes = new Map();
       let at = 0;
       for (const m of messages) {
         if (m?.role === "assistant" && Array.isArray(m.content)) {
@@ -227,6 +263,7 @@ function readMemory() {
         }
         if (m?.role !== "toolResult") continue;
         const here = at++;
+        if (restores.has(m.toolCallId)) notes.set(m.toolCallId, m);
         const path = calls.get(m.toolCallId);
         const plain = path === undefined || m.isError ? null : plainRead(path);
         const text = plain ? textOf(m.content) : null;
@@ -240,23 +277,49 @@ function readMemory() {
         read.at = here;
         read.sup = supersedeKey(plain);
         read.base = plain.base;
+        nextBases.add(plain.base);
         let list = nextByFile.get(read.file);
         if (!list) nextByFile.set(read.file, (list = []));
         list.push(read);
       }
       parsed = nextParsed;
       byFile = nextByFile;
+      bases = nextBases;
       sent = at;
       since = 0;
       owner = ctx?.agent?.id;
+
+      let repaired;
+      for (const [id, made] of restores) {
+        const m = notes.get(id);
+        if (m === undefined) {
+          if (++made.missed >= RESTORE_MISSES) restores.delete(id);
+        } else if (textOf(m.content) !== made.note) {
+          // Blanked, shaken out, or another result under the same id: nothing of ours to put back.
+          restores.delete(id);
+        } else {
+          made.missed = 0;
+          if (covering(nextByFile.get(made.read.file) ?? [], made.read, -Infinity) === null) {
+            (repaired ??= new Map()).set(m, made.content);
+          }
+        }
+      }
+      return repaired && messages.map((m) => (repaired.has(m) ? { ...m, content: repaired.get(m) } : m));
     },
 
     forget() {
       parsed = new Map();
       byFile = new Map();
+      bases = new Set();
       sent = 0;
       since = 0;
       noted.clear();
+      restores.clear();
+    },
+
+    // Whether the snapshot holds a read of `path` (no selector).
+    holds(path, ctx) {
+      return ctx?.agent?.id === owner && bases.has(path);
     },
 
     // Every tool result of the agent counts, whatever the tool: the window measures how far back the
@@ -279,17 +342,9 @@ function readMemory() {
       // Each line must be held, identically and recently, by the newest read of this file version that
       // has it. Those reads are the ones the note leans on.
       const now = sent + since;
-      const sources = new Set();
-      let newest = -1;
-      for (const [n, line] of read.lines) {
-        let src;
-        for (let i = held.length - 1; i >= 0 && src === undefined; i--) {
-          if (held[i].header === read.header && held[i].lines.has(n)) src = held[i];
-        }
-        if (src === undefined || src.lines.get(n) !== line || src.at < now - REREAD_MAX_CALLS) return undefined;
-        sources.add(src);
-        newest = Math.max(newest, src.at);
-      }
+      const cover = covering(held, read, now - REREAD_MAX_CALLS);
+      if (cover === null) return undefined;
+      const { sources, newest } = cover;
       // A note is itself a newer read. omp blanks an older read of the same key, and a whole-file read
       // also blanks every range read of that path, so a note beside such a source would delete the
       // text the note points at.
@@ -299,7 +354,11 @@ function readMemory() {
       }
       noted.add(read.file);
       const note = `[qx] lines ${rangesOf(read.lines.keys())} unchanged since your read ${now - newest} calls ago; the text is above in this conversation. Read it again to get the text.`;
-      return { content: [{ type: "text", text: [read.header, note, ...read.footer].join("\n") }] };
+      const reply = [read.header, note, ...read.footer].join("\n");
+      if (typeof event.toolCallId === "string") {
+        restores.set(event.toolCallId, { note: reply, content: event.content, read, missed: 0 });
+      }
+      return { content: [{ type: "text", text: reply }] };
     },
   };
 }
@@ -416,7 +475,7 @@ export default function (pi) {
 
   pi.on("tool_result", async (event, ctx) => {
     try {
-      return (await squeezeBash(event, ctx)) ?? (await digestRead(event, ctx)) ?? reads.check(event, ctx);
+      return (await squeezeBash(event, ctx)) ?? (await digestRead(event, ctx, reads)) ?? reads.check(event, ctx);
     } catch {
       return undefined;
     } finally {
@@ -429,18 +488,19 @@ export default function (pi) {
   if (process.env.QX_READ_MEMORY?.toLowerCase() !== "off") {
     pi.on("context", (event, ctx) => {
       try {
-        reads.observe(event?.messages, ctx);
+        const messages = reads.observe(event?.messages, ctx);
+        return messages && { messages };
       } catch {
         // A memory that may be stale must not make notes.
         reads.forget();
+        return undefined;
       }
-      return undefined;
     });
   }
 
-  // qx never rewrites old messages; it only adds its command history to the compaction prompt.
+  // On compaction qx only adds its command history to the prompt. The read memory is left alone: the
+  // next snapshot shows a committed compaction, and omp also fires this for ones it never commits.
   pi.on("session.compacting", async (_event, ctx) => {
-    reads.forget();
     try {
       return await compactionContext(ctx);
     } catch {
