@@ -35,6 +35,18 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
+/// `qx hook exec -- <program> [args...]`: run `program` as a hook's command without a shell and
+/// exit 0 whatever it does, which is what a shell-form hook's trailing `|| exit 0` said.
+fn exec(args: &[String]) -> i32 {
+    todo!()
+}
+
+/// `exec` without the printing: `Err` is the one line to print on stderr. `stdio` may redirect the
+/// child's handles; it inherits all three otherwise.
+fn exec_in(args: &[String], stdio: impl FnOnce(&mut Command)) -> Result<(), String> {
+    todo!()
+}
+
 fn respond(event: &Value) -> Option<Value> {
     let tool = event["tool_name"].as_str()?;
     let input = event["tool_input"].as_object()?;
@@ -1394,6 +1406,54 @@ mod tests {
         assert!(ps.restricts("PowerShell", "GIT Push origin"));
         let any = Rules { patterns: vec!["*".into()], allow: vec![], rtk: false };
         assert!(any.restricts("Bash", "ls"));
+    }
+
+    fn argv(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn exec_exits_zero_whatever_the_program_exits_with() {
+        for code in ["0", "1", "2", "5"] {
+            let r = exec_in(&argv(&["--", "cmd.exe", "/d", "/c", "exit", code]), |_| {});
+            assert_eq!(r, Ok(()), "exit {code}");
+        }
+        assert_eq!(exec(&argv(&["--", "cmd.exe", "/d", "/c", "exit", "2"])), 0);
+    }
+
+    #[test]
+    fn exec_passes_stdin_in_and_stdout_back() {
+        let dir = std::env::temp_dir().join(format!("qx-hookexec-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, output) = (dir.join("in.txt"), dir.join("out.txt"));
+        std::fs::write(&input, "alpha\r\nbeta\r\n").unwrap();
+        let (i, o) = (std::fs::File::open(&input).unwrap(), std::fs::File::create(&output).unwrap());
+        // `findstr ^` copies every line of stdin; the child exits 1 when the text has no match.
+        let r = exec_in(&argv(&["--", "findstr", "^"]), |c| {
+            c.stdin(Stdio::from(i)).stdout(Stdio::from(o));
+        });
+        assert_eq!(r, Ok(()));
+        let text = std::fs::read_to_string(&output).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), ["alpha", "beta"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_reports_a_program_that_cannot_start_and_still_exits_zero() {
+        let line = exec_in(&argv(&["--", "qx-no-such-program-4f1c"]), |_| {}).unwrap_err();
+        assert!(line.starts_with("qx hook exec: qx-no-such-program-4f1c: "), "{line}");
+        assert_eq!(exec(&argv(&["--", "qx-no-such-program-4f1c"])), 0);
+    }
+
+    #[test]
+    fn exec_usage_errors_are_printed_not_blocking() {
+        let cases: [&[&str]; 5] = [&[], &["--"], &["rtk"], &["rtk", "--", "x"], &["-x", "--", "rtk"]];
+        for bad in cases {
+            let line = exec_in(&argv(bad), |_| {}).unwrap_err();
+            assert!(line.starts_with("usage: qx hook exec -- "), "{bad:?}: {line}");
+            assert_eq!(exec(&argv(bad)), 0);
+        }
     }
 
     /// Replays real commands (`QX_HOOK_CORPUS`: a JSON list of `{"tool", "command"}`) and writes

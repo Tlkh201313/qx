@@ -4,6 +4,7 @@
 //! module owns the mapping; each format lives in its own submodule so a comments-aware
 //! JSONC editor, a TOML block editor and a YAML block editor never share scope.
 
+pub mod fast_hooks;
 pub mod jsonc;
 pub mod pi;
 pub mod toml;
