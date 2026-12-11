@@ -78,7 +78,7 @@ fn main() {
 pub const SUBCOMMANDS: &[&str] = &[
     "help", "version", "doctor", "bench", "deploy", "setup", "hook", "gain", "history", "mcp", "serve", "which", "check",
     "policy", "audit", "proxy", "squeeze", "outline", "slice", "orient", "symbols", "refs", "patch", "verify",
-    "diff-symbols", "context", "impact",
+    "diff-symbols", "context", "impact", "near",
 ];
 
 fn dispatch(args: &[String]) -> i32 {
@@ -117,6 +117,7 @@ fn dispatch(args: &[String]) -> i32 {
         "diff-symbols" => diff_symbols_cmd(&args[1..]),
         "context" => context_cmd(&args[1..]),
         "impact" => impact_cmd(&args[1..]),
+        "near" => near_cmd(&args[1..]),
         "proxy" => run_cli(&args[1..], true),
         _ => run_cli(args, false),
     }
@@ -165,7 +166,7 @@ const ALL: (&str, Takes) = ("--all", Takes::Nothing);
 const SCAN_FLAGS: [(&str, Takes); 5] = [("--include|-i", Takes::Text("a glob pattern")), ("--limit|-n", Takes::Num), CWD, ALL, JSON];
 
 /// The subcommands `parse_line` reads, in `qx --help` order: name, usage, and what it does.
-const SUBCOMMAND_HELP: [(&str, &str, &str); 10] = [
+const SUBCOMMAND_HELP: [(&str, &str, &str); 11] = [
     ("outline", "<path>... [--filter TEXT] [--limit N] [--json] [--cwd DIR]", "code skeleton (functions, types, methods, headings) with start-end line spans"),
     ("slice", "<file> <symbol> [--context N] [--limit N] [--json] [--cwd DIR]", "slice only the named symbol's exact line span (also `<file>:<symbol>`)"),
     ("orient", "[dir] [--json] [--cwd DIR] [--all]", "one-shot repo orientation (stack, git, commands, dirs, entries, hotspots)"),
@@ -176,6 +177,7 @@ const SUBCOMMAND_HELP: [(&str, &str, &str); 10] = [
     ("diff-symbols", "[rev] [--staged] [--json] [--cwd DIR]", "semantic git diff mapping changed hunks to exact touched symbols and line deltas"),
     ("context", "[query|file|file:symbol] [--budget N] [--include GLOB] [--all] [--json] [--cwd DIR]", "one-shot token-budgeted AI context bundle (definitions, slices, callers, outline/orient)"),
     ("impact", "<symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]", "transitive caller blast-radius and affected test finder across workspace hops"),
+    ("near", "<path> [--max N] [--cwd DIR]", "existing paths close to one that does not exist (typo, other extension, other folder), one per line; exit 1 when there are none"),
 ];
 
 enum Val {
@@ -653,6 +655,9 @@ fn emit(out: exec::Outcome, o: &RunOpts, label: &str) -> i32 {
         return out.code;
     }
 
+    // Before compaction can cut the message that names the path.
+    let near = near::notes(label, o.cwd.as_deref(), out.code, &[&so, &se]);
+
     // Compaction or a digest that dropped content leaves the full text on disk, as the MCP path does,
     // so a slow or non-repeatable command never has to be re-run to see what was cut.
     let mut spool = None;
@@ -705,8 +710,9 @@ fn emit(out: exec::Outcome, o: &RunOpts, label: &str) -> i32 {
     if redactions > 0 {
         eprintln!("[qx] redacted {redactions} secret(s)");
     }
+    write_out("", &near);
 
-    record_stat(label, out.elapsed.as_millis() as u64, out.code, bytes_in, bytes_out);
+    record_stat(label, out.elapsed.as_millis() as u64, out.code, bytes_in, bytes_out + near.len());
 
     if let Some((dir, cmd, fp)) = HISTORY.get().filter(|_| !out.timed_out) {
         let reply = format!("{so}{se}");
@@ -977,7 +983,8 @@ fn which(names: &[String]) -> i32 {
 /// (an agent's native grep, glob or test run that exited `N`, default 0); the digest of it goes to stdout, with
 /// a line naming the file that holds the full text. Input the digest does not shrink is printed as it is, with
 /// secrets redacted and colour stripped, and so is a digest that cut lines when no full copy can be saved; one
-/// that only regrouped is printed without the route then. Every call is counted in `qx gain`, shrunk or not.
+/// that only regrouped is printed without the route then. A failed command whose output names a path that does
+/// not exist gets a `did you mean` line after either. Every call is counted in `qx gain`, shrunk or not.
 /// With `--cwd DIR` the command also goes into DIR's repo history (`qx history`, never replayed), so commands the
 /// agent ran itself are listed with those qx ran.
 fn squeeze_cmd(rest: &[String]) -> i32 {
@@ -1014,6 +1021,40 @@ fn squeeze_cmd(rest: &[String]) -> i32 {
         history::record_output(Path::new(&dir), &label, code, 0, &text, &printed, None);
     }
     0
+}
+
+/// `qx near <path> [--max N] [--cwd DIR]`: the existing paths close to `path`, one per line (see `near`);
+/// exit 1 when there are none.
+fn near_cmd(rest: &[String]) -> i32 {
+    let l = match parse_line("near", &[CWD, ("--max|-n", Takes::Num)], 1, rest) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let Some(path) = l.arg(0) else {
+        eprintln!("qx near: needs <path>");
+        return 2;
+    };
+    let started = Instant::now();
+    let cwd = match l.cwd() {
+        Some(c) => std::path::absolute(c).unwrap_or_else(|_| c.to_path_buf()),
+        None => match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("qx near: cannot resolve cwd: {e}");
+                return 1;
+            }
+        },
+    };
+    if !cwd.is_dir() {
+        eprintln!("qx near: --cwd is not a directory: {}", cwd.display());
+        return 2;
+    }
+    let found = near::suggest(&cwd, path, l.num("--max", 3) as usize);
+    let out: String = found.iter().map(|p| format!("{p}\n")).collect();
+    write_out(&out, "");
+    let code = i32::from(found.is_empty());
+    record_stat("near", started.elapsed().as_millis() as u64, code, out.len(), out.len());
+    code
 }
 
 fn outline_cmd(rest: &[String]) -> i32 {
@@ -1386,12 +1427,20 @@ fn impact_cmd(rest: &[String]) -> i32 {
     })
 }
 
-/// What `qx squeeze` prints for `text`: its digest, or the text as it is.
-fn squeeze_reply<'a>(label: &str, text: &'a str, ratio: u64, code: i32, _cwd: Option<&Path>) -> std::borrow::Cow<'a, str> {
-    match squeeze(label, text, ratio, code) {
-        Some(d) => d.into(),
-        None => text.into(),
+/// What `qx squeeze` prints for `text`: its digest, or the text as it is, then the not-found lines of a failed
+/// command (`near::notes`, `cwd` being where it ran).
+fn squeeze_reply<'a>(label: &str, text: &'a str, ratio: u64, code: i32, cwd: Option<&Path>) -> std::borrow::Cow<'a, str> {
+    let digest = squeeze(label, text, ratio, code);
+    let near = near::notes(label, cwd, code, &[text]);
+    if near.is_empty() {
+        return digest.map_or(text.into(), Into::into);
     }
+    let mut reply = digest.unwrap_or_else(|| text.to_string());
+    if !reply.ends_with('\n') {
+        reply.push('\n');
+    }
+    reply.push_str(&near);
+    reply.into()
 }
 
 /// Secrets redacted and colour stripped, as for a run.
@@ -1701,10 +1750,10 @@ mod tests {
         assert_eq!(squeeze_reply(&label, text, 70, 1, None), format!("{text}{note}"));
         assert_eq!(squeeze_reply(&label, text, 70, 0, None), text);
         // The line comes whether or not the rest was digested, after it.
-        let hits: String = (1..=60).map(|n| format!("src/mod{}/file.rs:{n}:    let value = compute_something({n}, other_argument);\n", n % 4)).collect();
-        let text = format!("{hits}rg: src/raed.rs: No such file or directory\n");
-        let out = squeeze_reply("rg -n compute_something src src/raed.rs", &text, 100, 2, Some(&d));
-        assert!(out.len() < text.len() && out.contains("[qx] full output: ") && out.ends_with(note), "{out}");
+        let mut run: String = (0..60).map(|i| format!("test case_{i} ... ok\n")).collect();
+        run.push_str("\nfailures:\n\n---- case_bad stdout ----\nthread 'case_bad' panicked at src/lib.rs:9:5:\nerror: could not read 'src/raed.rs': No such file or directory\n\nfailures:\n    case_bad\n\ntest result: FAILED. 60 passed; 1 failed; 0 filtered out\n");
+        let out = squeeze_reply("cargo test", &run, 100, 101, Some(&d));
+        assert!(out.len() < run.len() && out.contains("panicked at") && out.ends_with(note), "{out}");
         let _ = fs::remove_dir_all(&d);
     }
 

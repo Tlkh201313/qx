@@ -1,34 +1,465 @@
-//! "Did you mean": the existing paths closest to one that does not exist.
+//! "Did you mean": the existing paths closest to one that does not exist. An agent that mistypes a path
+//! otherwise spends a turn looking for the right one.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Files looked at in one search; a bigger tree is only searched this far.
+const MAX_FILES: usize = 50_000;
+/// Missing paths of one failed command that get a line.
+const MAX_LINES: usize = 2;
+/// Paths looked up for one failed command, so a long list of errors cannot cost a search per line.
+const MAX_LOOKUPS: usize = 4;
+/// Suggestions in one line.
+const LINE_PATHS: usize = 3;
+
+/// Up to `max` existing paths `missing` most likely meant, nearest first: relative to `cwd` with `/`
+/// when inside it, absolute otherwise. Nothing when `missing` exists or nothing is close enough.
 pub fn suggest(cwd: &Path, missing: &str, max: usize) -> Vec<String> {
     find(cwd, missing, max, crate::resolve::home_dir().as_deref())
 }
 
-fn find(_cwd: &Path, _missing: &str, _max: usize, _home: Option<&Path>) -> Vec<String> {
-    Vec::new()
+fn find(cwd: &Path, missing: &str, max: usize, home: Option<&Path>) -> Vec<String> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let cwd = plain(cwd);
+    let Some(target) = target_path(&cwd, missing, home) else { return Vec::new() };
+    if fs::symlink_metadata(&target).is_ok() {
+        return Vec::new();
+    }
+    let deep = target.ancestors().skip(1).find(|d| d.is_dir());
+    let root = search_root(deep, &cwd, home);
+    let rel = target
+        .strip_prefix(&root)
+        .ok()
+        .or_else(|| deep.and_then(|d| target.strip_prefix(d).ok()))
+        .unwrap_or_else(|| Path::new(target.file_name().unwrap_or_default()));
+    let rel = slash(rel);
+    let probe = Probe::new(&rel);
+    let seen = AtomicUsize::new(0);
+    let (parts, _) = crate::fsops::walk_files(&root, false, Part::default, |part, path, _| probe.visit(part, &root, path, &seen));
+
+    let mut hits: Vec<Hit> = parts.into_iter().flat_map(|p| p.hits).collect();
+    // A file of the same name with another extension counts only in the nearest folder that has one.
+    let nearest = hits.iter().filter(|h| h.same_stem).map(|h| h.score).min();
+    hits.retain(|h| !h.same_stem || Some(h.score) == nearest);
+    hits.sort_by(|a, b| a.rel.cmp(&b.rel).then(a.score.cmp(&b.score)));
+    hits.dedup_by(|later, earlier| later.rel == earlier.rel);
+    hits.sort_by(|a, b| a.score.cmp(&b.score).then_with(|| a.rel.cmp(&b.rel)));
+    hits.into_iter().take(max).map(|h| show(&root.join(&h.rel), &cwd)).collect()
 }
 
-pub fn notes(_label: &str, _cwd: Option<&Path>, _code: i32, _outputs: &[&str]) -> String {
-    String::new()
+/// `\\?\C:\dir` as `C:\dir`: the form that compares with a path typed by hand.
+fn plain(p: &Path) -> PathBuf {
+    let s = p.as_os_str().to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
+fn slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+fn show(abs: &Path, cwd: &Path) -> String {
+    slash(abs.strip_prefix(cwd).unwrap_or(abs))
+}
+
+/// `raw` as an absolute path without `.` and `..`: `/`, `\` and `C:/x`, Git Bash's `/c/x` and `~/x` all read.
+/// None for a path on another machine, which a probe could stall on when that machine is down.
+fn target_path(cwd: &Path, raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
+        .unwrap_or(raw);
+    let s = raw.replace('\\', "/");
+    if s.is_empty() || s.starts_with("//") {
+        return None;
+    }
+    let p = if s == "~" || s.starts_with("~/") {
+        home?.join(s[1..].trim_start_matches('/'))
+    } else if let Some(win) = msys_drive(&s) {
+        PathBuf::from(win)
+    } else {
+        PathBuf::from(&s)
+    };
+    let p = if p.is_absolute() { p } else { cwd.join(p) };
+    let mut clean = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(clean.components().next_back(), Some(Component::Normal(_))) {
+                    clean.pop();
+                }
+            }
+            c => clean.push(c.as_os_str()),
+        }
+    }
+    Some(clean)
+}
+
+/// Git Bash's `/c/Users/x` as `C:/Users/x`.
+fn msys_drive(s: &str) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let (drive, tail) = s.strip_prefix('/')?.split_once('/').unwrap_or((&s[1..], ""));
+    (drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic()).then(|| format!("{}:/{tail}", drive.to_ascii_uppercase()))
+}
+
+/// Where to look: the top of the git work tree around the nearest folder that exists, else that folder.
+/// A drive root or the home folder is too much to walk: the cwd stands in for it.
+fn search_root(deep: Option<&Path>, cwd: &Path, home: Option<&Path>) -> PathBuf {
+    let Some(deep) = deep else { return cwd.to_path_buf() };
+    let top = deep.ancestors().find(|d| d.join(".git").exists()).unwrap_or(deep);
+    if top.parent().is_none() || home == Some(top) {
+        cwd.to_path_buf()
+    } else {
+        top.to_path_buf()
+    }
+}
+
+/// The missing path, taken apart once for every candidate it is compared with.
+struct Probe<'a> {
+    rel: &'a str,
+    dir: &'a str,
+    name: &'a str,
+    stem: &'a str,
+    /// Most edits a path may differ by: a fifth of its length (two at least), and no more than half the
+    /// letters of its name, so a short name never matches a stranger.
+    limit: usize,
+}
+
+struct Hit {
+    rel: String,
+    score: u32,
+    same_stem: bool,
+}
+
+#[derive(Default)]
+struct Part {
+    hits: Vec<Hit>,
+    /// Folders already weighed, so a folder is not weighed again for each file in it.
+    dirs: HashSet<String>,
+    rel: String,
+    rows: Vec<u16>,
+}
+
+impl<'a> Probe<'a> {
+    fn new(rel: &'a str) -> Self {
+        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let stem = split_ext(name).0;
+        let limit = std::cmp::min((rel.len() / 5).max(2), stem.chars().count() / 2);
+        Probe { rel, dir, name, stem, limit }
+    }
+
+    fn visit(&self, part: &mut Part, root: &Path, path: &Path, seen: &AtomicUsize) {
+        if seen.fetch_add(1, Ordering::Relaxed) >= MAX_FILES {
+            return;
+        }
+        let Ok(rel) = path.strip_prefix(root) else { return };
+        let mut buf = std::mem::take(&mut part.rel);
+        buf.clear();
+        buf.extend(rel.to_string_lossy().chars().map(|c| if c == '\\' { '/' } else { c }));
+        self.weigh(part, &buf, false);
+        let mut dir = buf.rsplit_once('/').map_or("", |(d, _)| d);
+        while !dir.is_empty() && !part.dirs.contains(dir) {
+            part.dirs.insert(dir.to_string());
+            self.weigh(part, dir, true);
+            dir = dir.rsplit_once('/').map_or("", |(d, _)| d);
+        }
+        part.rel = buf;
+    }
+
+    /// Scores one path below the root (lower is nearer): the same name in another folder, the same name
+    /// with another extension, or a few edits away from the whole path. Case never counts.
+    fn weigh(&self, part: &mut Part, rel: &str, is_dir: bool) {
+        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let mut best: Option<(u32, bool)> = None;
+        if name.eq_ignore_ascii_case(self.name) {
+            best = Some((1 + dir_gap(dir, self.dir), false));
+        } else if !is_dir && split_ext(name).0.eq_ignore_ascii_case(self.stem) {
+            best = Some((2 + dir_gap(dir, self.dir), true));
+        }
+        if let Some(d) = within(rel.as_bytes(), self.rel.as_bytes(), self.limit, &mut part.rows).map(|d| d as u32) {
+            if best.is_none_or(|(score, _)| d < score) {
+                best = Some((d, false));
+            }
+        }
+        if let Some((score, same_stem)) = best {
+            part.hits.push(Hit { rel: rel.to_string(), score, same_stem });
+        }
+    }
+}
+
+/// `read.rs` as `read` and `rs`; a leading dot is part of the name (`.gitignore`).
+fn split_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i + 1..]),
+        _ => (name, ""),
+    }
+}
+
+/// Folder steps between two `/`-separated folders: up from one to what they share, down to the other.
+fn dir_gap(a: &str, b: &str) -> u32 {
+    let (mut a, mut b) = (a.split('/').filter(|s| !s.is_empty()), b.split('/').filter(|s| !s.is_empty()));
+    let (mut gap, mut shared) = (0, true);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return gap,
+            (Some(x), Some(y)) if shared && x.eq_ignore_ascii_case(y) => {}
+            (x, y) => {
+                shared = false;
+                gap += u32::from(x.is_some()) + u32::from(y.is_some());
+            }
+        }
+    }
+}
+
+/// The edit distance of `a` and `b` (ASCII case ignored; swapping two neighbours is one edit) when it is at most
+/// `k`. Only the band of cells within `k` of the diagonal is filled, and a row that is all over `k` ends it.
+fn within(a: &[u8], b: &[u8], k: usize, rows: &mut Vec<u16>) -> Option<usize> {
+    let (n, m) = (a.len(), b.len());
+    if n.abs_diff(m) > k || n.max(m) > 1024 {
+        return None;
+    }
+    let w = m + 1;
+    let over = (k + 1) as u16;
+    rows.clear();
+    rows.resize(3 * w, over);
+    for (j, cell) in rows.iter_mut().enumerate().take(m.min(k) + 1) {
+        *cell = j as u16;
+    }
+    let same = |x: u8, y: u8| x.eq_ignore_ascii_case(&y);
+    for i in 1..=n {
+        let (cur, prev, prev2) = (i % 3 * w, (i - 1) % 3 * w, (i + 1) % 3 * w);
+        let (lo, hi) = (i.saturating_sub(k), (i + k).min(m));
+        let mut best = over;
+        let first = if lo == 0 {
+            rows[cur] = i as u16;
+            best = i as u16;
+            1
+        } else {
+            rows[cur + lo - 1] = over;
+            lo
+        };
+        for j in first..=hi {
+            let mut v = (rows[prev + j - 1] + u16::from(!same(a[i - 1], b[j - 1]))).min(rows[prev + j] + 1).min(rows[cur + j - 1] + 1);
+            if i > 1 && j > 1 && same(a[i - 1], b[j - 2]) && same(a[i - 2], b[j - 1]) {
+                v = v.min(rows[prev2 + j - 2] + 1);
+            }
+            v = v.min(over);
+            rows[cur + j] = v;
+            best = best.min(v);
+        }
+        if hi < m {
+            rows[cur + hi + 1] = over;
+        }
+        if best > k as u16 {
+            return None;
+        }
+    }
+    let d = usize::from(rows[n % 3 * w + m]);
+    (d <= k).then_some(d)
+}
+
+/// The note for a command that exited `code` with `outputs` (its streams): a `[qx] PATH not found; did you
+/// mean: a, b` line for each of the first two paths its not-found messages name that have something near
+/// them. `cwd` is where it ran (the process cwd when None), moved by a leading `cd DIR &&` in `label`.
+/// Empty for a passing command and, at the cost of a scan of the text, for any output without such a message.
+pub fn notes(label: &str, cwd: Option<&Path>, code: i32, outputs: &[&str]) -> String {
+    if code == 0 || !outputs.iter().any(|t| mentions_missing(t)) {
+        return String::new();
+    }
+    let Some(base) = cwd.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()) else { return String::new() };
+    let dir = work_dir(label, &base);
+    let mut named: Vec<String> = Vec::new();
+    let mut unnamed = false;
+    'scan: for text in outputs {
+        for line in text.lines() {
+            match not_found_in(line) {
+                Some(Found::Path(p)) if !named.iter().any(|n| n == p) => {
+                    named.push(p.to_string());
+                    if named.len() == MAX_LOOKUPS {
+                        break 'scan;
+                    }
+                }
+                Some(Found::Unnamed) => unnamed = true,
+                _ => {}
+            }
+        }
+    }
+    if named.is_empty() && unnamed {
+        named = command_paths(label, &dir);
+    }
+    let mut out = String::new();
+    let mut lines = 0;
+    for p in named {
+        let near = suggest(&dir, &p, LINE_PATHS);
+        if near.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "[qx] {p} not found; did you mean: {}", near.join(", "));
+        lines += 1;
+        if lines == MAX_LINES {
+            break;
+        }
+    }
+    out
+}
+
+/// A cheap test that any line may be a not-found message, so a failing run without one costs almost nothing.
+fn mentions_missing(text: &str) -> bool {
+    ["o such file or directory", "annot find", "ould not find", "pathspec", "could not read"].iter().any(|m| text.contains(m))
+}
+
+/// The folder of a leading `cd DIR &&` or `cd DIR;`, resolved against `base`, else `base`.
+fn work_dir(label: &str, base: &Path) -> PathBuf {
+    let Some(dir) = leading_cd(label) else { return base.to_path_buf() };
+    target_path(base, dir, crate::resolve::home_dir().as_deref()).filter(|d| d.is_dir()).unwrap_or_else(|| base.to_path_buf())
+}
+
+fn leading_cd(label: &str) -> Option<&str> {
+    let mut rest = label.trim_start().strip_prefix("cd")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    rest = rest.trim_start();
+    // cmd's `cd /d DIR`.
+    if let Some(after) = rest.strip_prefix("/d").filter(|r| r.starts_with(char::is_whitespace)) {
+        rest = after.trim_start();
+    }
+    let (dir, after) = match rest.chars().next()? {
+        q @ ('"' | '\'') => {
+            let inner = &rest[1..];
+            let end = inner.find(q)?;
+            (&inner[..end], &inner[end + 1..])
+        }
+        _ => {
+            let end = rest.find(|c: char| c.is_whitespace() || c == ';' || c == '&').unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        }
+    };
+    let after = after.trim_start();
+    (after.starts_with("&&") || after.starts_with(';')).then_some(dir).filter(|d| !d.is_empty())
 }
 
 enum Found<'a> {
+    /// The message names this path.
     Path(&'a str),
+    /// A not-found message that names none (`The system cannot find the path specified`).
     Unnamed,
 }
 
-fn not_found_in(_line: &str) -> Option<Found<'_>> {
-    None
+/// What a line says about a path that is not there.
+fn not_found_in(line: &str) -> Option<Found<'_>> {
+    // Messages that name the path in quotes after a fixed phrase.
+    const ANCHORS: [(&str, &str); 5] = [
+        ("Cannot find path", ""),
+        ("Could not find file", ""),
+        ("Could not find a part of the path", ""),
+        ("could not read", ""),
+        ("pathspec", "did not match"),
+    ];
+    for (anchor, also) in ANCHORS {
+        if let (Some(i), true) = (line.find(anchor), line.contains(also)) {
+            if let Some(p) = quoted(&line[i + anchor.len()..]) {
+                return Some(Found::Path(p));
+            }
+        }
+    }
+    let phrase = ["No such file or directory", "no such file or directory"].into_iter().find_map(|p| line.find(p).map(|i| (i, p.len())));
+    if let Some((i, len)) = phrase {
+        let rest = &line[i + len..];
+        // Python's `: 'p'` and Node's `, open 'p'` follow the phrase.
+        if rest.starts_with(": ") || rest.starts_with(", ") {
+            return Some(quoted(rest).map_or(Found::Unnamed, Found::Path));
+        }
+        // Rust's `(os error 2)` names nothing: the path is in the command.
+        if rest.trim_start().starts_with("(os error") {
+            return Some(Found::Unnamed);
+        }
+        // `prog: PATH: No such ...`, with Python's `[Errno 2]` and GNU's quotes in between.
+        let head = line[..i].trim_end();
+        let head = head.strip_suffix("[Errno 2]").unwrap_or(head).trim_end();
+        let head = head.strip_suffix(':').unwrap_or(head);
+        let seg = head.rsplit(": ").next().unwrap_or(head);
+        if let Some(p) = last_quoted(seg) {
+            return Some(Found::Path(p));
+        }
+        let seg = seg.strip_prefix("can't read ").unwrap_or(seg).trim();
+        // A bare word before the phrase is a program or `Error`; a path comes after a `prog: `.
+        return Some(if head.contains(": ") && !seg.is_empty() { Found::Path(seg) } else { Found::Unnamed });
+    }
+    line.contains("The system cannot find the").then_some(Found::Unnamed)
 }
 
-fn within(_a: &[u8], _b: &[u8], _k: usize, _rows: &mut Vec<u16>) -> Option<usize> {
-    None
+/// The first quoted text in `s` (`'x'`, `"x"` or `‘x’`).
+fn quoted(s: &str) -> Option<&str> {
+    let (at, open) = s.char_indices().find(|(_, c)| matches!(c, '\'' | '"' | '\u{2018}'))?;
+    let close = if open == '\u{2018}' { '\u{2019}' } else { open };
+    let inner = &s[at + open.len_utf8()..];
+    Some(&inner[..inner.find(close)?]).filter(|p| !p.is_empty())
 }
 
-#[allow(dead_code)]
-fn unused(_p: PathBuf) {}
+/// The last quoted text in `s`: the path in `cannot open 'x' for reading` and in `can't open file 'x'`.
+fn last_quoted(s: &str) -> Option<&str> {
+    [('\'', '\''), ('"', '"'), ('\u{2018}', '\u{2019}')].into_iter().find_map(|(open, close)| {
+        let end = s.rfind(close)?;
+        let start = s[..end].rfind(open)?;
+        Some(&s[start + open.len_utf8()..end]).filter(|p| !p.is_empty())
+    })
+}
+
+/// Words of `label` that look like paths and do not exist, for a message that names none.
+fn command_paths(label: &str, dir: &Path) -> Vec<String> {
+    let home = crate::resolve::home_dir();
+    let mut found: Vec<String> = Vec::new();
+    for w in command_words(label) {
+        let pathlike = w.contains(['/', '\\', '.']) && !w.contains(['*', '?', '[', '=']) && !w.contains("://") && !w.starts_with(['-', '$', '%', '@']);
+        let missing = || target_path(dir, &w, home.as_deref()).is_some_and(|t| fs::symlink_metadata(t).is_err());
+        if pathlike && !found.contains(&w) && missing() {
+            found.push(w);
+            if found.len() == MAX_LOOKUPS {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The words of a command line after each command's own name: quotes are dropped, `;` `|` `&` end a command.
+fn command_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let (mut cur, mut quote, mut program) = (String::new(), None, true);
+    for c in line.chars().chain(std::iter::once(';')) {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => quote = Some(c),
+            (None, c) if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<') => {
+                if !cur.is_empty() {
+                    if !program {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                    cur.clear();
+                    program = false;
+                }
+                program |= matches!(c, ';' | '|' | '&');
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    words
+}
 
 #[cfg(test)]
 mod tests {

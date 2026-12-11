@@ -1393,6 +1393,8 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
         se = b;
         redactions += n;
     }
+    // Before a digest or a cut can drop the message that names the path.
+    let near = crate::near::notes(label, cwd, outcome.code, &[&so, &se]);
     let mut truncated = outcome.cut;
     let mut profile = "";
     let mut repeat_note = false;
@@ -1494,6 +1496,7 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
     if redactions > 0 {
         text.push_str(&format!("[qx] redacted {redactions} secret(s)\n"));
     }
+    text.push_str(&near);
     let mut meta = json!({
         "source": source,
         "exit_code": outcome.code,

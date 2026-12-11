@@ -33,7 +33,7 @@ pub use outline::{outline_cli, slice_cli};
 use path::*;
 use read::*;
 use search::*;
-pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, prime, skip_dir_name, vcs_dir_name, walk_every_file, walk_live, walk_lost};
+pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, prime, skip_dir_name, vcs_dir_name, walk_every_file, walk_files, walk_live, walk_lost};
 #[cfg(test)]
 pub(crate) use mutate::line_span_bytes;
 #[cfg(test)]
