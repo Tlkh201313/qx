@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Files looked at in one search; a bigger tree is only searched this far.
+/// Files looked at in one walk; a bigger tree is only searched this far. The walk stops there, so a folder
+/// with millions of files costs no more than one with this many.
 const MAX_FILES: usize = 50_000;
 /// Missing paths of one failed command that get a line.
 const MAX_LINES: usize = 2;
@@ -26,8 +26,8 @@ fn find(cwd: &Path, missing: &str, max: usize, home: Option<&Path>) -> Vec<Strin
     find_within(cwd, missing, max, home, MAX_FILES)
 }
 
-/// `find`, looking at no more than `cap` files.
-fn find_within(cwd: &Path, missing: &str, max: usize, home: Option<&Path>, _cap: usize) -> Vec<String> {
+/// `find`, walking no more than `cap` files at a time.
+fn find_within(cwd: &Path, missing: &str, max: usize, home: Option<&Path>, cap: usize) -> Vec<String> {
     if max == 0 {
         return Vec::new();
     }
@@ -39,14 +39,13 @@ fn find_within(cwd: &Path, missing: &str, max: usize, home: Option<&Path>, _cap:
         return Vec::new();
     }
     let Some(deep) = target.ancestors().skip(1).find(|d| d.is_dir()) else { return Vec::new() };
-    let root = search_root(deep, cwd, home);
-    // A path outside the folder searched (another drive, the home folder) has nothing here to be mistaken for.
+    let Some(root) = search_root(deep, home) else { return Vec::new() };
+    // `root` is `deep` or a folder above it, so the path and its nearest existing folder both lie below it.
     let (Ok(rel), Ok(near_dir)) = (target.strip_prefix(&root), deep.strip_prefix(&root)) else { return Vec::new() };
     let (rel, near_dir) = (slash(rel), slash(near_dir));
     let probe = Probe::new(&rel, &near_dir);
     let scan = |from: &Path| -> Vec<Hit> {
-        let seen = AtomicUsize::new(0);
-        let (parts, _) = crate::fsops::walk_files(from, false, Part::default, |part, path, _| probe.visit(part, &root, path, &seen));
+        let parts = crate::fsops::walk_first(from, cap, Part::default, |part, path, _| probe.visit(part, &root, path));
         parts.into_iter().flat_map(|p| p.hits).collect()
     };
     // Most mistakes are in a folder that exists: read that one first, the whole tree only when it has nothing.
@@ -136,14 +135,12 @@ fn msys_drive(s: &str) -> Option<String> {
 }
 
 /// Where to look: the top of the git work tree around the nearest folder that exists, else that folder.
-/// A drive root or the home folder is too much to walk: the cwd stands in for it.
-fn search_root(deep: &Path, cwd: &Path, home: Option<&Path>) -> PathBuf {
+/// None when that is a drive root, the home folder or a folder that holds it: there is no telling what in
+/// such a folder was meant, and walking it is far too much.
+fn search_root(deep: &Path, home: Option<&Path>) -> Option<PathBuf> {
     let top = deep.ancestors().find(|d| d.join(".git").exists()).unwrap_or(deep);
-    if top.parent().is_none() || home == Some(top) {
-        cwd.to_path_buf()
-    } else {
-        top.to_path_buf()
-    }
+    let too_wide = top.parent().is_none() || home.is_some_and(|h| h.starts_with(top));
+    (!too_wide).then(|| top.to_path_buf())
 }
 
 /// The missing path, taken apart once for every candidate it is compared with.
@@ -182,10 +179,7 @@ impl<'a> Probe<'a> {
         Probe { rel, dir, near_dir, name, stem, limit }
     }
 
-    fn visit(&self, part: &mut Part, root: &Path, path: &Path, seen: &AtomicUsize) {
-        if seen.fetch_add(1, Ordering::Relaxed) >= MAX_FILES {
-            return;
-        }
+    fn visit(&self, part: &mut Part, root: &Path, path: &Path) {
         let Ok(rel) = plain(path).strip_prefix(root) else { return };
         let mut buf = std::mem::take(&mut part.rel);
         buf.clear();
@@ -620,7 +614,8 @@ mod tests {
         touch(&home, "notes.txt");
         touch(&home, "Documents/notes.md");
         assert!(find(&home, "nots.txt", 3, Some(&home)).is_empty());
-        assert!(find(&home, "Documents/nots.md", 3, Some(&home)).is_empty());
+        // A folder inside it is the nearest existing one and is searched, home's own files are not.
+        assert_eq!(find(&home, "Documents/nots.md", 3, Some(&home)), ["Documents/notes.md"]);
     }
 
     #[test]
@@ -706,7 +701,7 @@ mod tests {
         // The workspace index holds its files by their verbatim paths.
         let probe = Probe::new("src/fsops/raed.rs", "src/fsops");
         let mut part = Part::default();
-        probe.visit(&mut part, Path::new(r"C:\w"), Path::new(r"\\?\C:\w\src\fsops\read.rs"), &AtomicUsize::new(0));
+        probe.visit(&mut part, Path::new(r"C:\w"), Path::new(r"\\?\C:\w\src\fsops\read.rs"));
         assert_eq!(part.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), ["src/fsops/read.rs"]);
     }
 

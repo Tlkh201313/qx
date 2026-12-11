@@ -1070,13 +1070,18 @@ pub(crate) fn vcs_dir_name(name: &str) -> bool {
     is_vcs_dir(name)
 }
 
-pub(crate) fn walk_first<S, I, F>(root: &Path, _cap: usize, init: I, visit: F) -> Vec<S>
+/// `walk_files` that visits no more than `cap` files, in the index or on disk: where a tree is bigger, the
+/// walk itself stops, so what it costs is bounded by `cap` and not by the tree.
+pub(crate) fn walk_first<S, I, F>(root: &Path, cap: usize, init: I, visit: F) -> Vec<S>
 where
     S: Send,
     I: Fn() -> S + Sync,
     F: Fn(&mut S, &Path, &FileMeta) + Sync,
 {
-    walk_files(root, false, init, visit).0
+    if let Some((snap, prefix)) = crate::index::snapshot(root) {
+        return walk_snapshot(&snap, &prefix, &[], cap, init, visit).0;
+    }
+    walk_from(root, false, vec![(root.to_path_buf(), 0)], (MAX_WALK_DEPTH, cap), init, visit).0
 }
 
 pub(crate) fn walk_files<S, I, F>(root: &Path, all: bool, init: I, visit: F) -> (Vec<S>, Vec<String>)
@@ -1117,7 +1122,7 @@ where
 {
     if !all {
         if let Some((snap, prefix)) = crate::index::snapshot(root) {
-            return walk_snapshot(&snap, &prefix, hints, init, visit);
+            return walk_snapshot(&snap, &prefix, hints, MAX_WALK_FILES, init, visit);
         }
     }
     // A hint that steps out of the root (`..`) or is not a plain directory name falls back to the root.
@@ -1128,11 +1133,12 @@ where
     } else {
         vec![(root.to_path_buf(), 0)]
     };
-    let (parts, skipped, _) = walk_from(root, all, starts, max_depth.unwrap_or(MAX_WALK_DEPTH).min(MAX_WALK_DEPTH), init, visit);
+    let depth = max_depth.unwrap_or(MAX_WALK_DEPTH).min(MAX_WALK_DEPTH);
+    let (parts, skipped, _) = walk_from(root, all, starts, (depth, MAX_WALK_FILES), init, visit);
     (parts, skipped)
 }
 
-fn walk_snapshot<S, I, F>(snap: &crate::index::Snapshot, prefix: &str, hints: &[String], init: I, visit: F) -> (Vec<S>, Vec<String>)
+fn walk_snapshot<S, I, F>(snap: &crate::index::Snapshot, prefix: &str, hints: &[String], cap: usize, init: I, visit: F) -> (Vec<S>, Vec<String>)
 where
     S: Send,
     I: Fn() -> S + Sync,
@@ -1147,8 +1153,8 @@ where
             ranges.push(snap.range(&join(h)));
         }
     }
-    let total: usize = ranges.iter().map(|r| r.len()).sum();
-    let all: Vec<&crate::index::Entry> = ranges.into_iter().flatten().collect();
+    let all: Vec<&crate::index::Entry> = ranges.into_iter().flatten().take(cap).collect();
+    let total = all.len();
     let skipped: Vec<String> = snap.skipped.iter().cloned().collect();
     const CHUNK: usize = 1024;
     let threads = fs_threads().min(total / CHUNK + 1);
@@ -1209,7 +1215,7 @@ where
     I: Fn() -> S + Sync,
     F: Fn(&mut S, &Path, &FileMeta) + Sync,
 {
-    walk_from(root, all, vec![(root.to_path_buf(), 0)], MAX_WALK_DEPTH, init, visit)
+    walk_from(root, all, vec![(root.to_path_buf(), 0)], (MAX_WALK_DEPTH, MAX_WALK_FILES), init, visit)
 }
 
 /// A read error that may have hidden files a later read would see. A folder that is gone or that
@@ -1218,21 +1224,22 @@ pub(crate) fn walk_lost(e: &std::io::Error) -> bool {
     !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied)
 }
 
-fn walk_from<S, I, F>(root: &Path, all: bool, starts: Vec<(PathBuf, usize)>, limit: usize, init: I, visit: F) -> (Vec<S>, Vec<String>, bool)
+/// `reach` is the deepest folder level whose files are visited and the most files visited.
+fn walk_from<S, I, F>(root: &Path, all: bool, starts: Vec<(PathBuf, usize)>, reach: (usize, usize), init: I, visit: F) -> (Vec<S>, Vec<String>, bool)
 where
     S: Send,
     I: Fn() -> S + Sync,
     F: Fn(&mut S, &Path, &FileMeta) + Sync,
 {
-    let starts: Vec<(PathBuf, usize)> = starts.into_iter().filter(|(p, d)| *d <= limit && p.is_dir()).collect();
+    let starts: Vec<(PathBuf, usize)> = starts.into_iter().filter(|(p, d)| *d <= reach.0 && p.is_dir()).collect();
     if starts.is_empty() {
         return (vec![init()], Vec::new(), true);
     }
     let ignored = if all { IgnoredDirs::default() } else { git_ignored_dirs(root) };
-    walk_pruned(root, all, ignored, starts, limit, init, visit)
+    walk_pruned(root, all, ignored, starts, reach, init, visit)
 }
 
-fn walk_pruned<S, I, F>(root: &Path, all: bool, ignored: IgnoredDirs, starts: Vec<(PathBuf, usize)>, limit: usize, init: I, visit: F) -> (Vec<S>, Vec<String>, bool)
+fn walk_pruned<S, I, F>(root: &Path, all: bool, ignored: IgnoredDirs, starts: Vec<(PathBuf, usize)>, reach: (usize, usize), init: I, visit: F) -> (Vec<S>, Vec<String>, bool)
 where
     S: Send,
     I: Fn() -> S + Sync,
@@ -1241,7 +1248,8 @@ where
     let walk = Walk {
         root,
         all,
-        limit,
+        limit: reach.0,
+        cap: reach.1,
         ignored,
         skipped: Mutex::new(std::collections::BTreeSet::new()),
         state: Mutex::new(WalkState {
@@ -1283,6 +1291,8 @@ struct Walk<'a> {
     all: bool,
     /// Deepest directory level whose files are visited (the root is level 0).
     limit: usize,
+    /// Most files visited; the walk stops reading folders once it is reached.
+    cap: usize,
     /// Folders below `root` that git ignores (`git_ignored_dirs`); left out like the generated ones.
     ignored: IgnoredDirs,
     /// Generated directories left out, so a reply can say what it did not search.
@@ -1334,7 +1344,7 @@ impl Walk<'_> {
     }
 
     fn read<S, F: Fn(&mut S, &Path, &FileMeta)>(&self, dir: &Path, depth: usize, part: &mut S, visit: &F) {
-        if depth > self.limit || self.files.load(Ordering::Relaxed) >= MAX_WALK_FILES {
+        if depth > self.limit || self.files.load(Ordering::Relaxed) >= self.cap {
             return;
         }
         let entries = match fs::read_dir(dir) {
@@ -1384,7 +1394,7 @@ impl Walk<'_> {
                     self.wake.notify_one();
                 }
             } else if ft.is_file() {
-                if self.files.fetch_add(1, Ordering::Relaxed) >= MAX_WALK_FILES {
+                if self.files.fetch_add(1, Ordering::Relaxed) >= self.cap {
                     return;
                 }
                 visit(part, &entry.path(), &FileMeta::Live(&entry));
@@ -1707,7 +1717,7 @@ fn ignore_stamp(root: &Path, top: &Path, rules: &std::collections::HashSet<Strin
         false,
         std::sync::Arc::new(rules.clone()),
         vec![(root.to_path_buf(), 0)],
-        MAX_WALK_DEPTH,
+        (MAX_WALK_DEPTH, MAX_WALK_FILES),
         Seen::default,
         |seen: &mut Seen, path: &Path, _: &FileMeta| {
             let mut name = crate::history::Fnv::new();
@@ -2217,6 +2227,7 @@ mod tests {
             root: &dir,
             all: true,
             limit: MAX_WALK_DEPTH,
+            cap: MAX_WALK_FILES,
             ignored: IgnoredDirs::default(),
             skipped: Mutex::new(Default::default()),
             state: Mutex::new(WalkState { dirs: Vec::new(), pending: 0 }),
