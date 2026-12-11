@@ -26,27 +26,26 @@ fn find(cwd: &Path, missing: &str, max: usize, home: Option<&Path>) -> Vec<Strin
     if max == 0 {
         return Vec::new();
     }
-    let cwd = plain(cwd);
+    // `qx squeeze --cwd .` hands the folder over as typed.
+    let abs = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd = plain(&abs);
     let Some(target) = target_path(cwd, missing, home) else { return Vec::new() };
     if fs::symlink_metadata(&target).is_ok() {
         return Vec::new();
     }
-    let deep = target.ancestors().skip(1).find(|d| d.is_dir());
+    let Some(deep) = target.ancestors().skip(1).find(|d| d.is_dir()) else { return Vec::new() };
     let root = search_root(deep, cwd, home);
-    let rel = target
-        .strip_prefix(&root)
-        .ok()
-        .or_else(|| deep.and_then(|d| target.strip_prefix(d).ok()))
-        .unwrap_or_else(|| Path::new(target.file_name().unwrap_or_default()));
-    let rel = slash(rel);
-    let probe = Probe::new(&rel);
+    // A path outside the folder searched (another drive, the home folder) has nothing here to be mistaken for.
+    let (Ok(rel), Ok(near_dir)) = (target.strip_prefix(&root), deep.strip_prefix(&root)) else { return Vec::new() };
+    let (rel, near_dir) = (slash(rel), slash(near_dir));
+    let probe = Probe::new(&rel, &near_dir);
     let scan = |from: &Path| -> Vec<Hit> {
         let seen = AtomicUsize::new(0);
         let (parts, _) = crate::fsops::walk_files(from, false, Part::default, |part, path, _| probe.visit(part, &root, path, &seen));
         parts.into_iter().flat_map(|p| p.hits).collect()
     };
     // Most mistakes are in a folder that exists: read that one first, the whole tree only when it has nothing.
-    let mut hits = deep.filter(|d| *d != root && d.starts_with(&root)).map_or_else(Vec::new, &scan);
+    let mut hits = if deep == root { Vec::new() } else { scan(deep) };
     if hits.is_empty() {
         hits = scan(&root);
     }
@@ -77,7 +76,8 @@ fn show(abs: &Path, cwd: &Path) -> String {
 }
 
 /// `raw` as an absolute path without `.` and `..`: `/`, `\` and `C:/x`, Git Bash's `/c/x` and `~/x` all read.
-/// None for a path on another machine, which a probe could stall on when that machine is down.
+/// None for a path on another machine, which a probe could stall on when that machine is down, and for an
+/// internal URL (`memory://root/x.md`), which names no file.
 fn target_path(cwd: &Path, raw: &str, home: Option<&Path>) -> Option<PathBuf> {
     let raw = raw.trim();
     let raw = raw
@@ -86,7 +86,7 @@ fn target_path(cwd: &Path, raw: &str, home: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
         .unwrap_or(raw);
     let s = raw.replace('\\', "/");
-    if s.is_empty() || s.starts_with("//") {
+    if s.is_empty() || s.starts_with("//") || has_scheme(&s) {
         return None;
     }
     let p = if s == "~" || s.starts_with("~/") {
@@ -112,6 +112,15 @@ fn target_path(cwd: &Path, raw: &str, home: Option<&Path>) -> Option<PathBuf> {
     Some(clean)
 }
 
+/// Whether `s` starts with `scheme://`. A scheme is two letters or more: `C://x` is a drive.
+fn has_scheme(s: &str) -> bool {
+    s.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    })
+}
+
 /// Git Bash's `/c/Users/x` as `C:/Users/x`.
 fn msys_drive(s: &str) -> Option<String> {
     if !cfg!(windows) {
@@ -123,8 +132,7 @@ fn msys_drive(s: &str) -> Option<String> {
 
 /// Where to look: the top of the git work tree around the nearest folder that exists, else that folder.
 /// A drive root or the home folder is too much to walk: the cwd stands in for it.
-fn search_root(deep: Option<&Path>, cwd: &Path, home: Option<&Path>) -> PathBuf {
-    let Some(deep) = deep else { return cwd.to_path_buf() };
+fn search_root(deep: &Path, cwd: &Path, home: Option<&Path>) -> PathBuf {
     let top = deep.ancestors().find(|d| d.join(".git").exists()).unwrap_or(deep);
     if top.parent().is_none() || home == Some(top) {
         cwd.to_path_buf()
@@ -137,6 +145,8 @@ fn search_root(deep: Option<&Path>, cwd: &Path, home: Option<&Path>) -> PathBuf 
 struct Probe<'a> {
     rel: &'a str,
     dir: &'a str,
+    /// The nearest folder of the missing path that exists, below the root.
+    near_dir: &'a str,
     name: &'a str,
     stem: &'a str,
     /// Most edits a path may differ by: a fifth of its length (two at least), and no more than a third of
@@ -160,11 +170,11 @@ struct Part {
 }
 
 impl<'a> Probe<'a> {
-    fn new(rel: &'a str) -> Self {
+    fn new(rel: &'a str, near_dir: &'a str) -> Self {
         let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
         let stem = split_ext(name).0;
         let limit = std::cmp::min((rel.len() / 5).max(2), stem.chars().count() / 3);
-        Probe { rel, dir, name, stem, limit }
+        Probe { rel, dir, near_dir, name, stem, limit }
     }
 
     fn visit(&self, part: &mut Part, root: &Path, path: &Path, seen: &AtomicUsize) {
@@ -186,13 +196,17 @@ impl<'a> Probe<'a> {
     }
 
     /// Scores one path below the root (lower is nearer): the same name in another folder, the same name
-    /// with another extension, or a few edits away from the whole path. Case never counts.
+    /// with another extension in the missing path's folder or the nearest of its folders that exists, or a few
+    /// edits away from the whole path. Case never counts.
     fn weigh(&self, part: &mut Part, rel: &str, is_dir: bool) {
         let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
         let mut best: Option<(u32, bool)> = None;
         if name.eq_ignore_ascii_case(self.name) {
             best = Some((1 + dir_gap(dir, self.dir), false));
-        } else if !is_dir && split_ext(name).0.eq_ignore_ascii_case(self.stem) {
+        } else if !is_dir
+            && split_ext(name).0.eq_ignore_ascii_case(self.stem)
+            && (dir.eq_ignore_ascii_case(self.dir) || dir.eq_ignore_ascii_case(self.near_dir))
+        {
             best = Some((2 + dir_gap(dir, self.dir), true));
         }
         if let Some(d) = within(rel.as_bytes(), self.rel.as_bytes(), self.limit, &mut part.rows).map(|d| d as u32) {
@@ -312,6 +326,11 @@ pub fn notes(label: &str, cwd: Option<&Path>, code: i32, outputs: &[&str]) -> St
     let mut out = String::new();
     let mut lines = 0;
     for p in named {
+        // A run of `qx cmd` already carries its own line, and one of squeeze's would repeat it.
+        let said = format!("[qx] {p} not found");
+        if outputs.iter().any(|t| t.contains(&said)) {
+            continue;
+        }
         let near = suggest(&dir, &p, LINE_PATHS);
         if near.is_empty() {
             continue;
@@ -651,7 +670,7 @@ mod tests {
         let verbatim = PathBuf::from(format!(r"\\?\{}", d.display()));
         assert_eq!(find(&verbatim, "src/fsops/raed.rs", 3, None), ["src/fsops/read.rs"]);
         // The workspace index holds its files by their verbatim paths.
-        let probe = Probe::new("src/fsops/raed.rs");
+        let probe = Probe::new("src/fsops/raed.rs", "src/fsops");
         let mut part = Part::default();
         probe.visit(&mut part, Path::new(r"C:\w"), Path::new(r"\\?\C:\w\src\fsops\read.rs"), &AtomicUsize::new(0));
         assert_eq!(part.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), ["src/fsops/read.rs"]);

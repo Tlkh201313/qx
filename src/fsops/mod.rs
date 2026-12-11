@@ -83,6 +83,9 @@ struct FsError {
     code: &'static str,
     message: String,
     fallback: &'static str,
+    /// The folder and the path of a `not found`. The nearest existing paths are looked up in `text`, when the
+    /// error is shown: a caller that only probes whether a string is a file drops the error and pays nothing.
+    missing: Option<(PathBuf, String)>,
 }
 
 impl FsError {
@@ -91,6 +94,20 @@ impl FsError {
             code,
             message: message.into(),
             fallback: "tool",
+            missing: None,
+        }
+    }
+
+    /// The message, with `; did you mean: a, b, c` when it is for a path that is not there and something is close to it.
+    fn text(&self) -> String {
+        let near = match &self.missing {
+            Some((cwd, raw)) => crate::near::suggest(cwd, raw, 3),
+            None => Vec::new(),
+        };
+        if near.is_empty() {
+            self.message.clone()
+        } else {
+            format!("{}; did you mean: {}", self.message, near.join(", "))
         }
     }
 
@@ -116,7 +133,7 @@ impl FsError {
         Reply {
             text: format!(
                 "Error: {}\n[qx] code: {}; fallback: use {}.",
-                self.message, self.code, fallback
+                self.text(), self.code, fallback
             ),
             structured: json!({
                 "op": op,
@@ -369,7 +386,7 @@ pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Resu
         None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
     };
     args["cwd"] = json!(base);
-    let mut reply = dispatch(op, &args).map_err(|e| e.message)?;
+    let mut reply = dispatch(op, &args).map_err(|e| e.text())?;
     if !as_json {
         return Ok(reply.text);
     }

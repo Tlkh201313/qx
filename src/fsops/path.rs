@@ -96,11 +96,11 @@ impl Root {
         }
     }
 
-    /// A path that does not exist, with the nearest ones that do when there are any.
+    /// A path that does not exist; shown with the nearest ones that do (`FsError::text`).
     fn not_found(&self, raw: &str) -> FsError {
-        let near = crate::near::suggest(&self.cwd, raw, 3);
-        let hint = if near.is_empty() { String::new() } else { format!("; did you mean: {}", near.join(", ")) };
-        FsError::new("FS_NOT_FOUND", format!("cannot access \"{raw}\": not found{hint}"))
+        let mut e = FsError::new("FS_NOT_FOUND", format!("cannot access \"{raw}\": not found"));
+        e.missing = Some((self.cwd.clone(), raw.to_string()));
+        e
     }
 
     pub(super) fn display(&self, path: &Path) -> String {

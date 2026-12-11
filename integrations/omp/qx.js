@@ -413,6 +413,8 @@ function readMemory() {
 
 const MISSING = /not found|no such file|ENOENT|does not exist/i;
 const NEAR_NOTE = /^\[qx\] .+ not found; did you mean: .+$/gm;
+// `memory://root/MAIN.md`, `local://x.md`: an internal address, not a file.
+const SCHEME = /^[a-z][a-z0-9+.-]+:\/\//i;
 
 // The path a failed read says is missing: omp's own wording, else the requested path without its line selector.
 function missingPath(text, requested) {
@@ -426,8 +428,10 @@ async function didYouMean(event, ctx) {
   const requested = event.input?.path;
   const text = textOf(event.content);
   if (typeof requested !== "string" || text === null || !MISSING.test(text)) return undefined;
+  const missing = missingPath(text, requested);
+  if (SCHEME.test(requested) || SCHEME.test(missing)) return undefined;
   const cwd = ctx?.cwd || process.cwd();
-  const stdout = await run(["near", missingPath(text, requested), "--cwd", cwd], { timeout: 1000, cwd });
+  const stdout = await run(["near", missing, "--cwd", cwd], { timeout: 1000, cwd });
   const near = (stdout ?? "").split(/\r?\n/).filter((l) => l.trim()).slice(0, 3);
   return near.length ? { content: [{ type: "text", text: `${text}\nDid you mean: ${near.join(", ")}` }] } : undefined;
 }
@@ -487,9 +491,10 @@ async function squeezeBash(event, ctx) {
   const out = stdout?.trimEnd();
   if (!out) return undefined;
   if (out.length >= body.length) {
-    // Not shorter, so omp's text stays; only the lines qx added for a missing path go on it.
-    const notes = out.match(NEAR_NOTE);
-    return notes ? { content: [{ type: "text", text: `${body}\n${notes.join("\n")}${trailer}` }] } : undefined;
+    // Not shorter, so omp's text stays; only the lines qx added for a missing path go on it, and only
+    // those it does not already have (`qx cat x` in omp's bash prints its own).
+    const notes = (out.match(NEAR_NOTE) ?? []).filter((n) => !body.includes(n));
+    return notes.length ? { content: [{ type: "text", text: `${body}\n${notes.join("\n")}${trailer}` }] } : undefined;
   }
   return { content: [{ type: "text", text: out + trailer }] };
 }
