@@ -53,37 +53,8 @@ pub(super) fn orient(root: &Root, args: &Value) -> Result<Reply, FsError> {
     }
     let data = collect_orient(root, &target, all, top);
     let text = render_orient(&data);
-    let structured = orient_json(&data, None);
+    let structured = orient_json(&data);
     Ok(Reply { text, structured, is_error: false })
-}
-
-/// CLI entrypoint backing `qx orient [dir] [--json] [--cwd DIR] [--all]`.
-pub fn orient_cli(
-    raw_dir: Option<&str>,
-    cwd: Option<&Path>,
-    all: bool,
-    as_json: bool,
-) -> Result<String, String> {
-    let started = Instant::now();
-    let base = match cwd {
-        Some(c) => c.to_path_buf(),
-        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
-    };
-    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
-    let raw = raw_dir.unwrap_or(".");
-    let target = root.resolve_read(raw).map_err(|e| e.message)?;
-    let md = fs::metadata(&target).map_err(|e| format!("cannot orient \"{raw}\": {e}"))?;
-    if !md.is_dir() {
-        return Err(format!("orient expects a directory, got file \"{raw}\""));
-    }
-    let data = collect_orient(&root, &target, all, DEFAULT_TOP_ITEMS);
-    let rendered = if as_json {
-        serde_json::to_string(&orient_json(&data, Some(started.elapsed().as_millis() as u64)))
-            .map_err(|e| format!("json error: {e}"))?
-    } else {
-        render_orient(&data)
-    };
-    Ok(rendered)
 }
 
 /// Fast one-line repo badge (`name [ecosystems] (branch@sha)`) using only manifest and `.git` reads.
@@ -645,7 +616,7 @@ fn render_orient(d: &OrientData) -> String {
     out.trim_end().to_string()
 }
 
-fn orient_json(d: &OrientData, duration_ms: Option<u64>) -> Value {
+fn orient_json(d: &OrientData) -> Value {
     let cmds: serde_json::Map<String, Value> = d
         .project
         .commands
@@ -674,7 +645,7 @@ fn orient_json(d: &OrientData, duration_ms: Option<u64>) -> Value {
             "last_subject": g.last_subject,
         })
     });
-    let mut obj = json!({
+    json!({
         "op": "orient",
         "path": d.root_display,
         "files": d.total_files,
@@ -690,11 +661,7 @@ fn orient_json(d: &OrientData, duration_ms: Option<u64>) -> Value {
         "dirs": dirs,
         "entries": d.entries,
         "hotspots": hotspots,
-    });
-    if let (Some(ms), Value::Object(map)) = (duration_ms, &mut obj) {
-        map.insert("duration_ms".to_string(), json!(ms));
-    }
-    obj
+    })
 }
 
 // ------------------------------------------------------------------ verify plan

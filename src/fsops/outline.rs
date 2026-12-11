@@ -537,46 +537,6 @@ pub(super) fn symbols(root: &Root, args: &Value) -> Result<Reply, FsError> {
     Ok(Reply { text, structured, is_error: false })
 }
 
-/// CLI entrypoint backing `qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`.
-pub fn symbols_cli(
-    query: Option<&str>,
-    raw_path: Option<&str>,
-    include: Option<&str>,
-    cwd: Option<&Path>,
-    limit: usize,
-    all: bool,
-    as_json: bool,
-) -> Result<String, String> {
-    let started = Instant::now();
-    let base = match cwd {
-        Some(c) => c.to_path_buf(),
-        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
-    };
-    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
-    let raw = raw_path.unwrap_or(".");
-    let target = root.resolve_read(raw).map_err(|e| e.message)?;
-    let limit = limit.clamp(1, MAX_SYMBOLS_LIMIT);
-    let q = query.map(str::trim).filter(|s| !s.is_empty());
-    let inc = include.map(str::trim).filter(|s| !s.is_empty());
-    let res = collect_symbols(&root, &target, raw, q, inc, limit, all).map_err(|e| e.message)?;
-    let rendered = if as_json {
-        serde_json::to_string(&json!({
-            "path": res.scope,
-            "query": res.query,
-            "files": res.scanned_files,
-            "count": res.total_matches,
-            "shown": res.shown.len(),
-            "truncated": res.truncated,
-            "symbols": symbols_hits_json(&res.shown),
-            "duration_ms": started.elapsed().as_millis() as u64,
-        }))
-        .map_err(|e| format!("json error: {e}"))?
-    } else {
-        render_symbols(&res)
-    };
-    Ok(rendered)
-}
-
 fn collect_symbols(
     root: &Root,
     target: &Path,
@@ -878,52 +838,6 @@ pub(super) fn refs(root: &Root, args: &Value) -> Result<Reply, FsError> {
         "items": refs_hits_json(&res.shown),
     });
     Ok(Reply { text, structured, is_error: false })
-}
-
-/// CLI entrypoint backing `qx refs <symbol> [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`.
-pub fn refs_cli(
-    query: &str,
-    raw_path: Option<&str>,
-    include: Option<&str>,
-    cwd: Option<&Path>,
-    limit: usize,
-    all: bool,
-    as_json: bool,
-) -> Result<String, String> {
-    let started = Instant::now();
-    let q = query.trim();
-    if q.is_empty() {
-        return Err("symbol name must be non-empty".to_string());
-    }
-    let base = match cwd {
-        Some(c) => c.to_path_buf(),
-        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
-    };
-    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
-    let raw = raw_path.unwrap_or(".");
-    let target = root.resolve_read(raw).map_err(|e| e.message)?;
-    let limit = limit.clamp(1, MAX_REFS_LIMIT);
-    let inc = include.map(str::trim).filter(|s| !s.is_empty());
-    let res = collect_refs(&root, &target, raw, q, inc, limit, all).map_err(|e| e.message)?;
-    let total = res.definitions + res.references;
-    let rendered = if as_json {
-        serde_json::to_string(&json!({
-            "path": res.scope,
-            "query": res.query,
-            "files": res.scanned_files,
-            "definitions": res.definitions,
-            "references": res.references,
-            "count": total,
-            "shown": res.shown.len(),
-            "truncated": res.truncated,
-            "items": refs_hits_json(&res.shown),
-            "duration_ms": started.elapsed().as_millis() as u64,
-        }))
-        .map_err(|e| format!("json error: {e}"))?
-    } else {
-        render_refs(&res)
-    };
-    Ok(rendered)
 }
 
 fn is_code_ref_lang(lang: &str) -> bool {
@@ -1857,39 +1771,12 @@ pub(super) fn context(root: &Root, args: &Value) -> Result<Reply, FsError> {
         MAX_CONTEXT_BUDGET,
     )?;
     let res = collect_context(root, raw_path, query, include, budget, all)?;
-    let structured = context_json(&res, None);
+    let structured = context_json(&res);
     Ok(Reply {
         text: res.text,
         structured,
         is_error: false,
     })
-}
-
-/// CLI entrypoint backing `qx context [query|file] [--budget N] [--include GLOB] [--cwd DIR] [--json]`.
-pub fn context_cli(
-    query_or_file: Option<&str>,
-    budget: usize,
-    include: Option<&str>,
-    cwd: Option<&Path>,
-    all: bool,
-    as_json: bool,
-) -> Result<String, String> {
-    let started = Instant::now();
-    let base = match cwd {
-        Some(c) => c.to_path_buf(),
-        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
-    };
-    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
-    let cap = budget.clamp(MIN_CONTEXT_BUDGET, MAX_CONTEXT_BUDGET);
-    let q = query_or_file.map(str::trim).filter(|s| !s.is_empty() && *s != ".");
-    let res = collect_context(&root, None, q, include, cap, all).map_err(|e| e.message)?;
-    let rendered = if as_json {
-        serde_json::to_string(&context_json(&res, Some(started.elapsed().as_millis() as u64)))
-            .map_err(|e| format!("json error: {e}"))?
-    } else {
-        res.text
-    };
-    Ok(rendered)
 }
 
 fn split_file_symbol(root: &Root, raw: &str) -> Option<(PathBuf, String)> {
@@ -2217,8 +2104,8 @@ fn pack_symbol_query(
     Ok(("symbol", query.to_string()))
 }
 
-fn context_json(r: &ContextResult, duration_ms: Option<u64>) -> Value {
-    let mut obj = json!({
+fn context_json(r: &ContextResult) -> Value {
+    json!({
         "op": "context",
         "mode": r.mode,
         "target": r.target,
@@ -2231,11 +2118,7 @@ fn context_json(r: &ContextResult, duration_ms: Option<u64>) -> Value {
         "file_paths": r.files,
         "truncated": r.truncated,
         "text": r.text,
-    });
-    if let (Some(ms), Value::Object(map)) = (duration_ms, &mut obj) {
-        map.insert("duration_ms".to_string(), json!(ms));
-    }
-    obj
+    })
 }
 
 // ------------------------------------------------------------ transitive impact blast-radius
@@ -2329,39 +2212,7 @@ pub(super) fn impact(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let depth = usize_arg(args, "limit", DEFAULT_IMPACT_DEPTH, 1, MAX_IMPACT_DEPTH)?;
     let max_nodes = usize_arg(args, "max_results", DEFAULT_IMPACT_LIMIT, 1, MAX_IMPACT_LIMIT)?;
     let res = collect_impact(root, target, scope, include, depth, max_nodes, bool_arg(args, "all", false))?;
-    Ok(Reply { text: render_impact(&res), structured: impact_json(&res, None), is_error: false })
-}
-
-/// CLI entrypoint backing `qx impact <symbol|file> [--depth N] [--limit N] [--include GLOB] [--all] [--json] [--cwd DIR]`.
-pub fn impact_cli(
-    target: &str,
-    depth: usize,
-    max_nodes: usize,
-    include: Option<&str>,
-    cwd: Option<&Path>,
-    all: bool,
-    as_json: bool,
-) -> Result<String, String> {
-    let started = Instant::now();
-    let t = target.trim();
-    if t.is_empty() {
-        return Err("impact needs a symbol name or file path".to_string());
-    }
-    let base = match cwd {
-        Some(c) => c.to_path_buf(),
-        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
-    };
-    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
-    let depth = depth.clamp(1, MAX_IMPACT_DEPTH);
-    let max_nodes = max_nodes.clamp(1, MAX_IMPACT_LIMIT);
-    let res = collect_impact(&root, t, None, include, depth, max_nodes, all).map_err(|e| e.message)?;
-    let rendered = if as_json {
-        serde_json::to_string(&impact_json(&res, Some(started.elapsed().as_millis() as u64)))
-            .map_err(|e| format!("json error: {e}"))?
-    } else {
-        render_impact(&res)
-    };
-    Ok(rendered)
+    Ok(Reply { text: render_impact(&res), structured: impact_json(&res), is_error: false })
 }
 
 fn is_test_path(path: &str) -> bool {
@@ -2499,7 +2350,7 @@ fn render_impact(r: &ImpactResult) -> String {
     out.trim_end().to_string()
 }
 
-fn impact_json(r: &ImpactResult, duration_ms: Option<u64>) -> Value {
+fn impact_json(r: &ImpactResult) -> Value {
     let list = |test: bool| -> Vec<Value> {
         r.nodes
             .iter()
@@ -2507,7 +2358,7 @@ fn impact_json(r: &ImpactResult, duration_ms: Option<u64>) -> Value {
             .map(|n| json!({ "depth": n.depth, "caller": n.caller, "path": n.path, "line": n.line, "via": n.via }))
             .collect()
     };
-    let mut obj = json!({
+    json!({
         "op": "impact",
         "mode": r.mode,
         "target": r.target,
@@ -2519,11 +2370,7 @@ fn impact_json(r: &ImpactResult, duration_ms: Option<u64>) -> Value {
         "callers": list(false),
         "affected_tests": list(true),
         "truncated": r.truncated,
-    });
-    if let (Some(ms), Value::Object(map)) = (duration_ms, &mut obj) {
-        map.insert("duration_ms".to_string(), json!(ms));
-    }
-    obj
+    })
 }
 
 // ------------------------------------------------------------------ braced langs
