@@ -1002,7 +1002,8 @@ fn orient_cmd(rest: &[String]) -> i32 {
         Ok(l) => l,
         Err(code) => return code,
     };
-    finish("orient", || fsops::orient_cli(l.arg(0), l.cwd(), l.on("--all"), l.on("--json")).map(|out| (out.len(), out)))
+    let args = serde_json::json!({ "path": l.arg(0), "all": l.on("--all") });
+    finish("orient", || fsops::cli("orient", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out)))
 }
 
 /// `qx symbols [query] [dir] [--include GLOB] [--limit N] [--json] [--cwd DIR] [--all]`:
@@ -1018,8 +1019,8 @@ fn symbols_cmd(rest: &[String]) -> i32 {
         return 2;
     }
     finish("symbols", || {
-        let limit = l.num("--limit", 50) as usize;
-        fsops::symbols_cli(l.arg(0), l.arg(1), l.text("--include"), l.cwd(), limit, l.on("--all"), l.on("--json")).map(|out| (out.len(), out))
+        let args = serde_json::json!({ "pattern": l.arg(0), "path": l.arg(1), "include": l.text("--include"), "limit": l.num("--limit", 50), "all": l.on("--all") });
+        fsops::cli("symbols", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out))
     })
 }
 
@@ -1036,8 +1037,11 @@ fn refs_cmd(rest: &[String]) -> i32 {
         return 2;
     };
     finish("refs", || {
-        let limit = l.num("--limit", 100) as usize;
-        fsops::refs_cli(query, l.arg(1), l.text("--include"), l.cwd(), limit, l.on("--all"), l.on("--json")).map(|out| (out.len(), out))
+        if query.trim().is_empty() {
+            return Err("symbol name must be non-empty".to_string());
+        }
+        let args = serde_json::json!({ "pattern": query, "path": l.arg(1), "include": l.text("--include"), "limit": l.num("--limit", 100), "all": l.on("--all") });
+        fsops::cli("refs", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out))
     })
 }
 
@@ -1324,8 +1328,9 @@ fn context_cmd(rest: &[String]) -> i32 {
         Err(code) => return code,
     };
     finish("context", || {
-        let budget = l.num("--budget", 4_096) as usize;
-        fsops::context_cli(l.arg(0), budget, l.text("--include"), l.cwd(), l.on("--all"), l.on("--json")).map(|out| (out.len(), out))
+        let query = l.arg(0).filter(|s| s.trim() != ".");
+        let args = serde_json::json!({ "pattern": query, "include": l.text("--include"), "limit": l.num("--budget", 4_096), "all": l.on("--all") });
+        fsops::cli("context", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out))
     })
 }
 
@@ -1350,8 +1355,12 @@ fn impact_cmd(rest: &[String]) -> i32 {
         return 2;
     };
     finish("impact", || {
-        let (depth, limit) = (l.num("--depth", 2) as usize, l.num("--limit", 60) as usize);
-        fsops::impact_cli(target, depth, limit, l.text("--include"), l.cwd(), l.on("--all"), l.on("--json")).map(|out| (out.len(), out))
+        if target.trim().is_empty() {
+            return Err("impact needs a symbol name or file path".to_string());
+        }
+        let (depth, limit) = (l.num("--depth", 2), l.num("--limit", 60));
+        let args = serde_json::json!({ "pattern": target, "include": l.text("--include"), "limit": depth, "max_results": limit, "all": l.on("--all") });
+        fsops::cli("impact", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out))
     })
 }
 

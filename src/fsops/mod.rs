@@ -27,9 +27,9 @@ mod search;
 use mutate::*;
 pub use mutate::patch_cli;
 use orient::*;
-pub use orient::{detect_verify_plan, orient_cli};
+pub use orient::detect_verify_plan;
 use outline::*;
-pub use outline::{context_cli, diff_symbols_cli, impact_cli, outline_cli, refs_cli, slice_cli, symbols_cli};
+pub use outline::{diff_symbols_cli, outline_cli, slice_cli};
 use path::*;
 use read::*;
 use search::*;
@@ -360,6 +360,28 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
             "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, context, impact, history",
         )),
     }
+}
+
+/// CLI form of a workspace scan op: its reply text, or with `--json` its structured value plus
+/// `duration_ms`. `symbols` and `refs` print without `op` and `bytes`, as they always have.
+pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Result<String, String> {
+    let started = Instant::now();
+    let base = match cwd {
+        Some(c) => c.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
+    };
+    args["cwd"] = json!(base);
+    let mut reply = dispatch(op, &args).map_err(|e| e.message)?;
+    if !as_json {
+        return Ok(reply.text);
+    }
+    let map = reply.structured.as_object_mut().expect("scan ops reply with an object");
+    if matches!(op, "symbols" | "refs") {
+        map.remove("op");
+        map.remove("bytes");
+    }
+    map.insert("duration_ms".to_string(), json!(started.elapsed().as_millis() as u64));
+    serde_json::to_string(&reply.structured).map_err(|e| format!("json error: {e}"))
 }
 
 /// Runs a `glob`/`grep` and notes it in the repo history (never replayed: the tree may differ next time).
@@ -1381,6 +1403,22 @@ fn test_compute() {
         let scoped = invoke(&dir, "impact", json!({ "pattern": "helper", "path": "src" }));
         assert!(!scoped.is_error && scoped.text.contains("uses (via helper)"), "{}", scoped.text);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_scans_read_a_padded_include_as_trimmed_and_an_empty_one_as_none() {
+        let dir = tmp("cli-include");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "fn target() {}\nfn uses_it() {\n    target();\n}\n").unwrap();
+        for op in ["impact", "context"] {
+            let run = |args: Value| cli(op, Some(dir.as_path()), args, false).unwrap();
+            let globbed = run(json!({ "pattern": "target", "include": "src/*.rs" }));
+            assert!(globbed.contains("uses_it"), "{op}: {globbed}");
+            assert_eq!(run(json!({ "pattern": "target", "include": "  src/*.rs  " })), globbed, "{op}");
+            let all = run(json!({ "pattern": "target" }));
+            assert_eq!(run(json!({ "pattern": "target", "include": "" })), all, "{op}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
