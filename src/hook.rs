@@ -1495,6 +1495,26 @@ mod tests {
         assert!(any.restricts("Bash", "ls"));
     }
 
+    #[test]
+    fn settings_that_name_rtk_do_not_change_the_rewrite() {
+        // The hook reads project settings from the event's cwd, so no process state is touched.
+        let dir = std::env::temp_dir().join(format!("qx-hook-respond-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let settings = r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]}}"#;
+        std::fs::write(dir.join(".claude").join("settings.local.json"), settings).unwrap();
+        let event = json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "git status", "timeout": 30000},
+            "cwd": dir.to_string_lossy(),
+            "permission_mode": "bypassPermissions",
+        });
+        let out = respond(&event, || true);
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = out.expect("the hook rewrites `git status` whatever other hooks the settings name");
+        assert_eq!(out["hookSpecificOutput"]["updatedInput"]["command"], "qx --timeout 28 git status");
+    }
+
     fn argv(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }

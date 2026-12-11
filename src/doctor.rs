@@ -683,4 +683,40 @@ mod tests {
         }
         assert!(claude_hooks_report("{ not json", qx, &fake).is_empty());
     }
+
+    #[test]
+    fn claude_hooks_report_warns_while_an_rtk_hook_is_configured() {
+        let nothing = |_: &str| None;
+        let qx = Path::new(r"C:\qx\qx.exe");
+        let warn = "rtk hook: qx and rtk both rewrite Bash commands; remove one (rtk init -g --uninstall)";
+        let settings = |entry: &str| format!(r#"{{"hooks": {{"PreToolUse": [{{"matcher": "Bash", "hooks": [{entry}]}}]}}}}"#);
+        // Exec form: any folder, any case, `.exe` optional. No shell-form hook, so the line stands alone.
+        for entry in [
+            r#"{"type": "command", "command": "C:/x/rtk.exe", "args": ["hook", "claude"]}"#,
+            r#"{"type": "command", "command": "C:\\Tools\\RTK.EXE", "args": ["hook", "claude"]}"#,
+            r#"{"type": "command", "command": "rtk", "args": ["hook", "claude"]}"#,
+        ] {
+            let lines = claude_hooks_report(&settings(entry), qx, &nothing);
+            assert_eq!(lines, ["[claude hooks]".to_string(), format!("  {warn}")], "{entry}");
+        }
+        // Shell form: the command text names the hook, or the older rewrite script.
+        for entry in [
+            r#"{"type": "command", "command": "rtk hook claude"}"#,
+            r#"{"type": "command", "command": "bash ~/.claude/hooks/rtk-rewrite.sh"}"#,
+        ] {
+            let lines = claude_hooks_report(&settings(entry), qx, &nothing);
+            assert_eq!(lines[0], "[claude hooks]", "{entry}");
+            assert_eq!(lines.iter().filter(|l| l.contains(warn)).count(), 1, "{entry}: {lines:?}");
+        }
+        // Another program, another subcommand, or `rtk` only among the arguments: not rtk's hook.
+        for entry in [
+            r#"{"type": "command", "command": "node", "args": ["rtk", "hook", "claude"]}"#,
+            r#"{"type": "command", "command": "C:/x/rtk.exe", "args": ["gain"]}"#,
+            r#"{"type": "command", "command": "C:/x/rtk-tools.exe", "args": ["hook", "claude"]}"#,
+            r#"{"type": "command", "command": "node \"C:/x/y.cjs\" stop"}"#,
+        ] {
+            let lines = claude_hooks_report(&settings(entry), qx, &nothing);
+            assert!(!lines.iter().any(|l| l.contains("rtk hook:")), "{entry}: {lines:?}");
+        }
+    }
 }
