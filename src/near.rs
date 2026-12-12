@@ -139,8 +139,15 @@ fn msys_drive(s: &str) -> Option<String> {
 /// such a folder was meant, and walking it is far too much.
 fn search_root(deep: &Path, home: Option<&Path>) -> Option<PathBuf> {
     let top = deep.ancestors().find(|d| d.join(".git").exists()).unwrap_or(deep);
-    let too_wide = top.parent().is_none() || home.is_some_and(|h| h.starts_with(top));
+    let too_wide = top.parent().is_none() || home.is_some_and(|h| holds(top, h));
     (!too_wide).then(|| top.to_path_buf())
+}
+
+/// Whether `inner` is `outer` or lies below it, as Windows reads paths: letter case, `/` or `\` and a
+/// trailing slash make no difference (`c:/users/user/` is `C:\Users\USER`).
+fn holds(outer: &Path, inner: &Path) -> bool {
+    let key = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    key(plain(inner)).starts_with(&key(plain(outer)))
 }
 
 /// The missing path, taken apart once for every candidate it is compared with.
