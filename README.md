@@ -27,18 +27,22 @@ An agent starts hundreds of processes a day. qx removes most of them.
 
 ## Quick start
 
-You need Windows 10 or 11 and [Rust](https://rustup.rs) 1.82 or newer. Git for Windows is recommended.
+You need 64-bit Windows 10 or 11 (x64 or ARM64). Git for Windows is recommended. In PowerShell:
 
 ```powershell
-cargo install --git https://github.com/Tlkh201313/qx --locked
+irm https://raw.githubusercontent.com/Tlkh201313/qx/master/install.ps1 | iex
 qx setup all     # register qx with every agent you have installed
 qx doctor        # check that each agent points at qx
 ```
 
 Then restart your agent. Its shell and file tools are now backed by qx.
 
-> Do not run `cargo install qx`: that name on crates.io belongs to an unrelated project.
-> To build from a clone, see [Build & install](#build--install).
+The installer downloads the latest release, checks its SHA-256 hash and needs no Rust. Every other
+way to install (Command Prompt, Git Bash, a release zip, an offline PC, `cargo install`, a clone, a
+fork) plus update and uninstall is in **[INSTALL.md](INSTALL.md)**, also in
+[简体中文](i18n/INSTALL.zh-CN.md) · [日本語](i18n/INSTALL.ja.md) · [한국어](i18n/INSTALL.ko.md) ·
+[Español](i18n/INSTALL.es.md) · [Português (Brasil)](i18n/INSTALL.pt-BR.md) · [Deutsch](i18n/INSTALL.de.md) ·
+[Français](i18n/INSTALL.fr.md) · [Русский](i18n/INSTALL.ru.md) · [हिन्दी](i18n/INSTALL.hi.md).
 
 `qx setup` only touches the qx entry in each agent's config. It keeps a backup next to
 the file (`<name>.qx-bak`), and `qx setup --remove` takes qx out again. Add `--dry-run`
@@ -110,7 +114,7 @@ says exactly what it does and does not cover.
 - [Build & install](#build--install) and [Usage](#usage)
 - [MCP setup](#mcp-setup) for each agent, the [`run` and `fs` tools](#the-run-tool), [limits](#limits-and-shutdown)
 - [Measured on one machine](#measured-on-one-machine-av-active), [the real bottleneck](#the-real-bottleneck), [design notes](#design-notes)
-- [Tests](#tests) and [License](#license)
+- [Tests, forks and contributing](#tests-forks-and-contributing) and [License](#license)
 
 **Platform:** Windows 10/11 only. The crate builds elsewhere, but command lines are
 routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live under
@@ -383,10 +387,12 @@ directories where deletion is routine.
 
 ## Build & install
 
+[INSTALL.md](INSTALL.md) lists every way to install qx. To build from a clone:
+
 ```powershell
 git clone https://github.com/Tlkh201313/qx
 cd qx
-cargo build --release
+cargo build --release --locked
 target\release\qx.exe deploy
 ```
 
@@ -457,8 +463,9 @@ the output of omp's own `bash` (through `qx squeeze`), the `run` tool's reply, a
 
 ### One command: `qx setup`
 
+With qx installed ([INSTALL.md](INSTALL.md)):
+
 ```powershell
-cargo build --release; target\release\qx.exe deploy
 qx setup all              # or: qx setup claude-code opencode
 qx doctor                 # [install] and [clients] show what each CLI points at
 ```
@@ -806,16 +813,10 @@ creation. Fixing that is worth more than any CLI:
   arguments are not fully understood, qx runs real npm/npx instead of guessing.
 - Stats are opt-in (`QX_STATS=1`) so the fast path stays free of file I/O.
 
-## Tests
+## Tests, forks and contributing
 
-```powershell
-cargo test --release
-node integrations/pi/bridge.test.mjs
-```
-
-Some tests compare built-ins with Git for Windows' GNU `grep` and `sed`; where
-those cannot start they skip. CI sets `QX_REQUIRE_ORACLE=1`, which turns a
-missing oracle into a failure.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers forking, the checks CI runs, keeping a fork up to date,
+publishing your own release and sending a pull request.
 
 ## License
 
