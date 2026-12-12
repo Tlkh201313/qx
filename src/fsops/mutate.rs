@@ -846,21 +846,21 @@ pub fn patch_cli(
         Some(c) => c.to_path_buf(),
         None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
     };
-    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
+    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.text())?;
     let guard = lock_mutation();
-    let path = root.resolve_existing(raw_path).map_err(|e| e.message)?;
-    root.check_mutable(&path).map_err(|e| e.message)?;
-    let (bytes, current) = read_file(&path, "edit").map_err(|e| e.message)?;
+    let path = root.resolve_existing(raw_path).map_err(|e| e.text())?;
+    root.check_mutable(&path).map_err(|e| e.text())?;
+    let (bytes, current) = read_file(&path, "edit").map_err(|e| e.text())?;
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Err(format!("\"{raw_path}\" is not valid UTF-8"));
     };
     let arg = json!({ "symbol": symbol, "new_string": new_string });
-    let (updated, sym) = apply_symbol_edit(text, &path, raw_path, symbol, &arg, "").map_err(|e| e.message)?;
+    let (updated, sym) = apply_symbol_edit(text, &path, raw_path, symbol, &arg, "").map_err(|e| e.text())?;
     let delta = line_delta(&bytes, updated.as_bytes());
     let display = root.display(&path);
     if !dry_run && updated.as_bytes() != bytes {
-        atomic_replace(&root, &path, updated.as_bytes(), current).map_err(|e| e.message)?;
-        let version = version_after(&path, updated.as_bytes()).map_err(|e| e.message)?;
+        atomic_replace(&root, &path, updated.as_bytes(), current).map_err(|e| e.text())?;
+        let version = version_after(&path, updated.as_bytes()).map_err(|e| e.text())?;
         remember(&path, version);
     }
     drop(guard);

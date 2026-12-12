@@ -33,7 +33,7 @@ pub use outline::{outline_cli, slice_cli};
 use path::*;
 use read::*;
 use search::*;
-pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, prime, skip_dir_name, vcs_dir_name, walk_every_file, walk_live, walk_lost};
+pub(crate) use search::{content_forget, drop_ignored_cache, git_ignores_dir, prime, skip_dir_name, vcs_dir_name, walk_every_file, walk_first, walk_live, walk_lost};
 #[cfg(test)]
 pub(crate) use mutate::line_span_bytes;
 #[cfg(test)]
@@ -83,6 +83,9 @@ struct FsError {
     code: &'static str,
     message: String,
     fallback: &'static str,
+    /// The folder and the path of a `not found`. The nearest existing paths are looked up in `text`, when the
+    /// error is shown: a caller that only probes whether a string is a file drops the error and pays nothing.
+    missing: Option<(PathBuf, String)>,
 }
 
 impl FsError {
@@ -91,6 +94,20 @@ impl FsError {
             code,
             message: message.into(),
             fallback: "tool",
+            missing: None,
+        }
+    }
+
+    /// The message, with `; did you mean: a, b, c` when it is for a path that is not there and something is close to it.
+    fn text(&self) -> String {
+        let near = match &self.missing {
+            Some((cwd, raw)) => crate::near::suggest(cwd, raw, 3),
+            None => Vec::new(),
+        };
+        if near.is_empty() {
+            self.message.clone()
+        } else {
+            format!("{}; did you mean: {}", self.message, near.join(", "))
         }
     }
 
@@ -116,7 +133,7 @@ impl FsError {
         Reply {
             text: format!(
                 "Error: {}\n[qx] code: {}; fallback: use {}.",
-                self.message, self.code, fallback
+                self.text(), self.code, fallback
             ),
             structured: json!({
                 "op": op,
@@ -369,7 +386,7 @@ pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Resu
         None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
     };
     args["cwd"] = json!(base);
-    let mut reply = dispatch(op, &args).map_err(|e| e.message)?;
+    let mut reply = dispatch(op, &args).map_err(|e| e.text())?;
     if !as_json {
         return Ok(reply.text);
     }
@@ -499,6 +516,39 @@ mod tests {
             }
         }
         call(&args)
+    }
+
+    #[test]
+    fn a_missing_path_names_the_nearest_existing_ones() {
+        let dir = tmp("did-you-mean");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/read.rs"), "x\n").unwrap();
+        let first = |r: &Reply| r.text.lines().next().unwrap_or_default().to_string();
+        let r = invoke(&dir, "read", json!({"path": "src/raed.rs"}));
+        assert!(r.is_error && r.structured["code"] == "FS_NOT_FOUND", "{}", r.text);
+        assert_eq!(first(&r), "Error: cannot access \"src/raed.rs\": not found; did you mean: src/read.rs");
+        let r = invoke(&dir, "edit", json!({"path": "src/raed.rs", "old_string": "a", "new_string": "b"}));
+        assert_eq!(first(&r), "Error: cannot access \"src/raed.rs\": not found; did you mean: src/read.rs");
+        // Nothing near it: the message is what it was.
+        let r = invoke(&dir, "read", json!({"path": "zzz/qqqq.xyz"}));
+        assert_eq!(first(&r), "Error: cannot access \"zzz/qqqq.xyz\": not found");
+        // The command line says it too.
+        let e = outline_cli(&["src/raed.rs".to_string()], Some(&dir), None, 10, false).unwrap_err();
+        assert_eq!(e, "cannot access \"src/raed.rs\": not found; did you mean: src/read.rs");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_probe_for_a_path_that_is_not_there_never_looks_for_suggestions() {
+        // `context parse_line` asks whether `parse_line` is a file and drops the answer: a search per call is waste.
+        let dir = tmp("probe-no-suggest");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/read.rs"), "x\n").unwrap();
+        let root = Root::new(&json!({"cwd": dir.to_string_lossy()})).unwrap();
+        for e in [root.resolve_read("src/raed.rs").unwrap_err(), root.resolve_existing("src/raed.rs").unwrap_err()] {
+            assert_eq!(e.message, "cannot access \"src/raed.rs\": not found");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
