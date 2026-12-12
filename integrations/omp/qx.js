@@ -17,6 +17,7 @@
 // so a note found without it (the session was resumed, or qx lost track of the note) whose lines are
 // gone is sent as "lines ... were sent earlier and are no longer in this conversation; read <path>
 // again to get the text". `QX_READ_MEMORY=off` turns all of that off.
+// A read of a path that does not exist gets `qx near`'s closest existing paths.
 // `session.compacting` adds `qx history --brief` to omp's compaction prompt, so a summary names the
 // commands already run. A live savings box below the editor shows `qx gain --line`.
 // Every path fails open: on any error or timeout omp keeps the original result.
@@ -410,6 +411,31 @@ function readMemory() {
   };
 }
 
+const MISSING = /not found|no such file|ENOENT|does not exist/i;
+const NEAR_NOTE = /^\[qx\] .+ not found; did you mean: .+$/gm;
+// `memory://root/MAIN.md`, `local://x.md`: an internal address, not a file.
+const SCHEME = /^[a-z][a-z0-9+.-]+:\/\//i;
+
+// The path a failed read says is missing: omp's own wording, else the requested path without its line selector.
+function missingPath(text, requested) {
+  const named = /^Path '(.+)' not found/m.exec(text) ?? /^File not found: (.+)$/m.exec(text);
+  return named ? named[1] : requested.replace(/:(?:raw|[+-]?\d+(?:-\d+)?)$/, "");
+}
+
+// The error text plus the closest existing paths, for a read of a missing path; undefined to keep the error.
+async function didYouMean(event, ctx) {
+  if (event?.toolName !== "read" || !event.isError) return undefined;
+  const requested = event.input?.path;
+  const text = textOf(event.content);
+  if (typeof requested !== "string" || text === null || !MISSING.test(text)) return undefined;
+  const missing = missingPath(text, requested);
+  if (SCHEME.test(requested) || SCHEME.test(missing)) return undefined;
+  const cwd = ctx?.cwd || process.cwd();
+  const stdout = await run(["near", missing, "--cwd", cwd], { timeout: 1000, cwd });
+  const near = (stdout ?? "").split(/\r?\n/).filter((l) => l.trim()).slice(0, 3);
+  return near.length ? { content: [{ type: "text", text: `${text}\nDid you mean: ${near.join(", ")}` }] } : undefined;
+}
+
 const EXIT_NOTICE = /^Command exited with code (-?\d+)$/;
 const NOTICE_LINES = [
   /^Wall time: .* seconds$/,
@@ -463,7 +489,13 @@ async function squeezeBash(event, ctx) {
     body,
   );
   const out = stdout?.trimEnd();
-  if (!out || out.length >= body.length) return undefined;
+  if (!out) return undefined;
+  if (out.length >= body.length) {
+    // Not shorter, so omp's text stays; only the lines qx added for a missing path go on it, and only
+    // those it does not already have (`qx cat x` in omp's bash prints its own).
+    const notes = (out.match(NEAR_NOTE) ?? []).filter((n) => !body.includes(n));
+    return notes.length ? { content: [{ type: "text", text: `${body}\n${notes.join("\n")}${trailer}` }] } : undefined;
+  }
   return { content: [{ type: "text", text: out + trailer }] };
 }
 
@@ -522,7 +554,7 @@ export default function (pi) {
 
   pi.on("tool_result", async (event, ctx) => {
     try {
-      return (await squeezeBash(event, ctx)) ?? (await digestRead(event, ctx, reads)) ?? reads.check(event, ctx);
+      return (await squeezeBash(event, ctx)) ?? (await digestRead(event, ctx, reads)) ?? reads.check(event, ctx) ?? (await didYouMean(event, ctx));
     } catch {
       return undefined;
     } finally {

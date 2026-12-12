@@ -411,6 +411,7 @@ qx -c "npm run build 2>&1 | tail -30"   # shell string when you need pipes
 qx --raw <cmd>                          # no compaction
 qx --stream <cmd>                       # live output (default on a TTY)
 qx which npm                            # show the real binary / shim bypass
+qx near src/raed.rs                     # existing paths close to a missing one (exit 1: none)
 qx doctor                               # why is this machine slow?
 $env:QX_STATS = 1; qx <cmd>             # record savings (captured runs)
 qx gain                                 # savings report
@@ -442,6 +443,15 @@ Children never prompt: stdin is empty, PowerShell runs `-NonInteractive` (so
 answer a UAC prompt.
 
 Exit code and stdout/stderr are passed through unchanged (compaction aside).
+
+A failed command whose output says a path does not exist (`No such file or directory`,
+`cannot access`, `Cannot find path`, `ENOENT`, `pathspec ... did not match`) gets one more line after
+the output for each of the first two such paths that have something close to them:
+`[qx] src/raed.rs not found; did you mean: src/read.rs`. Close means a typo, another extension or
+another folder. The search covers the git work tree around the nearest folder that exists (the folder
+itself outside git), skips what `fs glob` skips and stops at 50,000 files. The line also reaches
+the output of omp's own `bash` (through `qx squeeze`), the `run` tool's reply, and omp's `read` errors
+(as `Did you mean: ...`). `qx near <path>` prints the same paths, one per line.
 
 ## MCP setup
 
@@ -671,7 +681,8 @@ creation per call. Structured results also carry `stdout` and `stderr`, so Code
 Mode clients that only surface `structuredContent` still receive command output.
 For `fs`, structured results carry counts, truncation flags, skips, and
 `duration_ms`; errors carry a stable `FS_*` code and a `fallback` hint naming
-the native dsh tool.
+the native dsh tool. A path that does not exist ends its error with
+`; did you mean: a, b, c` when something close to it does.
 
 ### Limits and shutdown
 

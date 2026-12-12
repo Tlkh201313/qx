@@ -96,6 +96,13 @@ impl Root {
         }
     }
 
+    /// A path that does not exist; shown with the nearest ones that do (`FsError::text`).
+    fn not_found(&self, raw: &str) -> FsError {
+        let mut e = FsError::new("FS_NOT_FOUND", format!("cannot access \"{raw}\": not found"));
+        e.missing = Some((self.cwd.clone(), raw.to_string()));
+        e
+    }
+
     pub(super) fn display(&self, path: &Path) -> String {
         let rel = path.strip_prefix(&self.cwd).unwrap_or(path);
         let s = rel.to_string_lossy().replace('\\', "/");
@@ -135,10 +142,7 @@ impl Root {
         let candidate = self.candidate(raw);
         self.refuse_foreign_share(&candidate)?;
         let canonical = fs::canonicalize(&candidate).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => FsError::new(
-                "FS_NOT_FOUND",
-                format!("cannot access \"{raw}\": not found"),
-            ),
+            std::io::ErrorKind::NotFound => self.not_found(raw),
             _ => FsError::io(format!("cannot access \"{raw}\""), e),
         })?;
         self.ensure_inside(&canonical)?;
@@ -151,9 +155,7 @@ impl Root {
     pub(super) fn resolve_read(&self, raw: &str) -> Result<PathBuf, FsError> {
         let candidate = self.candidate(raw);
         fs::canonicalize(&candidate).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                FsError::new("FS_NOT_FOUND", format!("cannot access \"{raw}\": not found"))
-            }
+            std::io::ErrorKind::NotFound => self.not_found(raw),
             _ => FsError::io(format!("cannot access \"{raw}\""), e),
         })
     }

@@ -154,13 +154,13 @@ pub fn outline_cli(
         Some(c) => c.to_path_buf(),
         None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
     };
-    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
+    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.text())?;
     let filter = filter.map(str::trim).filter(|s| !s.is_empty());
     let limit = limit.clamp(1, MAX_OUTLINE_LIMIT);
     let targets: Vec<String> = if paths.is_empty() { vec![".".to_string()] } else { paths.to_vec() };
     let mut outlines: Vec<FileOutline> = Vec::new();
     for raw in &targets {
-        let resolved = root.resolve_read(raw).map_err(|e| e.message)?;
+        let resolved = root.resolve_read(raw).map_err(|e| e.text())?;
         let md = fs::metadata(&resolved).map_err(|e| format!("cannot read \"{raw}\": {e}"))?;
         if md.is_dir() {
             for p in outlinable_files(&root, &resolved, false).into_iter().take(MAX_OUTLINE_FILES) {
@@ -173,7 +173,7 @@ pub fn outline_cli(
                 }
             }
         } else {
-            outlines.push(outline_single_file(&root, &resolved, raw, filter, limit).map_err(|e| e.message)?);
+            outlines.push(outline_single_file(&root, &resolved, raw, filter, limit).map_err(|e| e.text())?);
         }
     }
     let raw_bytes: usize = outlines.iter().map(|f| f.raw_bytes).sum();
@@ -395,9 +395,9 @@ pub fn slice_cli(
         Some(c) => c.to_path_buf(),
         None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
     };
-    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.message)?;
-    let resolved = root.resolve_read(raw_path).map_err(|e| e.message)?;
-    let (bytes, _) = read_file(&resolved, "read").map_err(|e| e.message)?;
+    let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.text())?;
+    let resolved = root.resolve_read(raw_path).map_err(|e| e.text())?;
+    let (bytes, _) = read_file(&resolved, "read").map_err(|e| e.text())?;
     if bytes
         .iter()
         .take(8192)

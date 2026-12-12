@@ -1393,6 +1393,8 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
         se = b;
         redactions += n;
     }
+    // Before a digest or a cut can drop the message that names the path.
+    let near = crate::near::notes(label, cwd, outcome.code, &[&so, &se]);
     let mut truncated = outcome.cut;
     let mut profile = "";
     let mut repeat_note = false;
@@ -1494,6 +1496,7 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
     if redactions > 0 {
         text.push_str(&format!("[qx] redacted {redactions} secret(s)\n"));
     }
+    text.push_str(&near);
     let mut meta = json!({
         "source": source,
         "exit_code": outcome.code,
@@ -1833,6 +1836,21 @@ mod tests {
         let out = exec::Outcome { code, stdout: so.into(), stderr: se.into(), elapsed: Duration::ZERO, timed_out: false, cut: false };
         let r = render(Some(json!(1)), out, "", &ctx, "");
         r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().to_string()
+    }
+
+    #[test]
+    fn a_failed_command_naming_a_missing_path_gets_a_did_you_mean_line() {
+        let d = std::env::temp_dir().join(format!("qx-render-near-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/read.rs"), "x").unwrap();
+        let err = "cat: src/raed.rs: No such file or directory\n";
+        let t = render_text("cat src/raed.rs", &d, 1, "", err);
+        assert_eq!(t, format!("exit_code: 1\n[stderr]\n{err}[qx] src/raed.rs not found; did you mean: src/read.rs\n"));
+        // A passing run, and a missing path with nothing near it, get nothing.
+        assert!(!render_text("cat src/raed.rs", &d, 0, "", err).contains("did you mean"));
+        assert!(!render_text("cat zzz/qqqq.xyz", &d, 1, "", "cat: zzz/qqqq.xyz: No such file or directory\n").contains("did you mean"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
