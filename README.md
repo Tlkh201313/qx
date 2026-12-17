@@ -818,10 +818,20 @@ the dev profile. On this repo, rebuilding the tests after a one-line edit
 The settings live in cargo's config, not in a variable qx sets per call, because cargo
 fingerprints both: a terminal or rust-analyzer build without them would rebuild every
 crate, and the next qx build would rebuild them all again. Each project rebuilds once
-after the change. A config that already defines `[profile.dev]` or the target's table
-is refused with the lines to merge by hand, since TOML allows each table once.
-`qx setup cargo --remove` takes the block out and leaves every other byte, `--dry-run`
-shows what would change, and `qx doctor` says whether it is on.
+after the change.
+
+Cargo's config beats a project's `Cargo.toml`, so this debug level also replaces a
+project's own `[profile.dev] debug` (`0` for speed, or `true` for a debugger). A project
+keeps its own with `[profile.dev] debug = ...` in its `.cargo/config.toml`, which beats
+this file. The same goes for the linker: the block's `[target.<triple>] linker` beats a
+`[target.'cfg(...)'] linker`, so a project overrides it with the triple's own table.
+Named debug levels need cargo 1.71 or newer.
+
+A config that already defines `[profile.dev]` or the target's table, or a `cfg` linker,
+is refused with the lines to merge by hand, since TOML allows each table once. So is a
+block someone edited. `qx setup cargo --remove` takes the block out and leaves the rest
+of the file as it was (a missing final newline stays added), `--dry-run` shows what
+would change, and `qx doctor` says whether cargo reads the block.
 
 ## Design notes
 

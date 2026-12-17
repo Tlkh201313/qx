@@ -118,10 +118,11 @@ pub fn run() -> i32 {
 
     // 6. Rust builds: linker and debug level live in cargo's own config, which `qx setup cargo` edits.
     if cfg!(windows) && crate::resolve::find_on_path("cargo").is_some() {
-        if crate::setup::cargo::installed() {
-            println!("\n[cargo] fast local builds: on (rust-lld, line tables only; `qx setup cargo --remove` undoes it)");
-        } else {
-            println!("\n[cargo] `qx setup cargo` not applied: it links with rust-lld and keeps line tables only, for faster builds");
+        use crate::setup::cargo::State;
+        match crate::setup::cargo::state() {
+            State::On => println!("\n[cargo] fast local builds: on (rust-lld, line tables only; `qx setup cargo --remove` undoes it)"),
+            State::Ignored => println!("\n[cargo] the qx block in config.toml does nothing: cargo reads the legacy `config` file beside it"),
+            State::Off => println!("\n[cargo] no qx block in cargo's config: `qx setup cargo` links with rust-lld and keeps line tables only, for faster builds"),
         }
     }
 

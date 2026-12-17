@@ -33,26 +33,26 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("qx setup cargo: only for Windows MSVC toolchains");
         return 2;
     }
-    let arch = match std::env::consts::ARCH {
-        "x86" => "i686",
-        arch => arch,
-    };
-    let triple = format!("{arch}-pc-windows-msvc");
     let Some(home) = crate::resolve::cargo_home() else {
         eprintln!("qx setup cargo: no cargo home (set CARGO_HOME or USERPROFILE)");
         return 2;
     };
-    if action == Action::Install {
-        // Cargo reads `config` and ignores `config.toml` when both exist: a block beside it would do nothing.
-        let legacy = home.join("config");
-        if legacy.is_file() {
-            println!("cargo: refused: cargo reads {}; add these lines to it yourself:\n{}", legacy.display(), settings(&triple, "\n"));
-            return 1;
-        }
-        if let Err(e) = rust_lld(&triple) {
-            println!("cargo: refused: {e}");
-            return 1;
-        }
+    // Removing finds the block by its markers, so it needs no toolchain.
+    let triple = match action {
+        Action::Remove => String::new(),
+        Action::Install => match host_toolchain(&home) {
+            Ok(triple) => triple,
+            Err(e) => {
+                println!("cargo: refused: {e}");
+                return 1;
+            }
+        },
+    };
+    // Cargo reads `config` and ignores `config.toml` when both exist: a block beside it would do nothing.
+    let legacy = home.join("config");
+    if action == Action::Install && legacy.is_file() {
+        println!("cargo: refused: cargo reads {}; add these lines to it yourself:\n{}", legacy.display(), settings(&triple, "\n"));
+        return 1;
     }
     let file = home.join("config.toml");
     let current = match super::read_optional(&file) {
@@ -64,15 +64,17 @@ pub fn run(args: &[String]) -> i32 {
     };
     let change = Change { client: Client::Generic, file, edit: edit(current.as_deref(), &triple, action) };
     let shown = change.file.display();
+    // The file held only the block: it goes, and no backup of qx's own lines is left behind.
+    let removes = matches!(&change.edit, Edit::Changed(text) if text.is_empty()) && !is_link(&change.file);
     match &change.edit {
         Edit::Unchanged => println!("cargo: unchanged ({shown})"),
         Edit::Refuse(reason) => {
             println!("cargo: refused: {reason}");
             return 1;
         }
+        Edit::Changed(_) if dry && removes => println!("cargo: would remove {shown}"),
         Edit::Changed(_) if dry => println!("cargo: would update {shown}"),
-        // The file held only the block: it goes, and no backup of qx's own lines is left behind.
-        Edit::Changed(text) if text.is_empty() && !is_link(&change.file) => match std::fs::remove_file(&change.file) {
+        Edit::Changed(_) if removes => match std::fs::remove_file(&change.file) {
             Ok(()) => println!("cargo: removed {shown}"),
             Err(e) => {
                 println!("cargo: cannot remove {shown}: {e}");
@@ -83,6 +85,7 @@ pub fn run(args: &[String]) -> i32 {
             Ok(()) if action == Action::Install => {
                 println!("cargo: updated {shown}");
                 println!("cargo: each project rebuilds once on its next build (cargo fingerprints the linker and debug level)");
+                println!("cargo: this debug level beats a project's own Cargo.toml; a project keeps its own with [profile.dev] debug in its .cargo/config.toml");
             }
             Ok(()) => println!("cargo: updated {shown}"),
             Err(e) => {
@@ -94,28 +97,62 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// Whether `$CARGO_HOME/config.toml` holds the block, for `qx doctor`.
-pub fn installed() -> bool {
-    crate::resolve::cargo_home()
-        .and_then(|home| std::fs::read_to_string(home.join("config.toml")).ok())
-        .is_some_and(|text| text.lines().any(|l| l.starts_with(MARK)))
+/// What cargo makes of the block, for `qx doctor`.
+pub enum State {
+    On,
+    /// A legacy `config` beside `config.toml` is the file cargo reads.
+    Ignored,
+    Off,
+}
+
+pub fn state() -> State {
+    let Some(home) = crate::resolve::cargo_home() else {
+        return State::Off;
+    };
+    let has_block = std::fs::read_to_string(home.join("config.toml")).is_ok_and(|t| t.lines().any(|l| l.starts_with(MARK)));
+    match (has_block, home.join("config").is_file()) {
+        (true, false) => State::On,
+        (true, true) => State::Ignored,
+        (false, _) => State::Off,
+    }
 }
 
 fn is_link(file: &Path) -> bool {
     std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// rustc finds `rust-lld.exe` in its own sysroot; a toolchain without it would fail every link.
-fn rust_lld(triple: &str) -> Result<(), String> {
-    let mut rustc = crate::exec::build_command("rustc", &["--print".into(), "sysroot".into()])?;
-    let out = rustc.output().map_err(|e| format!("rustc --print sysroot: {e}"))?;
-    let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let lld = Path::new(&sysroot).join("lib").join("rustlib").join(triple).join("bin").join("rust-lld.exe");
-    if out.status.success() && lld.is_file() {
-        Ok(())
-    } else {
-        Err(format!("the default toolchain has no {}", lld.display()))
+/// The default toolchain's host triple, once it is known to be MSVC with `rust-lld.exe` in its sysroot
+/// (a toolchain without it would fail every link). rustc runs in the cargo home, so a project's
+/// toolchain override in the current directory does not answer for the default.
+fn host_toolchain(home: &Path) -> Result<String, String> {
+    let rustc = |args: &[&str]| -> Result<String, String> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let dir = home.is_dir().then_some(home);
+        let mut c = crate::exec::build_command_at("rustc", &args, dir)?;
+        if let Some(dir) = dir {
+            c.current_dir(dir);
+        }
+        let out = c.output().map_err(|e| format!("rustc {}: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!("rustc {} failed", args.join(" ")));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let verbose = rustc(&["-vV"])?;
+    let host = host_of(&verbose).ok_or_else(|| "rustc -vV names no host".to_string())?;
+    if !host.ends_with("-pc-windows-msvc") {
+        return Err(format!("the default Rust toolchain targets {host}; this setting is for MSVC toolchains"));
     }
+    let sysroot = rustc(&["--print", "sysroot"])?;
+    let lld = Path::new(sysroot.trim()).join("lib").join("rustlib").join(host).join("bin").join("rust-lld.exe");
+    if !lld.is_file() {
+        return Err(format!("the default toolchain has no {}", lld.display()));
+    }
+    Ok(host.to_string())
+}
+
+fn host_of(verbose: &str) -> Option<&str> {
+    verbose.lines().find_map(|l| l.strip_prefix("host:")).map(str::trim)
 }
 
 /// The settings alone: what a refusal asks the user to merge, without qx's markers around them.
@@ -141,6 +178,12 @@ pub fn edit(text: Option<&str>, triple: &str, a: Action) -> Edit {
         },
         None => None,
     };
+    // A line someone added inside the block would be lost by a rewrite, and no backup holds it.
+    if let Some((s, e)) = span {
+        if !ours(&lines[s + 1..e]) {
+            return Edit::Refuse(format!("the lines between `{MARK}` and `{END}` were edited; move your own lines out of the block, then run this again"));
+        }
+    }
     let (before, after) = match span {
         Some((s, e)) => (lines[..s].concat(), lines[e + 1..].concat()),
         None => (text.to_string(), String::new()),
@@ -168,27 +211,37 @@ pub fn edit(text: Option<&str>, triple: &str, a: Action) -> Edit {
     }
 }
 
-/// The first table or key in `text` that the block would define a second time. TOML forbids that, and
-/// cargo would then refuse every build. Quotes and spaces in keys are dropped before comparing.
+/// The block's body is what `settings` writes for some host; the marker line's wording may differ.
+fn ours(body: &[&str]) -> bool {
+    let body: Vec<&str> = body.iter().map(|l| l.trim()).collect();
+    let host = body.first().and_then(|l| l.strip_prefix("[target.")).and_then(|l| l.strip_suffix(']'));
+    host.is_some_and(|h| settings(h, "\n").lines().eq(body.iter().copied()))
+}
+
+/// The first line in `text` that makes the block an error or a silent override. TOML lets a table sit
+/// beside its parent and subtables, but not appear twice, nor be reopened after a dotted key or inline
+/// table defined it; and the block's triple-specific linker beats a `cfg(...)` one. Quotes and spaces
+/// in keys are dropped before comparing.
 fn conflict(text: &str, triple: &str) -> Option<String> {
     let owned = [format!("target.{triple}"), "profile.dev".to_string()];
-    let clashes = |path: &str| {
-        owned.iter().any(|o| path == o || path.starts_with(&format!("{o}.")) || o.starts_with(&format!("{path}.")))
-    };
+    let under = |path: &str, o: &str| path == o || path.starts_with(&format!("{o}."));
     let mut table = String::new();
     for line in text.lines() {
         let line = super::toml::strip_comment(line.trim_start_matches('\u{feff}')).trim();
         let bare: String = line.chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'')).collect();
-        let path = if let Some(header) = bare.strip_prefix('[') {
+        if let Some(header) = bare.strip_prefix('[') {
             table = header.trim_start_matches('[').trim_end_matches(']').to_string();
-            table.clone()
+            if owned.contains(&table) {
+                return Some(format!("`{line}`"));
+            }
         } else if let Some((key, _)) = bare.split_once('=') {
-            if table.is_empty() { key.to_string() } else { format!("{table}.{key}") }
-        } else {
-            continue;
-        };
-        if clashes(&path) {
-            return Some(format!("`{}`", line.split(['=', '#']).next().unwrap_or(line).trim()));
+            let path = if table.is_empty() { key.to_string() } else { format!("{table}.{key}") };
+            let defines = owned
+                .iter()
+                .any(|o| (under(&path, o) || o.starts_with(&format!("{path}."))) && !under(&table, o));
+            if defines || (path.starts_with("target.cfg(") && path.ends_with(".linker")) {
+                return Some(format!("`{path}`"));
+            }
         }
     }
     None
@@ -238,7 +291,10 @@ mod tests {
             "profile.dev.debug = 0\n",
             "[profile]\ndev = { debug = 0 }\n",
             "[target]\nx86_64-pc-windows-msvc.linker = \"link.exe\"\n",
-            "[profile.dev.package.\"*\"]\ndebug = false\n",
+            "profile = { release = { lto = true } }\n",
+            // The block's triple-specific linker would silently beat a cfg one.
+            "[target.'cfg(windows)']\nlinker = \"link.exe\"\n",
+            "[target.'cfg(all(windows, target_env = \"msvc\"))']\nlinker = \"x.exe\"\n",
         ] {
             match edit(Some(user), T, Action::Install) {
                 // Pasted into the user's own tables, qx's markers would claim the user's lines.
@@ -257,18 +313,39 @@ mod tests {
             "[target.aarch64-pc-windows-msvc]\nlinker = \"x\"\n",
             "# [profile.dev] only in a comment\n",
             "[build]\ntarget-dir = \"profile.dev\"\n",
+            // TOML lets a table sit beside its parent and its subtables; only the same table twice is an error.
+            "[profile.dev.package.\"*\"]\ndebug = false\n",
+            "[profile]\nrelease = { lto = true }\n",
+            "[target.x86_64-pc-windows-msvc.ring]\nrustc-link-lib = []\n",
         ] {
             assert!(matches!(edit(Some(user), T, Action::Install), Edit::Changed(_)), "{user}");
         }
     }
 
     #[test]
-    fn an_older_block_is_replaced_where_it_stands() {
-        let old = "[http]\nx = 1\n# >>> qx setup cargo: old\n[profile.dev]\ndebug = 0\n# <<< qx setup cargo\n[net]\nretry = 3\n";
-        let out = changed(edit(Some(old), T, Action::Install));
-        assert!(out.starts_with(&format!("[http]\nx = 1\n{BEGIN}")), "{out}");
-        assert!(out.ends_with(&format!("{END}\n[net]\nretry = 3\n")), "{out}");
-        assert!(!out.contains("debug = 0"));
+    fn a_block_for_another_host_is_replaced_where_it_stands() {
+        let other = changed(edit(None, "aarch64-pc-windows-msvc", Action::Install));
+        let old = format!("[http]\nx = 1\n{other}[net]\nretry = 3\n");
+        let out = changed(edit(Some(&old), T, Action::Install));
+        assert_eq!(out, format!("[http]\nx = 1\n{}[net]\nretry = 3\n", block(T, "\n")));
+    }
+
+    #[test]
+    fn an_edited_block_is_refused_so_the_users_lines_survive() {
+        let mine = block(T, "\n").replace("debug = \"line-tables-only\"\n", "debug = \"line-tables-only\"\nopt-level = 1\n");
+        for a in [Action::Install, Action::Remove] {
+            assert!(matches!(edit(Some(&mine), T, a), Edit::Refuse(_)), "{a:?}");
+        }
+        // The marker line's wording may change between versions; the settings are what count.
+        let reworded = block(T, "\n").replacen(BEGIN, "# >>> qx setup cargo: older wording", 1);
+        assert_eq!(changed(edit(Some(&reworded), T, Action::Remove)), "");
+    }
+
+    #[test]
+    fn the_host_comes_from_rustc_verbose_version() {
+        let v = "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\nhost: x86_64-pc-windows-msvc\nrelease: 1.95.0\n";
+        assert_eq!(host_of(v), Some("x86_64-pc-windows-msvc"));
+        assert_eq!(host_of("rustc 1.95.0\n"), None);
     }
 
     #[test]
