@@ -338,8 +338,9 @@ fn pnpm_owns(root: &Path, pkg: &Value) -> bool {
         || pnpm_global_overrides()
 }
 
-/// pnpm's global config sets one of `RUN_KEYS`: `rc` for pnpm 10, `config.yaml` for pnpm 11 and
-/// later, which is the pnpm on PATH that decides whether to switch to a project's pinned version.
+/// pnpm's global config sets a key pnpm acts on in a run: `rc` for pnpm 10, `config.yaml` for
+/// pnpm 11 and later, which is the pnpm on PATH that decides whether to switch to a project's
+/// pinned version.
 fn pnpm_global_overrides() -> bool {
     pnpm_config_dir(|k| std::env::var_os(k)).is_some_and(|d| rc_overrides(&[d.join("rc"), d.join("config.yaml")], true))
 }
