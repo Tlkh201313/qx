@@ -793,6 +793,36 @@ creation. Fixing that is worth more than any CLI:
 3. Never use `bash -lc` — a login profile turns 2 s into 60 s.
 4. Route agent commands through `qx` / `qx mcp`.
 
+## Faster Rust builds: `qx setup cargo`
+
+qx can only take its own start-up off a `cargo` call; the rest of the wait is the
+compiler and the linker. `qx setup cargo` adds one block to cargo's own user config,
+`%CARGO_HOME%\config.toml` (default `~\.cargo\config.toml`):
+
+```toml
+# >>> qx setup cargo: rust-lld and line tables only, for faster local builds (qx setup cargo --remove)
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+[profile.dev]
+debug = "line-tables-only"
+# <<< qx setup cargo
+```
+
+`rust-lld` ships with every rustup toolchain and links faster than `link.exe`. Line
+tables keep file and line numbers in panics and backtraces but drop the variable
+information a debugger needs, which also nearly halves `target\`. Test builds inherit
+the dev profile. On this repo, rebuilding the tests after a one-line edit
+(`cargo test --no-run`) went from 6.37 s to 5.17 s, median of 5 interleaved runs, and
+`target\` went from 1.6 GB to 0.94 GB.
+
+The settings live in cargo's config, not in a variable qx sets per call, because cargo
+fingerprints both: a terminal or rust-analyzer build without them would rebuild every
+crate, and the next qx build would rebuild them all again. Each project rebuilds once
+after the change. A config that already defines `[profile.dev]` or the target's table
+is refused with the lines to merge by hand, since TOML allows each table once.
+`qx setup cargo --remove` takes the block out and leaves every other byte, `--dry-run`
+shows what would change, and `qx doctor` says whether it is on.
+
 ## Design notes
 
 - Zero async runtime, zero wrapper daemon - `std::process` only.

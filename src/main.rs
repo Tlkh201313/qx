@@ -1485,6 +1485,8 @@ USAGE
                                      register qx in each agent CLI's config
   qx setup claude --fast-hooks [--dry-run]
                                      start Claude Code's shell-form hooks without Git Bash
+  qx setup cargo [--dry-run] [--remove]
+                                     faster Rust builds: rust-lld and line tables in cargo's config
   qx hook claude                     Claude Code PreToolUse hook (`qx setup` registers it)
   qx hook exec [--never-block] -- <program> [args...]
                                      run a hook program without a shell, in Git Bash's environment

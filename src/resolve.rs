@@ -516,7 +516,7 @@ fn rustup_home() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|h| h.join(".rustup")))
 }
 
-fn cargo_home() -> Option<PathBuf> {
+pub(crate) fn cargo_home() -> Option<PathBuf> {
     std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|h| h.join(".cargo")))

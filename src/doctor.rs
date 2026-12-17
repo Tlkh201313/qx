@@ -116,7 +116,16 @@ pub fn run() -> i32 {
     // 5. Python startup. Site-packages `.pth` hooks run on every launch.
     python_startup();
 
-    // 6. Self test.
+    // 6. Rust builds: linker and debug level live in cargo's own config, which `qx setup cargo` edits.
+    if cfg!(windows) && crate::resolve::find_on_path("cargo").is_some() {
+        if crate::setup::cargo::installed() {
+            println!("\n[cargo] fast local builds: on (rust-lld, line tables only; `qx setup cargo --remove` undoes it)");
+        } else {
+            println!("\n[cargo] `qx setup cargo` not applied: it links with rust-lld and keeps line tables only, for faster builds");
+        }
+    }
+
+    // 7. Self test.
     let t = Instant::now();
     if let Ok(cmd) = exec::build_command("git", &["--version".to_string()]) {
         let mut c = cmd;

@@ -4,6 +4,7 @@
 //! module owns the mapping; each format lives in its own submodule so a comments-aware
 //! JSONC editor, a TOML block editor and a YAML block editor never share scope.
 
+pub mod cargo;
 pub mod fast_hooks;
 pub mod jsonc;
 pub mod pi;
@@ -1124,6 +1125,10 @@ fn installed(c: Client, p: &Paths) -> bool {
 }
 
 pub fn run(args: &[String]) -> i32 {
+    // Cargo is not an agent client: it gets its own config block and never joins `all`.
+    if args.iter().any(|a| a == "cargo") {
+        return cargo::run(args);
+    }
     let mut action = Action::Install;
     let mut dry = false;
     let mut all = false;
