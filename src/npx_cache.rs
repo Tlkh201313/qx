@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Where npm keeps what this path reads.
+/// npm's folders and version, as npm itself would find them for a run.
 pub(crate) struct Homes {
     /// npm's cache folder; npx installs into its `_npx`.
     pub cache: PathBuf,
@@ -20,6 +20,13 @@ pub(crate) struct Homes {
     pub globals: Vec<PathBuf>,
     /// npm's rc files outside the project: the user's, the global ones and npm's builtin one.
     pub rc_files: Vec<PathBuf>,
+    /// The global prefix npm reports to what it runs.
+    pub global_prefix: PathBuf,
+    /// npm's home, `HOME` first.
+    pub home: PathBuf,
+    /// npm's own package folder, which bundles node-gyp.
+    pub npm_dir: PathBuf,
+    pub npm_version: String,
 }
 
 /// What to run, and how, for one cached `npx` call.
@@ -31,33 +38,47 @@ pub(crate) struct Plan {
     pub env: Vec<(String, String)>,
 }
 
-/// Settings npx itself reads that change which package it runs or where it looks.
-const NPX_KEYS: [&str; 6] = ["cache", "package", "call", "global", "location", "offline"];
+/// Settings npx reads that change which package it runs, where it looks, or whether it may run
+/// it at all (`before` and `min-release-age` refuse versions newer than a cutoff).
+const NPX_KEYS: [&str; 11] = [
+    "cache",
+    "package",
+    "call",
+    "global",
+    "location",
+    "offline",
+    "before",
+    "min-release-age",
+    "userconfig",
+    "globalconfig",
+    "node-gyp",
+];
 
 /// The cached-npx command for `npx [-y|--yes] <name>@<x.y.z> [args]`, or None to leave it to npx.
-pub(crate) fn command(args: &[String], cwd: Option<&Path>) -> Option<Command> {
+pub(crate) fn command(program: &str, args: &[String], cwd: Option<&Path>) -> Option<Command> {
+    // Cheap first: most npx calls are not this shape. An npx named by path may belong to another
+    // npm than the one on PATH.
+    parse(args)?;
+    if program.contains(['\\', '/']) {
+        return None;
+    }
     // Set by npm for the scripts it runs, or by a developer: either way npm's config decides.
     if npm::env_overrides(false) || npm_config_in(std::env::vars_os().map(|(k, _)| k)) {
         return None;
     }
     let cli = npm::npm_cli()?;
-    // npm 7 brought this cache layout; a later npm may change it.
-    let major: u32 = cli.version.as_deref()?.split('.').next()?.parse().ok()?;
-    if !(7..=11).contains(&major) {
-        return None;
-    }
     let cwd = npm::start_dir(cwd)?;
     if !cwd.is_dir() {
         return None;
     }
-    let plan = plan(args, &cwd, &homes(&cli)?)?;
+    let plan = plan(args, &cwd, &homes(&cli, |k| std::env::var_os(k))?)?;
     let mut c = crate::exec::build_command(&plan.program.to_string_lossy(), &plan.args).ok()?;
     c.current_dir(&plan.cwd);
     c.env("PATH", &plan.path);
     for (k, v) in &plan.env {
         c.env(k, v);
     }
-    for (k, v) in npm::identity() {
+    for (k, v) in npm::identity_of(&cli) {
         c.env(k, v);
     }
     crate::exec::apply_child_defaults(&mut c, true);
@@ -73,21 +94,43 @@ fn npm_config_in(mut names: impl Iterator<Item = OsString>) -> bool {
     })
 }
 
-/// npm's folders on this machine, found the way npm finds them on Windows.
-fn homes(cli: &npm::NpmCli) -> Option<Homes> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = crate::resolve::home_dir()?;
-    let local = var("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+/// npm's folders, found the way npm 11 finds them on Windows; None where its rules are not
+/// reproduced here.
+fn homes(cli: &npm::NpmCli, var: impl Fn(&str) -> Option<OsString>) -> Option<Homes> {
+    // Checked against npm 11 only: its cache layout, its lock file and its config.
+    let npm_version = cli.version.clone()?;
+    if npm_version.split('.').next() != Some("11") {
+        return None;
+    }
+    let var = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if var("PREFIX").is_some() {
+        return None;
+    }
+    let home = var("HOME").or_else(crate::resolve::home_dir)?;
+    // Without LOCALAPPDATA npm resolves its cache under the home folder.
+    let cache = var("LOCALAPPDATA")?.join("npm-cache");
     let user_rc = home.join(".npmrc");
     let builtin_rc = cli.dir.join("npmrc");
-    let mut globals: Vec<PathBuf> = var("APPDATA").map(|d| d.join("npm")).into_iter().collect();
-    globals.extend(cli.node.parent().map(Path::to_path_buf));
-    for rc in [&user_rc, &builtin_rc] {
-        globals.extend(rc_values(rc, "prefix").into_iter().map(PathBuf::from));
+    let node_dir = cli.node.parent()?.to_path_buf();
+    // The user's rc wins over npm's builtin one, and node's folder is the default.
+    let user_prefix = rc_values(&user_rc, "prefix").pop().map(PathBuf::from);
+    let builtin_prefix = rc_values(&builtin_rc, "prefix").pop().map(PathBuf::from);
+    let global_prefix = user_prefix.clone().or_else(|| builtin_prefix.clone()).unwrap_or_else(|| node_dir.clone());
+    let mut globals = vec![global_prefix.clone(), node_dir];
+    globals.extend(var("APPDATA").map(|d| d.join("npm")));
+    globals.extend(user_prefix.into_iter().chain(builtin_prefix));
+    // npm resolves `~` and relative prefixes against folders of its own.
+    if globals.iter().any(|g| !g.is_absolute()) {
+        return None;
+    }
+    let global_rcs: Vec<PathBuf> = globals.iter().map(|g| g.join("etc").join("npmrc")).collect();
+    // A global rc that moves the prefix again.
+    if npm::rc_sets(&global_rcs, ["prefix"].into_iter()) {
+        return None;
     }
     let mut rc_files = vec![user_rc, builtin_rc];
-    rc_files.extend(globals.iter().map(|g| g.join("etc").join("npmrc")));
-    Some(Homes { cache: local.join("npm-cache"), globals, rc_files })
+    rc_files.extend(global_rcs);
+    Some(Homes { cache, globals, rc_files, global_prefix, home, npm_dir: cli.dir.clone(), npm_version })
 }
 
 /// The values an ini-style rc file gives `key`, with npm's `${VAR}` expanded.
@@ -130,9 +173,10 @@ fn plan(args: &[String], cwd: &Path, homes: &Homes) -> Option<Plan> {
         .ancestors()
         .find(|d| d.join("package.json").is_file() || d.join("node_modules").is_dir())
         .unwrap_or(cwd);
+    let project_rc = [prefix.join(".npmrc")];
     let mut rc_files = homes.rc_files.clone();
-    rc_files.push(prefix.join(".npmrc"));
-    if npm::rc_sets(&rc_files, npm::run_keys(false).chain(NPX_KEYS)) {
+    rc_files.extend(project_rc.iter().cloned());
+    if npm::rc_sets(&rc_files, npm::run_keys(false).chain(NPX_KEYS)) || npm::rc_sets(&project_rc, ["prefix"].into_iter()) {
         return None;
     }
     let pkg = match prefix.join("package.json") {
@@ -140,12 +184,13 @@ fn plan(args: &[String], cwd: &Path, homes: &Homes) -> Option<Plan> {
         _ => None,
     };
     if let Some(p) = &pkg {
-        // npx finds the project itself in its tree, and package envs from `config` or `bin` are
-        // normalized by npm first.
+        // npx finds the project itself in its tree; npm normalizes `bin` and `directories.bin`
+        // into package envs, and exports any `config` but an empty one.
         if p.get("name").and_then(Value::as_str) == Some(name)
             || p.get("workspaces").is_some()
             || p.get("bin").is_some()
-            || p.get("config").and_then(Value::as_object).is_some_and(|m| !m.is_empty())
+            || p.get("directories").and_then(|d| d.get("bin")).is_some()
+            || p.get("config").is_some_and(|c| c.as_object().is_none_or(|m| !m.is_empty()))
         {
             return None;
         }
@@ -171,15 +216,28 @@ fn plan(args: &[String], cwd: &Path, homes: &Homes) -> Option<Plan> {
     let bin_name = bin_name(&installed, name)?;
     let bin = dir.join("node_modules").join(".bin");
     let program = npm::bin_in(&bin, &bin_name)?;
+    let local = npm::local_bins(cwd);
+    if !cmd_would_run(&bin_name, cwd, &bin, &local) {
+        return None;
+    }
 
-    let local = npm::bin_path(cwd);
-    let path = std::iter::once(bin).chain(std::env::split_paths(&local));
+    let npm_dir = &homes.npm_dir;
+    let node_gyp_bin = npm_dir.join("node_modules").join("@npmcli").join("run-script").join("lib").join("node-gyp-bin");
+    let path = std::iter::once(bin)
+        .chain(local)
+        .chain(std::iter::once(node_gyp_bin))
+        .chain(crate::resolve::path_dirs().iter().cloned());
+    let text = |p: &Path| p.to_string_lossy().into_owned();
     let mut env = vec![
         ("npm_command".to_string(), "exec".to_string()),
-        ("INIT_CWD".to_string(), cwd.to_string_lossy().into_owned()),
-        ("npm_config_local_prefix".to_string(), prefix.to_string_lossy().into_owned()),
+        ("INIT_CWD".to_string(), text(cwd)),
+        ("HOME".to_string(), text(&homes.home)),
+        ("npm_config_local_prefix".to_string(), text(prefix)),
+        ("npm_config_global_prefix".to_string(), text(&homes.global_prefix)),
+        ("npm_config_npm_version".to_string(), homes.npm_version.clone()),
+        ("npm_config_node_gyp".to_string(), text(&npm_dir.join("node_modules").join("node-gyp").join("bin").join("node-gyp.js"))),
         // npm points this at the folder it runs in, which need not hold a package.json.
-        ("npm_package_json".to_string(), cwd.join("package.json").to_string_lossy().into_owned()),
+        ("npm_package_json".to_string(), text(&cwd.join("package.json"))),
         ("npm_lifecycle_event".to_string(), "npx".to_string()),
         ("npm_lifecycle_script".to_string(), bin_name),
     ];
@@ -202,8 +260,18 @@ fn plan(args: &[String], cwd: &Path, homes: &Homes) -> Option<Plan> {
     })
 }
 
+/// npx runs the bin's name through `cmd.exe` in `cwd`; whether cmd would land on the cached shim,
+/// and that shim on the `node` qx starts. cmd answers its own commands, looks in `cwd` before PATH,
+/// and the shim runs the first `node` on the child's PATH.
+fn cmd_would_run(bin_name: &str, cwd: &Path, bin: &Path, local: &[PathBuf]) -> bool {
+    let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC".into());
+    !npm::CMD_INTERNALS.iter().any(|n| n.eq_ignore_ascii_case(bin_name))
+        && !exts.split(';').filter(|e| !e.is_empty()).any(|e| cwd.join(format!("{bin_name}{e}")).is_file())
+        && !std::iter::once(bin).chain(local.iter().map(PathBuf::as_path)).any(|d| npm::bin_in(d, "node").is_some())
+}
+
 /// `[-y|--yes] <name>@<x.y.z> [args]`: whether `-y` was given, the name, the version and the
-/// arguments for the bin.
+/// arguments for the bin. npx hands everything after the spec to the bin as it is.
 fn parse(args: &[String]) -> Option<(bool, &str, &str, &[String])> {
     let mut yes = false;
     let mut i = 0;
@@ -262,22 +330,24 @@ fn read_json(file: &Path) -> Option<Value> {
 }
 
 /// The command npx runs for a package, by npm's `getBinFromManifest`: its only bin, or the one
-/// named like the package. Several names for one script are ambiguous without JSON key order.
+/// named like the package. Several names for one script are ambiguous without JSON key order,
+/// and a name that is not one plain file name is one npm's publish would have cleaned.
 fn bin_name(manifest: &Value, name: &str) -> Option<String> {
     let unscoped = name.rsplit('/').next()?;
-    match manifest.get("bin")? {
-        Value::String(_) => Some(unscoped.to_string()),
-        Value::Object(bins) if bins.len() == 1 => bins.keys().next().cloned(),
+    let chosen = match manifest.get("bin")? {
+        Value::String(_) => unscoped.to_string(),
+        Value::Object(bins) if bins.len() == 1 => bins.keys().next()?.clone(),
         Value::Object(bins) => {
             let mut targets = bins.values();
             let first = targets.next()?;
-            if targets.all(|t| t == first) {
+            if targets.all(|t| t == first) || !bins.contains_key(unscoped) {
                 return None;
             }
-            bins.contains_key(unscoped).then(|| unscoped.to_string())
+            unscoped.to_string()
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    npm::is_bare_name(&chosen).then_some(chosen)
 }
 
 /// npm's `packageEnvs`: a package.json field as `npm_package_*` variables.
@@ -347,19 +417,28 @@ mod tests {
     }
 
     /// A temp tree: npx's cache holding `tool@1.2.3` (bin `tool`), an empty global folder, and a
-    /// project `proj` with no node_modules and an empty `sub` folder.
-    fn fixture(tag: &str) -> (PathBuf, Homes) {
+    /// project `proj` with no node_modules and an empty `sub` folder. None when a workspace above
+    /// the temp folder would already send every call to npx.
+    fn fixture(tag: &str) -> Option<(PathBuf, Homes)> {
         let root = std::env::temp_dir().join(format!("qx-npxcache-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        if npm::workspace_member(&root) {
+            println!("skip: a workspace above the temp folder");
+            return None;
+        }
         let homes = Homes {
             cache: root.join("cache"),
             globals: vec![root.join("global")],
             rc_files: vec![root.join("user.npmrc")],
+            global_prefix: root.join("global"),
+            home: root.join("home"),
+            npm_dir: root.join("npm"),
+            npm_version: "11.19.1".into(),
         };
         cache_package(&homes, "tool", "1.2.3", r#"{"tool":"cli.js"}"#);
         std::fs::create_dir_all(root.join("proj").join("sub")).unwrap();
         std::fs::write(root.join("proj").join("package.json"), r#"{"name":"app","version":"2.0.0","engines":{"node":">=18"}}"#).unwrap();
-        (root, homes)
+        Some((root, homes))
     }
 
     /// npx's cached install of `name@version` with a stock bin shim for each bin name.
@@ -373,7 +452,7 @@ mod tests {
         std::fs::write(pkg.join("cli.js"), "").unwrap();
         let unscoped = name.rsplit('/').next().unwrap();
         let names: Vec<String> = match serde_json::from_str::<Value>(bin).unwrap() {
-            Value::Object(m) => m.keys().cloned().collect(),
+            Value::Object(m) => m.keys().filter(|k| npm::is_bare_name(k)).cloned().collect(),
             _ => vec![unscoped.to_string()],
         };
         // npm's shim names the package's own folder.
@@ -393,31 +472,44 @@ mod tests {
 
     #[test]
     fn a_cached_exact_version_runs_its_bin_the_way_npx_would() {
-        let (root, homes) = fixture("run");
+        let Some((root, homes)) = fixture("run") else { return };
         let proj = root.join("proj");
         let sub = proj.join("sub");
         let bin = homes.cache.join("_npx").join(npx_dir_name("tool@1.2.3").unwrap()).join("node_modules").join(".bin");
-        let p = plan(&args(&["-y", "tool@1.2.3", "a", "b c"]), &sub, &homes).expect("expected the fast path");
+        let p = plan(&args(&["-y", "tool@1.2.3", "a", "b c", "-y", "--"]), &sub, &homes).expect("expected the fast path");
         assert_eq!(p.program, bin.join("tool.cmd"));
-        assert_eq!(p.args, ["a", "b c"]);
-        // npx runs in the folder it was started in, with its cache's .bin ahead of the project's.
+        // Everything after the spec is the bin's, flags included.
+        assert_eq!(p.args, ["a", "b c", "-y", "--"]);
+        // npx runs in the folder it was started in, with its cache's .bin first, each folder's
+        // node_modules\.bin up to the root, then npm's node-gyp, then PATH.
         assert_eq!(p.cwd, sub);
-        let path: Vec<PathBuf> = std::env::split_paths(&p.path).take(3).collect();
-        assert_eq!(path, [bin, sub.join("node_modules").join(".bin"), proj.join("node_modules").join(".bin")]);
+        let path: Vec<PathBuf> = std::env::split_paths(&p.path).collect();
+        let local = npm::local_bins(&sub);
+        assert_eq!(path[0], bin);
+        assert_eq!(path[1..=local.len()], local[..]);
+        assert_eq!(path[local.len() + 1], homes.npm_dir.join(r"node_modules\@npmcli\run-script\lib\node-gyp-bin"));
         for (k, v) in [
             ("npm_command", "exec"),
             ("npm_lifecycle_event", "npx"),
             ("npm_lifecycle_script", "tool"),
             ("npm_config_yes", "true"),
+            ("npm_config_npm_version", "11.19.1"),
             ("npm_package_name", "app"),
             ("npm_package_version", "2.0.0"),
             ("npm_package_engines_node", ">=18"),
         ] {
             assert_eq!(env_of(&p, k), Some(v), "{k}");
         }
-        assert_eq!(env_of(&p, "INIT_CWD").map(Path::new), Some(sub.as_path()));
-        assert_eq!(env_of(&p, "npm_config_local_prefix").map(Path::new), Some(proj.as_path()));
-        assert_eq!(env_of(&p, "npm_package_json").map(PathBuf::from), Some(sub.join("package.json")));
+        for (k, v) in [
+            ("INIT_CWD", sub.clone()),
+            ("HOME", homes.home.clone()),
+            ("npm_config_local_prefix", proj.clone()),
+            ("npm_config_global_prefix", homes.global_prefix.clone()),
+            ("npm_package_json", sub.join("package.json")),
+            ("npm_config_node_gyp", homes.npm_dir.join(r"node_modules\node-gyp\bin\node-gyp.js")),
+        ] {
+            assert_eq!(env_of(&p, k).map(PathBuf::from), Some(v), "{k}");
+        }
         // Without -y npm leaves `yes` unset.
         let p = plan(&args(&["tool@1.2.3"]), &proj, &homes).unwrap();
         assert_eq!(env_of(&p, "npm_config_yes"), None);
@@ -427,6 +519,9 @@ mod tests {
         let p = plan(&args(&["--yes", "@scope/kit@0.1.0-beta.2", "x"]), &proj, &homes).unwrap();
         assert_eq!(p.program.file_name().unwrap(), "kit.cmd");
         assert_eq!(env_of(&p, "npm_lifecycle_script"), Some("kit"));
+        // Several bins, one named like the package.
+        cache_package(&homes, "pair", "1.0.0", r#"{"pair":"a.js","other":"b.js"}"#);
+        assert_eq!(plan(&args(&["pair@1.0.0"]), &proj, &homes).unwrap().program.file_name().unwrap(), "pair.cmd");
         // A stock shim still ends up as node running the package's script.
         if crate::resolve::find_on_path("node").is_some() {
             let c = crate::exec::build_command(&p.program.to_string_lossy(), &p.args).unwrap();
@@ -437,7 +532,7 @@ mod tests {
 
     #[test]
     fn npx_keeps_what_it_would_decide_differently() {
-        let (root, homes) = fixture("no");
+        let Some((root, homes)) = fixture("no") else { return };
         let proj = root.join("proj");
         let none = |a: &[&str]| plan(&args(a), &proj, &homes).is_none();
         assert!(!none(&["tool@1.2.3"]));
@@ -454,12 +549,29 @@ mod tests {
         std::fs::write(dir.join("concurrency.lock"), "").unwrap();
         assert!(none(&["tool@1.2.3"]));
         std::fs::remove_file(dir.join("concurrency.lock")).unwrap();
-        // npm's settings for the cache, the package or a shell.
-        for (file, rc) in [(root.join("user.npmrc"), "cache=C:\\elsewhere\n"), (proj.join(".npmrc"), "script-shell=bash\n"), (proj.join(".npmrc"), "package=x\n")] {
+        // npm's settings for the cache, the package, a release cutoff, a shell or the prefix.
+        for (file, rc) in [
+            (root.join("user.npmrc"), "cache=C:\\elsewhere\n"),
+            (root.join("user.npmrc"), "package[]=other\n"),
+            (root.join("user.npmrc"), "before=2020-01-01\n"),
+            (root.join("user.npmrc"), "min-release-age=7\n"),
+            (proj.join(".npmrc"), "script-shell=bash\n"),
+            (proj.join(".npmrc"), "prefix=C:\\p\n"),
+        ] {
             std::fs::write(&file, rc).unwrap();
             assert!(none(&["tool@1.2.3"]), "{rc}");
             std::fs::remove_file(&file).unwrap();
         }
+        // cmd would run something else: a file of that name where npx starts, or a node shim the
+        // cached shim would pick up.
+        std::fs::write(proj.join("tool.cmd"), "").unwrap();
+        assert!(none(&["tool@1.2.3"]));
+        std::fs::remove_file(proj.join("tool.cmd")).unwrap();
+        std::fs::write(dir.join("node_modules").join(".bin").join("node.cmd"), "").unwrap();
+        assert!(none(&["tool@1.2.3"]));
+        std::fs::remove_file(dir.join("node_modules").join(".bin").join("node.cmd")).unwrap();
+        cache_package(&homes, "start", "1.0.0", r#"{"start":"cli.js"}"#);
+        assert!(none(&["start@1.0.0"]));
         // An installed tree around the project, which may hold the version npx would run instead.
         std::fs::create_dir_all(proj.join("node_modules")).unwrap();
         assert!(none(&["tool@1.2.3"]));
@@ -468,25 +580,76 @@ mod tests {
         std::fs::create_dir_all(root.join("global").join("node_modules").join("tool")).unwrap();
         assert!(none(&["tool@1.2.3"]));
         std::fs::remove_dir_all(root.join("global")).unwrap();
-        // The project is the package; a workspace; package fields npm normalizes first.
+        // The project is the package; a workspace; package fields npm normalizes or exports.
         for pkg in [
             r#"{"name":"tool","version":"1.2.3"}"#,
             r#"{"name":"app","workspaces":["p"]}"#,
             r#"{"name":"app","bin":"x.js"}"#,
+            r#"{"name":"app","directories":{"bin":"b"}}"#,
             r#"{"name":"app","config":{"port":1}}"#,
+            r#"{"name":"app","config":null}"#,
             "{not json",
         ] {
             std::fs::write(proj.join("package.json"), pkg).unwrap();
             assert!(none(&["tool@1.2.3"]), "{pkg}");
         }
-        std::fs::write(proj.join("package.json"), r#"{"name":"app"}"#).unwrap();
         std::fs::create_dir_all(proj.join("member")).unwrap();
         std::fs::write(proj.join("member").join("package.json"), r#"{"name":"m"}"#).unwrap();
         std::fs::write(proj.join("package.json"), r#"{"name":"app","workspaces":["member"]}"#).unwrap();
         assert!(plan(&args(&["tool@1.2.3"]), &proj.join("member"), &homes).is_none());
-        // A bin npm cannot pick: several, none named like the package.
+        std::fs::write(proj.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        // A bin npm cannot pick: several, none named like the package; several names for one
+        // script; a name publish would have cleaned.
         cache_package(&homes, "multi", "1.0.0", r#"{"a":"a.js","b":"b.js"}"#);
-        assert!(none(&["multi@1.0.0"]));
+        cache_package(&homes, "alias", "1.0.0", r#"{"alias":"cli.js","al":"cli.js"}"#);
+        cache_package(&homes, "odd", "1.0.0", r#"{"../odd":"cli.js"}"#);
+        for spec in ["multi@1.0.0", "alias@1.0.0", "odd@1.0.0"] {
+            assert!(none(&[spec]), "{spec}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn npm_folders_come_from_where_npm_finds_them() {
+        let root = std::env::temp_dir().join(format!("qx-npxhomes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let npm_dir = root.join("node").join("node_modules").join("npm");
+        std::fs::create_dir_all(&npm_dir).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let cli = |version: &str| npm::NpmCli {
+            node: root.join("node").join("node.exe"),
+            cli: npm_dir.join("bin").join("npm-cli.js"),
+            dir: npm_dir.clone(),
+            version: Some(version.into()),
+        };
+        let vars = |pairs: Vec<(&'static str, PathBuf)>| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone().into_os_string());
+        let base = || vec![("HOME", root.join("home")), ("LOCALAPPDATA", root.join("local")), ("APPDATA", root.join("roaming"))];
+        let h = homes(&cli("11.19.1"), vars(base())).unwrap();
+        assert_eq!(h.cache, root.join("local").join("npm-cache"));
+        assert_eq!(h.home, root.join("home"));
+        // No prefix set anywhere: node's own folder.
+        assert_eq!(h.global_prefix, root.join("node"));
+        assert!(h.rc_files.contains(&root.join("home").join(".npmrc")));
+        // npm's builtin rc, then the user's, set the prefix.
+        std::fs::write(npm_dir.join("npmrc"), format!("prefix={}\n", root.join("builtin").display())).unwrap();
+        assert_eq!(homes(&cli("11.19.1"), vars(base())).unwrap().global_prefix, root.join("builtin"));
+        std::fs::write(root.join("home").join(".npmrc"), format!("prefix={}\n", root.join("user").display())).unwrap();
+        let h = homes(&cli("11.19.1"), vars(base())).unwrap();
+        assert_eq!(h.global_prefix, root.join("user"));
+        assert!(h.globals.contains(&root.join("builtin")) && h.globals.contains(&root.join("roaming").join("npm")));
+        // What npm resolves by rules of its own: another npm, a PREFIX variable, no LOCALAPPDATA,
+        // a relative prefix, a global rc moving the prefix again.
+        assert!(homes(&cli("10.9.0"), vars(base())).is_none());
+        let mut with_prefix = base();
+        with_prefix.push(("PREFIX", root.join("p")));
+        assert!(homes(&cli("11.19.1"), vars(with_prefix)).is_none());
+        assert!(homes(&cli("11.19.1"), vars(vec![("HOME", root.join("home"))])).is_none());
+        std::fs::write(root.join("home").join(".npmrc"), "prefix=relative\\dir\n").unwrap();
+        assert!(homes(&cli("11.19.1"), vars(base())).is_none());
+        std::fs::write(root.join("home").join(".npmrc"), "").unwrap();
+        std::fs::create_dir_all(root.join("builtin").join("etc")).unwrap();
+        std::fs::write(root.join("builtin").join("etc").join("npmrc"), "prefix=C:\\again\n").unwrap();
+        assert!(homes(&cli("11.19.1"), vars(base())).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -77,7 +77,7 @@ pub fn commands(f: &Fast) -> Result<Vec<Command>, String> {
 }
 
 /// Names `cmd.exe` answers itself. A script naming one of these can never be exec'd.
-const CMD_INTERNALS: &[&str] = &[
+pub(crate) const CMD_INTERNALS: &[&str] = &[
     "assoc", "break", "call", "cd", "chcp", "chdir", "cls", "color", "copy", "date", "del", "dir",
     "echo", "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink",
     "move", "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir",
@@ -86,7 +86,7 @@ const CMD_INTERNALS: &[&str] = &[
 
 /// The `node_modules\.bin` dirs from `root` upward, nearest first. Like npm, whether or not they
 /// exist yet: a `pretest` that runs `npm ci` creates the one `test` needs.
-fn local_bins(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn local_bins(root: &Path) -> Vec<PathBuf> {
     root.ancestors().map(|p| p.join("node_modules").join(".bin")).collect()
 }
 
@@ -152,7 +152,7 @@ pub fn direct(program: &str, args: &[String], cwd: Option<&Path>) -> Option<Vec<
         return None;
     }
     let Some(n) = fast_npx(args, cwd) else {
-        return crate::npx_cache::command(args, cwd).map(|c| vec![c]);
+        return crate::npx_cache::command(program, args, cwd).map(|c| vec![c]);
     };
     let mut c = crate::exec::build_command(&n.program.to_string_lossy(), &n.args).ok()?;
     c.current_dir(&n.cwd);
@@ -194,7 +194,7 @@ pub fn fast_npx(args: &[String], cwd: Option<&Path>) -> Option<Npx> {
 }
 
 /// One plain file name: `Path::join` would let anything else (`C:\x`, `..\x`) leave `.bin`.
-fn is_bare_name(name: &str) -> bool {
+pub(crate) fn is_bare_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     matches!(
         (parts.next(), parts.next()),
@@ -616,17 +616,19 @@ pub(crate) fn npm_cli() -> Option<NpmCli> {
 /// Env real npm exports that tools sniff to detect the package manager
 /// (`npm_config_user_agent`) or to re-invoke npm/node. Omitted when npm or node
 /// cannot be located, never guessed.
-pub(crate) fn identity() -> Vec<(&'static str, String)> {
-    let Some(NpmCli { node: exe, cli, version, .. }) = npm_cli() else {
-        return Vec::new();
-    };
+fn identity() -> Vec<(&'static str, String)> {
+    npm_cli().map(|cli| identity_of(&cli)).unwrap_or_default()
+}
+
+pub(crate) fn identity_of(npm: &NpmCli) -> Vec<(&'static str, String)> {
+    let NpmCli { node: exe, cli, version, .. } = npm;
     let node = exe.to_string_lossy().into_owned();
     let mut env = vec![
         ("npm_execpath", cli.to_string_lossy().into_owned()),
         ("npm_node_execpath", node.clone()),
         ("NODE", node),
     ];
-    if let (Some(npm), Some(node)) = (version, node_version(&exe)) {
+    if let (Some(npm), Some(node)) = (version, node_version(exe)) {
         env.push((
             "npm_config_user_agent",
             format!("npm/{npm} node/{node} win32 x64 workspaces/false"),
@@ -746,7 +748,8 @@ fn rc_overrides(files: &[PathBuf], pnpm: bool) -> bool {
 /// An ini-style rc file, or pnpm's `config.yaml`, sets one of `keys`. Keys compare without case
 /// or dashes, so the yaml's `pmOnFail:` is the rc file's `pm-on-fail=`.
 pub(crate) fn rc_sets<'a>(files: &[PathBuf], keys: impl Iterator<Item = &'a str>) -> bool {
-    let bare = |k: &str| k.trim().to_ascii_lowercase().replace('-', "");
+    // `key[]=` appends to a list setting.
+    let bare = |k: &str| k.trim().trim_end_matches("[]").to_ascii_lowercase().replace('-', "");
     let keys: Vec<String> = keys.map(bare).collect();
     for f in files {
         let Ok(text) = std::fs::read_to_string(f) else {
