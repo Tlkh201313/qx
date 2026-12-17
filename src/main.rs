@@ -17,6 +17,7 @@ mod index;
 mod mcp;
 mod near;
 mod npm;
+mod npx_cache;
 mod python;
 mod redact;
 mod resolve;

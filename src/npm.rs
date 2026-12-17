@@ -151,7 +151,9 @@ pub fn direct(program: &str, args: &[String], cwd: Option<&Path>) -> Option<Vec<
     if !is_npx(program) {
         return None;
     }
-    let n = fast_npx(args, cwd)?;
+    let Some(n) = fast_npx(args, cwd) else {
+        return crate::npx_cache::command(args, cwd).map(|c| vec![c]);
+    };
     let mut c = crate::exec::build_command(&n.program.to_string_lossy(), &n.args).ok()?;
     c.current_dir(&n.cwd);
     c.env("PATH", &n.path);
@@ -202,7 +204,7 @@ fn is_bare_name(name: &str) -> bool {
 
 /// The directory scripts run from, made absolute once: a relative `--cwd` would otherwise
 /// leak into PATH, `INIT_CWD` and the child's working directory.
-fn start_dir(cwd: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn start_dir(cwd: Option<&Path>) -> Option<PathBuf> {
     let dir = match cwd {
         Some(c) => c.to_path_buf(),
         None => std::env::current_dir().ok()?,
@@ -232,7 +234,7 @@ fn find_bin(start: &Path, name: &str) -> Option<PathBuf> {
     start.ancestors().find_map(|dir| bin_in(&dir.join("node_modules").join(".bin"), name))
 }
 
-fn bin_in(bin: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn bin_in(bin: &Path, name: &str) -> Option<PathBuf> {
     [".cmd", ".exe", ".bat", ".ps1", ""].iter().map(|ext| bin.join(format!("{name}{ext}"))).find(|p| p.is_file())
 }
 
@@ -371,7 +373,7 @@ const PNPM_KEYS: [&str; 7] = [
     "pm-on-fail",
 ];
 
-fn run_keys(pnpm: bool) -> impl Iterator<Item = &'static str> {
+pub(crate) fn run_keys(pnpm: bool) -> impl Iterator<Item = &'static str> {
     let only: &[&'static str] = if pnpm { &PNPM_KEYS } else { &[] };
     RUN_KEYS.iter().chain(only).copied()
 }
@@ -391,7 +393,7 @@ fn override_vars(pnpm: bool) -> impl Iterator<Item = String> {
         .chain(["QX_NPM_FAST".to_string()])
 }
 
-fn env_overrides(pnpm: bool) -> bool {
+pub(crate) fn env_overrides(pnpm: bool) -> bool {
     env_overrides_in(pnpm, |k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()))
 }
 
@@ -588,15 +590,34 @@ fn pnpm_identity(version: &str) -> Vec<(&'static str, String)> {
     env
 }
 
+/// The npm a call would start: the node that runs it, its `npm-cli.js`, its package folder and
+/// its version.
+pub(crate) struct NpmCli {
+    pub node: PathBuf,
+    pub cli: PathBuf,
+    pub dir: PathBuf,
+    pub version: Option<String>,
+}
+
+pub(crate) fn npm_cli() -> Option<NpmCli> {
+    use crate::resolve::Target;
+    let Target::Direct { exe, prefix } = crate::resolve::resolve("npm", None) else {
+        return None;
+    };
+    let cli = PathBuf::from(prefix.first()?);
+    let dir = cli.parent()?.parent()?.to_path_buf();
+    let version = std::fs::read_to_string(dir.join("package.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|p| p.get("version")?.as_str().map(str::to_string));
+    Some(NpmCli { node: exe, cli, dir, version })
+}
+
 /// Env real npm exports that tools sniff to detect the package manager
 /// (`npm_config_user_agent`) or to re-invoke npm/node. Omitted when npm or node
 /// cannot be located, never guessed.
-fn identity() -> Vec<(&'static str, String)> {
-    use crate::resolve::Target;
-    let Target::Direct { exe, prefix } = crate::resolve::resolve("npm", None) else {
-        return Vec::new();
-    };
-    let Some(cli) = prefix.first().map(PathBuf::from) else {
+pub(crate) fn identity() -> Vec<(&'static str, String)> {
+    let Some(NpmCli { node: exe, cli, version, .. }) = npm_cli() else {
         return Vec::new();
     };
     let node = exe.to_string_lossy().into_owned();
@@ -605,12 +626,6 @@ fn identity() -> Vec<(&'static str, String)> {
         ("npm_node_execpath", node.clone()),
         ("NODE", node),
     ];
-    let version = cli
-        .parent()
-        .and_then(Path::parent)
-        .and_then(|d| std::fs::read_to_string(d.join("package.json")).ok())
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|p| p.get("version")?.as_str().map(str::to_string));
     if let (Some(npm), Some(node)) = (version, node_version(&exe)) {
         env.push((
             "npm_config_user_agent",
@@ -704,7 +719,7 @@ fn find_package(start: &Path) -> Option<(PathBuf, Value)> {
 }
 
 /// A package.json above `root` that declares `workspaces`: `root` is a member of that workspace.
-fn workspace_member(root: &Path) -> bool {
+pub(crate) fn workspace_member(root: &Path) -> bool {
     root.ancestors().skip(1).any(|dir| {
         let file = dir.join("package.json");
         file.is_file()
@@ -723,11 +738,16 @@ fn npmrc_overrides(root: &Path, pnpm: bool) -> bool {
     rc_overrides(&files, pnpm)
 }
 
-/// An ini-style rc file, or pnpm's `config.yaml`, sets a key npm, or pnpm, acts on in a run. Keys
-/// compare without case or dashes, so the yaml's `pmOnFail:` is the rc file's `pm-on-fail=`.
+/// An ini-style rc file, or pnpm's `config.yaml`, sets a key npm, or pnpm, acts on in a run.
 fn rc_overrides(files: &[PathBuf], pnpm: bool) -> bool {
+    rc_sets(files, run_keys(pnpm))
+}
+
+/// An ini-style rc file, or pnpm's `config.yaml`, sets one of `keys`. Keys compare without case
+/// or dashes, so the yaml's `pmOnFail:` is the rc file's `pm-on-fail=`.
+pub(crate) fn rc_sets<'a>(files: &[PathBuf], keys: impl Iterator<Item = &'a str>) -> bool {
     let bare = |k: &str| k.trim().to_ascii_lowercase().replace('-', "");
-    let keys: Vec<String> = run_keys(pnpm).map(bare).collect();
+    let keys: Vec<String> = keys.map(bare).collect();
     for f in files {
         let Ok(text) = std::fs::read_to_string(f) else {
             continue;
@@ -745,7 +765,7 @@ fn rc_overrides(files: &[PathBuf], pnpm: bool) -> bool {
     false
 }
 
-fn bin_path(root: &Path) -> OsString {
+pub(crate) fn bin_path(root: &Path) -> OsString {
     let mut dirs: Vec<PathBuf> = local_bins(root);
     for p in crate::resolve::path_dirs() {
         let lower = p.to_string_lossy().to_ascii_lowercase();
@@ -848,7 +868,7 @@ pub(crate) mod tests {
 
     /// The `.cmd` npm itself writes for a package bin: a stock shim that only forwards to
     /// node, which is what makes it safe to unwrap.
-    const STOCK_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\..\\tool\\cli.js\" %*\r\n";
+    pub(crate) const STOCK_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\..\\tool\\cli.js\" %*\r\n";
 
     #[test]
     fn a_plain_script_runs_its_local_bin_without_cmd() {
