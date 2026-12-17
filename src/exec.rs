@@ -2170,9 +2170,14 @@ pub fn apply_envs(cmd: &mut Command, envs: &[(String, String)]) {
 }
 
 /// An env prefix `npm::direct` cannot honour, so the command goes to real npm: it reads npm_*
-/// settings from the process env, and a `PATH=` would replace the PATH it builds (local bins first).
+/// settings from the process env, a `PATH=` would replace the PATH it builds (local bins first),
+/// and the folders npm and pnpm find their config, cache and global installs in come from qx's
+/// own env.
 pub fn needs_real_npm(envs: &[(String, String)]) -> bool {
-    envs.iter().any(|(k, _)| k.to_ascii_lowercase().starts_with("npm_") || k.eq_ignore_ascii_case("PATH"))
+    const FOLDERS: [&str; 7] = ["HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PREFIX", "XDG_CONFIG_HOME", "PATHEXT"];
+    envs.iter().any(|(k, _)| {
+        k.to_ascii_lowercase().starts_with("npm_") || k.eq_ignore_ascii_case("PATH") || FOLDERS.iter().any(|f| k.eq_ignore_ascii_case(f))
+    })
 }
 
 pub fn apply_cwd(cmd: &mut Command, cwd: &Option<PathBuf>) {
@@ -2688,6 +2693,10 @@ mod tests {
         assert!(std::env::var_os("QX_TEST_PEEL").is_none());
         assert!(needs_real_npm(&[("NPM_CONFIG_PREFIX".into(), "x".into())]));
         assert!(needs_real_npm(&[("Path".into(), r"C:\tools".into())]));
+        // npm's own folders, which qx would otherwise read from its own env.
+        for k in ["HOME", "localappdata", "APPDATA", "PREFIX"] {
+            assert!(needs_real_npm(&[(k.into(), r"C:\x".into())]), "{k}");
+        }
         assert!(!needs_real_npm(&envs));
     }
 
