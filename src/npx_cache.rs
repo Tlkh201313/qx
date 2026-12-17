@@ -115,11 +115,15 @@ fn homes(cli: &npm::NpmCli, var: impl Fn(&str) -> Option<OsString>) -> Option<Ho
     // The user's rc wins over npm's builtin one, and node's folder is the default.
     let user_prefix = rc_values(&user_rc, "prefix").pop().map(PathBuf::from);
     let builtin_prefix = rc_values(&builtin_rc, "prefix").pop().map(PathBuf::from);
+    // npm hands the child `path.resolve` of the prefix, against folders of its own for a relative
+    // or `~` one; a prefix it would rewrite is left to npm.
+    if user_prefix.iter().chain(&builtin_prefix).any(|p| !resolved(p)) {
+        return None;
+    }
     let global_prefix = user_prefix.clone().or_else(|| builtin_prefix.clone()).unwrap_or_else(|| node_dir.clone());
     let mut globals = vec![global_prefix.clone(), node_dir];
     globals.extend(var("APPDATA").map(|d| d.join("npm")));
     globals.extend(user_prefix.into_iter().chain(builtin_prefix));
-    // npm resolves `~` and relative prefixes against folders of its own.
     if globals.iter().any(|g| !g.is_absolute()) {
         return None;
     }
@@ -133,14 +137,27 @@ fn homes(cli: &npm::NpmCli, var: impl Fn(&str) -> Option<OsString>) -> Option<Ho
     Some(Homes { cache, globals, rc_files, global_prefix, home, npm_dir: cli.dir.clone(), npm_version })
 }
 
-/// The values an ini-style rc file gives `key`, with npm's `${VAR}` expanded.
+/// Whether node's `path.win32.resolve` hands `p` back as it is: a drive-letter path with
+/// backslashes only, and no empty, `.` or `..` part.
+fn resolved(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || &b[1..3] != b":\\" || s.contains('/') {
+        return false;
+    }
+    let rest = &s[3..];
+    rest.is_empty() || rest.split('\\').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// The values an ini-style rc file gives `key`, with npm's `${VAR}` expanded. npm matches rc keys
+/// case-sensitively.
 fn rc_values(file: &Path, key: &str) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(file) else {
         return Vec::new();
     };
     text.lines()
         .filter_map(|l| l.trim().split_once('='))
-        .filter(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+        .filter(|(k, _)| k.trim() == key)
         .map(|(_, v)| expand(v.trim().trim_matches('"')))
         .filter(|v| !v.is_empty())
         .collect()
@@ -265,8 +282,11 @@ fn plan(args: &[String], cwd: &Path, homes: &Homes) -> Option<Plan> {
 /// and the shim runs the first `node` on the child's PATH.
 fn cmd_would_run(bin_name: &str, cwd: &Path, bin: &Path, local: &[PathBuf]) -> bool {
     let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC".into());
+    let in_cwd = |name: &str, skip: &str| exts.split(';').filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case(skip)).any(|e| cwd.join(format!("{name}{e}")).is_file());
     !npm::CMD_INTERNALS.iter().any(|n| n.eq_ignore_ascii_case(bin_name))
-        && !exts.split(';').filter(|e| !e.is_empty()).any(|e| cwd.join(format!("{bin_name}{e}")).is_file())
+        && !in_cwd(bin_name, "")
+        // The shim drops `.JS` from PATHEXT before cmd looks for `node`.
+        && !in_cwd("node", ".JS")
         && !std::iter::once(bin).chain(local.iter().map(PathBuf::as_path)).any(|d| npm::bin_in(d, "node").is_some())
 }
 
@@ -426,6 +446,10 @@ mod tests {
             println!("skip: a workspace above the temp folder");
             return None;
         }
+        if npm::local_bins(&root).iter().any(|d| npm::bin_in(d, "node").is_some()) {
+            println!("skip: a node shim above the temp folder");
+            return None;
+        }
         let homes = Homes {
             cache: root.join("cache"),
             globals: vec![root.join("global")],
@@ -570,6 +594,14 @@ mod tests {
         std::fs::write(dir.join("node_modules").join(".bin").join("node.cmd"), "").unwrap();
         assert!(none(&["tool@1.2.3"]));
         std::fs::remove_file(dir.join("node_modules").join(".bin").join("node.cmd")).unwrap();
+        // A node where npx starts, which the shim's cmd finds before PATH. The shim drops `.JS`
+        // from PATHEXT first, so a node.js there is no node.
+        std::fs::write(proj.join("node.exe"), "").unwrap();
+        assert!(none(&["tool@1.2.3"]));
+        std::fs::remove_file(proj.join("node.exe")).unwrap();
+        std::fs::write(proj.join("node.js"), "").unwrap();
+        assert!(!none(&["tool@1.2.3"]));
+        std::fs::remove_file(proj.join("node.js")).unwrap();
         cache_package(&homes, "start", "1.0.0", r#"{"start":"cli.js"}"#);
         assert!(none(&["start@1.0.0"]));
         // An installed tree around the project, which may hold the version npx would run instead.
@@ -646,6 +678,14 @@ mod tests {
         assert!(homes(&cli("11.19.1"), vars(vec![("HOME", root.join("home"))])).is_none());
         std::fs::write(root.join("home").join(".npmrc"), "prefix=relative\\dir\n").unwrap();
         assert!(homes(&cli("11.19.1"), vars(base())).is_none());
+        // npm hands the child `path.resolve` of the prefix; one it would rewrite is left to npm.
+        for odd in ["C:/g", "C:\\g\\", "C:\\g\\.\\h", "C:\\g\\..\\h", "C:\\g\\\\h", "\\\\server\\share"] {
+            std::fs::write(root.join("home").join(".npmrc"), format!("prefix={odd}\n")).unwrap();
+            assert!(homes(&cli("11.19.1"), vars(base())).is_none(), "{odd}");
+        }
+        // rc keys are case-sensitive to npm: PREFIX is not the prefix.
+        std::fs::write(root.join("home").join(".npmrc"), "PREFIX=C:\\upper\n").unwrap();
+        assert_eq!(homes(&cli("11.19.1"), vars(base())).unwrap().global_prefix, root.join("builtin"));
         std::fs::write(root.join("home").join(".npmrc"), "").unwrap();
         std::fs::create_dir_all(root.join("builtin").join("etc")).unwrap();
         std::fs::write(root.join("builtin").join("etc").join("npmrc"), "prefix=C:\\again\n").unwrap();
@@ -667,7 +707,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let rc = d.join("npmrc");
         std::fs::write(&rc, "; comment\nprefix=${QX_NPX_TEST_NO_SUCH_VAR}\\npm\nPREFIX = \"C:\\g\"\nother=1\n").unwrap();
-        assert_eq!(rc_values(&rc, "prefix"), ["${QX_NPX_TEST_NO_SUCH_VAR}\\npm", "C:\\g"]);
+        assert_eq!(rc_values(&rc, "prefix"), ["${QX_NPX_TEST_NO_SUCH_VAR}\\npm"]);
         assert_eq!(expand("${PATH}x").len(), std::env::var("PATH").unwrap().len() + 1);
         let _ = std::fs::remove_dir_all(&d);
     }
