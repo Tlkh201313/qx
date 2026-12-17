@@ -516,8 +516,10 @@ fn rustup_home() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|h| h.join(".rustup")))
 }
 
-fn cargo_home() -> Option<PathBuf> {
+/// `CARGO_HOME`, else `~/.cargo`; cargo reads an empty `CARGO_HOME` as unset.
+pub(crate) fn cargo_home() -> Option<PathBuf> {
     std::env::var_os("CARGO_HOME")
+        .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|h| h.join(".cargo")))
 }
