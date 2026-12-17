@@ -146,7 +146,7 @@ pub fn direct(program: &str, args: &[String], cwd: Option<&Path>) -> Option<Vec<
         return commands(&fast(args, cwd)?).ok();
     }
     if is_pnpm(program) {
-        return commands(&fast_pnpm(args, cwd)?).ok();
+        return pnpm_direct(args, cwd);
     }
     if !is_npx(program) {
         return None;
@@ -229,19 +229,86 @@ fn declared_dependency(start: &Path, bin: &str) -> bool {
 }
 
 fn find_bin(start: &Path, name: &str) -> Option<PathBuf> {
-    let mut dir = start.to_path_buf();
-    loop {
-        let bin = dir.join("node_modules").join(".bin");
-        for ext in [".cmd", ".exe", ".bat", ".ps1", ""] {
-            let p = bin.join(format!("{name}{ext}"));
-            if p.is_file() {
-                return Some(p);
+    start.ancestors().find_map(|dir| bin_in(&dir.join("node_modules").join(".bin"), name))
+}
+
+fn bin_in(bin: &Path, name: &str) -> Option<PathBuf> {
+    [".cmd", ".exe", ".bat", ".ps1", ""].iter().map(|ext| bin.join(format!("{name}{ext}"))).find(|p| p.is_file())
+}
+
+/// `pnpm [-C <dir> | --dir <dir> | --dir=<dir>] run|test|start|exec ...`. `-C` names the project
+/// itself, so its folder must hold the package.json; pnpm would not look above it.
+fn pnpm_direct(args: &[String], cwd: Option<&Path>) -> Option<Vec<Command>> {
+    let (dir, rest) = match args {
+        [flag, dir, rest @ ..] if flag == "-C" || flag == "--dir" => (Some(dir.as_str()), rest),
+        [flag, rest @ ..] if flag.starts_with("--dir=") => (Some(&flag["--dir=".len()..]), rest),
+        _ => (None, args),
+    };
+    let start = match dir {
+        Some(dir) => {
+            let dir = start_dir(cwd)?.join(dir);
+            if !dir.join("package.json").is_file() {
+                return None;
             }
+            dir
         }
-        if !dir.pop() {
-            return None;
-        }
+        None => start_dir(cwd)?,
+    };
+    match rest.split_first() {
+        Some((exec, rest)) if exec == "exec" => pnpm_exec(rest, &start).map(|c| vec![c]),
+        _ => commands(&fast_pnpm(rest, Some(&start))?).ok(),
     }
+}
+
+/// `pnpm exec <bin> [args]`: the package's own bin, run in the package root with what pnpm exports
+/// to it, without pnpm's start-up. A bin pnpm would look up on PATH instead stays with pnpm.
+fn pnpm_exec(args: &[String], start: &Path) -> Option<Command> {
+    if std::env::var("QX_NPM_FAST").ok().as_deref() == Some("off") || verify_deps_set() {
+        return None;
+    }
+    let (name, rest) = args.split_first()?;
+    if name.starts_with('-') || !is_bare_name(name) {
+        return None;
+    }
+    let (root, pkg) = find_package(start)?;
+    let version = pnpm_version(&pkg)?;
+    if pkg.get("workspaces").is_some() || pnpm_workspace(&root) || workspace_member(&root) || npmrc_overrides(&root) {
+        return None;
+    }
+    let bin = root.join("node_modules").join(".bin");
+    let program = bin_in(&bin, name)?;
+    let mut c = crate::exec::build_command(&program.to_string_lossy(), rest).ok()?;
+    c.current_dir(&root);
+    let path = std::iter::once(bin.clone()).chain(crate::resolve::path_dirs().iter().filter(|d| **d != bin).cloned());
+    if let Ok(path) = std::env::join_paths(path) {
+        c.env("PATH", path);
+    }
+    if let Some(name) = pkg.get("name").and_then(Value::as_str) {
+        c.env("PNPM_PACKAGE_NAME", name);
+    }
+    c.env("npm_command", "exec");
+    c.env("npm_config_verify_deps_before_run", "false");
+    c.env("pnpm_config_verify_deps_before_run", "false");
+    c.env("NoDefaultCurrentDirectoryInExePath", "1");
+    let node = crate::resolve::find_on_path("node");
+    if let Some(node_version) = node.as_deref().and_then(node_version) {
+        c.env("npm_config_user_agent", format!("pnpm/{version} npm/? node/{node_version} win32 x64"));
+    }
+    crate::exec::apply_child_defaults(&mut c, true);
+    crate::exec::apply_node_cache(&mut c);
+    Some(c)
+}
+
+/// pnpm checks node_modules against the lockfile before a run when this is set, and may install.
+fn verify_deps_set() -> bool {
+    let off = |v: &str| v.is_empty() || v.eq_ignore_ascii_case("false");
+    ["npm_config_verify_deps_before_run", "pnpm_config_verify_deps_before_run"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !off(&v)))
+        || std::env::var_os("LOCALAPPDATA").is_some_and(|base| {
+            let rc = PathBuf::from(base).join("pnpm").join("config").join("rc");
+            std::fs::read_to_string(rc).is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("verify-deps-before-run")))
+        })
 }
 
 /// Which package manager's `run` semantics `fast_with` is reproducing.
@@ -588,6 +655,7 @@ fn npmrc_overrides(root: &Path) -> bool {
                     | "workspace"
                     | "workspaces"
                     | "include-workspace-root"
+                    | "verify-deps-before-run"
             ) {
                 return true;
             }
@@ -778,6 +846,93 @@ pub(crate) mod tests {
             assert!(ua.starts_with("pnpm/9.1.0 "), "{ua}");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn env_of<'a>(c: &'a Command, key: &str) -> Option<&'a std::ffi::OsStr> {
+        c.get_envs().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| v)
+    }
+
+    /// A pinned-pnpm package with a stock `tool` bin and an empty `sub` folder.
+    fn pnpm_package(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("qx-pnpmexec-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("node_modules").join(".bin");
+        std::fs::create_dir_all(root.join("node_modules").join("tool")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"app","packageManager":"pnpm@10.27.0","scripts":{"build":"tool"}}"#).unwrap();
+        std::fs::write(bin.join("tool.cmd"), STOCK_SHIM).unwrap();
+        std::fs::write(root.join("node_modules").join("tool").join("cli.js"), "").unwrap();
+        root
+    }
+
+    fn pnpm(args: &[&str], cwd: &Path) -> Option<Vec<Command>> {
+        direct("pnpm", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), Some(cwd))
+    }
+
+    #[test]
+    fn pnpm_exec_runs_the_package_bin_the_way_pnpm_would() {
+        plain_npm_env();
+        if crate::resolve::find_on_path("node").is_none() {
+            println!("skip: node is not on PATH");
+            return;
+        }
+        let root = pnpm_package("run");
+        let bin = root.join("node_modules").join(".bin");
+        // From a folder below the package, `pnpm exec` runs in the package root.
+        for (args, cwd) in [
+            (vec!["exec", "tool", "--flag"], root.join("sub")),
+            (vec!["-C", root.to_str().unwrap(), "exec", "tool", "--flag"], std::env::temp_dir()),
+            (vec![&format!("--dir={}", root.display()), "exec", "tool", "--flag"], std::env::temp_dir()),
+        ] {
+            let cmds = pnpm(&args, &cwd).unwrap_or_else(|| panic!("{args:?}: expected the fast path"));
+            let c = &cmds[0];
+            assert_eq!(Path::new(c.get_program()).file_name().unwrap().to_string_lossy(), "node.exe", "{args:?}");
+            let argv: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(argv.iter().any(|a| a.ends_with("cli.js")) && argv.last().map(String::as_str) == Some("--flag"), "{argv:?}");
+            assert_eq!(c.get_current_dir(), Some(root.as_path()), "{args:?}");
+            let path = env_of(c, "PATH").unwrap();
+            assert_eq!(std::env::split_paths(path).next().as_deref(), Some(bin.as_path()));
+            for (k, v) in [
+                ("PNPM_PACKAGE_NAME", "app"),
+                ("npm_command", "exec"),
+                ("npm_config_verify_deps_before_run", "false"),
+                ("pnpm_config_verify_deps_before_run", "false"),
+            ] {
+                assert_eq!(env_of(c, k).and_then(|v| v.to_str()), Some(v), "{k}");
+            }
+            if let Some(ua) = env_of(c, "npm_config_user_agent") {
+                assert!(ua.to_string_lossy().starts_with("pnpm/10.27.0 "), "{ua:?}");
+            }
+        }
+        // `-C` reaches `run` too.
+        assert!(pnpm(&["-C", root.to_str().unwrap(), "run", "build"], &std::env::temp_dir()).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnpm_exec_leaves_to_pnpm_what_it_cannot_reproduce() {
+        plain_npm_env();
+        let root = pnpm_package("no");
+        let sub = root.join("sub");
+        // Not a package bin: pnpm would search PATH; no bin name; a flag where the bin goes.
+        assert!(pnpm(&["exec", "node", "-v"], &root).is_none());
+        assert!(pnpm(&["exec"], &root).is_none());
+        assert!(pnpm(&["exec", "--shell-mode", "tool"], &root).is_none());
+        // `-C` names the project itself; pnpm would not walk up from a folder without package.json.
+        assert!(pnpm(&["-C", sub.to_str().unwrap(), "exec", "tool"], &root).is_none());
+        assert!(pnpm(&["-C", sub.to_str().unwrap(), "run", "build"], &root).is_none());
+        // pnpm may install before it runs.
+        std::fs::write(root.join(".npmrc"), "verify-deps-before-run=install\n").unwrap();
+        assert!(pnpm(&["exec", "tool"], &root).is_none());
+        std::fs::remove_file(root.join(".npmrc")).unwrap();
+        // A workspace, and an unpinned pnpm.
+        std::fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - p\n").unwrap();
+        assert!(pnpm(&["exec", "tool"], &root).is_none());
+        std::fs::remove_file(root.join("pnpm-workspace.yaml")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        assert!(pnpm(&["exec", "tool"], &root).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
