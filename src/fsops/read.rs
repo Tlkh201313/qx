@@ -21,7 +21,7 @@ fn served() -> &'static Mutex<HashMap<PathBuf, Served>> {
 }
 
 /// `QX_READ_MEMORY=off` turns the stubs off for the whole server.
-fn read_memory_on() -> bool {
+pub(super) fn read_memory_on() -> bool {
     std::env::var("QX_READ_MEMORY").map(|v| !v.eq_ignore_ascii_case("off")).unwrap_or(true)
 }
 
@@ -88,6 +88,13 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
         return list(root, &json!({ "path": raw }));
     }
     let (bytes, version) = read_file(&path, "read")?;
+    if super::image::is_image_bytes(&bytes)
+        && args.get("offset").is_none()
+        && args.get("limit").is_none()
+        && opt_str(args, "symbol").is_none()
+    {
+        return super::image::view_single_loaded(root, &path, raw, &bytes, version, args);
+    }
     if bytes
         .iter()
         .take(8192)
@@ -139,6 +146,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
                 "bytes": bytes.len(),
             }),
             is_error: false,
+            images: Vec::new(),
         });
     }
     let out = render_read(
@@ -165,6 +173,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "bytes": bytes.len(),
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 
@@ -234,6 +243,7 @@ fn read_symbol(
                     "bytes": raw_bytes,
                 }),
                 is_error: false,
+                images: Vec::new(),
             });
         }
         let out = render_read(display, text, lo, span_limit, max_line_chars, DEFAULT_READ_BYTES)?;
@@ -263,6 +273,7 @@ fn read_symbol(
                 "bytes": raw_bytes,
             }),
             is_error: false,
+            images: Vec::new(),
         });
     }
 
@@ -333,6 +344,7 @@ fn read_symbol(
             "symbols": spans_json,
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 
@@ -396,6 +408,7 @@ fn read_large(root: &Root, path: &Path, raw: &str, offset: usize, limit: usize, 
         text,
         structured: json!({ "op": "read", "path": display, "lines": shown, "end_line": end_line, "truncated": more, "bytes": size }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 
@@ -656,6 +669,7 @@ pub(super) fn list(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "truncated": rows.len() > shown,
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 
@@ -691,6 +705,7 @@ pub(super) fn stat(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "readonly": md.permissions().readonly(),
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 

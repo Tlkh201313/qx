@@ -156,8 +156,23 @@ fn respond(
     }
     // Claude Code checks permissions on the rewritten line: `Bash(qx:*)` would auto-approve a
     // `qx git push` that used to prompt, and `qx ls` loses the read-only `ls`'s free pass.
-    let bypass = event["permission_mode"].as_str() == Some("bypassPermissions");
-    if rules.restricts(tool, &rewritten) || !(bypass || rules.allows_both(tool, command, &rewritten)) {
+    // In `auto` mode, Claude auto-approves safe commands via a classifier: rewrite only when qx's
+    // own safe guard clears the command with Level::Allow (risky/warned commands stay untouched
+    // for Claude's classifier) and `Bash(qx:*)` is allowed.
+    let perm_mode = event["permission_mode"].as_str();
+    let bypass = perm_mode == Some("bypassPermissions");
+    let auto_safe = perm_mode == Some("auto")
+        && rules.allows(tool, &rewritten)
+        && crate::guard::check_shell_mode(
+            crate::guard::Mode::Safe,
+            command,
+            event["cwd"].as_str().map(Path::new),
+        )
+        .level
+            == crate::guard::Level::Allow;
+    if rules.restricts(tool, &rewritten)
+        || !(bypass || auto_safe || rules.allows_both(tool, command, &rewritten))
+    {
         return None;
     }
     let mut updated = input.clone();
@@ -1434,6 +1449,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let out = out.expect("the hook rewrites `git status` whatever other hooks the settings name");
         assert_eq!(out["hookSpecificOutput"]["updatedInput"]["command"], "qx --timeout 28 git status");
+    }
+
+    #[test]
+    fn auto_mode_rewrites_safe_commands_and_leaves_risky_commands_alone() {
+        let rules = || Some(Rules { patterns: vec![], allow: vec!["Bash(qx:*)".into()] });
+        let safe_event = json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "git status", "timeout": 30000},
+            "permission_mode": "auto",
+        });
+        let out = respond(&safe_event, |_| rules(), || true).expect("safe command rewrites in auto mode");
+        assert_eq!(out["hookSpecificOutput"]["updatedInput"]["command"], "qx --timeout 28 git status");
+
+        // Risky/warned commands must stay untouched so Claude's auto classifier still evaluates them.
+        let risky_event = json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "git reset --hard HEAD~1", "timeout": 30000},
+            "permission_mode": "auto",
+        });
+        assert!(
+            respond(&risky_event, |_| rules(), || true).is_none(),
+            "warned command must not rewrite in auto mode"
+        );
     }
 
     #[test]

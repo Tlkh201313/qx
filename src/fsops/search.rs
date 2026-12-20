@@ -217,6 +217,7 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
             "scanned": scanned,
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 
@@ -529,6 +530,7 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "scanned": files.len(),
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 

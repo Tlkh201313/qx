@@ -18,6 +18,7 @@ pub enum Client {
     Pi,
     Cursor,
     Omp,
+    Antigravity,
     Generic,
     /// qx's own benchmark and test traffic (`QX_CLIENT=bench`): worded like the generic client, and
     /// filed under its own name in the ledger so `qx gain` can leave it out.
@@ -96,6 +97,7 @@ impl Client {
             Client::Pi => "pi",
             Client::Cursor => "cursor",
             Client::Omp => "omp",
+            Client::Antigravity => "antigravity",
             Client::Generic => "generic",
             Client::Bench => "bench",
         }
@@ -119,6 +121,7 @@ impl Client {
             "pi" => Client::Pi,
             "cursor" => Client::Cursor,
             "omp" | "oh-my-pi" => Client::Omp,
+            "antigravity" | "gemini" | "gemini-cli" => Client::Antigravity,
             "generic" => Client::Generic,
             "bench" => Client::Bench,
             _ => return None,
@@ -140,6 +143,12 @@ impl Client {
                 "pi" => Some(Client::Pi),
                 "cursor-vscode" => Some(Client::Cursor),
                 "omp-coding-agent" => Some(Client::Omp),
+                n if n.eq_ignore_ascii_case("antigravity")
+                    || n.to_ascii_lowercase().starts_with("antigravity")
+                    || n.to_ascii_lowercase().starts_with("gemini") =>
+                {
+                    Some(Client::Antigravity)
+                }
                 _ => None,
             };
             if let Some(c) = named {
@@ -161,6 +170,7 @@ impl Client {
             Client::Omp => format!("mcp__qx_{tool}"),
             // Cursor hides MCP tools behind one meta-tool; a server in ~/.cursor/mcp.json is `user-<name>`.
             Client::Cursor => format!("`CallMcpTool` (server `user-qx`, toolName `{tool}`)"),
+            Client::Antigravity => format!("qx `{tool}`"),
             Client::Generic | Client::Bench => format!("the qx `{tool}` tool"),
             _ => format!("mcp__qx__{tool}"),
         }
@@ -200,6 +210,14 @@ impl Client {
                 "`file_search`",
                 "`grep_search`",
             ],
+            Client::Antigravity => [
+                "`run_command`",
+                "`read_file`",
+                "`write_file`",
+                "`edit_file`",
+                "`run_command`",
+                "`run_command`",
+            ],
             Client::Generic | Client::Bench => ["shell", "read", "write", "edit", "glob", "grep"],
         };
         named[n.index() as usize]
@@ -218,7 +236,7 @@ impl Client {
     pub fn structured(self) -> Structured {
         match self {
             // omp appends `structuredContent` to the text as JSON, so the model would read it twice.
-            Client::ClaudeCode | Client::Codex | Client::Cursor | Client::Omp => Structured::Off,
+            Client::ClaudeCode | Client::Codex | Client::Cursor | Client::Omp | Client::Antigravity => Structured::Off,
             Client::Hermes => Structured::Meta,
             Client::Dsh | Client::OpenCode | Client::Pi | Client::Generic | Client::Bench => Structured::Full,
         }
@@ -254,11 +272,11 @@ impl Client {
         format!(
             "qx replaces {replaced} for this session. Call {} for every command \
              (shell lines and pipes work; `program` + `args` is fastest; default `mode: \"compact\"`) \
-             and {} for files (`op=read|write|edit|glob|grep|list|stat`; batch with \
-             `ops`/`paths`/`edits`). Always pass the session `cwd`. A command still running after \
-             `timeout_ms` becomes a background job: follow it with `job`, `wait_ms`, `kill`. \
-             A non-zero exit is a result, not a fault. A cut output has a `full_output` file. \
-             For images or sandbox escalation only, fall back to {shell}/{read}.",
+             and {} for files (`op=read|write|edit|glob|grep|list|stat|image`; batch with \
+             `ops`/`paths`/`edits`). Images via `op=image` (or `read` on PNG/JPEG/WebP) save vision \
+             tokens (auto-stub unchanged, 1024px default, `paths` contact sheet, `crop`/`detail=\"full\"`). \
+             Always pass `cwd`. Long commands become a background job (`job`, `wait_ms`, `kill`). \
+             A non-zero exit is a result. For PDFs or sandbox escalation only, fall back to {shell}/{read}.",
             self.tool_id("run"),
             self.tool_id("fs"),
         )
@@ -275,6 +293,7 @@ impl Client {
             Client::Omp => 7,
             Client::Generic => 8,
             Client::Bench => 9,
+            Client::Antigravity => 10,
         }
     }
 
@@ -289,6 +308,7 @@ impl Client {
             6 => Client::Cursor,
             7 => Client::Omp,
             9 => Client::Bench,
+            10 => Client::Antigravity,
             _ => Client::Generic,
         }
     }
@@ -355,6 +375,9 @@ mod tests {
             Client::ClaudeCode
         );
         assert_eq!(Client::from_key("claude-code"), Some(Client::ClaudeCode));
+        assert_eq!(Client::from_key("antigravity"), Some(Client::Antigravity));
+        assert_eq!(Client::detect(Some("antigravity-acp"), none), Client::Antigravity);
+        assert_eq!(Client::detect(Some("gemini-cli"), none), Client::Antigravity);
         assert_eq!(Client::from_key("nope"), None);
     }
 

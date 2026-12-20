@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod image;
 mod mutate;
 mod orient;
 mod outline;
@@ -72,10 +73,17 @@ const DEFAULT_GREP_LINE_CHARS: usize = 2_000;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_GREP_CONTEXT: usize = 5;
 
+#[derive(Clone, Debug)]
+pub struct ImageBlock {
+    pub data: String,
+    pub mime_type: &'static str,
+}
+
 pub struct Reply {
     pub text: String,
     pub structured: Value,
     pub is_error: bool,
+    pub images: Vec<ImageBlock>,
 }
 
 #[derive(Debug)]
@@ -141,6 +149,7 @@ impl FsError {
                 "fallback": self.fallback,
             }),
             is_error: true,
+            images: Vec::new(),
         }
     }
 }
@@ -177,6 +186,14 @@ pub(crate) fn op_of(args: &Value) -> String {
             } else {
                 String::new()
             }
+        }
+        None if ["detail", "max_edge", "crop", "diff_crop", "changed_only"].iter().any(|k| has(k)) => "image".into(),
+        None if args
+            .get("paths")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(image::has_image_ext))) =>
+        {
+            "image".into()
         }
         None if has("paths") || has("path") || has("file_path") => "read".into(),
         None => String::new(),
@@ -232,6 +249,7 @@ const KNOWN_KEYS: &[&str] = &[
     "op", "cwd", "path", "file_path", "content", "old_string", "new_string", "replace_all", "ops", "paths", "edits",
     "pattern", "include", "offset", "limit", "max_results", "max_matches", "max_line_chars", "ignore_case", "literal",
     "all", "context", "-C", "-A", "-B", "fresh", "symbol", "n", "grep", "searches", "show",
+    "detail", "max_edge", "crop", "diff_crop", "changed_only",
 ];
 
 /// The keys of the call (and of each `ops` item) that no operation reads, in first-seen order.
@@ -301,6 +319,7 @@ fn run_batch(items: &[Value]) -> Reply {
     let n = items.len();
     let mut text = String::new();
     let mut results = Vec::with_capacity(n);
+    let mut images: Vec<ImageBlock> = Vec::new();
     let (mut failed, mut stopped) = (0usize, false);
     let mut capped: Vec<usize> = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -333,6 +352,11 @@ fn run_batch(items: &[Value]) -> Reply {
             stopped = mutates;
         }
         results.push(json!({ "op": op, "path": what, "ok": !r.is_error }));
+        for img in r.images {
+            if images.len() < 8 {
+                images.push(img);
+            }
+        }
         text.push_str(r.text.trim_end());
         text.push_str("\n\n");
     }
@@ -345,6 +369,7 @@ fn run_batch(items: &[Value]) -> Reply {
         text: text.trim_end().to_string(),
         structured: json!({ "op": "batch", "count": n, "failed": failed, "results": results }),
         is_error: failed == n,
+        images,
     }
 }
 
@@ -359,6 +384,7 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
     let root = Root::new(args)?;
     match op {
         "read" => read(&root, args),
+        "image" => image::view(&root, args),
         "write" => write(&root, args),
         "edit" => edit(&root, args),
         "glob" => searched(&root, args, "glob", glob),
@@ -374,7 +400,7 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         "impact" => impact(&root, args),
         "history" => history_op(&root, args),
         _ => Err(FsError::arg(
-            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, context, impact, history",
+            "op must be one of read, image, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, context, impact, history",
         )),
     }
 }
@@ -426,7 +452,7 @@ fn history_op(root: &Root, args: &Value) -> Result<Reply, FsError> {
             crate::history::list(&root.cwd, n, grep, bool_arg(args, "searches", false), false)
         }
     };
-    Ok(Reply { text, structured: json!({ "op": "history" }), is_error: false })
+    Ok(Reply { text, structured: json!({ "op": "history" }), is_error: false, images: Vec::new() })
 }
 
 // ---------------------------------------------------------------- arguments

@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "development-tools"]
 publish = false
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 regex = "1"
 serde_json = { version = "1", features = ["raw_value"] }
 
