@@ -49,6 +49,18 @@ pub fn git_exe() -> PathBuf {
     }
 }
 
+/// Build a silent, non-locking internal `git -C <cwd>` command using the cached direct binary.
+pub fn git_cmd(cwd: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(git_exe());
+    c.arg("-C")
+        .arg(cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
 pub fn resolve(program: &str, cwd: Option<&Path>) -> Target {
     if program.contains(['\\', '/']) || Path::new(program).is_absolute() {
         // Relative to the call's cwd, so the answer is not cacheable by name.
@@ -923,21 +935,31 @@ fn generic_shim(shim: &Path) -> Option<Target> {
     })
 }
 
-/// Locate Git Bash without going through WSL's system32\bash.exe.
+/// Locate Git Bash without going through WSL's system32\bash.exe (cached with liveness check).
 pub fn git_bash() -> Option<PathBuf> {
+    static BASH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    let lock = BASH.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(p) = guard.as_ref() {
+            if p.is_file() {
+                return Some(p.clone());
+            }
+        }
+    }
     const CANDIDATES: &[&str] = &[
         r"C:\Program Files\Git\bin\bash.exe",
         r"C:\Program Files\Git\usr\bin\bash.exe",
         r"C:\Program Files (x86)\Git\bin\bash.exe",
     ];
-    for c in CANDIDATES {
-        let p = PathBuf::from(c);
-        if p.is_file() {
-            return Some(p);
-        }
+    let found = CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .or_else(|| find_on_path("git").and_then(|git| git_root_above(&git)).and_then(|root| bash_in(&root)));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = found.clone();
     }
-    // A per-user, Scoop or other-drive install: the root the `git` on PATH implies.
-    find_on_path("git").and_then(|git| git_root_above(&git)).and_then(|root| bash_in(&root))
+    found
 }
 
 #[cfg(test)]

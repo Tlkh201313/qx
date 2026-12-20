@@ -371,8 +371,9 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let fast = fast.as_ref();
     let matcher = &matcher;
     // Threads cost ~60 us each to start: only as many as the work is worth. A file whose text is
-    // cached takes ~10 us; one that must be opened and read, ~150 us.
-    let cold = files.iter().filter(|(p, m)| m.is_none_or(|m| content_get(p, m).is_none())).count();
+    // cached takes ~10 us; one that must be opened and read, ~150 us. Count cold files under one
+    // read-lock acquisition with zero Arc clones.
+    let cold = count_cold_files(&files);
     let work_us = cold * 150 + (files.len() - cold) * 10;
     let threads = fs_threads().min(files.len().max(1)).min(work_us / 400 + 1);
     let mut scans: Vec<ScanFile> = if threads <= 1 {
@@ -595,6 +596,15 @@ fn content_get(path: &Path, mtime: SystemTime) -> Option<Cached> {
         Cached::Text(t) => Cached::Text(t.clone()),
         Cached::Binary => Cached::Binary,
     })
+}
+
+fn count_cold_files(files: &[(PathBuf, Option<SystemTime>)]) -> usize {
+    let Ok(guard) = CONTENT.read() else { return files.len() };
+    let Some(map) = guard.as_ref() else { return files.len() };
+    files
+        .iter()
+        .filter(|(p, m)| m.is_none_or(|mt| map.get(p).is_none_or(|(cached_m, _)| *cached_m != mt)))
+        .count()
 }
 
 fn content_put(path: &Path, mtime: SystemTime, what: Cached) {
@@ -1486,21 +1496,12 @@ pub(crate) fn drop_ignored_cache() {
 /// Whether git ignores the existing folder `rel` below `root`. `None` when git is missing, `root` is no
 /// repository, or git takes over three seconds: the caller then has no answer to rely on.
 pub(crate) fn git_ignores_dir(root: &Path, rel: &str) -> Option<bool> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(crate::resolve::git_exe());
-    cmd.args(["-c", "core.fsmonitor=false", "-C"])
-        .arg(root)
-        .args(["check-ignore", "-q", "--"])
+    use std::process::Stdio;
+    let mut cmd = crate::resolve::git_cmd(root);
+    cmd.args(["-c", "core.fsmonitor=false", "check-ignore", "-q", "--"])
         .arg(rel)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let mut child = cmd.spawn().ok()?;
     let end = Instant::now() + std::time::Duration::from_secs(3);
     let status = loop {
@@ -1591,21 +1592,14 @@ pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
 /// `answers`, or runs over three seconds.
 fn git_output(root: &Path, args: &[&str], input: Vec<u8>, answers: &[i32]) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(crate::resolve::git_exe());
+    use std::process::Stdio;
+    let mut cmd = crate::resolve::git_cmd(root);
     // `core.fsmonitor` is a command the searched repo names in its own config: not one to run for a search.
-    cmd.args(["-c", "core.fsmonitor=false", "-C"])
-        .arg(root)
+    cmd.args(["-c", "core.fsmonitor=false"])
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         // Written aside, so git filling its output pipe cannot leave both sides waiting.
@@ -1720,6 +1714,18 @@ fn ignored_dirs_cached(root: &Path, store: Option<&Path>) -> std::collections::H
         }
     }
     dirs
+}
+
+/// Nearest enclosing git repository root (normal checkout or linked worktree), pure Rust.
+/// Returns `None` when git discovery env vars override the layout so callers fall back to `git`.
+pub(crate) fn find_repo_top(dir: &Path) -> Option<PathBuf> {
+    if ["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some())
+    {
+        return None;
+    }
+    dir.ancestors().find(|d| is_repo_top(d)).map(Path::to_path_buf)
 }
 
 /// Whether git takes `dir/.git`: a folder holding `HEAD`, or a file naming the git folder.

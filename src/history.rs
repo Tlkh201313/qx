@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -208,18 +208,52 @@ fn key_of(rel: &str, cmd: &str) -> String {
 // ------------------------------------------------------------- fingerprint
 
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut c = Command::new(crate::resolve::git_exe());
+    let mut c = crate::resolve::git_cmd(root);
     // No index lock: this status must never make the agent's own git command fail.
-    c.arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    c.args(args).stderr(Stdio::null());
     let out = c.output().ok()?;
     out.status.success().then_some(out.stdout)
+}
+
+/// Resolve `HEAD` to its 40-hex commit OID in pure Rust (supports normal `.git` dirs and worktree
+/// `gitdir:` pointers with loose branch refs). Returns `None` for packed-only refs, unborn HEAD, or
+/// unusual layouts so the caller falls back to `git rev-parse HEAD`.
+fn read_head_oid(root: &Path) -> Option<Vec<u8>> {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_COMMON_DIR").is_some() {
+        return None;
+    }
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let rel = text.trim().strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(rel);
+        if p.is_absolute() { p } else { root.join(p) }
+    };
+    let head_txt = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head_txt.trim();
+    let hex_ok = |s: &str| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if hex_ok(head) {
+        return Some(format!("{head}\n").into_bytes());
+    }
+    let ref_path = head.strip_prefix("ref:")?.trim();
+    // Worktrees keep shared refs under commondir; check git_dir first, then commondir.
+    let mut candidates = vec![git_dir.join(ref_path)];
+    if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let c = PathBuf::from(common.trim());
+        let common_dir = if c.is_absolute() { c } else { git_dir.join(c) };
+        candidates.push(common_dir.join(ref_path));
+    }
+    for cand in candidates {
+        if let Ok(val) = std::fs::read_to_string(cand) {
+            let oid = val.trim();
+            if hex_ok(oid) {
+                return Some(format!("{oid}\n").into_bytes());
+            }
+        }
+    }
+    None
 }
 
 /// A tree with more changed paths than this is not fingerprinted: hashing it would cost more than a replay saves.
@@ -228,7 +262,7 @@ const FP_MAX_ENTRIES: usize = 5000;
 /// Hash of HEAD, the porcelain status, and (len, mtime) of every path it lists. Any error, or more than
 /// `FP_MAX_ENTRIES` entries: `None`.
 fn fingerprint(root: &Path) -> Option<String> {
-    let head = git(root, &["rev-parse", "HEAD"])?;
+    let head = read_head_oid(root).or_else(|| git(root, &["rev-parse", "HEAD"]))?;
     // `all`, not `normal`: with `normal` an untracked dir is one entry, so an edit inside it is invisible.
     let status = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
     if status.split(|&b| b == 0).filter(|e| !e.is_empty()).count() > FP_MAX_ENTRIES {
@@ -595,7 +629,7 @@ mod tests {
     }
 
     fn have_git() -> bool {
-        Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success())
+        std::process::Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success())
     }
 
     fn commit(repo: &Path) {
@@ -863,5 +897,31 @@ mod tests {
         assert!(shown.starts_with("cargo test\n") && shown.ends_with("ok\nall passed"), "{shown}");
         assert!(show_in(&file, "zz", 220).is_none());
         assert!(show_in(&file, "0000000000000000", 220).is_none());
+    }
+
+    #[test]
+    fn read_head_oid_resolves_branch_detached_and_worktree_refs() {
+        let dir = tmp("head-oid");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        // Normal .git with symbolic ref.
+        let r1 = dir.join("r1");
+        std::fs::create_dir_all(r1.join(".git/refs/heads")).unwrap();
+        std::fs::write(r1.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(r1.join(".git/refs/heads/main"), format!("{sha}\n")).unwrap();
+        assert_eq!(read_head_oid(&r1), Some(format!("{sha}\n").into_bytes()));
+        // Detached HEAD.
+        std::fs::write(r1.join(".git/HEAD"), format!("{sha}\n")).unwrap();
+        assert_eq!(read_head_oid(&r1), Some(format!("{sha}\n").into_bytes()));
+        // Linked worktree with commondir.
+        let wt = dir.join("wt");
+        let wt_git = dir.join("common/worktrees/wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(dir.join("common/refs/heads")).unwrap();
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+        std::fs::write(dir.join("common/refs/heads/feat"), format!("{sha}\n")).unwrap();
+        assert_eq!(read_head_oid(&wt), Some(format!("{sha}\n").into_bytes()));
     }
 }

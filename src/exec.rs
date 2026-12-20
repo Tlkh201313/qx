@@ -99,10 +99,12 @@ pub fn apply_python_fast(cmd: &mut Command) {
     else {
         return;
     };
-    let stub = PathBuf::from(base).join("qx").join(dir_name);
+    let qx_dir = PathBuf::from(base).join("qx");
+    let stub = qx_dir.join(dir_name);
     if ensure_python_stub(&stub, certs).is_err() {
         return;
     }
+    sweep_stale_python_stubs(&qx_dir);
     let mut dirs = vec![stub];
     if let Some(existing) = std::env::var_os("PYTHONPATH") {
         dirs.extend(std::env::split_paths(&existing));
@@ -310,6 +312,24 @@ fn ensure_python_stub(dir: &Path, certs: &str) -> std::io::Result<()> {
     write_atomic(&pkg.join("bootstrap.py"), certs)?;
     write_atomic(&dir.join("_pynvml_redirector.py"), PYNVML_STUB)?;
     write_atomic(&ok, "")
+}
+
+/// Remove retired `python-fast*` stub folders from earlier qx versions, at most once per process.
+fn sweep_stale_python_stubs(qx_dir: &Path) {
+    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    DONE.get_or_init(|| {
+        let Ok(entries) = std::fs::read_dir(qx_dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if (s == "python-fast" || s.starts_with("python-fast-"))
+                && s != PYTHON_FAST_DIR
+                && s != PYTHON_FAST_TLS_DIR
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    });
 }
 
 /// Two qx processes running together must never read a half-written file.
@@ -929,6 +949,12 @@ pub(crate) fn shell_for(command: &str, shell: &str) -> &'static str {
         "none" => "none",
         _ => pick_shell(command),
     }
+}
+
+/// True when `s` carries PowerShell-only syntax or parameter names so shell-free POSIX planning
+/// leaves it for PowerShell.
+pub(crate) fn is_powershell_line(s: &str) -> bool {
+    powershell_syntax(s) || ps_style_flags(s)
 }
 
 /// `auto` picks the shell that can parse the line: PowerShell syntax, else a POSIX
@@ -1726,6 +1752,178 @@ pub fn run_captured(mut cmd: Command, timeout: Option<Duration>) -> std::io::Res
     let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let job = job::Job::assign(&child);
     collect(child, job, timeout.map(|t| t.saturating_sub(start.elapsed())), start)
+}
+
+/// Run `cmd` feeding `stdin_bytes` on a helper thread so large piped inputs cannot deadlock stdout.
+pub fn run_with_stdin(mut cmd: Command, stdin_bytes: Vec<u8>, timeout: Option<Duration>) -> std::io::Result<Outcome> {
+    let start = Instant::now();
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let job = job::Job::assign(&child);
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&stdin_bytes);
+        });
+    }
+    collect(child, job, timeout.map(|t| t.saturating_sub(start.elapsed())), start)
+}
+
+/// Stream a child's stdout until `max_lines` newlines arrive, then close the pipe and stop the
+/// producer (equivalent to `<cmd> | head -n <max_lines>` without spawning a shell or `head.exe`).
+pub fn run_captured_head(
+    mut cmd: Command,
+    max_lines: usize,
+    drop_stderr: bool,
+    timeout: Option<Duration>,
+) -> std::io::Result<Outcome> {
+    use std::io::{BufRead, Read};
+    let start = Instant::now();
+    cmd.stdin(if INHERIT_STDIN.load(std::sync::atomic::Ordering::Relaxed) {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(if drop_stderr { Stdio::null() } else { Stdio::piped() });
+    let mut child = cmd.spawn()?;
+    let job = job::Job::assign(&child);
+    let out = child.stdout.take().expect("stdout piped");
+    #[cfg(windows)]
+    let out_raw = {
+        use std::os::windows::io::AsRawHandle;
+        out.as_raw_handle()
+    };
+    let err_cap = child.stderr.take().map(|err| {
+        #[cfg(windows)]
+        let raw = {
+            use std::os::windows::io::AsRawHandle;
+            err.as_raw_handle()
+        };
+        let (sink, done) = capture_from_cap(err, CAPTURE_CAP);
+        #[cfg(windows)]
+        {
+            (sink, done, raw)
+        }
+        #[cfg(not(windows))]
+        {
+            (sink, done)
+        }
+    });
+    let out_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let out_stop_r = out_stop.clone();
+    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool, bool, std::process::ChildStdout)>();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(out.take(CAPTURE_CAP as u64 + 1));
+        let mut buf = Vec::new();
+        let mut line = Vec::new();
+        let mut lines = 0usize;
+        let mut hit_limit = false;
+        let mut cut = false;
+        while lines < max_lines && buf.len() < CAPTURE_CAP && !out_stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let room = CAPTURE_CAP.saturating_sub(buf.len());
+                    if line.len() > room {
+                        buf.extend_from_slice(&line[..room]);
+                        cut = true;
+                        break;
+                    }
+                    buf.extend_from_slice(&line);
+                    lines += 1;
+                    if lines >= max_lines {
+                        hit_limit = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let raw_out = reader.into_inner().into_inner();
+        let _ = out_tx.send((buf, hit_limit, cut, raw_out));
+    });
+
+    let deadline = timeout.map(|t| start + t);
+    let mut timed_out = false;
+    let mut so = Vec::new();
+    let mut so_cut = false;
+    loop {
+        if let Ok((bytes, hit_limit, cut, raw_out)) = out_rx.try_recv() {
+            drop(raw_out); // close stdout pipe immediately so producer gets broken pipe
+            so = bytes;
+            so_cut = cut;
+            if hit_limit {
+                // Give the producer a moment to exit on broken pipe, then tear down its tree.
+                if !reap(&mut child, Duration::from_millis(20)) {
+                    let _ = wait_or_kill(&mut child, job, Some(Duration::ZERO));
+                }
+            } else {
+                let (_, to) = wait_or_kill(&mut child, job, deadline.map(|d| d.saturating_duration_since(Instant::now())))?;
+                timed_out |= to;
+            }
+            break;
+        }
+        if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+            timed_out = true;
+            out_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = wait_or_kill(&mut child, job, Some(Duration::ZERO));
+            match out_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((bytes, _, cut, raw_out)) => {
+                    drop(raw_out);
+                    so = bytes;
+                    so_cut = cut;
+                }
+                Err(_) => {
+                    #[cfg(windows)]
+                    {
+                        #[link(name = "kernel32")]
+                        extern "system" {
+                            fn CancelIoEx(file: *mut std::ffi::c_void, overlapped: *mut std::ffi::c_void) -> i32;
+                        }
+                        for _ in 0..20 {
+                            // SAFETY: reader owns `out_raw` until sent on `out_tx`.
+                            unsafe { CancelIoEx(out_raw, std::ptr::null_mut()) };
+                            if let Ok((bytes, _, cut, raw_out)) = out_rx.recv_timeout(Duration::from_millis(5)) {
+                                so = bytes;
+                                so_cut = cut;
+                                orphans::adopt(Box::new(raw_out));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    let mut stderr = String::new();
+    let mut se_cut = false;
+    if let Some(ec) = err_cap {
+        let drain = Instant::now() + Duration::from_millis(150);
+        #[cfg(windows)]
+        let (sink, done, raw) = ec;
+        #[cfg(not(windows))]
+        let (sink, done) = ec;
+        let end = done.recv_timeout(drain.saturating_duration_since(Instant::now()));
+        #[cfg(windows)]
+        if matches!(end, Err(mpsc::RecvTimeoutError::Timeout)) {
+            release_reader(&sink, &done, raw);
+        }
+        drop(end);
+        let (se, cut) = snapshot(&sink);
+        stderr = decode_output(se);
+        se_cut = cut;
+    }
+    Ok(Outcome {
+        code: if timed_out { 124 } else { 0 },
+        stdout: decode_output(so),
+        stderr,
+        elapsed: start.elapsed(),
+        timed_out,
+        cut: so_cut || se_cut,
+    })
 }
 
 /// Capture a spawned child's output until it exits, the timeout passes or the call is cancelled.

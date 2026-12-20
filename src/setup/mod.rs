@@ -204,7 +204,15 @@ fn plan_with(c: Client, p: &Paths, exe: &Path, a: Action, node: bool) -> Result<
                 Change { client: c, edit: edit_generated(&hook, fill_exe(OMP_EXTENSION, exe), a), file: hook },
             ])
         }
-        Client::Generic | Client::Bench | Client::Antigravity => Err(format!("{} is not a client that can be configured", c.key())),
+        Client::Antigravity => {
+            let file = antigravity_file(p);
+            Ok(vec![Change {
+                client: c,
+                file: file.clone(),
+                edit: edit_json_file(&file, &["mcpServers", "qx"], |existing| antigravity_entry(exe, existing), a),
+            }])
+        }
+        Client::Generic | Client::Bench => Err(format!("{} is not a client that can be configured", c.key())),
     }
 }
 
@@ -249,6 +257,19 @@ fn omp_entry(exe: &Path, existing: Option<&Value>) -> Value {
         "args": ["mcp"],
         "env": merge_env(existing, "omp", &[]),
         "timeout": 600000,
+    }))
+}
+
+/// Antigravity / Gemini CLI MCP config (`~/.gemini/config/mcp_config.json`).
+fn antigravity_file(p: &Paths) -> PathBuf {
+    p.home.join(".gemini").join("config").join("mcp_config.json")
+}
+
+fn antigravity_entry(exe: &Path, existing: Option<&Value>) -> Value {
+    overlay(existing, json!({
+        "command": exe.to_string_lossy(),
+        "args": ["mcp"],
+        "env": merge_env(existing, "antigravity", &[]),
     }))
 }
 
@@ -855,7 +876,9 @@ fn leaves_nothing_of_the_users(client: Client, text: &str, existing: &[u8]) -> b
     let bare = text.trim_start_matches('\u{feff}').trim();
     (bare.is_empty() || bare == "{}")
         && match client {
-            Client::ClaudeCode | Client::OpenCode | Client::Pi | Client::Cursor | Client::Omp => parse_strict(existing).is_some_and(|doc| only_qx_wrote(&doc)),
+            Client::ClaudeCode | Client::OpenCode | Client::Pi | Client::Cursor | Client::Omp | Client::Antigravity => {
+                parse_strict(existing).is_some_and(|doc| only_qx_wrote(&doc))
+            }
             _ => only_qx_lines(client, existing),
         }
 }
@@ -1083,7 +1106,12 @@ fn status_with(c: Client, p: &Paths, node: bool) -> Status {
             }
             (Some(file), command)
         }
-        Client::Generic | Client::Bench | Client::Antigravity => (None, None),
+        Client::Antigravity => {
+            let file = antigravity_file(p);
+            let command = read_json_command(&file, &["mcpServers", "qx", "command"]);
+            (Some(file), command)
+        }
+        Client::Generic | Client::Bench => (None, None),
     };
     Status {
         client: c,
@@ -1120,7 +1148,8 @@ fn installed(c: Client, p: &Paths) -> bool {
         Client::Pi => pi::pi_version().is_some(),
         Client::Cursor => p.home.join(".cursor").is_dir(),
         Client::Omp => p.omp_agent_dir.is_dir(),
-        Client::Generic | Client::Bench | Client::Antigravity => false,
+        Client::Antigravity => p.home.join(".gemini").join("config").is_dir(),
+        Client::Generic | Client::Bench => false,
     }
 }
 
@@ -2318,6 +2347,17 @@ ew\qx.exe");
             "e2e-pi-new-other",
             |p| vec![(p.home.join(".pi").join("agent").join("mcp.json"), "{\n  \"mcpServers\": {\n    \"other\": {\n      \"command\": \"x\"\n    }\n  }\n}\n")],
             plan_for((1, 3)),
+        );
+    }
+
+    #[test]
+    fn e2e_antigravity_roundtrip() {
+        let f = |p: &Paths| antigravity_file(p);
+        roundtrip("e2e-antigravity-fresh", |_| vec![], real_plan(Client::Antigravity));
+        roundtrip(
+            "e2e-antigravity-other",
+            |p| vec![(f(p), "{\n  \"mcpServers\": {\n    \"other\": {\n      \"command\": \"o\"\n    }\n  }\n}\n")],
+            real_plan(Client::Antigravity),
         );
     }
 }

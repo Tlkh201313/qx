@@ -2,18 +2,19 @@
 
 use super::*;
 
-/// What `read` already sent for one file: which lines, of which content. A repeat read of lines the
-/// agent already holds, from a file that has not changed, answers with one line instead of the text.
+/// What `read` already sent for one file: sorted inclusive `(lo, hi, max_line_chars)` ranges of
+/// one exact content. Keeping multiple disjoint windows avoids forgetting lines 1..100 when the
+/// agent jumps to lines 500..600, and per-range width avoids wiping wider reads when a narrower
+/// read follows.
 struct Served {
     version: Version,
-    lo: usize,
-    hi: usize,
-    max_line_chars: usize,
+    ranges: Vec<(usize, usize, usize)>,
     at: std::time::Instant,
 }
 
 const SERVED_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const SERVED_MAX: usize = 256;
+const SERVED_MAX_RANGES: usize = 32;
 
 fn served() -> &'static Mutex<HashMap<PathBuf, Served>> {
     static MAP: OnceLock<Mutex<HashMap<PathBuf, Served>>> = OnceLock::new();
@@ -25,6 +26,29 @@ pub(super) fn read_memory_on() -> bool {
     std::env::var("QX_READ_MEMORY").map(|v| !v.eq_ignore_ascii_case("off")).unwrap_or(true)
 }
 
+/// True when sorted `(a, b, width)` ranges with `width >= need_width` cover every line in `lo..=hi`.
+fn ranges_cover(ranges: &[(usize, usize, usize)], lo: usize, hi: usize, need_width: usize) -> bool {
+    if hi < lo {
+        return false;
+    }
+    let mut covered = lo;
+    for &(a, b, w) in ranges {
+        if w < need_width {
+            continue;
+        }
+        if a > covered {
+            break;
+        }
+        if b >= covered {
+            if b >= hi {
+                return true;
+            }
+            covered = b.saturating_add(1);
+        }
+    }
+    false
+}
+
 /// True when lines `lo..=hi` of this exact content were already sent, at least as wide, within the idle limit.
 fn already_served(path: &Path, version: Version, lo: usize, hi: usize, max_line_chars: usize) -> bool {
     let map = served().lock().unwrap_or_else(|e| e.into_inner());
@@ -32,13 +56,48 @@ fn already_served(path: &Path, version: Version, lo: usize, hi: usize, max_line_
         s.version.len == version.len
             && s.version.hash == version.hash
             && s.at.elapsed() < SERVED_IDLE
-            && s.lo <= lo
-            && hi <= s.hi
-            && s.max_line_chars >= max_line_chars
+            && ranges_cover(&s.ranges, lo, hi, max_line_chars)
     })
 }
 
-/// Note that lines `lo..=hi` reached the agent. Adjacent or overlapping windows of the same content merge.
+fn insert_merged_range(ranges: &mut Vec<(usize, usize, usize)>, lo: usize, hi: usize, width: usize) {
+    ranges.push((lo, hi, width));
+    // Coalesce adjacent or overlapping ranges that share the same clip width.
+    ranges.sort_unstable_by_key(|&(a, b, w)| (w, a, b));
+    let mut by_width: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b, w) in ranges.drain(..) {
+        if let Some(last) = by_width.last_mut() {
+            if last.2 == w && a <= last.1.saturating_add(1) {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        by_width.push((a, b, w));
+    }
+    // Drop any range fully covered by an equal-or-wider range.
+    let mut kept: Vec<(usize, usize, usize)> = Vec::with_capacity(by_width.len());
+    for (i, &(a, b, w)) in by_width.iter().enumerate() {
+        let subsumed = by_width.iter().enumerate().any(|(j, &(a2, b2, w2))| {
+            j != i && a2 <= a && b <= b2 && (w2 > w || (w2 == w && (a2, b2) != (a, b)))
+        });
+        if !subsumed {
+            kept.push((a, b, w));
+        }
+    }
+    kept.sort_unstable();
+    // Bound stored ranges without evicting the range that was just served.
+    while kept.len() > SERVED_MAX_RANGES {
+        let evict = kept
+            .iter()
+            .position(|&(a, b, w)| !(a <= lo && hi <= b && w >= width))
+            .unwrap_or(0);
+        kept.remove(evict);
+    }
+    *ranges = kept;
+}
+
+/// Note that lines `lo..=hi` reached the agent. Disjoint ranges are kept; adjacent/overlapping
+/// ranges of the same content merge without losing earlier reads at different clip widths.
 fn note_served(path: &Path, version: Version, lo: usize, hi: usize, max_line_chars: usize) {
     if hi < lo {
         return;
@@ -50,19 +109,21 @@ fn note_served(path: &Path, version: Version, lo: usize, hi: usize, max_line_cha
             map.clear();
         }
     }
-    let same = |s: &Served| {
-        s.version.len == version.len
+    let now = std::time::Instant::now();
+    if let Some(s) = map.get_mut(path) {
+        if s.version.len == version.len
             && s.version.hash == version.hash
             && s.at.elapsed() < SERVED_IDLE
-            && s.max_line_chars == max_line_chars
-            && lo <= s.hi + 1
-            && s.lo <= hi + 1
-    };
-    let (lo, hi) = match map.get(path) {
-        Some(s) if same(s) => (lo.min(s.lo), hi.max(s.hi)),
-        _ => (lo, hi),
-    };
-    map.insert(path.to_path_buf(), Served { version, lo, hi, max_line_chars, at: std::time::Instant::now() });
+        {
+            insert_merged_range(&mut s.ranges, lo, hi, max_line_chars);
+            s.at = now;
+            return;
+        }
+    }
+    map.insert(
+        path.to_path_buf(),
+        Served { version, ranges: vec![(lo, hi, max_line_chars)], at: now },
+    );
 }
 
 // --------------------------------------------------------------------- read
@@ -820,6 +881,66 @@ mod tests {
         assert!(!r.is_error, "{}", r.text);
         assert!(r.text.contains("type: file"));
         assert!(r.text.contains("size: 3"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_memory_keeps_disjoint_ranges_and_merges_adjacent_ones() {
+        let dir = tmp("read-multirange");
+        let body: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.join("m.txt"), &body).unwrap();
+
+        let r1 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 1, "limit": 5}));
+        assert!(!r1.is_error && r1.structured["unchanged"] != true);
+        // Jump to a disjoint window (20..25); earlier 1..5 must remain remembered.
+        let r2 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 20, "limit": 5}));
+        assert!(!r2.is_error && r2.structured["unchanged"] != true);
+        let r3 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 1, "limit": 5}));
+        assert_eq!(r3.structured["unchanged"], true, "disjoint window must not evict earlier window");
+        // Adjacent read 6..10 merges with 1..5 so 1..10 is now cached as one range.
+        let r4 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 6, "limit": 5}));
+        assert!(!r4.is_error && r4.structured["unchanged"] != true);
+        let r5 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 1, "limit": 10}));
+        assert_eq!(r5.structured["unchanged"], true, "adjacent windows should merge");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_memory_preserves_per_range_width_and_newest_range_on_eviction() {
+        let dir = tmp("read-width-evict");
+        let body: String = (1..=120).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.join("w.txt"), &body).unwrap();
+
+        // Read 1..5 at wide clip, then 10..15 at narrow clip: 1..5 must stay remembered at wide clip,
+        // while 10..15 only stubs at narrow clip and NOT at wide clip.
+        let r1 = invoke(&dir, "read", json!({"path": "w.txt", "offset": 1, "limit": 5, "max_line_chars": 400}));
+        assert!(r1.structured["unchanged"] != true);
+        let r2 = invoke(&dir, "read", json!({"path": "w.txt", "offset": 10, "limit": 6, "max_line_chars": 120}));
+        assert!(r2.structured["unchanged"] != true);
+        let r3 = invoke(&dir, "read", json!({"path": "w.txt", "offset": 1, "limit": 5, "max_line_chars": 400}));
+        assert_eq!(r3.structured["unchanged"], true, "narrower read on another window must not wipe wider read");
+        let r4 = invoke(&dir, "read", json!({"path": "w.txt", "offset": 10, "limit": 6, "max_line_chars": 120}));
+        assert_eq!(r4.structured["unchanged"], true, "narrower window must still stub at narrow width");
+        let r5 = invoke(&dir, "read", json!({"path": "w.txt", "offset": 10, "limit": 6, "max_line_chars": 400}));
+        assert!(r5.structured["unchanged"] != true, "narrower window must NOT stub when wider width is requested");
+
+        // Adjacent mixed-width reads (1..5@400 and 6..9@800) cover 1..9@400, not 1..9@800.
+        let _ = invoke(&dir, "read", json!({"path": "w.txt", "offset": 6, "limit": 4, "max_line_chars": 800}));
+        let r6 = invoke(&dir, "read", json!({"path": "w.txt", "offset": 1, "limit": 9, "max_line_chars": 400}));
+        assert_eq!(r6.structured["unchanged"], true);
+        let r7 = invoke(&dir, "read", json!({"path": "w.txt", "offset": 1, "limit": 9, "max_line_chars": 800}));
+        assert!(r7.structured["unchanged"] != true);
+
+        // Filling past SERVED_MAX_RANGES in descending line order must NOT evict the newly inserted low range.
+        let mut ranges = Vec::new();
+        for k in (1..=SERVED_MAX_RANGES + 3).rev() {
+            let line = k * 3;
+            insert_merged_range(&mut ranges, line, line, 400);
+        }
+        assert!(ranges.len() <= SERVED_MAX_RANGES);
+        assert!(ranges_cover(&ranges, 3, 3, 400), "newest low-line range must survive eviction: {ranges:?}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

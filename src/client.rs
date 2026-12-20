@@ -75,7 +75,7 @@ impl Native {
 
 impl Client {
     // Used by `qx setup` to walk every client it can register.
-    pub const ALL: [Client; 8] = [
+    pub const ALL: [Client; 9] = [
         Client::Dsh,
         Client::ClaudeCode,
         Client::Codex,
@@ -84,6 +84,7 @@ impl Client {
         Client::Pi,
         Client::Cursor,
         Client::Omp,
+        Client::Antigravity,
     ];
 
     // Used by `qx setup` to name each client in its own config.
@@ -121,7 +122,7 @@ impl Client {
             "pi" => Client::Pi,
             "cursor" => Client::Cursor,
             "omp" | "oh-my-pi" => Client::Omp,
-            "antigravity" | "gemini" | "gemini-cli" => Client::Antigravity,
+            "antigravity" => Client::Antigravity,
             "generic" => Client::Generic,
             "bench" => Client::Bench,
             _ => return None,

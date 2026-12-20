@@ -23,6 +23,7 @@ mod redact;
 mod resolve;
 mod runmem;
 mod setup;
+mod shell_plan;
 mod stats;
 #[cfg_attr(test, allow(dead_code))] // `mcp::serve` starts it outside tests only
 mod warmup;
@@ -478,6 +479,33 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
     }
 
     let (mut cmd, label) = if let Some(sh) = shell_cmd {
+        // Unified shell-free plan engine for captured `-c` lines (chains, pipes, single quotes, cd, globs).
+        if !o.stream {
+            let base_envs: Vec<(String, String)> = if o.compact {
+                Vec::new()
+            } else {
+                vec![("QX_LS_FULL".into(), "1".into())]
+            };
+            let plan_ctx = shell_plan::RunContext {
+                shell: &o.shell,
+                base_envs: &base_envs,
+                base_cwd: o.cwd.as_deref(),
+                hard: o.timeout,
+                acquire_slot: None,
+            };
+            if let Some(res) = shell_plan::try_run(&sh, &plan_ctx) {
+                if std::env::var_os("QX_TRACE").is_some() {
+                    eprintln!("[trace] plan: {sh:?}");
+                }
+                return match res {
+                    Ok((out, _)) => emit(out, &o, &sh),
+                    Err(e) => {
+                        eprintln!("qx: {e}");
+                        127
+                    }
+                };
+            }
+        }
         // `CI=1 npm test`: the prefix goes to the child only, never into qx's own environment
         // (that would also reach qx's switches such as QX_REDACT).
         let (mut envs, run) = exec::peel_env(&sh);

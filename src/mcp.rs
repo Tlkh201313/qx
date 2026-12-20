@@ -1334,21 +1334,37 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
                 run_direct(&p, &list, &full_env, cwd.as_deref(), window, hard, "program")
             } else {
                 let c = cmdline.unwrap_or_default();
-                // The guard judged the whole line; env prefixes only change what runs.
-                // The call's own `env` first: a prefix written in the line is the more specific one.
-                let (peeled, c) = exec::peel_env(&c);
-                let mut envs = full_env;
-                envs.extend(peeled);
-                let direct = exec::split_simple(c)
-                    .and_then(|(prog, sargs)| run_direct(&prog, &sargs, &envs, cwd.as_deref(), window, hard, "direct").ok());
-                match direct {
-                    Some(x) => Ok(x),
-                    None => {
-                        let _slot = match spawn_slot(std::time::Instant::now() + window) {
-                            Ok(s) => s,
-                            Err(msg) => return Ok((busy_outcome(msg), "busy")),
-                        };
-                        exec::run_shell(c, &shell, &envs, &cwd, Some(hard)).map(|o| (o, "shell"))
+                let acquire = |rem: Option<Duration>| {
+                    let budget = rem.map_or(window, |r| window.min(r));
+                    spawn_slot(std::time::Instant::now() + budget)
+                        .map(|s| Box::new(s) as Box<dyn std::any::Any>)
+                };
+                let plan_ctx = crate::shell_plan::RunContext {
+                    shell: &shell,
+                    base_envs: &full_env,
+                    base_cwd: cwd.as_deref(),
+                    hard: Some(hard),
+                    acquire_slot: Some(&acquire),
+                };
+                if let Some(res) = crate::shell_plan::try_run(&c, &plan_ctx) {
+                    res
+                } else {
+                    // The guard judged the whole line; env prefixes only change what runs.
+                    // The call's own `env` first: a prefix written in the line is the more specific one.
+                    let (peeled, c) = exec::peel_env(&c);
+                    let mut envs = full_env;
+                    envs.extend(peeled);
+                    let direct = exec::split_simple(c)
+                        .and_then(|(prog, sargs)| run_direct(&prog, &sargs, &envs, cwd.as_deref(), window, hard, "direct").ok());
+                    match direct {
+                        Some(x) => Ok(x),
+                        None => {
+                            let _slot = match spawn_slot(std::time::Instant::now() + window) {
+                                Ok(s) => s,
+                                Err(msg) => return Ok((busy_outcome(msg), "busy")),
+                            };
+                            exec::run_shell(c, &shell, &envs, &cwd, Some(hard)).map(|o| (o, "shell"))
+                        }
                     }
                 }
             }

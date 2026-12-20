@@ -771,11 +771,19 @@ fn cmd_pwd(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 fn cmd_echo(args: &[String]) -> Option<BuiltinOut> {
     let mut newline = true;
     let mut start = 0;
-    while start < args.len() && args[start].starts_with('-') && args[start].len() > 1 {
-        match args[start].as_str() {
-            "-n" => newline = false,
-            _ => return None,
+    while let Some(a) = args.get(start) {
+        let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            break;
+        };
+        // GNU echo treats only `-n`/`-e`/`-E` (and combinations thereof) as options; `echo ----`
+        // or `echo ---` is literal text.
+        if !flags.bytes().all(|b| matches!(b, b'n' | b'e' | b'E')) {
+            break;
         }
+        if flags.bytes().any(|b| matches!(b, b'e' | b'E')) {
+            return None;
+        }
+        newline = false;
         start += 1;
     }
     let mut s = args[start..].join(" ");
@@ -1558,12 +1566,15 @@ fn count_arg(s: &str) -> Option<usize> {
 }
 
 /// `-n` counts lines, `-c` counts bytes; the last one on the line wins, as in GNU.
+#[derive(Clone, Copy)]
 enum Window {
     Lines(usize),
+    /// `tail -n +N` (1-based start line, stdin filter only).
+    FromLine(usize),
     Bytes(usize),
 }
 
-fn cmd_head(args: &[String], cwd: Option<&Path>, tail: bool) -> Option<BuiltinOut> {
+fn parse_head_args(args: &[String], allow_plus: bool) -> Option<(Window, Vec<&str>)> {
     let mut window = Window::Lines(10);
     let mut files: Vec<&str> = Vec::new();
     let mut i = 0;
@@ -1581,14 +1592,28 @@ fn cmd_head(args: &[String], cwd: Option<&Path>, tail: bool) -> Option<BuiltinOu
             Some((true, rest))
         } else if let Some(rest) = a.strip_prefix("-n") {
             Some((false, rest))
+        } else if let Some(rest) = a.strip_prefix("-c") {
+            Some((true, rest))
+        } else if a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) {
+            // `-40` is POSIX/GNU shorthand for `-n 40`.
+            Some((false, &a[1..]))
         } else {
-            a.strip_prefix("-c").map(|rest| (true, rest))
+            None
         };
         match spec {
+            Some((false, rest)) if allow_plus && rest.starts_with('+') => {
+                let n = count_arg(&rest[1..])?;
+                window = Window::FromLine(n.max(1));
+                i += 1;
+            }
             Some((bytes, rest)) => {
                 let n = count_arg(rest)?;
                 window = if bytes { Window::Bytes(n) } else { Window::Lines(n) };
                 i += 1;
+            }
+            None if a == "--" => {
+                files.extend(args[i + 1..].iter().map(String::as_str));
+                break;
             }
             None if (a.starts_with('-') && a.len() > 1) || wildcard(a) => return None,
             None => {
@@ -1597,7 +1622,22 @@ fn cmd_head(args: &[String], cwd: Option<&Path>, tail: bool) -> Option<BuiltinOu
             }
         }
     }
-    if files.len() != 1 {
+    Some((window, files))
+}
+
+/// When a pipeline stage is a plain stdin `head -N` / `head -n N`, returns `Some(N)` so an
+/// upstream native command can stop streaming as soon as `N` lines have arrived.
+pub fn head_line_limit(program: &str, args: &[String]) -> Option<usize> {
+    if !program.eq_ignore_ascii_case("head") {
+        return None;
+    }
+    let (Window::Lines(n), files) = parse_head_args(args, false)? else { return None };
+    if files.is_empty() || files == ["-"] { Some(n) } else { None }
+}
+
+fn cmd_head(args: &[String], cwd: Option<&Path>, tail: bool) -> Option<BuiltinOut> {
+    let (window, files) = parse_head_args(args, false)?;
+    if files.len() != 1 || files[0] == "-" {
         return None;
     }
     let path = path_of(cwd, files[0]);
@@ -1788,34 +1828,280 @@ const MAX_GREP_FILES: usize = 20_000;
 /// Stop before compaction would have to throw away the tail anyway.
 const GREP_OUT_CAP: usize = 8 * 1024 * 1024;
 
-/// `grep` for the shapes agents type: literal patterns with `-r`, `-n`, `-i`, `-l`, `-v`,
-/// `-q`, `-c`, `-e`, `-A/-B/-C` and `--include=*.ext`. Everything else - a real regex, stdin,
-/// an unreadable path, a binary or >32 MiB file - returns `None` so the real grep
-/// answers: a wrong line list costs more than the 50 ms process it saves.
-fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+/// Parsed GNU `grep` invocation shared by file-mode `cmd_grep` and pipe-mode `filter_grep`.
+struct GrepSpec<'a> {
+    matcher: GrepMatcher,
+    number: bool,
+    list_only: bool,
+    recursive: bool,
+    invert: bool,
+    quiet: bool,
+    count_only: bool,
+    only_matching: bool,
+    filename_mode: Option<bool>,
+    context: bool,
+    bctx: usize,
+    actx: usize,
+    include: Option<String>,
+    operands: Vec<&'a String>,
+}
+
+enum GrepMatcher {
+    Literal(String),
+    Regex(regex::Regex),
+}
+
+impl GrepMatcher {
+    fn is_match(&self, s: &str) -> bool {
+        match self {
+            GrepMatcher::Literal(lit) => s.contains(lit.as_str()),
+            GrepMatcher::Regex(re) => re.is_match(s),
+        }
+    }
+
+    fn is_ascii_safe(&self) -> bool {
+        match self {
+            GrepMatcher::Literal(lit) => lit.is_ascii(),
+            GrepMatcher::Regex(re) => re.as_str().is_ascii(),
+        }
+    }
+}
+
+/// Escapes with identical meaning in GNU grep (BRE/ERE) and Rust `regex`.
+/// Perl escapes (`\d`, `\n`, `\r`, `\t`, `\x`, `\A`, `\z`, `\p`) and backrefs (`\1`..`\9`)
+/// differ from GNU grep and are declined.
+fn is_gnu_escape(ch: char) -> bool {
+    matches!(
+        ch,
+        'w' | 'W' | 's' | 'S' | 'b' | 'B' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' | '\\' | '-'
+    )
+}
+
+/// Reject Rust `regex` character-class set operators (`--`, `&&`, `~~`), POSIX bracket classes
+/// (`[:`, `[.`, `[=`), and backslashes inside `[...]` where POSIX/GNU and Rust `regex` diverge.
+fn scan_char_class(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if i < bytes.len() && bytes[i] == b'^' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b']' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            return None;
+        }
+        if b == b'[' && matches!(bytes.get(i + 1), Some(b':' | b'.' | b'=')) {
+            return None;
+        }
+        if matches!(b, b'-' | b'&' | b'~') && bytes.get(i + 1) == Some(&b) {
+            return None;
+        }
+        if b == b']' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Translate a POSIX/GNU Basic Regular Expression (BRE) into Rust `regex` syntax, returning `None`
+/// for backreferences, POSIX/Perl/Rust-only constructs or anything ambiguous so real `grep` handles it.
+fn bre_to_regex(pat: &str) -> Option<String> {
+    let bytes = pat.as_bytes();
+    let mut out = String::with_capacity(pat.len() + 8);
+    let mut i = 0;
+    let mut at_anchor_start = true;
+    while i < bytes.len() {
+        let ch = pat[i..].chars().next()?;
+        let len = ch.len_utf8();
+        match ch {
+            '[' => {
+                let end = scan_char_class(bytes, i)?;
+                out.push_str(&pat[i..end]);
+                i = end;
+                at_anchor_start = false;
+            }
+            '\\' => {
+                i += 1;
+                let next = pat[i..].chars().next()?;
+                i += next.len_utf8();
+                if !is_gnu_escape(next) {
+                    return None;
+                }
+                match next {
+                    '+' | '?' => {
+                        // Reject lazy-quantifier sequences (`\+\?`, etc.).
+                        if out.ends_with(['*', '+', '?', '}']) {
+                            return None;
+                        }
+                        out.push(next);
+                        at_anchor_start = false;
+                    }
+                    '(' => {
+                        if pat[i..].starts_with('?') {
+                            return None;
+                        }
+                        out.push('(');
+                        at_anchor_start = true;
+                    }
+                    '|' => {
+                        out.push('|');
+                        at_anchor_start = true;
+                    }
+                    ')' => {
+                        out.push(')');
+                        at_anchor_start = false;
+                    }
+                    '{' => {
+                        // GNU `\{,n\}` is not valid Rust regex quantifier syntax.
+                        if pat[i..].starts_with(',') {
+                            return None;
+                        }
+                        out.push('{');
+                        at_anchor_start = false;
+                    }
+                    '}' => {
+                        out.push('}');
+                        at_anchor_start = false;
+                    }
+                    _ => {
+                        out.push('\\');
+                        out.push(next);
+                        at_anchor_start = false;
+                    }
+                }
+            }
+            '+' | '?' | '(' | ')' | '{' | '}' | '|' => {
+                out.push('\\');
+                out.push(ch);
+                i += len;
+                at_anchor_start = false;
+            }
+            '^' => {
+                if !at_anchor_start {
+                    return None;
+                }
+                out.push('^');
+                i += 1;
+                at_anchor_start = false;
+            }
+            '$' => {
+                let at_end = i + 1 == bytes.len()
+                    || (i + 2 < bytes.len() && bytes[i + 1] == b'\\' && matches!(bytes[i + 2], b')' | b'|'));
+                if !at_end {
+                    return None;
+                }
+                out.push('$');
+                i += 1;
+                at_anchor_start = false;
+            }
+            _ => {
+                out.push(ch);
+                i += len;
+                at_anchor_start = false;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Guard ERE (`grep -E`) syntax against constructs where GNU grep and Rust `regex` diverge.
+fn ere_safe(pat: &str) -> bool {
+    let bytes = pat.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                let Some(end) = scan_char_class(bytes, i) else { return false };
+                i = end;
+            }
+            b'\\' => {
+                let Some(next) = pat[i + 1..].chars().next() else { return false };
+                if !is_gnu_escape(next) {
+                    return false;
+                }
+                i += 1 + next.len_utf8();
+            }
+            b'(' if bytes.get(i + 1) == Some(&b'?') => return false,
+            b'*' | b'+' | b'?' | b'}' if bytes.get(i + 1) == Some(&b'?') => return false,
+            b'{' if bytes.get(i + 1) == Some(&b',') => return false,
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+fn compile_grep_matcher(
+    patterns: &[String],
+    fixed: bool,
+    extended: bool,
+    insensitive: bool,
+    word_regexp: bool,
+    only_matching: bool,
+) -> Option<GrepMatcher> {
+    if patterns.is_empty() || patterns.iter().any(|p| p.is_empty() || p.contains('\n')) {
+        return None;
+    }
+    if patterns.len() == 1 && !insensitive && !word_regexp && !only_matching && (fixed || !needs_regex(&patterns[0])) {
+        return Some(GrepMatcher::Literal(patterns[0].clone()));
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(patterns.len());
+    for p in patterns {
+        let translated = if fixed {
+            regex::escape(p)
+        } else if extended {
+            if !ere_safe(p) {
+                return None;
+            }
+            p.clone()
+        } else {
+            bre_to_regex(p)?
+        };
+        parts.push(translated);
+    }
+    let joined = if parts.len() == 1 {
+        parts.pop()?
+    } else {
+        parts.into_iter().map(|p| format!("(?:{p})")).collect::<Vec<_>>().join("|")
+    };
+    let expr = if word_regexp {
+        // `-w` matches whole words bounded by start/end or non-word chars (even for `-foo`/`foo-`).
+        // Decline `-o` (capturing boundary chars would distort `-o`) and empty branches (`foo|`).
+        if only_matching || joined.starts_with('|') || joined.ends_with('|') || joined.contains("||") {
+            return None;
+        }
+        format!(r"(?:^|[^A-Za-z0-9_])(?:{joined})(?:$|[^A-Za-z0-9_])")
+    } else {
+        joined
+    };
+    let re = regex::RegexBuilder::new(&expr)
+        .case_insensitive(insensitive)
+        .size_limit(8 * 1024 * 1024)
+        .build()
+        .ok()?;
+    Some(GrepMatcher::Regex(re))
+}
+
+fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
     let mut insensitive = false;
     let mut number = false;
     let mut list_only = false;
     let mut recursive = false;
     let mut fixed = false;
+    let mut extended = false;
     let mut invert = false;
     let mut quiet = false;
     let mut count_only = false;
-    // GNU: an explicit -A/-B wins over -C, and any of them (even 0) turns on `--` separators.
+    let mut only_matching = false;
+    let mut word_regexp = false;
+    let mut filename_mode: Option<bool> = None;
     let mut before: Option<usize> = None;
     let mut after: Option<usize> = None;
-    let mut around: Option<usize> = None;
+    let mut default_ctx: Option<usize> = None;
     let mut include: Option<String> = None;
-    let mut pattern: Option<String> = None;
-    // A second -e or --include adds to the first in GNU grep; this scan holds one of each.
-    fn set_once(slot: &mut Option<String>, v: String) -> Option<()> {
-        if slot.is_some() {
-            return None;
-        }
-        *slot = Some(v);
-        Some(())
-    }
-    // GNU grep takes options before or after the pattern and files; the words are what is left.
+    let mut patterns: Vec<String> = Vec::new();
     let mut words: Vec<&String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1832,25 +2118,29 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             match key {
                 "include" => {
                     let v = val?;
-                    if !simple_include(v) {
+                    if !simple_include(v) || include.is_some() {
                         return None;
                     }
-                    set_once(&mut include, v.to_string())?;
+                    include = Some(v.to_string());
                 }
-                "regexp" => set_once(&mut pattern, val?.to_string())?,
+                "regexp" => patterns.push(val?.to_string()),
                 "invert-match" => invert = true,
                 "quiet" | "silent" => quiet = true,
                 "fixed-strings" => fixed = true,
+                "extended-regexp" => extended = true,
+                "only-matching" => only_matching = true,
+                "word-regexp" => word_regexp = true,
+                "no-filename" => filename_mode = Some(false),
+                "with-filename" => filename_mode = Some(true),
                 "count" => count_only = true,
                 "after-context" => after = Some(count_arg(val?)?),
                 "before-context" => before = Some(count_arg(val?)?),
-                "context" => around = Some(count_arg(val?)?),
+                "context" => default_ctx = Some(count_arg(val?)?),
                 "line-number" => number = true,
+                "ignore-case" => insensitive = true,
                 "files-with-matches" => list_only = true,
                 "recursive" => recursive = true,
                 "dereference-recursive" => return None,
-                // Colour is never emitted (`always` would); buffering is not observable in captured
-                // output.
                 "color" | "colour" if matches!(val, None | Some("never" | "auto")) => {}
                 "line-buffered" => {}
                 _ => return None,
@@ -1858,8 +2148,7 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         } else if a.len() > 1 && a.starts_with('-') {
             let body = &a[1..];
             if body.chars().all(|c| c.is_ascii_digit()) {
-                // GNU's `-3` is `-C3`.
-                around = Some(count_arg(body)?);
+                default_ctx = Some(count_arg(body)?);
                 i += 1;
                 continue;
             }
@@ -1869,16 +2158,18 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                     'n' => number = true,
                     'l' => list_only = true,
                     'r' => recursive = true,
-                    // -R follows symlinks and junctions; the walk never does.
                     'R' => return None,
                     'F' => fixed = true,
+                    'E' => extended = true,
                     'v' => invert = true,
                     'q' => quiet = true,
                     'c' => count_only = true,
-                    // qx reports no per-file errors, so silence changes nothing.
+                    'o' => only_matching = true,
+                    'w' => word_regexp = true,
+                    'h' => filename_mode = Some(false),
+                    'H' => filename_mode = Some(true),
                     's' => {}
                     'e' => {
-                        // `-e pat`, `-epat` and `-ne pat` all name the pattern.
                         let rest = &body[pos + ch.len_utf8()..];
                         let p = if rest.is_empty() {
                             i += 1;
@@ -1886,11 +2177,10 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                         } else {
                             rest.to_string()
                         };
-                        set_once(&mut pattern, p)?;
+                        patterns.push(p);
                         break;
                     }
                     'A' | 'B' | 'C' => {
-                        // `-A2`, `-A 2` and `-nA2` all count the same way.
                         let rest = &body[pos + ch.len_utf8()..];
                         let n = if rest.is_empty() {
                             i += 1;
@@ -1902,7 +2192,7 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                         match ch {
                             'A' => after = n,
                             'B' => before = n,
-                            _ => around = n,
+                            _ => default_ctx = n,
                         }
                         break;
                     }
@@ -1914,51 +2204,193 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         }
         i += 1;
     }
-    let context = before.is_some() || after.is_some() || around.is_some();
-    let bctx = before.or(around).unwrap_or(0);
-    let actx = after.or(around).unwrap_or(0);
+    if fixed && extended {
+        return None;
+    }
+    let context = before.is_some() || after.is_some() || default_ctx.is_some();
+    let bctx = before.or(default_ctx).unwrap_or(0);
+    let actx = after.or(default_ctx).unwrap_or(0);
     if context && (count_only || list_only) {
-        // GNU answers these with a "context is ignored" warning; qx words warnings badly.
+        return None;
+    }
+    if only_matching && (invert || count_only || list_only || context) {
         return None;
     }
     let mut words = words.into_iter();
-    let pattern = match pattern {
-        Some(p) => p,
-        None => words.next()?.clone(),
-    };
-    let pattern = pattern.as_str();
-    // A newline separates patterns, with `-F` too.
-    if pattern.is_empty() || pattern == "-" || pattern.contains('\n') || (!fixed && needs_regex(pattern)) {
-        return None;
-    }
-    // GNU applies `--include` to the files named on the command line as well as to a walk.
-    let included = |file: &Path| {
-        include.as_ref().is_none_or(|g| file.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&g[1..])))
-    };
-    let mut specs: Vec<(&str, PathBuf)> = Vec::new();
-    let operands: Vec<&String> = words.collect();
-    if operands.is_empty() {
-        if !recursive {
-            // No path means stdin, which qx never gives a child.
+    if patterns.is_empty() {
+        let p = words.next()?;
+        if p == "-" {
             return None;
         }
-        // `grep -r x` searches `.` but names files without a `./` prefix.
+        patterns.push(p.clone());
+    }
+    let matcher = compile_grep_matcher(&patterns, fixed, extended, insensitive, word_regexp, only_matching)?;
+    Some(GrepSpec {
+        matcher,
+        number,
+        list_only,
+        recursive,
+        invert,
+        quiet,
+        count_only,
+        only_matching,
+        filename_mode,
+        context,
+        bctx,
+        actx,
+        include,
+        operands: words.collect(),
+    })
+}
+
+/// Emit matches from one text body (a file or stdin) into `out`. Returns `true` when output hit
+/// `GREP_OUT_CAP` and the caller should stop immediately.
+fn grep_body(
+    text: &str,
+    disp: Option<&str>,
+    spec: &GrepSpec<'_>,
+    out: &mut String,
+    hits: &mut usize,
+    printed: &mut bool,
+) -> bool {
+    let raw_lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if spec.only_matching {
+        let GrepMatcher::Regex(re) = &spec.matcher else { return false };
+        for (idx, raw) in raw_lines.iter().enumerate() {
+            let line = raw.strip_suffix('\n').unwrap_or(raw).strip_suffix('\r').unwrap_or(raw.strip_suffix('\n').unwrap_or(raw));
+            for m in re.find_iter(line) {
+                *hits += 1;
+                if spec.quiet {
+                    return false;
+                }
+                if m.is_empty() {
+                    continue;
+                }
+                if let Some(d) = disp {
+                    out.push_str(d);
+                    out.push(':');
+                }
+                if spec.number {
+                    let _ = write!(out, "{}:", idx + 1);
+                }
+                out.push_str(m.as_str());
+                out.push('\n');
+                if out.len() >= GREP_OUT_CAP {
+                    out.push_str("[qx] grep output truncated at 8 MiB\n");
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    let mut is_sel = vec![false; raw_lines.len()];
+    let mut selected = Vec::new();
+    for (idx, raw) in raw_lines.iter().enumerate() {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if spec.matcher.is_match(line) != spec.invert {
+            is_sel[idx] = true;
+            selected.push(idx);
+        }
+    }
+    if selected.is_empty() {
+        if spec.count_only && !spec.list_only && !spec.quiet {
+            if let Some(d) = disp {
+                out.push_str(d);
+                out.push(':');
+            }
+            out.push_str("0\n");
+        }
+        return false;
+    }
+    *hits += selected.len();
+    if spec.quiet {
+        return false;
+    }
+    if spec.list_only {
+        out.push_str(disp.unwrap_or("(standard input)"));
+        out.push('\n');
+        return false;
+    }
+    if spec.count_only {
+        if let Some(d) = disp {
+            out.push_str(d);
+            out.push(':');
+        }
+        let _ = writeln!(out, "{}", selected.len());
+        return false;
+    }
+    let mut show = vec![false; raw_lines.len()];
+    for &i in &selected {
+        let from = i.saturating_sub(spec.bctx);
+        let to = (i + spec.actx).min(raw_lines.len() - 1);
+        for s in &mut show[from..=to] {
+            *s = true;
+        }
+    }
+    let mut last: Option<usize> = None;
+    for (idx, raw) in raw_lines.iter().enumerate() {
+        if !show[idx] {
+            continue;
+        }
+        let new_group = match last {
+            Some(p) => p + 1 != idx,
+            None => *printed,
+        };
+        if spec.context && new_group {
+            out.push_str("--\n");
+        }
+        *printed = true;
+        last = Some(idx);
+        let sep = if is_sel[idx] { ':' } else { '-' };
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        if let Some(d) = disp {
+            out.push_str(d);
+            out.push(sep);
+        }
+        if spec.number {
+            let _ = write!(out, "{}", idx + 1);
+            out.push(sep);
+        }
+        out.push_str(line);
+        out.push('\n');
+        if out.len() >= GREP_OUT_CAP {
+            out.push_str("[qx] grep output truncated at 8 MiB\n");
+            return true;
+        }
+    }
+    false
+}
+
+/// `grep` for the shapes agents type: literal, BRE and `-E` regex patterns with `-r`, `-n`, `-i`,
+/// `-l`, `-v`, `-q`, `-c`, `-o`, `-w`, `-h`/`-H`, `-e`, `-A/-B/-C` and `--include=*.ext`.
+/// Anything subtle (backreferences, POSIX bracket classes, unreadable/binary hits, >32 MiB files)
+/// returns `None` so real `grep` answers.
+fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+    let spec = parse_grep_args(args)?;
+    let included = |file: &Path| {
+        spec.include
+            .as_ref()
+            .is_none_or(|g| file.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&g[1..])))
+    };
+    let mut specs: Vec<(&str, PathBuf)> = Vec::new();
+    if spec.operands.is_empty() {
+        if !spec.recursive {
+            return None;
+        }
         specs.push(("", path_of(cwd, ".")));
     } else {
-        for raw in operands {
-            // `-` is stdin, and a leading `/` may be a POSIX-style path path_of cannot place.
-            if raw == "-" || raw.starts_with('/') {
+        for raw in &spec.operands {
+            if *raw == "-" || raw.starts_with('/') {
                 return None;
             }
             specs.push((raw.as_str(), path_of(cwd, raw)));
         }
     }
-    // Decline on any operand qx cannot answer before the first walk, not after it.
     for (_, path) in &specs {
-        fs::metadata(path).ok().filter(|m| m.is_file() || (m.is_dir() && recursive))?;
+        fs::metadata(path).ok().filter(|m| m.is_file() || (m.is_dir() && spec.recursive))?;
     }
 
-    // Expand to files in the spelling grep would print: `grep -r x src` says `src/a.rs`.
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut walked = false;
     for (raw, path) in &specs {
@@ -1969,36 +2401,22 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             }
             continue;
         }
-        if !md.is_dir() || !recursive {
-            // `grep x dir` is an error grep words better than qx can.
+        if !md.is_dir() || !spec.recursive {
             return None;
         }
         walked = true;
         let base = raw.trim_end_matches(['/', '\\']);
         let mut full = false;
-        // A walk that skipped anything (too deep, unreadable, too many files) is not an answer:
-        // "no match" from half a tree misleads.
         let complete = crate::fsops::walk_every_file(path, |file| {
             if files.len() >= MAX_GREP_FILES || crate::exec::should_stop() {
                 full = true;
                 return false;
             }
-            let rel = file
-                .strip_prefix(path)
-                .unwrap_or(file)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if rel.is_empty() {
+            let rel = file.strip_prefix(path).unwrap_or(file).to_string_lossy().replace('\\', "/");
+            if rel.is_empty() || !included(file) {
                 return true;
             }
-            if !included(file) {
-                return true;
-            }
-            let disp = if base.is_empty() {
-                rel
-            } else {
-                format!("{base}/{rel}")
-            };
+            let disp = if base.is_empty() { rel } else { format!("{base}/{rel}") };
             files.push((disp, file.to_path_buf()));
             true
         });
@@ -2010,131 +2428,46 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         return None;
     }
 
-    // grep names files when given several operands or a directory to walk, even for a single hit
-    // file; `grep -r x a.txt` does not.
-    let multiple = walked || specs.len() > 1;
-    // One case-insensitive matcher for the run, not a lowercased copy of every line.
-    let ci = if insensitive {
-        Some(regex::RegexBuilder::new(&regex::escape(pattern)).case_insensitive(true).build().ok()?)
-    } else {
-        None
-    };
-    let found_in = |s: &str| match &ci {
-        Some(re) => re.is_match(s),
-        None => s.contains(pattern),
-    };
+    let multiple = spec.filename_mode.unwrap_or(walked || specs.len() > 1);
     let mut out = String::new();
     let mut hits = 0usize;
-    let mut printed = false; // anything printed yet, across files: GNU separates groups of different files
-    'files: for (disp, path) in &files {
+    let mut printed = false;
+    for (disp, path) in &files {
         if crate::exec::should_stop() {
             return None;
         }
-        // Size first: a multi-gigabyte log must not be read just to be declined.
         if fs::metadata(path).ok()?.len() > READ_CAP {
             return None;
         }
         let bytes = fs::read(path).ok()?;
-        // GNU prints "Binary file ... matches" for a NUL anywhere, or bytes that are not text in
-        // a UTF-8 locale; qx declines whenever that message could be the answer, and otherwise
-        // the file is a plain miss (`.git` objects). An ASCII needle survives lossy decoding.
         let text = match std::str::from_utf8(&bytes) {
             Ok(t) if !bytes.contains(&0) => t,
             _ => {
-                if invert || !pattern.is_ascii() {
+                if spec.invert || !spec.matcher.is_ascii_safe() {
                     return None;
                 }
-                let lossy: &str = &String::from_utf8_lossy(&bytes);
-                let hit = found_in(lossy);
-                if hit {
+                if String::from_utf8_lossy(&bytes)
+                    .split('\n')
+                    .any(|l| spec.matcher.is_match(l.strip_suffix('\r').unwrap_or(l)))
+                {
                     return None;
                 }
                 ""
             }
         };
-        // `split_inclusive` keeps a trailing newline from inventing an empty last line, which
-        // `-v` would otherwise report.
-        let raw_lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let mut is_sel = vec![false; raw_lines.len()];
-        let mut selected = Vec::new();
-        for (idx, raw) in raw_lines.iter().enumerate() {
-            let line = raw.strip_suffix('\n').unwrap_or(raw);
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let found = found_in(line);
-            if found != invert {
-                is_sel[idx] = true;
-                selected.push(idx);
-            }
+        let capped = grep_body(
+            text,
+            (multiple || spec.list_only).then_some(disp.as_str()),
+            &spec,
+            &mut out,
+            &mut hits,
+            &mut printed,
+        );
+        if capped {
+            return Some(ok(out));
         }
-        if selected.is_empty() {
-            // GNU counts every file it searched, zero included; `-l` wins over `-c`, and `-q` prints nothing.
-            if count_only && !list_only && !quiet {
-                if multiple {
-                    out.push_str(disp);
-                    out.push(':');
-                }
-                out.push_str("0\n");
-            }
-            continue;
-        }
-        hits += selected.len();
-        if quiet {
-            // `grep -q`: the exit code is the whole answer.
-            break 'files;
-        }
-        if list_only {
-            out.push_str(disp);
-            out.push('\n');
-            continue;
-        }
-        if count_only {
-            if multiple {
-                out.push_str(disp);
-                out.push(':');
-            }
-            let _ = writeln!(out, "{}", selected.len());
-            continue;
-        }
-        // `-A`/`-B`/`-C`: matches print with `:` separators, context lines with `-`, and `--`
-        // marks where the printed groups are not adjacent.
-        let mut show = vec![false; raw_lines.len()];
-        for &i in &selected {
-            let from = i.saturating_sub(bctx);
-            let to = (i + actx).min(raw_lines.len() - 1);
-            for s in &mut show[from..=to] {
-                *s = true;
-            }
-        }
-        let mut last: Option<usize> = None;
-        for (idx, raw) in raw_lines.iter().enumerate() {
-            if !show[idx] {
-                continue;
-            }
-            let new_group = match last {
-                Some(p) => p + 1 != idx,
-                None => printed, // first line of this file, after another file's lines
-            };
-            if context && new_group {
-                out.push_str("--\n");
-            }
-            printed = true;
-            last = Some(idx);
-            let sep = if is_sel[idx] { ':' } else { '-' };
-            let line = raw.strip_suffix('\n').unwrap_or(raw);
-            if multiple {
-                out.push_str(disp);
-                out.push(sep);
-            }
-            if number {
-                let _ = write!(out, "{}", idx + 1);
-                out.push(sep);
-            }
-            out.push_str(line);
-            out.push('\n');
-            if out.len() >= GREP_OUT_CAP {
-                out.push_str("[qx] grep output truncated at 8 MiB\n");
-                return Some(ok(out));
-            }
+        if spec.quiet && hits > 0 {
+            break;
         }
     }
     Some(BuiltinOut {
@@ -2191,10 +2524,8 @@ fn count_file(path: &Path) -> std::io::Result<(usize, usize, usize, bool)> {
     Ok((lines, words, bytes, ascii))
 }
 
-/// `sed -n 'A,Bp'` (and `-n Ap`) prints one line range. Every other script, flag, `$`
-/// address or multi-address form returns `None`: a wrong slice costs more than the 60 ms
-/// process it saves, and agents read files with exactly this shape.
-fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+/// Parse `sed -n 'A,Bp'` / `sed -n 'Np'` into `(from, to, remaining_file_args)`.
+fn parse_sed_range(args: &[String]) -> Option<(usize, usize, &[String])> {
     let mut quiet = false;
     let mut i = 0;
     while i < args.len() {
@@ -2211,7 +2542,6 @@ fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         i += 1;
     }
     if !quiet {
-        // `sed '1,5p'` also prints the whole file; that shape is not answered here.
         return None;
     }
     let body = args.get(i)?.trim().strip_suffix('p')?;
@@ -2226,8 +2556,16 @@ fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     if from == 0 || to < from {
         return None;
     }
+    Some((from, to, &args[i..]))
+}
+
+/// `sed -n 'A,Bp'` (and `-n Ap`) prints one line range. Every other script, flag, `$`
+/// address or multi-address form returns `None`: a wrong slice costs more than the 60 ms
+/// process it saves, and agents read files with exactly this shape.
+fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+    let (from, to, rest) = parse_sed_range(args)?;
     let mut paths: Vec<&str> = Vec::new();
-    for raw in &args[i..] {
+    for raw in rest {
         if raw == "-" || raw.starts_with('-') || wildcard(raw) {
             return None;
         }
@@ -2299,6 +2637,599 @@ fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         }
     }
     Some(ok(out))
+}
+
+// --------------------------------------------------------- in-memory pipe filters
+
+/// Run a downstream pipeline filter (`| head`, `| tail`, `| grep`, `| wc`, `| sed -n`, `| cut`,
+/// `| sort`, `| uniq`, `| tr`, `| cat`) in-process on `stdin`. Conservative: any unsupported flag,
+/// file operand or subtle locale case returns `None` so the caller falls back to the real shell.
+pub fn try_filter(program: &str, args: &[String], stdin: &str, envs: &[(String, String)]) -> Option<BuiltinOut> {
+    if env_of(envs, "QX_NO_BUILTINS").as_deref() == Some("1") {
+        return None;
+    }
+    let start = Instant::now();
+    let name = program.to_ascii_lowercase();
+    let mut out = match name.as_str() {
+        "head" => filter_head(args, stdin, false),
+        "tail" => filter_head(args, stdin, true),
+        "grep" => filter_grep(args, stdin),
+        "wc" => filter_wc(args, stdin),
+        "sed" => filter_sed(args, stdin),
+        "cut" => filter_cut(args, stdin),
+        "sort" => filter_sort(args, stdin),
+        "uniq" => filter_uniq(args, stdin),
+        "tr" => filter_tr(args, stdin),
+        "cat" if args.is_empty() || args == ["-"] => Some(ok(stdin.to_string())),
+        _ => None,
+    }?;
+    out.elapsed = start.elapsed();
+    Some(out)
+}
+
+/// True when `program` is a filter `try_filter` knows how to inspect (cheap pre-check for planning).
+pub fn is_filter_name(program: &str) -> bool {
+    matches!(
+        program.to_ascii_lowercase().as_str(),
+        "head" | "tail" | "grep" | "wc" | "sed" | "cut" | "sort" | "uniq" | "tr" | "cat"
+    )
+}
+
+fn filter_head(args: &[String], stdin: &str, tail: bool) -> Option<BuiltinOut> {
+    let (window, files) = parse_head_args(args, tail)?;
+    if !(files.is_empty() || files == ["-"]) {
+        return None;
+    }
+    match window {
+        Window::Lines(n) => {
+            if n == 0 {
+                return Some(ok(String::new()));
+            }
+            if !tail {
+                let mut out = String::new();
+                for line in stdin.split_inclusive('\n').take(n) {
+                    out.push_str(line);
+                }
+                Some(ok(out))
+            } else {
+                let lines: Vec<&str> = stdin.split_inclusive('\n').collect();
+                let start = lines.len().saturating_sub(n);
+                Some(ok(lines[start..].concat()))
+            }
+        }
+        Window::FromLine(from) => {
+            let lines: Vec<&str> = stdin.split_inclusive('\n').collect();
+            let start = from.saturating_sub(1).min(lines.len());
+            Some(ok(lines[start..].concat()))
+        }
+        Window::Bytes(n) => {
+            let bytes = stdin.as_bytes();
+            let take = bytes.len().min(n);
+            let slice = if tail { &bytes[bytes.len() - take..] } else { &bytes[..take] };
+            Some(ok(std::str::from_utf8(slice).ok()?.to_string()))
+        }
+    }
+}
+
+fn filter_grep(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+    let spec = parse_grep_args(args)?;
+    if spec.recursive || spec.include.is_some() {
+        return None;
+    }
+    if !(spec.operands.is_empty() || (spec.operands.len() == 1 && spec.operands[0] == "-")) {
+        return None;
+    }
+    let disp = if spec.filename_mode == Some(true) { Some("(standard input)") } else { None };
+    let mut out = String::new();
+    let mut hits = 0usize;
+    let mut printed = false;
+    let capped = grep_body(stdin, disp, &spec, &mut out, &mut hits, &mut printed);
+    if capped {
+        return Some(ok(out));
+    }
+    Some(BuiltinOut {
+        code: if hits > 0 { 0 } else { 1 },
+        stdout: out,
+        stderr: String::new(),
+        elapsed: Duration::ZERO,
+    })
+}
+
+fn filter_wc(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+    let (mut lines_f, mut words_f, mut bytes_f) = (false, false, false);
+    for a in args {
+        if a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'l' => lines_f = true,
+                    'w' => words_f = true,
+                    'c' => bytes_f = true,
+                    _ => return None,
+                }
+            }
+        } else {
+            return None;
+        }
+    }
+    let bytes = stdin.as_bytes();
+    let any = lines_f || words_f || bytes_f;
+    if !bytes.is_ascii() && (words_f || !any) {
+        return None;
+    }
+    let mut lines = 0usize;
+    let mut words = 0usize;
+    let mut in_word = false;
+    for &b in bytes {
+        if b == b'\n' {
+            lines += 1;
+        }
+        if b.is_ascii_whitespace() || b == 0x0B {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            words += 1;
+        }
+    }
+    let count = usize::from(lines_f) + usize::from(words_f) + usize::from(bytes_f);
+    let out = if count == 1 {
+        let v = if lines_f { lines } else if words_f { words } else { bytes.len() };
+        format!("{v}\n")
+    } else {
+        let mut cols = Vec::new();
+        if lines_f || !any {
+            cols.push(format!("{lines:>7}"));
+        }
+        if words_f || !any {
+            cols.push(format!("{words:>7}"));
+        }
+        if bytes_f || !any {
+            cols.push(format!("{:>7}", bytes.len()));
+        }
+        format!("{}\n", cols.join(" "))
+    };
+    Some(ok(out))
+}
+
+fn filter_sed(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+    let (from, to, rest) = parse_sed_range(args)?;
+    if !(rest.is_empty() || rest == ["-"]) {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, line) in stdin.split_inclusive('\n').enumerate() {
+        let n = idx + 1;
+        if n > to {
+            break;
+        }
+        if n >= from {
+            out.push_str(line);
+        }
+    }
+    Some(ok(out))
+}
+
+/// Parse GNU `cut` range list (`1-220`, `1,3,5`, `2-`, `-10`) into sorted merged 1-based inclusive
+/// `(lo, hi)` intervals (`usize::MAX` for open end).
+fn parse_cut_ranges(spec: &str) -> Option<Vec<(usize, usize)>> {
+    if spec.is_empty() {
+        return None;
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for part in spec.split(',') {
+        let (lo, hi) = match part.split_once('-') {
+            Some(("", "")) => return None,
+            Some(("", b)) => (1, count_arg(b)?),
+            Some((a, "")) => (count_arg(a)?, usize::MAX),
+            Some((a, b)) => (count_arg(a)?, count_arg(b)?),
+            None => {
+                let n = count_arg(part)?;
+                (n, n)
+            }
+        };
+        if lo == 0 || hi < lo {
+            return None;
+        }
+        ranges.push((lo, hi));
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1.saturating_add(1) {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    Some(merged)
+}
+
+fn filter_cut(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+    let mut chars_spec: Option<String> = None;
+    let mut fields_spec: Option<String> = None;
+    let mut delim: char = '\t';
+    let mut has_delim = false;
+    let mut only_delimited = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-" {
+            i += 1;
+            continue;
+        }
+        if a == "-s" || a == "--only-delimited" {
+            only_delimited = true;
+        } else if a == "-c" || a == "--characters" {
+            if chars_spec.is_some() {
+                return None;
+            }
+            i += 1;
+            chars_spec = Some(args.get(i)?.clone());
+        } else if let Some(rest) = a.strip_prefix("-c").or_else(|| a.strip_prefix("--characters=")) {
+            if chars_spec.is_some() {
+                return None;
+            }
+            chars_spec = Some(rest.to_string());
+        } else if a == "-f" || a == "--fields" {
+            if fields_spec.is_some() {
+                return None;
+            }
+            i += 1;
+            fields_spec = Some(args.get(i)?.clone());
+        } else if let Some(rest) = a.strip_prefix("-f").or_else(|| a.strip_prefix("--fields=")) {
+            if fields_spec.is_some() {
+                return None;
+            }
+            fields_spec = Some(rest.to_string());
+        } else if a == "-d" || a == "--delimiter" {
+            i += 1;
+            let d = args.get(i)?;
+            let mut cs = d.chars();
+            delim = cs.next()?;
+            if cs.next().is_some() {
+                return None;
+            }
+            has_delim = true;
+        } else if let Some(rest) = a.strip_prefix("-d").or_else(|| a.strip_prefix("--delimiter=")) {
+            let mut cs = rest.chars();
+            delim = cs.next()?;
+            if cs.next().is_some() {
+                return None;
+            }
+            has_delim = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if chars_spec.is_some() == fields_spec.is_some() {
+        return None;
+    }
+    if chars_spec.is_some() && (has_delim || only_delimited) {
+        return None;
+    }
+    let ranges = parse_cut_ranges(chars_spec.as_deref().or(fields_spec.as_deref())?)?;
+    let mut out = String::with_capacity(stdin.len().min(64 * 1024));
+    for raw in stdin.split_inclusive('\n') {
+        let has_nl = raw.ends_with('\n');
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        if chars_spec.is_some() {
+            for (idx, ch) in line.chars().enumerate() {
+                let pos = idx + 1;
+                if ranges.iter().any(|&(lo, hi)| pos >= lo && pos <= hi) {
+                    out.push(ch);
+                }
+            }
+            if has_nl || !line.is_empty() {
+                out.push('\n');
+            }
+        } else if !line.contains(delim) {
+            if !only_delimited {
+                out.push_str(line);
+                if has_nl || !line.is_empty() {
+                    out.push('\n');
+                }
+            }
+        } else {
+            let mut first = true;
+            for (idx, field) in line.split(delim).enumerate() {
+                let pos = idx + 1;
+                if ranges.iter().any(|&(lo, hi)| pos >= lo && pos <= hi) {
+                    if !first {
+                        out.push(delim);
+                    }
+                    first = false;
+                    out.push_str(field);
+                }
+            }
+            if has_nl || !line.is_empty() {
+                out.push('\n');
+            }
+        }
+    }
+    Some(ok(out))
+}
+
+/// GNU `sort -n` leading number: skips only ASCII space/tab (never `+`), normalizes `-0.0` to
+/// `0.0`, and declines numbers with >15 significant digits where `f64` loses integer precision.
+fn leading_num(s: &str) -> Option<f64> {
+    let s = s.trim_start_matches([' ', '\t']);
+    let mut end = 0;
+    let b = s.as_bytes();
+    if b.get(end) == Some(&b'-') {
+        end += 1;
+    }
+    let mut sig_digits = 0usize;
+    let mut nonzero = false;
+    let mut saw_digit = false;
+    while end < b.len() && b[end].is_ascii_digit() {
+        saw_digit = true;
+        if b[end] != b'0' {
+            nonzero = true;
+        }
+        if nonzero {
+            sig_digits += 1;
+        }
+        end += 1;
+    }
+    if b.get(end) == Some(&b'.') {
+        end += 1;
+        while end < b.len() && b[end].is_ascii_digit() {
+            saw_digit = true;
+            if b[end] != b'0' {
+                nonzero = true;
+            }
+            if nonzero {
+                sig_digits += 1;
+            }
+            end += 1;
+        }
+    }
+    if !saw_digit {
+        return Some(0.0);
+    }
+    if sig_digits > 15 {
+        return None;
+    }
+    let v = s[..end].parse::<f64>().ok()?;
+    Some(if v == 0.0 { 0.0 } else { v })
+}
+
+fn filter_sort(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+    let (mut reverse, mut numeric, mut unique, mut fold) = (false, false, false, false);
+    let mut saw_dash = false;
+    for a in args {
+        if a == "-" {
+            if saw_dash {
+                return None;
+            }
+            saw_dash = true;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--") {
+            match rest {
+                "reverse" => reverse = true,
+                "numeric-sort" => numeric = true,
+                "unique" => unique = true,
+                "ignore-case" => fold = true,
+                _ => return None,
+            }
+        } else if a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'r' => reverse = true,
+                    'n' => numeric = true,
+                    'u' => unique = true,
+                    'f' => fold = true,
+                    _ => return None,
+                }
+            }
+        } else {
+            return None;
+        }
+    }
+    let mut lines: Vec<&str> = stdin
+        .split_inclusive('\n')
+        .map(|l| l.strip_suffix('\n').unwrap_or(l))
+        .collect();
+    if numeric {
+        // Pre-validate every line fits safely in exact f64 precision; decline >53-bit ints.
+        let mut keyed: Vec<(f64, &str)> = Vec::with_capacity(lines.len());
+        for l in lines {
+            keyed.push((leading_num(l)?, l));
+        }
+        keyed.sort_by(|(na, a), (nb, b)| {
+            // GNU sort -u disables the last-resort full-line comparison and keeps the first
+            // input line for each equal key (Rust's `sort_by` is stable, preserving input order).
+            let ord = if unique {
+                na.total_cmp(nb)
+            } else {
+                na.total_cmp(nb).then_with(|| {
+                    if fold {
+                        a.to_ascii_lowercase()
+                            .cmp(&b.to_ascii_lowercase())
+                            .then_with(|| a.cmp(b))
+                    } else {
+                        a.cmp(b)
+                    }
+                })
+            };
+            if reverse { ord.reverse() } else { ord }
+        });
+        if unique {
+            keyed.dedup_by(|(na, _), (nb, _)| na.total_cmp(nb).is_eq());
+        }
+        let mut out = String::with_capacity(stdin.len() + 1);
+        for (_, l) in keyed {
+            out.push_str(l);
+            out.push('\n');
+        }
+        return Some(ok(out));
+    }
+    lines.sort_by(|a, b| {
+        let ord = if fold {
+            let base = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+            if unique { base } else { base.then_with(|| a.cmp(b)) }
+        } else {
+            a.cmp(b)
+        };
+        if reverse { ord.reverse() } else { ord }
+    });
+    if unique {
+        lines.dedup_by(|a, b| if fold { a.eq_ignore_ascii_case(b) } else { a == b });
+    }
+    let mut out = String::with_capacity(stdin.len() + 1);
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
+    }
+    Some(ok(out))
+}
+
+fn filter_uniq(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+    let (mut count, mut repeated, mut unique_only, mut fold) = (false, false, false, false);
+    let mut saw_dash = false;
+    for a in args {
+        if a == "-" {
+            if saw_dash {
+                return None;
+            }
+            saw_dash = true;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--") {
+            match rest {
+                "count" => count = true,
+                "repeated" => repeated = true,
+                "unique" => unique_only = true,
+                "ignore-case" => fold = true,
+                _ => return None,
+            }
+        } else if a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'c' => count = true,
+                    'd' => repeated = true,
+                    'u' => unique_only = true,
+                    'i' => fold = true,
+                    _ => return None,
+                }
+            }
+        } else {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(stdin.len());
+    let mut cur: Option<(&str, usize)> = None;
+    let flush = |cur: Option<(&str, usize)>, out: &mut String| {
+        let Some((line, n)) = cur else { return };
+        if (repeated && n < 2) || (unique_only && n > 1) {
+            return;
+        }
+        if count {
+            let _ = writeln!(out, "{n:>7} {line}");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    };
+    for raw in stdin.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let same = cur.is_some_and(|(prev, _)| if fold { prev.eq_ignore_ascii_case(line) } else { prev == line });
+        if same {
+            if let Some((_, n)) = cur.as_mut() {
+                *n += 1;
+            }
+        } else {
+            flush(cur, &mut out);
+            cur = Some((line, 1));
+        }
+    }
+    flush(cur, &mut out);
+    Some(ok(out))
+}
+
+fn expand_tr_set(s: &str) -> Option<Vec<u8>> {
+    // Decline POSIX classes `[:...]`, equivalence `[=c=]`, and repeat syntax `[c*n]`.
+    if !s.is_ascii() || s.contains('[') {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut chars = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let ch = if b[i] == b'\\' {
+            i += 1;
+            match *b.get(i)? {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'\\' => b'\\',
+                _ => return None,
+            }
+        } else {
+            b[i]
+        };
+        i += 1;
+        if b.get(i) == Some(&b'-') && i + 1 < b.len() {
+            i += 1;
+            let end = if b[i] == b'\\' {
+                i += 1;
+                match *b.get(i)? {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'\\' => b'\\',
+                    _ => return None,
+                }
+            } else {
+                b[i]
+            };
+            i += 1;
+            if end < ch {
+                return None;
+            }
+            for c in ch..=end {
+                chars.push(c);
+            }
+        } else {
+            chars.push(ch);
+        }
+    }
+    Some(chars)
+}
+
+fn filter_tr(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+    if !stdin.is_ascii() {
+        return None;
+    }
+    match args {
+        [flag, set] if (flag == "-d" || flag == "--delete") && !(set.len() > 1 && set.starts_with('-')) => {
+            let del = expand_tr_set(set)?;
+            let mut drop = [false; 128];
+            for b in del {
+                drop[b as usize] = true;
+            }
+            let out: String = stdin.bytes().filter(|&b| !drop[b as usize]).map(char::from).collect();
+            Some(ok(out))
+        }
+        [set1, set2] if !set1.starts_with('-') && !set2.starts_with('-') => {
+            let s1 = expand_tr_set(set1)?;
+            let s2 = expand_tr_set(set2)?;
+            if s1.is_empty() || s2.is_empty() {
+                return None;
+            }
+            let mut map: [u8; 128] = std::array::from_fn(|i| i as u8);
+            for (idx, &from) in s1.iter().enumerate() {
+                let to = s2.get(idx).copied().unwrap_or(*s2.last()?);
+                map[from as usize] = to;
+            }
+            let out: String = stdin.bytes().map(|b| char::from(map[b as usize])).collect();
+            Some(ok(out))
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------- mutation
@@ -3313,8 +4244,8 @@ mod tests {
     fn grep_declines_what_it_cannot_answer_exactly() {
         let d = scratch("grep-decline");
         fs::write(d.join("a.txt"), "foo\nbar\n").unwrap();
-        // A second pattern or include used to replace the first.
-        assert!(run("grep", &["-e", "foo", "-e", "bar", "a.txt"], &d).is_none());
+        // Multiple `-e` patterns OR together; a second `--include` still declines.
+        assert_eq!(run("grep", &["-e", "foo", "-e", "bar", "a.txt"], &d).unwrap().stdout, "foo\nbar\n");
         assert!(run("grep", &["-r", "--include=*.rs", "--include=*.txt", "foo", "."], &d).is_none());
         // -R follows links, which the walk never does.
         assert!(run("grep", &["-Rn", "foo", "."], &d).is_none());
@@ -3700,6 +4631,15 @@ mod tests {
             vec!["--regexp=beta", "a.txt"],
             // A single file operand is not named, even with -r.
             vec!["-rn", "alpha", "a.txt"],
+            // Regex (BRE & ERE), multiple `-e`, `-o`, `-w`, `-h`/`-H`.
+            vec!["a.p", "a.txt"],
+            vec!["alpha\\|beta", "a.txt"],
+            vec!["-E", "alpha|gamma", "a.txt"],
+            vec!["-o", "alpha", "a.txt"],
+            vec!["-w", "alpha", "a.txt"],
+            vec!["-e", "alpha", "-e", "beta", "a.txt"],
+            vec!["-h", "alpha", "a.txt", "b.rs"],
+            vec!["-H", "alpha", "a.txt"],
         ];
         for case in taken {
             let mine = run("grep", &case, &d).unwrap_or_else(|| panic!("built-in declined {case:?}, a shape it claims"));
@@ -3748,7 +4688,8 @@ mod tests {
             // A directory without -r is an error GNU words better.
             vec!["-cl", "alpha", "."],
             vec!["alpha", "bin.dat"],
-            vec!["a.p", "a.txt"],
+            vec![r"\(a\)\1", "a.txt"],
+            vec!["[[:alpha:]]", "a.txt"],
             vec!["alpha"],
             vec!["-rn", "alpha", "missing"],
             vec!["-rn", "alpha", "."],
@@ -4608,6 +5549,67 @@ mod tests {
         }
 
         clear_readonly(&ro);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn head_tail_shorthand_and_in_memory_pipe_filters_work() {
+        let d = scratch("filters");
+        fs::write(d.join("nums.txt"), "1\n2\n3\n4\n5\n").unwrap();
+        assert_eq!(run("head", &["-2", "nums.txt"], &d).unwrap().stdout, "1\n2\n");
+        assert_eq!(run("tail", &["-2", "nums.txt"], &d).unwrap().stdout, "4\n5\n");
+        assert_eq!(head_line_limit("head", &["-40".into()]), Some(40));
+        assert_eq!(head_line_limit("head", &["-n".into(), "15".into()]), Some(15));
+        assert_eq!(head_line_limit("head", &["-10".into(), "file.txt".into()]), None);
+
+        let f = |prog: &str, args: &[&str], stdin: &str| {
+            let a: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            try_filter(prog, &a, stdin, &[]).unwrap()
+        };
+        assert_eq!(f("head", &["-2"], "a\nb\nc\n").stdout, "a\nb\n");
+        assert_eq!(f("tail", &["-2"], "a\nb\nc\n").stdout, "b\nc\n");
+        assert_eq!(f("tail", &["-n", "+2"], "a\nb\nc\n").stdout, "b\nc\n");
+        assert_eq!(f("grep", &["-E", "fn |^pub"], "pub struct X;\nlet a = 1;\nfn main()\n").stdout, "pub struct X;\nfn main()\n");
+        assert_eq!(f("grep", &["-n", r"foo\|bar"], "x\nfoo\ny\nbar\n").stdout, "2:foo\n4:bar\n");
+        assert_eq!(f("grep", &["-v", "x"], "x\ny\n").stdout, "y\n");
+        assert_eq!(f("grep", &["-c", "a"], "a\nb\naa\n").stdout, "2\n");
+        assert_eq!(f("grep", &["-o", "-E", "[0-9]+"], "a12b34\n").stdout, "12\n34\n");
+        assert_eq!(f("grep", &["nope"], "a\nb\n").code, 1);
+        assert_eq!(f("wc", &["-l"], "a\nb\nc\n").stdout, "3\n");
+        assert_eq!(f("sed", &["-n", "2,3p"], "1\n2\n3\n4\n").stdout, "2\n3\n");
+        assert_eq!(f("cut", &["-c1-4"], "abcdef\n123456\n").stdout, "abcd\n1234\n");
+        assert_eq!(f("cut", &["-d:", "-f1,3"], "a:b:c\nx:y:z\n").stdout, "a:c\nx:z\n");
+        assert_eq!(f("sort", &["-rn"], "2\n10\n1\n").stdout, "10\n2\n1\n");
+        assert_eq!(f("sort", &["-u"], "b\na\nb\n").stdout, "a\nb\n");
+        assert_eq!(f("uniq", &["-c"], "a\na\nb\n").stdout, "      2 a\n      1 b\n");
+        assert_eq!(f("tr", &["a-z", "A-Z"], "hi\n").stdout, "HI\n");
+        assert_eq!(f("tr", &["-d", "\r"], "a\r\nb\r\n").stdout, "a\nb\n");
+        assert_eq!(f("cat", &[], "hi\n").stdout, "hi\n");
+        // Unsupported constructs decline cleanly.
+        assert!(try_filter("grep", &[r"\(a\)\1".into()], "aa\n", &[]).is_none());
+        assert!(try_filter("grep", &["-E".into(), r"\d+".into()], "123\n", &[]).is_none());
+        assert!(try_filter("grep", &["-Eo".into(), "a.*?b".into()], "axbxb\n", &[]).is_none());
+        assert!(try_filter("grep", &["-E".into(), "a{,3}".into()], "aa\n", &[]).is_none());
+        assert!(try_filter("grep", &["[a-z--c]".into()], "c\n", &[]).is_none());
+        assert!(try_filter("sort", &["-k2".into()], "a 2\nb 1\n", &[]).is_none());
+        assert!(try_filter("sort", &["-nu".into()], "9007199254740993\n9007199254740992\n", &[]).is_none());
+        assert!(try_filter("tr", &["-d".into(), "-s".into()], "test-s\n", &[]).is_none());
+        assert!(try_filter("tr", &["a-z".into(), "[A*]".into()], "abc\n", &[]).is_none());
+        assert!(try_filter("cut", &["-c".into(), "+1".into()], "abc\n", &[]).is_none());
+        assert!(try_filter("tail", &["-n".into(), "++1".into()], "a\nb\n", &[]).is_none());
+        assert!(try_filter("wc", &["-l".into(), "-".into()], "a\n", &[]).is_none());
+        assert!(try_filter("uniq", &["-".into(), "-".into()], "a\n", &[]).is_none());
+        // Regression checks for review fixes:
+        assert_eq!(run("grep", &["-l", "1", "nums.txt"], &d).unwrap().stdout, "nums.txt\n");
+        assert_eq!(f("grep", &["-w", "-e", "-foo"], "-foo\na-foo\n").stdout, "-foo\n");
+        assert_eq!(f("grep", &["-Eo", "z*"], "abc\n").code, 0);
+        // GNU grep: explicit -A/-B override -C regardless of flag order; repeated -C uses last value.
+        assert_eq!(f("grep", &["-B0", "-C1", "3"], "1\n2\n3\n4\n5\n").stdout, "3\n4\n");
+        assert_eq!(f("grep", &["-C1", "-B0", "3"], "1\n2\n3\n4\n5\n").stdout, "3\n4\n");
+        assert_eq!(f("grep", &["-C2", "-B1", "3"], "1\n2\n3\n4\n5\n").stdout, "2\n3\n4\n5\n");
+        assert_eq!(f("grep", &["-C2", "-C0", "3"], "1\n2\n3\n4\n5\n").stdout, "3\n");
+        assert_eq!(f("sort", &["-nu"], "0\n-0\n").stdout, "0\n");
+        assert_eq!(f("sort", &["-n"], "+5\n2\n").stdout, "+5\n2\n");
         let _ = fs::remove_dir_all(&d);
     }
 }

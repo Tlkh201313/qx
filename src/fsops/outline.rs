@@ -1353,14 +1353,8 @@ pub(super) fn diff_symbols(root: &Root, args: &Value) -> Result<Reply, FsError> 
 }
 
 fn run_git_capture(cwd: &Path, args: &[&str]) -> Result<String, FsError> {
-    let mut c = std::process::Command::new(crate::resolve::git_exe());
-    c.arg("-C")
-        .arg(cwd)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    let mut c = crate::resolve::git_cmd(cwd);
+    c.args(args);
     let out = c
         .output()
         .map_err(|e| FsError::io("cannot run git diff", e))?;
@@ -1379,8 +1373,12 @@ fn collect_diff_symbols(
     rev: Option<&str>,
     scope: Option<&str>,
 ) -> Result<DiffSymbolsResult, FsError> {
-    let top = run_git_capture(cwd, &["rev-parse", "--show-toplevel"])?;
-    let git_root = PathBuf::from(top.trim());
+    // Pure-Rust repo root lookup avoids a ~60 ms `git rev-parse --show-toplevel` spawn; fall back
+    // to git only when `GIT_DIR` or an unusual worktree layout hides `.git` from ancestor walk.
+    let git_root = match super::search::find_repo_top(cwd) {
+        Some(r) => r,
+        None => PathBuf::from(run_git_capture(cwd, &["rev-parse", "--show-toplevel"])?.trim()),
+    };
     let mut git_args: Vec<&str> = vec!["diff", "--unified=0", "--no-color", "--no-ext-diff"];
     if let Some(r) = rev {
         if matches!(r, "--staged" | "--cached") {
