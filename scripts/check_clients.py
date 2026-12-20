@@ -52,6 +52,7 @@ RUN_ID = {
     "opencode": r"(?<![\w])qx_run",
     "omp": r"mcp__qx_run",
     "cursor": r"user-qx",
+    "antigravity": r"(?<!the )qx `run`(?! tool)",
 }
 
 
@@ -296,6 +297,7 @@ CLIENTS = {
     "pi": pi_extension,
     "cursor": lambda: mcp_json(HOME / ".cursor" / "mcp.json", "cursor", "mcpServers", "qx"),
     "omp": lambda: mcp_json(OMP_DIR / "mcp.json", "omp", "mcpServers", "qx"),
+    "antigravity": lambda: mcp_json(HOME / ".gemini" / "config" / "mcp_config.json", "antigravity", "mcpServers", "qx"),
 }
 
 
