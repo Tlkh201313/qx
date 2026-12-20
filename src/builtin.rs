@@ -2099,6 +2099,7 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
     let mut filename_mode: Option<bool> = None;
     let mut before: Option<usize> = None;
     let mut after: Option<usize> = None;
+    let mut default_ctx: Option<usize> = None;
     let mut include: Option<String> = None;
     let mut patterns: Vec<String> = Vec::new();
     let mut words: Vec<&String> = Vec::new();
@@ -2134,11 +2135,7 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
                 "count" => count_only = true,
                 "after-context" => after = Some(count_arg(val?)?),
                 "before-context" => before = Some(count_arg(val?)?),
-                "context" => {
-                    let n = Some(count_arg(val?)?);
-                    before = n;
-                    after = n;
-                }
+                "context" => default_ctx = Some(count_arg(val?)?),
                 "line-number" => number = true,
                 "ignore-case" => insensitive = true,
                 "files-with-matches" => list_only = true,
@@ -2151,9 +2148,7 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
         } else if a.len() > 1 && a.starts_with('-') {
             let body = &a[1..];
             if body.chars().all(|c| c.is_ascii_digit()) {
-                let n = Some(count_arg(body)?);
-                before = n;
-                after = n;
+                default_ctx = Some(count_arg(body)?);
                 i += 1;
                 continue;
             }
@@ -2197,10 +2192,7 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
                         match ch {
                             'A' => after = n,
                             'B' => before = n,
-                            _ => {
-                                before = n;
-                                after = n;
-                            }
+                            _ => default_ctx = n,
                         }
                         break;
                     }
@@ -2215,9 +2207,9 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
     if fixed && extended {
         return None;
     }
-    let context = before.is_some() || after.is_some();
-    let bctx = before.unwrap_or(0);
-    let actx = after.unwrap_or(0);
+    let context = before.is_some() || after.is_some() || default_ctx.is_some();
+    let bctx = before.or(default_ctx).unwrap_or(0);
+    let actx = after.or(default_ctx).unwrap_or(0);
     if context && (count_only || list_only) {
         return None;
     }
@@ -5611,6 +5603,11 @@ mod tests {
         assert_eq!(run("grep", &["-l", "1", "nums.txt"], &d).unwrap().stdout, "nums.txt\n");
         assert_eq!(f("grep", &["-w", "-e", "-foo"], "-foo\na-foo\n").stdout, "-foo\n");
         assert_eq!(f("grep", &["-Eo", "z*"], "abc\n").code, 0);
+        // GNU grep: explicit -A/-B override -C regardless of flag order; repeated -C uses last value.
+        assert_eq!(f("grep", &["-B0", "-C1", "3"], "1\n2\n3\n4\n5\n").stdout, "3\n4\n");
+        assert_eq!(f("grep", &["-C1", "-B0", "3"], "1\n2\n3\n4\n5\n").stdout, "3\n4\n");
+        assert_eq!(f("grep", &["-C2", "-B1", "3"], "1\n2\n3\n4\n5\n").stdout, "2\n3\n4\n5\n");
+        assert_eq!(f("grep", &["-C2", "-C0", "3"], "1\n2\n3\n4\n5\n").stdout, "3\n");
         assert_eq!(f("sort", &["-nu"], "0\n-0\n").stdout, "0\n");
         assert_eq!(f("sort", &["-n"], "+5\n2\n").stdout, "+5\n2\n");
         let _ = fs::remove_dir_all(&d);
