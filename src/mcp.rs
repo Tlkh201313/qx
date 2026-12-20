@@ -1334,15 +1334,16 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
                 run_direct(&p, &list, &full_env, cwd.as_deref(), window, hard, "program")
             } else {
                 let c = cmdline.unwrap_or_default();
+                let acquire = || {
+                    spawn_slot(std::time::Instant::now() + window)
+                        .map(|s| Box::new(s) as Box<dyn std::any::Any>)
+                };
                 let plan_ctx = crate::shell_plan::RunContext {
                     shell: &shell,
                     base_envs: &full_env,
                     base_cwd: cwd.as_deref(),
                     hard: Some(hard),
-                    acquire_slot: Some(&|| {
-                        spawn_slot(std::time::Instant::now() + window)
-                            .map(|s| Box::new(s) as Box<dyn std::any::Any>)
-                    }),
+                    acquire_slot: Some(&acquire),
                 };
                 if let Some(res) = crate::shell_plan::try_run(&c, &plan_ctx) {
                     res
