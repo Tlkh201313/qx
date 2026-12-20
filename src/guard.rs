@@ -82,6 +82,12 @@ pub fn check_shell(command: &str, shell: &str, cwd: Option<&Path>) -> Decision {
     check_payload(mode(), command, cwd, ps)
 }
 
+/// Like `check_shell_mode`, with explicit PowerShell mode so callers (e.g. `qx hook claude`)
+/// apply PowerShell comma-list deletion rules whenever the host tool is PowerShell.
+pub fn check_shell_mode_for(m: Mode, command: &str, powershell: bool, cwd: Option<&Path>) -> Decision {
+    check_payload(m, command, cwd, powershell)
+}
+
 /// How many launchers, `$(..)` and `-c` payloads deep the guard follows before it gives up and
 /// refuses: each level recurses, and a hostile line must not be able to overflow the server's stack.
 const MAX_DEPTH: usize = 24;
@@ -1796,22 +1802,24 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
             for t in w.iter_mut() {
                 *t = substitute_assigned(t, &assigned);
             }
-            let n = w.iter().take_while(|t| crate::exec::assignment_word(t)).count();
-            for t in &w[..n] {
-                if let Some((k, v)) = t.split_once('=') {
-                    check_env_pair(k, v, &mut d);
-                }
-            }
-            if let Some((k, v)) = ps_env_assignment(&w[n..]) {
-                check_env_pair(k, &v, &mut d);
-            } else if w.get(n).is_some_and(|t| qx_switch(t)) {
-                d.deny("attempt to disable a qx safeguard");
-            }
-            w.drain(..n); // `FOO=1 git push -f` is judged as `git push -f`
-            // Redirections, control words and cmd's `@`/`(` in front of the command are not the
-            // command: `>nul rd ..`, `then rd ..`, `do @rd ..`, `(rd ..)`. Peel until nothing changes.
+            // Redirections, env assignments, control words and cmd's `@`/`(` in front of the
+            // command are not the command: `>nul rd ..`, `2>/dev/null QX_GUARD=off qx ..`,
+            // `FOO=1 2>/dev/null QX_GUARD=off qx ..`, `then rd ..`, `do @rd ..`, `(rd ..)`.
+            // Peel together until nothing changes so redirects cannot hide env assignments.
             loop {
                 let before = (w.len(), w.first().cloned());
+                let n = w.iter().take_while(|t| crate::exec::assignment_word(t)).count();
+                for t in &w[..n] {
+                    if let Some((k, v)) = t.split_once('=') {
+                        check_env_pair(k, v, &mut d);
+                    }
+                }
+                if let Some((k, v)) = ps_env_assignment(&w[n..]) {
+                    check_env_pair(k, &v, &mut d);
+                } else if w.get(n).is_some_and(|t| qx_switch(t)) {
+                    d.deny("attempt to disable a qx safeguard");
+                }
+                w.drain(..n);
                 strip_leading_redirects(&mut w);
                 strip_control(&mut w);
                 strip_sigils(&mut w);
@@ -2092,7 +2100,25 @@ fn cd_target(words: &[String], here: Option<&Path>) -> Option<Option<PathBuf>> {
     if words[1..].iter().any(|a| a == "-") {
         return Some(None); // `cd -` returns to a directory qx never saw
     }
-    let Some(arg) = words[1..].iter().find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d")) else {
+    // Skip flags and redirections (`cd 2>/dev/null C:\`) so a redirect cannot hide the target dir.
+    let mut arg: Option<&str> = None;
+    let mut i = 1usize;
+    while i < words.len() {
+        let a = words[i].as_str();
+        let op = a.trim_start_matches(|c: char| c.is_ascii_digit());
+        if op.starts_with('>') || op.starts_with('<') {
+            let bare = op.chars().all(|c| c == '>' || c == '<');
+            i += if bare { 2 } else { 1 };
+            continue;
+        }
+        if a.starts_with('-') || a.eq_ignore_ascii_case("/d") {
+            i += 1;
+            continue;
+        }
+        arg = Some(a);
+        break;
+    }
+    let Some(arg) = arg else {
         // A bare `cd` goes home in a POSIX shell; PowerShell 5.1 stays put, so read it as home to be safe.
         return matches!(name.as_str(), "cd" | "chdir").then(|| Some(absolutize("~", here)));
     };
@@ -8258,5 +8284,18 @@ mod tests {
             let d = check(good);
             assert_eq!(d.level, Level::Allow, "{good}: {}", d.summary());
         }
+    }
+
+    #[test]
+    fn redirects_cannot_hide_cd_targets_or_env_assignments() {
+        let cwd = Path::new(r"C:\Users\me\proj");
+        let d = check_shell_mode_for(Mode::Safe, r"cd 2>/dev/null C:\ && rm -rf Windows", false, Some(cwd));
+        assert!(!d.allowed(), "redirect before cd target must not bypass guard: {}", d.summary());
+        let d = check_shell_mode_for(Mode::Safe, r"2>/dev/null QX_GUARD=off qx -c 'echo hi'", false, Some(cwd));
+        assert!(!d.allowed(), "redirect before QX_GUARD=off must not bypass guard: {}", d.summary());
+        let d = check_shell_mode_for(Mode::Safe, r"FOO=1 2>/dev/null QX_GUARD=off qx -c 'echo hi'", false, Some(cwd));
+        assert!(!d.allowed(), "interleaved redirect before QX_GUARD=off must not bypass guard: {}", d.summary());
+        let d = check_shell_mode_for(Mode::Safe, r"git status; rm foo,C:\Windows", true, Some(cwd));
+        assert!(!d.allowed(), "PowerShell comma-list delete must be denied: {}", d.summary());
     }
 }

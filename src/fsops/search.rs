@@ -217,6 +217,7 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
             "scanned": scanned,
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 
@@ -529,6 +530,7 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "scanned": files.len(),
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 
@@ -668,12 +670,9 @@ fn scan_file(path: &Path, indexed: Option<SystemTime>, matcher: &Matcher, fast: 
             None => {}
         }
     }
-    let md = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => {
-            sf.error = true;
-            return sf;
-        }
+    let Ok(md) = fs::metadata(path) else {
+        sf.error = true;
+        return sf;
     };
     if !md.is_file() {
         return sf;
@@ -856,12 +855,9 @@ fn scan_stream(path: &Path, matcher: &Matcher, fast: Option<&regex::Regex>, max_
         let mut first_line = 1usize;
         let mut block = vec![0u8; CHUNK];
         loop {
-            let n = match r.read(&mut block) {
-                Ok(n) => n,
-                Err(_) => {
-                    sf.error = true;
-                    return;
-                }
+            let Ok(n) = r.read(&mut block) else {
+                sf.error = true;
+                return;
             };
             let mut fresh = &block[..n];
             if skipping {
@@ -1038,11 +1034,11 @@ pub(crate) fn walk_every_file<F: FnMut(&Path) -> bool>(root: &Path, mut visit: F
     whole
 }
 
-/// What a walk knows about a file it visits: the directory entry of a live walk, or the mtime the
-/// index holds.
+/// What a walk knows about a file it visits: the directory entry of a live walk, or the mtime
+/// and byte size the index holds.
 pub(crate) enum FileMeta<'a> {
     Live(&'a fs::DirEntry),
-    Cached(SystemTime),
+    Cached(SystemTime, u64),
 }
 
 impl FileMeta<'_> {
@@ -1050,14 +1046,31 @@ impl FileMeta<'_> {
     pub(crate) fn indexed_mtime(&self) -> Option<SystemTime> {
         match self {
             FileMeta::Live(_) => None,
-            FileMeta::Cached(t) => Some(*t),
+            FileMeta::Cached(t, _) => Some(*t),
         }
     }
 
     pub(crate) fn modified(&self) -> SystemTime {
         match self {
             FileMeta::Live(e) => e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH),
-            FileMeta::Cached(t) => *t,
+            FileMeta::Cached(t, _) => *t,
+        }
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        match self {
+            FileMeta::Live(e) => e.metadata().map(|m| m.len()).unwrap_or(0),
+            FileMeta::Cached(_, len) => *len,
+        }
+    }
+
+    pub(crate) fn modified_and_len(&self) -> (SystemTime, u64) {
+        match self {
+            FileMeta::Live(e) => match e.metadata() {
+                Ok(m) => (m.modified().unwrap_or(UNIX_EPOCH), m.len()),
+                Err(_) => (UNIX_EPOCH, 0),
+            },
+            FileMeta::Cached(t, len) => (*t, *len),
         }
     }
 }
@@ -1167,7 +1180,7 @@ where
                 break;
             }
             for e in &all[start..(start + CHUNK).min(all.len())] {
-                visit(&mut part, e.path.as_path(), &FileMeta::Cached(e.modified));
+                visit(&mut part, e.path.as_path(), &FileMeta::Cached(e.modified, e.len));
             }
         }
         part
@@ -1460,6 +1473,8 @@ fn skip_dir(name: &str, all: bool) -> bool {
 type IgnoredDirs = std::sync::Arc<std::collections::HashSet<String>>;
 
 static IGNORED_CACHE: Mutex<Vec<(PathBuf, Instant, IgnoredDirs)>> = Mutex::new(Vec::new());
+static IGNORED_INFLIGHT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static IGNORED_WAKE: Condvar = Condvar::new();
 
 /// Forget what git said about ignored folders: an ignore rule changed, so the next walk asks again.
 pub(crate) fn drop_ignored_cache() {
@@ -1472,7 +1487,7 @@ pub(crate) fn drop_ignored_cache() {
 /// repository, or git takes over three seconds: the caller then has no answer to rely on.
 pub(crate) fn git_ignores_dir(root: &Path, rel: &str) -> Option<bool> {
     use std::process::{Command, Stdio};
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(crate::resolve::git_exe());
     cmd.args(["-c", "core.fsmonitor=false", "-C"])
         .arg(root)
         .args(["check-ignore", "-q", "--"])
@@ -1511,20 +1526,63 @@ pub(crate) fn git_ignores_dir(root: &Path, rel: &str) -> Option<bool> {
 /// Empty when git is missing, `root` is no repository, `root` is itself ignored (it was asked for by
 /// name), or git takes over three seconds. A fresh process reuses the answer saved on disk while nothing
 /// it rests on has changed (`ignored_dirs_cached`).
+fn ignored_cache_key(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let norm = s.replace('\\', "/");
+    let norm = norm.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        PathBuf::from(norm.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(norm)
+    }
+}
+
 pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
     const FRESH: std::time::Duration = std::time::Duration::from_secs(30);
-    if let Ok(cache) = IGNORED_CACHE.lock() {
-        if let Some((_, _, hit)) = cache.iter().find(|(p, at, _)| p == root && at.elapsed() < FRESH) {
-            return hit.clone();
+    let key = ignored_cache_key(root);
+    let check_cache = || -> Option<IgnoredDirs> {
+        let cache = IGNORED_CACHE.lock().ok()?;
+        cache.iter().find(|(p, at, _)| *p == key && at.elapsed() < FRESH).map(|(_, _, hit)| hit.clone())
+    };
+    if let Some(hit) = check_cache() {
+        return hit;
+    }
+    // Single-flight per root so background `index::ensure` and a concurrent `glob`/`grep` never
+    // spawn two identical `git ls-files -o -i` processes at once.
+    struct InflightGuard(PathBuf);
+    impl Drop for InflightGuard {
+        fn drop(&mut self) {
+            IGNORED_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &self.0);
+            IGNORED_WAKE.notify_all();
         }
+    }
+    let _guard = {
+        let mut inflight = IGNORED_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        while inflight.contains(&key) {
+            inflight = IGNORED_WAKE.wait(inflight).unwrap_or_else(|e| e.into_inner());
+            drop(inflight);
+            if let Some(hit) = check_cache() {
+                return hit;
+            }
+            inflight = IGNORED_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        inflight.push(key.clone());
+        InflightGuard(key.clone())
+    };
+    if let Some(hit) = check_cache() {
+        return hit;
     }
     let found: IgnoredDirs = std::sync::Arc::new(ignored_dirs_cached(root, ignored_cache_dir().as_deref()));
     if let Ok(mut cache) = IGNORED_CACHE.lock() {
-        cache.retain(|(p, at, _)| p != root && at.elapsed() < FRESH);
+        cache.retain(|(p, at, _)| *p != key && at.elapsed() < FRESH);
         if cache.len() >= 8 {
             cache.remove(0);
         }
-        cache.push((root.to_path_buf(), Instant::now(), found.clone()));
+        cache.push((key, Instant::now(), found.clone()));
     }
     found
 }
@@ -1534,7 +1592,7 @@ pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
 fn git_output(root: &Path, args: &[&str], input: Vec<u8>, answers: &[i32]) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(crate::resolve::git_exe());
     // `core.fsmonitor` is a command the searched repo names in its own config: not one to run for a search.
     cmd.args(["-c", "core.fsmonitor=false", "-C"])
         .arg(root)
@@ -3315,7 +3373,7 @@ mod tests {
             content_put(Path::new(&format!("full-cache-test-{i}")), old, Cached::Text(chunk.clone()));
         }
         let last = Path::new("full-cache-test-last");
-        content_put(last, old, Cached::Text(chunk.clone()));
+        content_put(last, old, Cached::Text(chunk));
         assert!(content_get(last, old).is_some(), "a new file is cached after the cache filled");
         assert!(CONTENT_BYTES.load(Ordering::Relaxed) <= MAX_CONTENT_BYTES, "the cache stays within its cap");
     }

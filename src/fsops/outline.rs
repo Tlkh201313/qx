@@ -47,7 +47,7 @@ pub(super) fn outline(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let md = fs::metadata(&target)
         .map_err(|e| FsError::io(format!("cannot read \"{raw}\""), e).fb("read"))?;
     if md.is_dir() {
-        return outline_dir(root, &target, filter, limit, max_files, all);
+        return Ok(outline_dir(root, &target, filter, limit, max_files, all));
     }
     let fo = outline_single_file(root, &target, raw, filter, limit)?;
     crate::stats::note_raw(fo.raw_bytes);
@@ -63,7 +63,7 @@ pub(super) fn outline(root: &Root, args: &Value) -> Result<Reply, FsError> {
         "bytes": fo.raw_bytes,
         "symbols": symbols_json(&fo.shown),
     });
-    Ok(Reply { text, structured, is_error: false })
+    Ok(Reply { text, structured, is_error: false, images: Vec::new() })
 }
 
 fn outline_dir(
@@ -73,7 +73,7 @@ fn outline_dir(
     limit: usize,
     max_files: usize,
     all: bool,
-) -> Result<Reply, FsError> {
+) -> Reply {
     let files = outlinable_files(root, dir, all);
     let mut out = String::new();
     let mut file_objs = Vec::new();
@@ -115,7 +115,7 @@ fn outline_dir(
     } else if truncated {
         let _ = writeln!(out, "[qx] output capped at {shown_files} files; pass a narrower path or pattern");
     }
-    Ok(Reply {
+    Reply {
         text: out.trim_end().to_string(),
         structured: json!({
             "op": "outline",
@@ -127,7 +127,8 @@ fn outline_dir(
             "items": file_objs,
         }),
         is_error: false,
-    })
+        images: Vec::new(),
+    }
 }
 
 fn outlinable_files(root: &Root, dir: &Path, all: bool) -> Vec<PathBuf> {
@@ -532,7 +533,7 @@ pub(super) fn symbols(root: &Root, args: &Value) -> Result<Reply, FsError> {
         "bytes": res.raw_bytes,
         "symbols": symbols_hits_json(&res.shown),
     });
-    Ok(Reply { text, structured, is_error: false })
+    Ok(Reply { text, structured, is_error: false, images: Vec::new() })
 }
 
 fn collect_symbols(
@@ -649,6 +650,8 @@ fn collect_symbols(
         let chunk = files.len().div_ceil(threads);
         let scan_ref = &scan_one;
         let parts: Vec<(usize, Vec<SymbolHit>)> = std::thread::scope(|s| {
+            // Collect all spawned handles before joining so chunks execute in parallel.
+            #[allow(clippy::needless_collect)]
             let handles: Vec<_> = files
                 .chunks(chunk)
                 .map(|slice| {
@@ -835,7 +838,7 @@ pub(super) fn refs(root: &Root, args: &Value) -> Result<Reply, FsError> {
         "bytes": res.raw_bytes,
         "items": refs_hits_json(&res.shown),
     });
-    Ok(Reply { text, structured, is_error: false })
+    Ok(Reply { text, structured, is_error: false, images: Vec::new() })
 }
 
 fn is_code_ref_lang(lang: &str) -> bool {
@@ -1023,6 +1026,8 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
         let chunk = files.len().div_ceil(threads);
         let scan_ref = &scan_one;
         let parts: Vec<(usize, Vec<RefHit>)> = std::thread::scope(|s| {
+            // Collect all spawned handles before joining so chunks execute in parallel.
+            #[allow(clippy::needless_collect)]
             let handles: Vec<_> = files
                 .chunks(chunk)
                 .map(|slice| {
@@ -1344,11 +1349,11 @@ pub(super) fn diff_symbols(root: &Root, args: &Value) -> Result<Reply, FsError> 
     crate::stats::note_raw(res.raw_diff_bytes);
     let text = render_diff_symbols(&res);
     let structured = diff_symbols_json(&res);
-    Ok(Reply { text, structured, is_error: false })
+    Ok(Reply { text, structured, is_error: false, images: Vec::new() })
 }
 
 fn run_git_capture(cwd: &Path, args: &[&str]) -> Result<String, FsError> {
-    let mut c = std::process::Command::new("git");
+    let mut c = std::process::Command::new(crate::resolve::git_exe());
     c.arg("-C")
         .arg(cwd)
         .args(args)
@@ -1775,6 +1780,7 @@ pub(super) fn context(root: &Root, args: &Value) -> Result<Reply, FsError> {
         text: res.text,
         structured,
         is_error: false,
+        images: Vec::new(),
     })
 }
 
@@ -2211,7 +2217,7 @@ pub(super) fn impact(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let depth = usize_arg(args, "limit", DEFAULT_IMPACT_DEPTH, 1, MAX_IMPACT_DEPTH)?;
     let max_nodes = usize_arg(args, "max_results", DEFAULT_IMPACT_LIMIT, 1, MAX_IMPACT_LIMIT)?;
     let res = collect_impact(root, target, scope, include, depth, max_nodes, bool_arg(args, "all", false))?;
-    Ok(Reply { text: render_impact(&res), structured: impact_json(&res), is_error: false })
+    Ok(Reply { text: render_impact(&res), structured: impact_json(&res), is_error: false, images: Vec::new() })
 }
 
 fn is_test_path(path: &str) -> bool {

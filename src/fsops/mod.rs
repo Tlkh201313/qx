@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod image;
 mod mutate;
 mod orient;
 mod outline;
@@ -72,10 +73,17 @@ const DEFAULT_GREP_LINE_CHARS: usize = 2_000;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_GREP_CONTEXT: usize = 5;
 
+#[derive(Clone, Debug)]
+pub struct ImageBlock {
+    pub data: String,
+    pub mime_type: &'static str,
+}
+
 pub struct Reply {
     pub text: String,
     pub structured: Value,
     pub is_error: bool,
+    pub images: Vec<ImageBlock>,
 }
 
 #[derive(Debug)]
@@ -141,6 +149,7 @@ impl FsError {
                 "fallback": self.fallback,
             }),
             is_error: true,
+            images: Vec::new(),
         }
     }
 }
@@ -177,6 +186,14 @@ pub(crate) fn op_of(args: &Value) -> String {
             } else {
                 String::new()
             }
+        }
+        None if ["detail", "max_edge", "crop", "diff_crop", "changed_only"].iter().any(|k| has(k)) => "image".into(),
+        None if args
+            .get("paths")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(image::has_image_ext))) =>
+        {
+            "image".into()
         }
         None if has("paths") || has("path") || has("file_path") => "read".into(),
         None => String::new(),
@@ -232,6 +249,7 @@ const KNOWN_KEYS: &[&str] = &[
     "op", "cwd", "path", "file_path", "content", "old_string", "new_string", "replace_all", "ops", "paths", "edits",
     "pattern", "include", "offset", "limit", "max_results", "max_matches", "max_line_chars", "ignore_case", "literal",
     "all", "context", "-C", "-A", "-B", "fresh", "symbol", "n", "grep", "searches", "show",
+    "detail", "max_edge", "crop", "diff_crop", "changed_only",
 ];
 
 /// The keys of the call (and of each `ops` item) that no operation reads, in first-seen order.
@@ -301,8 +319,13 @@ fn run_batch(items: &[Value]) -> Reply {
     let n = items.len();
     let mut text = String::new();
     let mut results = Vec::with_capacity(n);
+    let mut images: Vec<ImageBlock> = Vec::new();
     let (mut failed, mut stopped) = (0usize, false);
     let mut capped: Vec<usize> = Vec::new();
+    const MAX_BATCH_IMAGES: usize = 8;
+    let mut total_raw = 0usize;
+    let mut total_reply = 0usize;
+    let mut any_reply_override = false;
     for (i, item) in items.iter().enumerate() {
         let op = op_of(item);
         let what = path_arg(item)
@@ -324,17 +347,45 @@ fn run_batch(items: &[Value]) -> Reply {
             failed += 1;
             continue;
         }
+        if op == "image" && images.len() >= MAX_BATCH_IMAGES {
+            text.push_str("skipped: batch image cap (8) reached; request remaining images in another call\n\n");
+            results.push(json!({ "op": op, "path": what, "ok": false, "skipped": true }));
+            failed += 1;
+            continue;
+        }
+        crate::stats::take_raw();
+        crate::stats::take_reply();
+        let _img_guard = image::BatchImageCapGuard::set(images.len() >= MAX_BATCH_IMAGES);
         let r = match dispatch(&op, item) {
             Ok(r) => r,
             Err(e) => e.reply(&op),
         };
+        drop(_img_guard);
+        let item_raw = crate::stats::take_raw();
+        let item_reply = crate::stats::take_reply();
+        total_raw = total_raw.saturating_add(if item_raw > 0 { item_raw } else { r.text.len() });
+        if item_reply > 0 {
+            any_reply_override = true;
+            total_reply = total_reply.saturating_add(item_reply);
+        } else {
+            total_reply = total_reply.saturating_add(r.text.len());
+        }
         if r.is_error {
             failed += 1;
             stopped = mutates;
         }
         results.push(json!({ "op": op, "path": what, "ok": !r.is_error }));
+        for img in r.images {
+            if images.len() < MAX_BATCH_IMAGES {
+                images.push(img);
+            }
+        }
         text.push_str(r.text.trim_end());
         text.push_str("\n\n");
+    }
+    if any_reply_override {
+        crate::stats::note_raw(total_raw);
+        crate::stats::note_reply(total_reply);
     }
     // The reply may be cut at the client cap, taking the per-op skip lines with it: say it first.
     if let (Some(a), Some(b)) = (capped.first(), capped.last()) {
@@ -345,6 +396,7 @@ fn run_batch(items: &[Value]) -> Reply {
         text: text.trim_end().to_string(),
         structured: json!({ "op": "batch", "count": n, "failed": failed, "results": results }),
         is_error: failed == n,
+        images,
     }
 }
 
@@ -359,6 +411,7 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
     let root = Root::new(args)?;
     match op {
         "read" => read(&root, args),
+        "image" => image::view(&root, args),
         "write" => write(&root, args),
         "edit" => edit(&root, args),
         "glob" => searched(&root, args, "glob", glob),
@@ -374,7 +427,7 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         "impact" => impact(&root, args),
         "history" => history_op(&root, args),
         _ => Err(FsError::arg(
-            "op must be one of read, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, context, impact, history",
+            "op must be one of read, image, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, context, impact, history",
         )),
     }
 }
@@ -426,7 +479,7 @@ fn history_op(root: &Root, args: &Value) -> Result<Reply, FsError> {
             crate::history::list(&root.cwd, n, grep, bool_arg(args, "searches", false), false)
         }
     };
-    Ok(Reply { text, structured: json!({ "op": "history" }), is_error: false })
+    Ok(Reply { text, structured: json!({ "op": "history" }), is_error: false, images: Vec::new() })
 }
 
 // ---------------------------------------------------------------- arguments

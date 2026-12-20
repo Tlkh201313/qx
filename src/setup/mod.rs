@@ -204,7 +204,7 @@ fn plan_with(c: Client, p: &Paths, exe: &Path, a: Action, node: bool) -> Result<
                 Change { client: c, edit: edit_generated(&hook, fill_exe(OMP_EXTENSION, exe), a), file: hook },
             ])
         }
-        Client::Generic | Client::Bench => Err(format!("{} is not a client that can be configured", c.key())),
+        Client::Generic | Client::Bench | Client::Antigravity => Err(format!("{} is not a client that can be configured", c.key())),
     }
 }
 
@@ -1083,7 +1083,7 @@ fn status_with(c: Client, p: &Paths, node: bool) -> Status {
             }
             (Some(file), command)
         }
-        Client::Generic | Client::Bench => (None, None),
+        Client::Generic | Client::Bench | Client::Antigravity => (None, None),
     };
     Status {
         client: c,
@@ -1120,7 +1120,7 @@ fn installed(c: Client, p: &Paths) -> bool {
         Client::Pi => pi::pi_version().is_some(),
         Client::Cursor => p.home.join(".cursor").is_dir(),
         Client::Omp => p.omp_agent_dir.is_dir(),
-        Client::Generic | Client::Bench => false,
+        Client::Generic | Client::Bench | Client::Antigravity => false,
     }
 }
 
@@ -1177,12 +1177,9 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
-    let exe = match crate::deploy::canonical() {
-        Some(path) => path,
-        None => {
-            eprintln!("qx setup: no cargo bin directory (set CARGO_HOME or USERPROFILE)");
-            return 2;
-        }
+    let Some(exe) = crate::deploy::canonical() else {
+        eprintln!("qx setup: no cargo bin directory (set CARGO_HOME or USERPROFILE)");
+        return 2;
     };
     // Registering a binary that is not there leaves every client with a dead entry.
     if action == Action::Install && !exe.is_file() {

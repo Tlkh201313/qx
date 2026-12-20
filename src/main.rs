@@ -473,7 +473,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
                 }
                 history::Before::Run(fp) => fp,
             };
-            let _ = HISTORY.set((dir, guard_command.clone(), fp));
+            let _ = HISTORY.set((dir, guard_command, fp));
         }
     }
 

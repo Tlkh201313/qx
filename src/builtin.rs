@@ -382,7 +382,7 @@ fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     let target = if dst.is_dir() {
         dst.join(src.file_name()?)
     } else {
-        dst.clone()
+        dst
     };
     if md.is_dir() && target.is_file() {
         return Some(fail(format!(
@@ -425,7 +425,7 @@ fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     let target = if dst.is_dir() {
         dst.join(src.file_name()?)
     } else {
-        dst.clone()
+        dst
     };
     if into_self(&src, &target, true) {
         return Some(fail(format!(

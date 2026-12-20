@@ -83,7 +83,7 @@ try {
   assert.match(fs.parameters.properties.pattern.description, /literal/);
   assert.doesNotMatch(fs.description, /edit need/, "edit needs no prior read");
   const served = tools.find((tool) => tool.name === "run").description;
-  const builtins = served.match(/Common tools \(([^)]+)\)/)?.[1]?.split(/\s+/);
+  const builtins = served.match(/(?:Common tools|Built-ins) \(([^)]+)\)/)?.[1]?.split(/[\s/]+/);
   assert.ok(builtins?.length, "qx run text no longer lists its in-process tools; update this check");
   const unnamed = builtins.filter((name) => !new RegExp(`\\b${name}\\b`).test(extension.run.description));
   assert.deepEqual(unnamed, [], "in-process tools the run text leaves out");
@@ -94,6 +94,17 @@ try {
   const grep = await bridge.call("fs", { op: "grep", cwd: dir, pattern: "arr[0]", literal: true });
   assert.ok(!grep.isError, `literal grep failed: ${grep.text}`);
   assert.match(grep.text, /arr\[0\] = 1;/);
+
+  // `op: "image"` returns an MCP image block through the bridge (not silently stripped).
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+    "base64",
+  );
+  writeFileSync(join(dir, "dot.png"), tinyPng);
+  const img = await bridge.call("fs", { op: "image", cwd: dir, path: "dot.png" });
+  assert.ok(!img.isError, `image failed: ${img.text}`);
+  assert.equal(img.images?.length, 1, "bridge must forward MCP image blocks");
+  assert.equal(img.images[0].mimeType, "image/png");
   console.log("pi bridge ok");
 } finally {
   bridge.close();

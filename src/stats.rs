@@ -31,6 +31,7 @@ pub struct Entry {
 
 thread_local! {
     static RAW: Cell<usize> = const { Cell::new(0) };
+    static REPLY: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The bytes a call's reply stands in for. Read back by the call's own thread.
@@ -41,6 +42,16 @@ pub fn note_raw(n: usize) {
 /// Take the byte count noted since the last call on this thread.
 pub fn take_raw() -> usize {
     RAW.with(|r| r.replace(0))
+}
+
+/// Override the reply byte count recorded in the ledger (e.g. estimated vision token bytes for images).
+pub fn note_reply(n: usize) {
+    REPLY.with(|r| r.set(n));
+}
+
+/// Take the reply byte override noted since the last call on this thread (0 means use reply text length).
+pub fn take_reply() -> usize {
+    REPLY.with(|r| r.replace(0))
 }
 
 pub fn enabled() -> bool {

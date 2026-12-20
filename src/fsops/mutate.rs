@@ -326,9 +326,8 @@ struct Pinned {
 
 /// Pins the parent of `path`, returning it and the path to write through.
 fn pin_parent(root: &Root, path: &Path) -> Result<(Pinned, PathBuf), FsError> {
-    let (parent, name) = match (path.parent(), path.file_name()) {
-        (Some(p), Some(n)) => (p, n),
-        _ => return Err(FsError::arg("path must have a parent directory")),
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(FsError::arg("path must have a parent directory"));
     };
     let pinned = open_dir_final(parent).map_err(|e| FsError::io(format!("cannot open {}", parent.display()), e))?;
     root.ensure_inside(&pinned.dir)?;
@@ -487,9 +486,8 @@ fn create_noreplace(root: &Root, path: &Path, bytes: &[u8]) -> Result<(), FsErro
 
 pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let raw = req_path(args)?;
-    let content = match args.get("content").and_then(Value::as_str) {
-        Some(s) => s,
-        None => return Err(FsError::arg("content must be a string")),
+    let Some(content) = args.get("content").and_then(Value::as_str) else {
+        return Err(FsError::arg("content must be a string"));
     };
     if content.len() > MAX_WRITE_BYTES {
         return Err(FsError::new(
@@ -555,6 +553,7 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "removed": delta.1,
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 
@@ -637,9 +636,8 @@ fn apply_edit(text: &str, path: &Path, raw: &str, e: &Value, label: &str) -> Res
         Some(s) if !s.is_empty() => s,
         _ => return Err(FsError::arg(format!("{label}old_string must be a non-empty string"))),
     };
-    let new = match e.get("new_string").and_then(Value::as_str) {
-        Some(s) => s,
-        None => return Err(FsError::arg(format!("{label}new_string must be a string"))),
+    let Some(new) = e.get("new_string").and_then(Value::as_str) else {
+        return Err(FsError::arg(format!("{label}new_string must be a string")));
     };
     if old == new {
         return Err(FsError::arg(format!("{label}old_string and new_string must differ")));
@@ -752,9 +750,8 @@ fn apply_symbol_edit(
         )
         .fb("edit"));
     }
-    let new = match e.get("new_string").and_then(Value::as_str) {
-        Some(s) => s,
-        None => return Err(FsError::arg(format!("{label}new_string must be a string"))),
+    let Some(new) = e.get("new_string").and_then(Value::as_str) else {
+        return Err(FsError::arg(format!("{label}new_string must be a string")));
     };
     if new.len() > MAX_EDIT_BYTES {
         return Err(FsError::new(
@@ -953,6 +950,7 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "bytes": updated.len(),
         }),
         is_error: false,
+        images: Vec::new(),
     })
 }
 /// The model sees LF-only text (`read` strips the CRs), so `old` and `new` arrive with LF. Try `old`
