@@ -1154,6 +1154,12 @@ fn installed(c: Client, p: &Paths) -> bool {
 }
 
 pub fn run(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("usage: qx setup [all|CLIENT...] [--dry-run] [--remove]");
+        println!("       qx setup claude --fast-hooks [--dry-run]");
+        println!("       qx setup cargo [--dry-run] [--remove]");
+        return 0;
+    }
     // Cargo is not an agent client: it gets its own config block and never joins `all`.
     if args.iter().any(|a| a == "cargo") {
         return cargo::run(args);

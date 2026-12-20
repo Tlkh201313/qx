@@ -977,7 +977,7 @@ fn pick_shell(s: &str) -> &'static str {
     if ps_style_flags(s) && !s.contains("&&") && !s.contains("||") {
         return "powershell";
     }
-    if posix_syntax(s) || missing_posix_tool(s) || posix_tool_backslash_glob(s) {
+    if posix_syntax(s) || missing_posix_tool(s) || posix_tool_backslash_glob(s) || bash_invocation(s) {
         return "bash";
     }
     // Lines cmd.exe would misread: it has no `;`, treats single quotes as ordinary characters
@@ -1028,6 +1028,57 @@ fn ps_style_flags(s: &str) -> bool {
         "Descending", "Verbose", "WhatIf", "Confirm", "Value", "Stream", "Delimiter",
     ];
     s.split_whitespace().any(|w| w.strip_prefix('-').is_some_and(|f| FLAGS.contains(&f)))
+}
+
+/// `bash`/`sh` in command position must go to Git Bash, not cmd.exe (where `bash` resolves to
+/// `System32\bash.exe`, the WSL launcher). Uses quote-aware splitting so quoted mentions like
+/// `git commit -m "fix (bash)"` or `cmd /c "echo hi && bash -c ok"` stay untouched, skips mixed
+/// lines led by cmd-only syntax (`set FOO=1`, `%VAR%`), and leaves `sh` alone when a non-WSL `sh`
+/// is already on `PATH`.
+fn bash_invocation(s: &str) -> bool {
+    if resolve::git_bash().is_none() {
+        return false;
+    }
+    let mut found = false;
+    for seg in chain_starts(s) {
+        let mut quote: Option<u8> = None;
+        let mut start = 0usize;
+        let bytes = seg.as_bytes();
+        let check = |part: &str, matched: &mut bool| -> bool {
+            let w = first_word(part).to_ascii_lowercase();
+            // Mixed cmd-only prefix (`set FOO=1 && bash ...` or `echo %VAR% && bash ...`): leave on cmd.
+            if (w == "set" && part.split_whitespace().nth(1).is_some_and(|a| a.contains('=')))
+                || (!matches!(w.as_str(), "bash" | "bash.exe" | "sh" | "sh.exe") && part.contains('%'))
+            {
+                return false;
+            }
+            match w.as_str() {
+                "bash" | "bash.exe" => *matched = true,
+                "sh" | "sh.exe" if resolve::find_on_path(&w).is_none() => *matched = true,
+                _ => {}
+            }
+            true
+        };
+        for i in 0..bytes.len() {
+            let c = bytes[i];
+            match (quote, c) {
+                (Some(q), _) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, b'"' | b'\'') => quote = Some(c),
+                (None, b'|') => {
+                    if !check(&seg[start..i], &mut found) {
+                        return false;
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if !check(&seg[start..], &mut found) {
+            return false;
+        }
+    }
+    found
 }
 
 /// A POSIX utility named in the line that is not on PATH (cmd cannot run it), with Git Bash at hand.
@@ -2618,6 +2669,14 @@ mod tests {
             ("rg -n fn src | wc -l", "bash"),
             ("test $(git status --porcelain | wc -l) -ge 0 && echo ok", "bash"),
             ("$(echo git) --version | cat", "bash"),
+            ("wsl bash -c \"echo hi\"", "cmd"),
+            ("echo bash", "cmd"),
+            ("git commit -m \"fix bash\"", "cmd"),
+            ("git commit -m \"fix (bash) on C:\\work\\src\"", "cmd"),
+            ("cmd /c \"echo hi && bash -c ok\"", "cmd"),
+            ("powershell -NoProfile -Command \"1+1; sh -c x\"", "cmd"),
+            ("set FOO=1 && bash -c \"echo ok\"", "cmd"),
+            ("echo %USERPROFILE% && bash -c \"echo ok\"", "cmd"),
             ("cargo build --release", "cmd"),
             ("git status --short", "cmd"),
             ("echo one && echo two", "cmd"),
@@ -2649,6 +2708,10 @@ mod tests {
             (r"rm -f logs\*.tmp", "bash"),
             (r"dir /b C:\work\logs\*.tmp", "cmd"),
             (r"del logs\*.tmp", "cmd"),
+            (r#"bash -c "node -e \"console.log(1)\"""#, "bash"),
+            (r#"echo hi && bash -c "echo ok""#, "bash"),
+            (r#"echo hi | bash -c "cat""#, "bash"),
+            (r#"bash -c "date +%Y-%m-%d""#, "bash"),
         ] {
             assert_eq!(pick_shell(line), want, "{line}");
         }
