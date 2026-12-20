@@ -77,12 +77,9 @@ fn serve_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, out: W, limits
         }
         // Parse once here: routing on the decoded method cannot be fooled by text that merely
         // mentions `tools/call` in its params.
-        let req = match serde_json::from_str::<Value>(line.trim()) {
-            Ok(req) => req,
-            Err(_) => {
-                send(&out, &rpc_error(Value::Null, -32700, "parse error"));
-                continue;
-            }
+        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+            send(&out, &rpc_error(Value::Null, -32700, "parse error"));
+            continue;
         };
         // Only a call runs long. ping, cancel and listing answer at once, even when every worker is busy.
         if route(&req) == Route::Inline {
@@ -558,7 +555,7 @@ fn run_schema() -> Value {
         "name": "run",
         "title": "qx run",
         "description": format!(
-            "Run a local command (like {}, but faster). `program` + `args` execs directly; `command` is a shell line (auto: PowerShell for cmdlets, `$var`, `a; b`, single quotes; Git Bash for POSIX pipelines; else cmd). Common tools (ls cat head tail wc grep sed mkdir rm cp mv touch which) run in-process. Stdin is empty; output is compacted and secrets redacted; a cut output is saved to `full_output`. A command still running after `timeout_ms` (default 120000; this client is answered after {} at most) keeps running as a background job: follow it with `job`, `wait_ms`, `kill`. `kill_on_timeout` stops it instead.",
+            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/mkdir/rm/cp/mv/touch/which) run in-process. Output is compacted and secrets redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
             c.native(Native::Shell),
             human(Duration::from_millis(soft_ms()))
         ),
@@ -566,19 +563,19 @@ fn run_schema() -> Value {
             "type": "object",
             "properties": {
                 "program": { "type": "string", "description": "Executable name or path." },
-                "args": { "type": "array", "items": { "type": "string" }, "description": "Array of strings, never a bare string." },
-                "command": { "type": "string", "description": "Shell line for pipes, redirects, chaining." },
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Arg array (strings)." },
+                "command": { "type": "string", "description": "Shell line (pipes/chains)." },
                 "shell": { "type": "string", "enum": ["auto", "cmd", "bash", "powershell"], "default": "auto" },
-                "cwd": { "type": "string", "description": "Working directory." },
-                "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra environment variables for the command." },
-                "timeout_ms": { "type": "integer", "default": 120000, "description": "1000 to 3600000; how long this call waits before the command becomes a job." },
-                "kill_on_timeout": { "type": "boolean", "description": "Stop the command at timeout_ms instead of moving it to a job." },
-                "fresh": { "type": "boolean", "description": "Run it again even when a passing test/lint run on an unchanged git tree would be answered from memory." },
+                "cwd": { "type": "string", "description": "Working dir." },
+                "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra env vars." },
+                "timeout_ms": { "type": "integer", "default": 120000, "description": "Wait ms before job (1000..3600000)." },
+                "kill_on_timeout": { "type": "boolean", "description": "Kill at timeout instead of job." },
+                "fresh": { "type": "boolean", "description": "Bypass passing test/lint replay." },
                 "mode": { "type": "string", "enum": ["compact", "full"], "default": "compact" },
-                "background": { "type": "boolean", "description": "Return a job id at once." },
-                "job": { "type": "string", "description": "Follow a background job by id, or `list`." },
-                "wait_ms": { "type": "integer", "description": "With `job`: wait for it (default 15000)." },
-                "kill": { "type": "boolean", "description": "With `job`: stop it." }
+                "background": { "type": "boolean", "description": "Start as job immediately." },
+                "job": { "type": "string", "description": "Job id or `list`." },
+                "wait_ms": { "type": "integer", "description": "Wait ms on `job` (default 15000)." },
+                "kill": { "type": "boolean", "description": "Kill `job`." }
             }
         },
         "outputSchema": {
@@ -613,13 +610,13 @@ fn fs_schema() -> Value {
     let mut schema = json!({
         "name": "fs",
         "title": "qx fs",
-        "description": "In-process files and images in the workspace. op=read (path, offset?, limit?, fresh?, symbol?, context?; also dirs, images, any path, any size; symbol slices only the named function/type/section; repeat read of unchanged file returns a one-line stub, fresh=true re-sends); image (path|paths, detail?: low|medium|high|full|diff default medium=1024px, max_edge?, crop?: [x,y,w,h], diff_crop?, changed_only?, fresh?; token-efficient image viewing: unchanged/pixel-identical stub = 0 tok, ~50% fewer tokens at crisp 1024px, paths:[..2..9] stitches a single contact sheet, diff_crop/crop zooms at native sharpness); write (path, content; replacing a file needs a prior read); edit (path, old_string|symbol, new_string, replace_all?; unique exact match or unique symbol replace, no prior read); glob (pattern, path?; newest first); grep (pattern REGEX, path?, include?, ignore_case?, literal?); list; stat; outline (path|paths|dir, pattern?, limit?; code skeleton with line spans); orient (path?, all?; one-shot repo summary); symbols (pattern?, path?, include?, limit?; jump-to-definition); refs (pattern, path?, include?, limit?; workspace callers/references); diff_symbols (pattern?: rev|--staged, path?); context (pattern?: symbol|file|file:symbol, path?, include?, limit?: byte budget default 4096); impact (pattern?: symbol|file, path?, include?, limit?: depth 1..5, max_results?); history (n, grep, searches, show). Batch: `ops:[{op,...}]` (max 32, shared cwd), `paths:[..]` reads/stats/outlines many (or image contact sheet), `edits:[{...}]` atomic on one path. Pass `cwd`.",
+        "description": "In-process workspace files & images. ops: read (files/dirs/images, `symbol` slice, unchanged stub), image (unchanged/pixel-identical stub=0 tok, 1024px default, `paths` 2..9 tight contact sheet, `diff_crop`/`crop`/`detail=full`), write (prior read to overwrite), edit (unique `old_string` or `symbol`), glob, grep (regex), list, stat, outline, orient, symbols, refs, diff_symbols, context (byte-budgeted bundle), impact (transitive callers + tests), history. Batch via `ops:[..]` (max 32), `paths:[..]`, `edits:[..]`. Pass `cwd`.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "op": { "type": "string", "enum": ["read", "image", "write", "edit", "glob", "grep", "list", "stat", "outline", "orient", "symbols", "refs", "diff_symbols", "context", "impact", "history"] },
-                "cwd": { "type": "string", "description": "Session working directory. Omitted: the last one given." },
-                "path": { "type": "string", "description": "File or directory (default '.')." },
+                "cwd": { "type": "string", "description": "Working dir (defaults to last)." },
+                "path": { "type": "string", "description": "File or dir (default '.')." },
                 "content": { "type": "string" },
                 "old_string": { "type": "string" },
                 "new_string": { "type": "string" },
@@ -627,27 +624,27 @@ fn fs_schema() -> Value {
                 "ops": { "type": "array", "items": { "type": "object" } },
                 "paths": { "type": "array", "items": { "type": "string" } },
                 "edits": { "type": "array", "items": { "type": "object" } },
-                "pattern": { "type": "string", "description": "glob: path glob (*, **, ?, [class], {a,b}). grep: regex." },
-                "include": { "type": "string", "description": "grep: glob limiting the files searched." },
-                "offset": { "type": "integer", "description": "read: 1-based first line." },
-                "limit": { "type": "integer", "description": "read: max lines (default and cap 2000)." },
-                "max_results": { "type": "integer", "description": "glob: default 100, cap 1000." },
-                "max_matches": { "type": "integer", "description": "grep: default 250, cap 1000." },
-                "max_line_chars": { "type": "integer", "description": "read/grep: clip each line (default 2000, cap 8000)." },
+                "pattern": { "type": "string", "description": "glob pattern, grep regex, or symbol/rev." },
+                "include": { "type": "string", "description": "File glob filter." },
+                "offset": { "type": "integer", "description": "1-based start line." },
+                "limit": { "type": "integer", "description": "Max lines/items (read cap 2000; context bytes; impact depth)." },
+                "max_results": { "type": "integer", "description": "Result cap (glob/impact/orient)." },
+                "max_matches": { "type": "integer", "description": "grep match cap (default 250)." },
+                "max_line_chars": { "type": "integer", "description": "Clip line length (default 2000)." },
                 "ignore_case": { "type": "boolean" },
-                "fresh": { "type": "boolean", "description": "read: send the text even if unchanged since your last read." },
-                "symbol": { "type": "string", "description": "read/edit: slice or atomically replace the named function/type/section by outline span." },
-                "literal": { "type": "boolean", "description": "grep: plain text, not regex." },
-                "all": { "type": "boolean", "description": "glob/grep: include node_modules, target, build, dist, vendor." },
-                "n": { "type": "integer", "description": "history: entries (default 20)." },
-                "grep": { "type": "string", "description": "history: keep entries whose command or output contains this." },
-                "searches": { "type": "boolean", "description": "history: search commands only." },
-                "show": { "type": "string", "description": "history: key of one entry, to print it whole." },
-                "detail": { "type": "string", "enum": ["low", "medium", "high", "full", "diff"], "description": "image: resolution tier (low=768px, medium=1024px default, high/full=1568px, diff=auto-crop changed area)." },
-                "max_edge": { "type": "integer", "description": "image: explicit max long edge in pixels (128..1568)." },
-                "crop": { "type": "array", "items": { "type": "integer" }, "description": "image: native-res crop [x, y, w, h] in original pixels." },
-                "diff_crop": { "type": "boolean", "description": "image: auto-crop to changed region (+48px margin) when pixels changed since last view." },
-                "changed_only": { "type": "boolean", "description": "image contact sheet: skip unchanged/pixel-identical tiles." }
+                "fresh": { "type": "boolean", "description": "Bypass unchanged stub." },
+                "symbol": { "type": "string", "description": "Slice or replace named symbol." },
+                "literal": { "type": "boolean", "description": "Plain-text grep." },
+                "all": { "type": "boolean", "description": "Include ignored/generated dirs." },
+                "n": { "type": "integer", "description": "history count (default 20)." },
+                "grep": { "type": "string", "description": "history substring filter." },
+                "searches": { "type": "boolean", "description": "history searches only." },
+                "show": { "type": "string", "description": "history entry key." },
+                "detail": { "type": "string", "enum": ["low", "medium", "high", "full", "diff"], "description": "image tier (low=768, medium=1024, high/full=1568, diff=auto-crop)." },
+                "max_edge": { "type": "integer", "description": "image max long edge px (128..1568)." },
+                "crop": { "type": "array", "items": { "type": "integer" }, "description": "image native crop [x,y,w,h]." },
+                "diff_crop": { "type": "boolean", "description": "image auto-crop changed bbox." },
+                "changed_only": { "type": "boolean", "description": "contact sheet: skip unchanged tiles." }
             },
             "required": []
         },
@@ -2315,7 +2312,7 @@ mod tests {
                 rec.wait(std::time::Instant::now() + Duration::from_secs(5), &live, false).map(|r| r.err())
             })
         };
-        let (a, b) = (poll(rec.clone()), poll(rec.clone()));
+        let (a, b) = (poll(rec.clone()), poll(rec));
         assert_eq!(a.join().unwrap(), Some(Some("done".to_string())));
         assert_eq!(b.join().unwrap(), Some(Some("done".to_string())));
     }
@@ -2328,7 +2325,6 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let d = done.clone();
         let canceller = {
-            let id = id.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(100));
                 cancel(&id);

@@ -156,7 +156,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
         limit,
         max_line_chars,
         DEFAULT_READ_BYTES,
-    )?;
+    );
     remember(&path, version);
     if out.lines > 0 {
         note_served(&path, version, offset, out.end_line, max_line_chars);
@@ -246,7 +246,7 @@ fn read_symbol(
                 images: Vec::new(),
             });
         }
-        let out = render_read(display, text, lo, span_limit, max_line_chars, DEFAULT_READ_BYTES)?;
+        let out = render_read(display, text, lo, span_limit, max_line_chars, DEFAULT_READ_BYTES);
         remember(path, version);
         if out.lines > 0 {
             note_served(path, version, lo, out.end_line, max_line_chars);
@@ -452,17 +452,17 @@ fn render_read(
     limit: usize,
     max_line_chars: usize,
     max_bytes: usize,
-) -> Result<ReadWindow, FsError> {
+) -> ReadWindow {
     let total = count_lines(text.as_bytes());
     if offset > total && !(total == 0 && offset == 1) {
         let note = format!("(offset {offset} is past the end: the file has {total} lines)");
-        return Ok(ReadWindow {
+        return ReadWindow {
             text: if lean() { note } else { format!("<path>{display}</path>\n<type>file</type>\n<content>\n{note}\n</content>") },
             lines: 0,
             total,
             end_line: total,
             truncated: false,
-        });
+        };
     }
 
     let mut body = String::with_capacity(max_bytes.min(text.len() + 128));
@@ -526,13 +526,13 @@ fn render_read(
         };
         format!("<path>{display}</path>\n<type>file</type>\n<content>\n{body}\n</content>")
     };
-    Ok(ReadWindow {
+    ReadWindow {
         text,
         lines: shown,
         total,
         end_line,
         truncated: cut_by_bytes || end_line < total,
-    })
+    }
 }
 
 /// Lines in `text`: a last one without its `\n` counts too.

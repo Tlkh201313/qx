@@ -22,12 +22,13 @@ const LOW_MAX_EDGE: u32 = 768;
 const FULL_MAX_EDGE: u32 = 1568;
 const MIN_EDGE: u32 = 128;
 const SHEET_MAX_IMAGES: usize = 9;
-const DIFF_THUMB_EDGE: u32 = 720;
+const DIFF_THUMB_EDGE: u32 = 512;
 const DIFF_PAD_PX: u32 = 48;
 /// PNG stays lossless for sharp UI text up to this encoded size; heavy photos switch to JPEG q=88.
 const PNG_SOFT_CAP_BYTES: usize = 380 * 1024;
 const IMG_MEM_MAX: usize = 24;
 const IMG_MEM_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const ALPHA_BG: [u8; 3] = [24, 24, 27];
 
 struct ImgEntry {
     version: Version,
@@ -135,13 +136,52 @@ struct DiffInfo {
     bbox: Option<[u32; 4]>,
 }
 
+/// Convert to opaque RGB, compositing any alpha channel cleanly over `ALPHA_BG` so transparent
+/// UI assets and icons never leak raw garbage pixels underneath alpha=0.
+fn to_rgb_composited(img: &DynamicImage) -> RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let src = rgba.as_raw();
+    let mut dst = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in src.chunks_exact(4) {
+        let a = px[3] as u32;
+        if a == 255 {
+            dst.extend_from_slice(&px[..3]);
+        } else if a == 0 {
+            dst.extend_from_slice(&ALPHA_BG);
+        } else {
+            let inv = 255 - a;
+            dst.push(((px[0] as u32 * a + ALPHA_BG[0] as u32 * inv + 127) / 255) as u8);
+            dst.push(((px[1] as u32 * a + ALPHA_BG[1] as u32 * inv + 127) / 255) as u8);
+            dst.push(((px[2] as u32 * a + ALPHA_BG[2] as u32 * inv + 127) / 255) as u8);
+        }
+    }
+    RgbImage::from_raw(w, h, dst).expect("rgb buffer matches dimensions")
+}
+
+fn fmt_delta(raw: u64, sent: u64) -> String {
+    if raw == 0 {
+        return "0%".to_string();
+    }
+    let diff = raw as i64 - sent as i64;
+    let pct = (diff.abs() * 100) / (raw as i64);
+    if diff >= 0 {
+        format!("-{pct}%")
+    } else {
+        format!("+{pct}%")
+    }
+}
+
 fn make_thumb(img: &DynamicImage) -> (u32, u32, Vec<u8>) {
     let (w, h) = img.dimensions();
     let (tw, th) = fit_dims(w, h, DIFF_THUMB_EDGE);
     let rgb = if (tw, th) == (w, h) {
-        img.to_rgb8()
+        to_rgb_composited(img)
     } else {
-        img.resize_exact(tw, th, FilterType::Triangle).to_rgb8()
+        to_rgb_composited(&img.resize_exact(tw, th, FilterType::Triangle))
     };
     (tw, th, rgb.into_raw())
 }
@@ -209,10 +249,15 @@ fn record_img_mem(path: &Path, entry: ImgEntry) {
 }
 
 fn encode_image(img: &DynamicImage) -> Result<(Vec<u8>, &'static str), FsError> {
-    let rgb = img.to_rgb8();
+    let rgb = to_rgb_composited(img);
+    encode_rgb(&rgb)
+}
+
+fn encode_rgb(rgb: &RgbImage) -> Result<(Vec<u8>, &'static str), FsError> {
     let (w, h) = rgb.dimensions();
     let mut png_buf = Vec::new();
-    let enc = PngEncoder::new_with_quality(&mut png_buf, CompressionType::Fast, PngFilter::Adaptive);
+    // Sub filter is a single-pass horizontal delta ideal for UI screenshots (3-5x faster than Adaptive).
+    let enc = PngEncoder::new_with_quality(&mut png_buf, CompressionType::Fast, PngFilter::Sub);
     if enc.write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8).is_ok()
         && png_buf.len() <= PNG_SOFT_CAP_BYTES
     {
@@ -439,11 +484,7 @@ pub(super) fn view_single_loaded(
     let (encoded, mime_type) = encode_image(&final_img)?;
     let b64 = encode_base64(&encoded);
     let sent_tok = est_tokens(tw, th);
-    let saved_pct = if raw_tok > 0 {
-        ((raw_tok as i64 - sent_tok as i64) * 100) / (raw_tok as i64)
-    } else {
-        0
-    };
+    let delta = fmt_delta(raw_tok, sent_tok);
 
     if mem_on {
         record_img_mem(
@@ -483,7 +524,7 @@ pub(super) fn view_single_loaded(
         format!(" | {}", notes.join(" | "))
     };
     let text = format!(
-        "{display}: {orig_w}x{orig_h} -> {tw}x{th} (~{sent_tok} vision tok vs ~{raw_tok} raw, -{saved_pct}%, {} KB){note_str}",
+        "{display}: {orig_w}x{orig_h} -> {tw}x{th} (~{sent_tok} vision tok vs ~{raw_tok} raw, {delta}, {} KB){note_str}",
         encoded.len().div_ceil(1024)
     );
     crate::stats::note_raw((raw_tok as usize) * 4);
@@ -678,66 +719,88 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
         });
     }
 
-    let cols: u32 = if tiles.len() <= 4 { 2 } else { 3 };
+    // 1x2, 1x3 (no empty dead quadrant), 2x2 for 4, 3 columns for 5..9.
+    let cols: u32 = match tiles.len() {
+        1..=3 => tiles.len() as u32,
+        4 => 2,
+        _ => 3,
+    };
     let rows: u32 = (tiles.len() as u32).div_ceil(cols);
     let pad: u32 = 8;
     let bar_h: u32 = 18;
-    let cell_w: u32 = ((sheet_w.saturating_sub(pad * (cols + 1))) / cols).max(64);
-    let max_cell_img_h: u32 = ((FULL_MAX_EDGE.saturating_sub(pad * (rows + 1) + bar_h * rows)) / rows).max(64);
+    let max_cell_w: u32 = ((sheet_w.saturating_sub(pad * (cols + 1))) / cols).max(64);
+    let explicit_hi = args.get("max_edge").is_some()
+        || opt_str(args, "detail").is_some_and(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "high" | "full"));
+    let row_cap: u32 = if explicit_hi {
+        FULL_MAX_EDGE
+    } else {
+        match rows {
+            1 => 640,
+            2 => 480,
+            _ => 360,
+        }
+    };
+    let max_cell_img_h: u32 = ((FULL_MAX_EDGE.saturating_sub(pad * (rows + 1) + bar_h * rows)) / rows)
+        .min(row_cap)
+        .max(64);
 
-    // Resize each tile to fit inside cell_w x max_cell_img_h while preserving aspect ratio.
+    // Resize each tile preserving aspect ratio, then tight-pack column widths so narrow/portrait
+    // screenshots never waste vision tokens on empty dark margins.
     let mut resized: Vec<RgbImage> = Vec::with_capacity(tiles.len());
     let mut row_heights = vec![0u32; rows as usize];
+    let mut col_widths = vec![48u32; cols as usize];
     for (ti, t) in tiles.iter().enumerate() {
-        let scale_w = cell_w as f64 / t.orig_w.max(1) as f64;
+        let scale_w = max_cell_w as f64 / t.orig_w.max(1) as f64;
         let scale_h = max_cell_img_h as f64 / t.orig_h.max(1) as f64;
         let scale = scale_w.min(scale_h).min(1.0);
-        let tw = ((t.orig_w as f64 * scale).round() as u32).clamp(1, cell_w);
+        let tw = ((t.orig_w as f64 * scale).round() as u32).clamp(1, max_cell_w);
         let th = ((t.orig_h as f64 * scale).round() as u32).clamp(1, max_cell_img_h);
         let r = if (tw, th) == (t.orig_w, t.orig_h) {
-            t.img.to_rgb8()
+            to_rgb_composited(&t.img)
         } else {
-            t.img.resize_exact(tw, th, FilterType::CatmullRom).to_rgb8()
+            to_rgb_composited(&t.img.resize_exact(tw, th, FilterType::CatmullRom))
         };
         let row = ti / (cols as usize);
+        let col = ti % (cols as usize);
         row_heights[row] = row_heights[row].max(th);
+        col_widths[col] = col_widths[col].max(tw);
         resized.push(r);
     }
 
-    let canvas_w = pad * (cols + 1) + cell_w * cols;
+    let canvas_w = pad * (cols + 1) + col_widths.iter().sum::<u32>();
     let canvas_h = pad * (rows + 1) + row_heights.iter().map(|&h| h + bar_h).sum::<u32>();
-    let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([24, 24, 27]));
+    let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb(ALPHA_BG));
+
+    let mut col_x = Vec::with_capacity(cols as usize);
+    let mut x_acc = pad;
+    for &cw in &col_widths {
+        col_x.push(x_acc);
+        x_acc += cw + pad;
+    }
 
     let mut y_cursor = pad;
-    let mut legend: Vec<String> = Vec::with_capacity(tiles.len() + skipped_lines.len());
-    for (r_idx, &rh) in row_heights.iter().enumerate() {
+    let shown = tiles.len();
+    let mut legend: Vec<String> = Vec::with_capacity(shown + skipped_lines.len());
+    let mut tiles_iter = tiles.into_iter().zip(resized);
+    for &rh in &row_heights {
         for c_idx in 0..(cols as usize) {
-            let ti = r_idx * (cols as usize) + c_idx;
-            if ti >= tiles.len() {
+            let Some((t, tile_img)) = tiles_iter.next() else {
                 break;
-            }
-            let x0 = pad + (c_idx as u32) * (cell_w + pad);
-            // Dark header bar for tile badge
-            fill_rect(&mut canvas, x0, y_cursor, cell_w, bar_h, Rgb([39, 39, 42]));
-            let badge = if tiles[ti].changed {
-                format!("#{}*", tiles[ti].idx)
+            };
+            let x0 = col_x[c_idx];
+            let cw = col_widths[c_idx];
+            fill_rect(&mut canvas, x0, y_cursor, cw, bar_h, Rgb([39, 39, 42]));
+            let badge = if t.changed {
+                format!("#{}*", t.idx)
             } else {
-                format!("#{}", tiles[ti].idx)
+                format!("#{}", t.idx)
             };
             draw_text(&mut canvas, x0 + 6, y_cursor + 5, &badge, Rgb([250, 250, 250]));
-            // Blit resized tile below header bar
-            let tile_img = &resized[ti];
-            let ox = x0 + (cell_w.saturating_sub(tile_img.width())) / 2;
+            let ox = x0 + (cw.saturating_sub(tile_img.width())) / 2;
             let oy = y_cursor + bar_h;
-            for py in 0..tile_img.height() {
-                for px in 0..tile_img.width() {
-                    canvas.put_pixel(ox + px, oy + py, *tile_img.get_pixel(px, py));
-                }
-            }
-            let t = &tiles[ti];
+            ::image::imageops::replace(&mut canvas, &tile_img, ox as i64, oy as i64);
             legend.push(format!("#{} {} ({}x{}){}", t.idx, t.display, t.orig_w, t.orig_h, t.diff_note));
             if mem_on {
-                // Record at tile width (never blocks a later full/medium single view from returning full detail).
                 record_img_mem(
                     &t.path,
                     ImgEntry {
@@ -748,7 +811,7 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
                         sent_crop: None,
                         thumb_w: t.thumb_w,
                         thumb_h: t.thumb_h,
-                        thumb_rgb: t.thumb_rgb.clone(),
+                        thumb_rgb: t.thumb_rgb,
                         at: Instant::now(),
                     },
                 );
@@ -758,18 +821,12 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
     }
     legend.extend(skipped_lines);
 
-    let dyn_sheet = DynamicImage::ImageRgb8(canvas);
-    let (encoded, mime_type) = encode_image(&dyn_sheet)?;
+    let (encoded, mime_type) = encode_rgb(&canvas)?;
     let b64 = encode_base64(&encoded);
     let sent_tok = est_tokens(canvas_w, canvas_h);
-    let saved_pct = if total_raw_tok > 0 {
-        ((total_raw_tok as i64 - sent_tok as i64) * 100) / (total_raw_tok as i64)
-    } else {
-        0
-    };
+    let delta = fmt_delta(total_raw_tok, sent_tok);
     let text = format!(
-        "contact sheet ({} shown of {}): {canvas_w}x{canvas_h} (~{sent_tok} vision tok vs ~{total_raw_tok} separate, -{saved_pct}%, {} KB; zoom any tile with op=image path=... detail=full)\n{}",
-        tiles.len(),
+        "contact sheet ({shown} shown of {}): {canvas_w}x{canvas_h} (~{sent_tok} vision tok vs ~{total_raw_tok} separate, {delta}, {} KB; zoom any tile with op=image path=... detail=full)\n{}",
         raw_paths.len(),
         encoded.len().div_ceil(1024),
         legend.join("\n")
@@ -783,7 +840,7 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
             "op": "image",
             "contact_sheet": true,
             "count": raw_paths.len(),
-            "shown": tiles.len(),
+            "shown": shown,
             "sent_width": canvas_w,
             "sent_height": canvas_h,
             "raw_tokens": total_raw_tok,
@@ -969,5 +1026,34 @@ mod tests {
         assert_eq!(r2.structured["unchanged"], true);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portrait_contact_sheets_tight_pack_and_never_bloat_tokens() {
+        clear_img_mem();
+        let dir = tmp("img-portrait-sheet");
+        for i in 1..=3 {
+            write_test_png(&dir.join(format!("m{i}.png")), 390, 844, [(i * 50) as u8, 30, 80], None);
+        }
+        for n in [2usize, 3] {
+            clear_img_mem();
+            let paths: Vec<String> = (1..=n).map(|i| format!("m{i}.png")).collect();
+            let r = invoke(&dir, "image", json!({ "paths": paths }));
+            assert!(!r.is_error, "{}", r.text);
+            let raw = r.structured["raw_tokens"].as_u64().unwrap();
+            let sent = r.structured["sent_tokens"].as_u64().unwrap();
+            assert!(sent < raw, "{n}-up portrait sheet must save tokens: {sent} >= {raw} ({})", r.text);
+            assert!(!r.text.contains("--"), "double minus in {}", r.text);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transparent_png_composites_alpha_cleanly_over_neutral_bg() {
+        let mut rgba = ::image::RgbaImage::from_pixel(32, 32, ::image::Rgba([255, 0, 0, 0]));
+        rgba.put_pixel(1, 1, ::image::Rgba([0, 255, 0, 255]));
+        let rgb = to_rgb_composited(&DynamicImage::ImageRgba8(rgba));
+        assert_eq!(rgb.get_pixel(0, 0).0, ALPHA_BG);
+        assert_eq!(rgb.get_pixel(1, 1).0, [0, 255, 0]);
     }
 }

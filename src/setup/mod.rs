@@ -1177,12 +1177,9 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
-    let exe = match crate::deploy::canonical() {
-        Some(path) => path,
-        None => {
-            eprintln!("qx setup: no cargo bin directory (set CARGO_HOME or USERPROFILE)");
-            return 2;
-        }
+    let Some(exe) = crate::deploy::canonical() else {
+        eprintln!("qx setup: no cargo bin directory (set CARGO_HOME or USERPROFILE)");
+        return 2;
     };
     // Registering a binary that is not there leaves every client with a dead entry.
     if action == Action::Install && !exe.is_file() {

@@ -1203,9 +1203,8 @@ fn capture_from_cap<R: Read + Send + 'static>(
             match r.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let mut b = match shared.data.lock() {
-                        Ok(d) => d,
-                        Err(_) => break,
+                    let Ok(mut b) = shared.data.lock() else {
+                        break;
                     };
                     if shared.closed.load(std::sync::atomic::Ordering::Relaxed) {
                         continue; // keep draining so the writer never blocks, but keep nothing
@@ -2359,7 +2358,7 @@ mod tests {
         prepend_paths(&mut c, &[a.clone(), b.clone()]);
         let path = c.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).expect("PATH set");
         let dirs: Vec<_> = std::env::split_paths(path).collect();
-        assert_eq!(dirs[..2], [a.clone(), b.clone()]);
+        assert_eq!(dirs[..2], [a.clone(), b]);
         // A folder that is also on the inherited PATH appears once, at the front.
         assert_eq!(dirs.iter().filter(|d| **d == a).count(), 1);
     }

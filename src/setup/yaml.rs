@@ -669,9 +669,8 @@ mod tests {
             Edit::Refuse(_)
         ));
         // A Hermes refusal must not tell the user to paste a dsh item.
-        let refusal = match edit_hermes(Some("mcp_servers: {a: {command: c}}\n"), exe, Action::Install) {
-            Edit::Refuse(reason) => reason,
-            _ => panic!("expected a refusal"),
+        let Edit::Refuse(refusal) = edit_hermes(Some("mcp_servers: {a: {command: c}}\n"), exe, Action::Install) else {
+            panic!("expected a refusal");
         };
         assert!(!refusal.contains("- insert:"), "{refusal}");
         assert!(!refusal.contains("QX_CLIENT: dsh"), "{refusal}");
@@ -681,9 +680,8 @@ mod tests {
     #[test]
     fn hermes_install_keeps_the_users_own_keys() {
         let src = "mcp_servers:\n  qx:\n    command: old\n    args:\n      - mcp\n    tools:\n      include:\n        - run\n    enabled: false\n    timeout: 90\n    env:\n      QX_GUARD: safe\n  other:\n    command: x\n";
-        let out = match edit_hermes(Some(src), Path::new(r"C:\q\qx.exe"), Action::Install) {
-            Edit::Changed(t) => t,
-            _ => panic!("expected a change"),
+        let Edit::Changed(out) = edit_hermes(Some(src), Path::new(r"C:\q\qx.exe"), Action::Install) else {
+            panic!("expected a change");
         };
         for keep in ["    tools:\n      include:\n        - run\n", "    enabled: false\n", "    timeout: 90\n", "      QX_GUARD: safe\n", "  other:\n    command: x\n"] {
             assert!(out.contains(keep), "{keep:?} lost:\n{out}");

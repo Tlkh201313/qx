@@ -99,7 +99,7 @@ fn collect_orient(root: &Root, dir: &Path, all: bool, top: usize) -> OrientData 
             })
             .collect()
     };
-    let (buckets, _skipped, _capped) = walk_live(dir, all, Vec::new, |acc, p, _| {
+    let (buckets, _skipped) = walk_files(dir, all, Vec::new, |acc, p, meta| {
         let rel = p
             .strip_prefix(dir)
             .unwrap_or(p)
@@ -108,7 +108,7 @@ fn collect_orient(root: &Root, dir: &Path, all: bool, top: usize) -> OrientData 
         if cache_dirs.iter().any(|c| rel.starts_with(c)) {
             return;
         }
-        let bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let bytes = meta.len();
         let lang = lang_for_orient(p);
         acc.push(FileRec { rel, bytes, lang });
     });

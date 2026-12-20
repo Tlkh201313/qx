@@ -47,7 +47,7 @@ pub(super) fn outline(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let md = fs::metadata(&target)
         .map_err(|e| FsError::io(format!("cannot read \"{raw}\""), e).fb("read"))?;
     if md.is_dir() {
-        return outline_dir(root, &target, filter, limit, max_files, all);
+        return Ok(outline_dir(root, &target, filter, limit, max_files, all));
     }
     let fo = outline_single_file(root, &target, raw, filter, limit)?;
     crate::stats::note_raw(fo.raw_bytes);
@@ -73,7 +73,7 @@ fn outline_dir(
     limit: usize,
     max_files: usize,
     all: bool,
-) -> Result<Reply, FsError> {
+) -> Reply {
     let files = outlinable_files(root, dir, all);
     let mut out = String::new();
     let mut file_objs = Vec::new();
@@ -115,7 +115,7 @@ fn outline_dir(
     } else if truncated {
         let _ = writeln!(out, "[qx] output capped at {shown_files} files; pass a narrower path or pattern");
     }
-    Ok(Reply {
+    Reply {
         text: out.trim_end().to_string(),
         structured: json!({
             "op": "outline",
@@ -128,7 +128,7 @@ fn outline_dir(
         }),
         is_error: false,
         images: Vec::new(),
-    })
+    }
 }
 
 fn outlinable_files(root: &Root, dir: &Path, all: bool) -> Vec<PathBuf> {
@@ -650,6 +650,8 @@ fn collect_symbols(
         let chunk = files.len().div_ceil(threads);
         let scan_ref = &scan_one;
         let parts: Vec<(usize, Vec<SymbolHit>)> = std::thread::scope(|s| {
+            // Collect all spawned handles before joining so chunks execute in parallel.
+            #[allow(clippy::needless_collect)]
             let handles: Vec<_> = files
                 .chunks(chunk)
                 .map(|slice| {
@@ -1024,6 +1026,8 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
         let chunk = files.len().div_ceil(threads);
         let scan_ref = &scan_one;
         let parts: Vec<(usize, Vec<RefHit>)> = std::thread::scope(|s| {
+            // Collect all spawned handles before joining so chunks execute in parallel.
+            #[allow(clippy::needless_collect)]
             let handles: Vec<_> = files
                 .chunks(chunk)
                 .map(|slice| {
@@ -1349,7 +1353,7 @@ pub(super) fn diff_symbols(root: &Root, args: &Value) -> Result<Reply, FsError> 
 }
 
 fn run_git_capture(cwd: &Path, args: &[&str]) -> Result<String, FsError> {
-    let mut c = std::process::Command::new("git");
+    let mut c = std::process::Command::new(crate::resolve::git_exe());
     c.arg("-C")
         .arg(cwd)
         .args(args)

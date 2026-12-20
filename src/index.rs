@@ -14,12 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// One file: its absolute path, its path below the index root with `/` separators, its mtime.
+/// One file: its absolute path, its path below the index root with `/` separators, its mtime and byte size.
 #[derive(Clone)]
 pub struct Entry {
     pub path: PathBuf,
     pub rel: String,
     pub modified: SystemTime,
+    pub len: u64,
 }
 
 #[derive(Clone, Default)]
@@ -42,13 +43,14 @@ impl Snapshot {
         &self.files[start..start + len]
     }
 
-    fn upsert(&mut self, rel: &str, path: PathBuf, modified: SystemTime) {
+    fn upsert(&mut self, rel: &str, path: PathBuf, modified: SystemTime, len: u64) {
         match self.files.binary_search_by(|e| e.rel.as_str().cmp(rel)) {
             Ok(i) => {
                 self.files[i].modified = modified;
+                self.files[i].len = len;
                 self.files[i].path = path;
             }
-            Err(i) => self.files.insert(i, Entry { path, rel: rel.to_string(), modified }),
+            Err(i) => self.files.insert(i, Entry { path, rel: rel.to_string(), modified, len }),
         }
     }
 
@@ -182,9 +184,13 @@ mod imp {
     static REGISTRY: Mutex<Vec<Arc<Mutex<Index>>>> = Mutex::new(Vec::new());
     static BUILDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static BUILT: std::sync::Condvar = std::sync::Condvar::new();
+    /// Roots whose index build failed or exceeded `MAX_WALK_FILES`: skip re-building for 60 s so
+    /// every `note_cwd` does not restart a failing walk that stalls queries in `wait_for_build`.
+    static FAILED_BUILDS: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+    const FAILED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
-    /// A query that arrives while the index of its tree is being built waits for it (up to 2 s): the
-    /// build is the same walk the query would do, and two walks at once take longer than either.
+    /// A query that arrives while the index of its tree is being built waits briefly (up to 750 ms):
+    /// normal repos finish in 35-450 ms, while huge trees should not freeze urgent queries for 2 s.
     fn wait_for_build(root: &Path) -> bool {
         let want = key(root);
         let covers = |k: &String| want == *k || want.strip_prefix(k.as_str()).is_some_and(|r| r.starts_with('\\'));
@@ -192,7 +198,7 @@ mod imp {
         if !building.iter().any(covers) {
             return false;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
         while building.iter().any(covers) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
@@ -325,7 +331,7 @@ mod imp {
                     ADDED | RENAMED_NEW | MODIFIED => match std::fs::symlink_metadata(&full) {
                         Ok(md) if md.file_type().is_file() => {
                             let modified = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                            Arc::make_mut(&mut self.snap).upsert(rel, full, modified);
+                            Arc::make_mut(&mut self.snap).upsert(rel, full, modified, md.len());
                         }
                         Ok(md) if md.file_type().is_dir() && action != MODIFIED && !crate::fsops::vcs_dir_name(comps[last]) => {
                             Arc::make_mut(&mut self.snap).skipped.insert(comps[last].to_string());
@@ -359,7 +365,7 @@ mod imp {
                         }
                     } else if ft.is_file() {
                         let modified = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        Arc::make_mut(&mut self.snap).upsert(rel, full, modified);
+                        Arc::make_mut(&mut self.snap).upsert(rel, full, modified, md.len());
                     }
                 }
                 other => {
@@ -457,15 +463,15 @@ mod imp {
                             }
                         }
                     } else if ft.is_file() {
-                        let modified = match e.metadata().and_then(|m| m.modified()) {
-                            Ok(m) => m,
+                        let (modified, len) = match e.metadata() {
+                            Ok(m) => (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
                             Err(err) if !crate::fsops::walk_lost(&err) => continue, // gone again; its REMOVED follows
                             Err(_) => {
                                 self.broken = true;
                                 return;
                             }
                         };
-                        Arc::make_mut(&mut self.snap).upsert(&child_rel, e.path(), modified);
+                        Arc::make_mut(&mut self.snap).upsert(&child_rel, e.path(), modified, len);
                     }
                 }
             }
@@ -515,7 +521,8 @@ mod imp {
         }
         let (parts, skipped, complete) = crate::fsops::walk_live(root, false, Vec::<Entry>::new, |found, p, meta| {
             let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
-            found.push(Entry { path: p.to_path_buf(), rel, modified: meta.modified() });
+            let (modified, len) = meta.modified_and_len();
+            found.push(Entry { path: p.to_path_buf(), rel, modified, len });
         });
         if !complete {
             return None; // a folder could not be read: a list missing its files would stay wrong
@@ -618,6 +625,13 @@ mod imp {
             return;
         }
         {
+            let mut failed = FAILED_BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+            failed.retain(|(_, at)| at.elapsed() < FAILED_COOLDOWN);
+            if failed.iter().any(|(f, _)| f == &k) {
+                return;
+            }
+        }
+        {
             let mut building = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
             if building.contains(&k) {
                 return;
@@ -634,6 +648,12 @@ mod imp {
                 reg.remove(0);
             }
             reg.push(Arc::new(Mutex::new(index)));
+        } else {
+            let mut failed = FAILED_BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+            if failed.len() >= 32 {
+                failed.remove(0);
+            }
+            failed.push((k, std::time::Instant::now()));
         }
     }
 

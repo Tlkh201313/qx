@@ -41,6 +41,14 @@ fn cache() -> &'static Mutex<HashMap<String, Target>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Cached direct `git.exe` (skips Windows `cmd\git.exe` shim + double process/AV scan).
+pub fn git_exe() -> PathBuf {
+    match resolve("git", None) {
+        Target::Direct { exe, prefix } if prefix.is_empty() => exe,
+        _ => PathBuf::from("git"),
+    }
+}
+
 pub fn resolve(program: &str, cwd: Option<&Path>) -> Target {
     if program.contains(['\\', '/']) || Path::new(program).is_absolute() {
         // Relative to the call's cwd, so the answer is not cacheable by name.

@@ -208,7 +208,7 @@ fn key_of(rel: &str, cmd: &str) -> String {
 // ------------------------------------------------------------- fingerprint
 
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut c = Command::new("git");
+    let mut c = Command::new(crate::resolve::git_exe());
     // No index lock: this status must never make the agent's own git command fail.
     c.arg("-C")
         .arg(root)
