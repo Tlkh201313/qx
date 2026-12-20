@@ -338,7 +338,7 @@ fn claude_plugin_hooks_section() {
 
 fn claude_plugin_hooks_report(claude_dir: &Path) -> Vec<String> {
     use serde_json::Value;
-    let mut findings: Vec<String> = Vec::new();
+    let mut findings = HookScan::default();
     let mut seen_files = std::collections::HashSet::new();
 
     let installed_path = claude_dir.join("plugins").join("installed_plugins.json");
@@ -346,12 +346,13 @@ fn claude_plugin_hooks_report(claude_dir: &Path) -> Vec<String> {
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(&t)).ok());
 
+    let settings = std::fs::read_to_string(claude_dir.join("settings.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(&t)).ok());
+
     if let Some(plugins_map) = installed_doc.as_ref().and_then(|d| d["plugins"].as_object()) {
         // Respect `enabledPlugins` from settings.json when present; otherwise scan all installed entries.
-        let enabled_map = std::fs::read_to_string(claude_dir.join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(&t)).ok())
-            .and_then(|d| d.get("enabledPlugins").and_then(Value::as_object).cloned());
+        let enabled_map = settings.as_ref().and_then(|d| d.get("enabledPlugins").and_then(Value::as_object));
         let mut active: Vec<(String, PathBuf)> = Vec::new();
         let mut seen_roots = std::collections::HashSet::new();
         for (id, installs) in plugins_map {
@@ -393,18 +394,34 @@ fn claude_plugin_hooks_report(claude_dir: &Path) -> Vec<String> {
         }
     }
 
-    if findings.is_empty() {
-        return Vec::new();
+    // The user's own hooks can select qx too; their shell form is `claude_hooks_section`'s report.
+    if let Some(events) = settings.as_ref().and_then(|d| d.get("hooks").and_then(Value::as_object)) {
+        let mut user = HookScan::default();
+        scan_hook_events(events, "settings.json", &mut user);
+        findings.on_qx.extend(user.on_qx);
     }
-    findings.sort();
-    let mut lines = vec![
-        "[claude plugin hooks]".to_string(),
-        format!(
+
+    let HookScan { mut sync_shell, mut on_qx } = findings;
+    let mut lines = Vec::new();
+    if !sync_shell.is_empty() {
+        sync_shell.sort();
+        lines.push("[claude plugin hooks]".to_string());
+        lines.push(format!(
             "  {} synchronous shell-form plugin hook(s) start Git Bash on every matching call (consider exec-form `args` or `\"async\": true`):",
-            findings.len()
-        ),
-    ];
-    lines.extend(findings.into_iter().take(12));
+            sync_shell.len()
+        ));
+        lines.extend(sync_shell.into_iter().take(12));
+    }
+    if !on_qx.is_empty() {
+        on_qx.sort();
+        on_qx.dedup();
+        lines.push("[claude hooks on qx]".to_string());
+        lines.push(format!(
+            "  {} synchronous hook(s) run on every qx call; a PostToolUse one can replace qx's reply (exclude qx in its matcher, e.g. `mcp__(?!qx__).*`):",
+            on_qx.len()
+        ));
+        lines.extend(on_qx.into_iter().take(12));
+    }
     lines
 }
 
@@ -412,7 +429,7 @@ fn scan_plugin_root(
     plugin_root: &Path,
     label_prefix: &str,
     seen_files: &mut std::collections::HashSet<String>,
-    findings: &mut Vec<String>,
+    findings: &mut HookScan,
 ) {
     use serde_json::Value;
     let manifest = plugin_root.join(".claude-plugin").join("plugin.json");
@@ -466,7 +483,7 @@ fn scan_hook_file(
     file: &Path,
     label_file: &str,
     seen_files: &mut std::collections::HashSet<String>,
-    findings: &mut Vec<String>,
+    findings: &mut HookScan,
 ) {
     let key = file.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
     if !seen_files.insert(key) {
@@ -484,16 +501,20 @@ fn scan_hook_file(
 fn scan_hook_events(
     events: &serde_json::Map<String, serde_json::Value>,
     label_file: &str,
-    findings: &mut Vec<String>,
+    findings: &mut HookScan,
 ) {
     for (event, groups) in events {
         let Some(groups) = groups.as_array() else { continue };
+        let tool_event = matches!(event.as_str(), "PreToolUse" | "PostToolUse");
         for group in groups {
             let matcher = group["matcher"].as_str().unwrap_or("");
             let Some(hooks) = group["hooks"].as_array() else { continue };
             for hook in hooks {
                 if hook.get("async").and_then(serde_json::Value::as_bool) == Some(true) {
                     continue;
+                }
+                if tool_event && matcher_selects_qx(matcher) {
+                    findings.on_qx.push(format!("  {label_file} {event}[{matcher}]"));
                 }
                 if hook.get("args").and_then(serde_json::Value::as_array).is_some() {
                     continue;
@@ -510,10 +531,36 @@ fn scan_hook_events(
                 } else {
                     cmd.to_string()
                 };
-                findings.push(format!("  {label_file} {event}[{matcher}]: {short}"));
+                findings.sync_shell.push(format!("  {label_file} {event}[{matcher}]: {short}"));
             }
         }
     }
+}
+
+/// What a scan of Claude Code hook files found.
+#[derive(Default)]
+struct HookScan {
+    /// Synchronous shell-form hooks: each starts Git Bash on every matching call.
+    sync_shell: Vec<String>,
+    /// Synchronous tool hooks whose matcher selects qx's tools: each adds its run time to every
+    /// qx call, and a PostToolUse one can replace qx's reply (context-mode swaps any MCP reply over
+    /// 4 KB for a search pointer, which sends the model back to its native Read).
+    on_qx: Vec<String>,
+}
+
+/// Whether a Claude Code hook matcher selects qx's MCP tools. Claude Code reads "" and "*" as every
+/// tool, a plain `A|B` list as exact names, and anything else as a JavaScript regex. A regex the
+/// `regex` crate cannot compile (a look-ahead such as `mcp__(?!qx__).*`, the usual way to exclude
+/// qx) counts as not selecting it.
+fn matcher_selects_qx(matcher: &str) -> bool {
+    const QX_TOOLS: [&str; 2] = ["mcp__qx__run", "mcp__qx__fs"];
+    if matcher.is_empty() || matcher == "*" {
+        return true;
+    }
+    if matcher.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '|') {
+        return matcher.split('|').any(|name| QX_TOOLS.contains(&name));
+    }
+    regex::Regex::new(matcher).is_ok_and(|re| QX_TOOLS.iter().any(|t| re.is_match(t)))
 }
 
 fn collect_plugin_roots(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -1040,6 +1087,27 @@ mod tests {
     }
 
     #[test]
+    fn a_hook_matcher_selects_qx_the_way_claude_code_reads_it() {
+        for (matcher, selects) in [
+            ("", true),
+            ("*", true),
+            (".*", true),
+            ("mcp__.*", true),
+            ("mcp__qx__fs", true),
+            ("Bash|mcp__qx__run", true),
+            // A plain list is exact names, not a substring regex.
+            ("mcp__qx|Read", false),
+            ("Bash|mcp__graft__|Read|Grep|Glob", false),
+            ("Notebook.*", false),
+            // Look-aheads are how a matcher excludes qx; this crate cannot compile them.
+            ("^(Bash|mcp__(?!qx__).*)$", false),
+            ("^(?!mcp__qx__|Read$|Grep$)", false),
+        ] {
+            assert_eq!(matcher_selects_qx(matcher), selects, "{matcher}");
+        }
+    }
+
+    #[test]
     fn plugin_and_gemini_hook_reports_flag_sync_shell_and_duplicates() {
         let tmp = std::env::temp_dir().join(format!("qx-doc-hooks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1112,11 +1180,21 @@ mod tests {
         std::fs::write(plugins_dir.join("installed_plugins.json"), installed.to_string()).unwrap();
         std::fs::write(
             tmp.join("settings.json"),
-            r#"{"enabledPlugins":{"remember@mkt":true,"context-mode@mkt":true,"inline-plug@mkt":true,"disabled@mkt":false}}"#,
+            r#"{"enabledPlugins":{"remember@mkt":true,"context-mode@mkt":true,"inline-plug@mkt":true,"disabled@mkt":false},
+                "hooks":{"PostToolUse":[
+                    {"matcher":"mcp__.*","hooks":[{"type":"command","command":"C:/swap.exe","args":["x"]}]},
+                    {"matcher":"^(Bash|mcp__(?!qx__).*)$","hooks":[{"type":"command","command":"C:/spared.exe","args":["x"]}]}
+                ]}}"#,
         )
         .unwrap();
 
         let report = claude_plugin_hooks_report(&tmp).join("\n");
+        // Every sync tool hook whose matcher takes qx's tools is named, the user's own included;
+        // an async one and one whose matcher excludes qx are not.
+        assert!(report.contains("[claude hooks on qx]\n  2 synchronous hook(s) run on every qx call"), "{report}");
+        assert!(report.contains("remember@mkt/hooks/hooks.json PostToolUse[*]"), "{report}");
+        assert!(report.contains("settings.json PostToolUse[mcp__.*]"), "{report}");
+        assert!(!report.contains("(?!qx__).*)$]"), "{report}");
         assert!(report.contains("3 synchronous shell-form plugin hook(s)"), "{report}");
         assert!(report.contains("bash slow.sh"), "{report}");
         assert!(report.contains("node cm-hook.mjs"), "{report}");

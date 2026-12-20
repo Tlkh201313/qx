@@ -3497,12 +3497,22 @@ fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
         d.deny("inline code can upload credentials to the network");
     }
     // A call that runs a command line is judged as that line; a call that deletes, by the path it is given.
-    const SPAWN: &[&str] = &["system", "subprocess", "child_process", "execsync", "exec", "popen", "spawn", "shell_exec", "passthru"];
+    const SPAWN: &[&str] = &[
+        "system", "subprocess", "child_process", "execsync", "exec", "popen", "spawn", "posix_spawn", "shell_exec", "passthru",
+    ];
     const DELETE: &[&str] = &["rmtree", "rmsync", "rmdirsync", "unlink", "rm_rf", "rm_r", "rmdir", "os.remove", "remove_dir_all", "rimraf"];
     let (mut spawn, mut deletes) = (false, l.contains("rm -rf") || l.contains("del /f"));
     for (marks, runs) in [(SPAWN, true), (DELETE, false)] {
         for mk in marks {
             for (i, _) in l.match_indices(mk) {
+                // A spawn call starts a word: `filesystem`, `ctx_execute` and `cursor.execute(` name no
+                // process. Delete marks keep matching anywhere; they guard protected paths.
+                if runs
+                    && (l[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                        || (*mk == "exec" && l[i + mk.len()..].starts_with("ut")))
+                {
+                    continue;
+                }
                 let Some(lits) = call_literals(&text[i + mk.len()..]) else { continue };
                 if runs {
                     spawn = true;
@@ -5804,6 +5814,28 @@ mod tests {
             r#"node -e "require('fs').rmSync('dist', {recursive: true})""#,
         ] {
             assert!(!denied(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn only_a_real_spawn_call_warns_that_inline_code_spawns() {
+        let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        let warns = |c: &str| check(c).reasons.iter().any(|r| r.contains("spawns a subprocess"));
+        for spawn in [
+            r#"python -c "import os; os.system('echo hi')""#,
+            r#"python -c "import subprocess; subprocess.run(['git','status'])""#,
+            r#"python -c "import os; os.posix_spawn('/bin/echo', ['echo'], {})""#,
+            r#"node -e "require('child_process').execSync('git status')""#,
+            r#"node -e "const {exec}=require('x'); exec('ls')""#,
+        ] {
+            assert!(warns(spawn), "{spawn}");
+        }
+        for quiet in [
+            r#"python -c "print('mcp__ctx_execute')""#,
+            r#"python -c "import sqlite3; c=sqlite3.connect('a.db'); c.execute('select 1')""#,
+            r#"python -c "print('filesystem', 'ecosystem')""#,
+        ] {
+            assert!(!warns(quiet), "{quiet}: {:?}", check(quiet).reasons);
         }
     }
 

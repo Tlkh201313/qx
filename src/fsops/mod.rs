@@ -46,11 +46,6 @@ pub(crate) use outline::{
 use tests::{invoke, tmp};
 
 const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
-
-/// The current client's name for one of its own tools, for messages shaped `the native {} tool`.
-fn native(n: Native) -> &'static str {
-    current().native(n)
-}
 const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EDIT_BYTES: usize = 1024 * 1024;
 const MAX_GREP_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -132,21 +127,41 @@ impl FsError {
         Self::new("FS_IO", format!("{}: {error}", message.into()))
     }
 
+    /// Whether a native tool does what qx refused here. Any other error (a missing path, an ambiguous
+    /// `old_string`, a write before a read) fails the same way in the native tool, so the reply names
+    /// the fix instead of a detour that costs the model a second failed call.
+    fn native_can_help(&self) -> bool {
+        matches!(
+            self.code,
+            "FS_OUTSIDE_WORKSPACE"
+                | "FS_PROTECTED"
+                | "FS_SYMLINK"
+                | "FS_BINARY"
+                | "FS_TOO_LARGE"
+                | "FS_ENCODING"
+                | "FS_IMAGE"
+                | "FS_UNSUPPORTED"
+                | "FS_IO"
+        )
+    }
+
     fn reply(&self, op: &str) -> Reply {
-        // The pointer must name a tool this client actually has.
-        let fallback = match Native::from_name(self.fallback) {
-            Some(n) => format!("the native {} tool", current().native(n)),
-            None => "the native tool for this operation".to_string(),
+        let text = if self.native_can_help() {
+            // The pointer must name a tool this client actually has.
+            let fallback = match Native::from_name(self.fallback) {
+                Some(n) => format!("the native {} tool", current().native(n)),
+                None => "the native tool for this operation".to_string(),
+            };
+            format!("Error: {}\n[qx] code: {}; fallback: use {fallback}.", self.text(), self.code)
+        } else {
+            format!("Error: {}\n[qx] code: {}", self.text(), self.code)
         };
         Reply {
-            text: format!(
-                "Error: {}\n[qx] code: {}; fallback: use {}.",
-                self.text(), self.code, fallback
-            ),
+            text,
             structured: json!({
                 "op": op,
                 "code": self.code,
-                "fallback": self.fallback,
+                "fallback": self.native_can_help().then_some(self.fallback),
             }),
             is_error: true,
             images: Vec::new(),
