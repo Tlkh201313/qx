@@ -1526,11 +1526,27 @@ pub(crate) fn git_ignores_dir(root: &Path, rel: &str) -> Option<bool> {
 /// Empty when git is missing, `root` is no repository, `root` is itself ignored (it was asked for by
 /// name), or git takes over three seconds. A fresh process reuses the answer saved on disk while nothing
 /// it rests on has changed (`ignored_dirs_cached`).
+fn ignored_cache_key(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let norm = s.replace('\\', "/");
+    let norm = norm.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        PathBuf::from(norm.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(norm)
+    }
+}
+
 pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
     const FRESH: std::time::Duration = std::time::Duration::from_secs(30);
+    let key = ignored_cache_key(root);
     let check_cache = || -> Option<IgnoredDirs> {
         let cache = IGNORED_CACHE.lock().ok()?;
-        cache.iter().find(|(p, at, _)| p == root && at.elapsed() < FRESH).map(|(_, _, hit)| hit.clone())
+        cache.iter().find(|(p, at, _)| *p == key && at.elapsed() < FRESH).map(|(_, _, hit)| hit.clone())
     };
     if let Some(hit) = check_cache() {
         return hit;
@@ -1546,7 +1562,7 @@ pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
     }
     let _guard = {
         let mut inflight = IGNORED_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        while inflight.iter().any(|p| p == root) {
+        while inflight.contains(&key) {
             inflight = IGNORED_WAKE.wait(inflight).unwrap_or_else(|e| e.into_inner());
             drop(inflight);
             if let Some(hit) = check_cache() {
@@ -1554,19 +1570,19 @@ pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
             }
             inflight = IGNORED_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         }
-        inflight.push(root.to_path_buf());
-        InflightGuard(root.to_path_buf())
+        inflight.push(key.clone());
+        InflightGuard(key.clone())
     };
     if let Some(hit) = check_cache() {
         return hit;
     }
     let found: IgnoredDirs = std::sync::Arc::new(ignored_dirs_cached(root, ignored_cache_dir().as_deref()));
     if let Ok(mut cache) = IGNORED_CACHE.lock() {
-        cache.retain(|(p, at, _)| p != root && at.elapsed() < FRESH);
+        cache.retain(|(p, at, _)| *p != key && at.elapsed() < FRESH);
         if cache.len() >= 8 {
             cache.remove(0);
         }
-        cache.push((root.to_path_buf(), Instant::now(), found.clone()));
+        cache.push((key, Instant::now(), found.clone()));
     }
     found
 }

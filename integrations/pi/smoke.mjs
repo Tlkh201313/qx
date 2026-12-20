@@ -94,6 +94,17 @@ try {
   const grep = await bridge.call("fs", { op: "grep", cwd: dir, pattern: "arr[0]", literal: true });
   assert.ok(!grep.isError, `literal grep failed: ${grep.text}`);
   assert.match(grep.text, /arr\[0\] = 1;/);
+
+  // `op: "image"` returns an MCP image block through the bridge (not silently stripped).
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+    "base64",
+  );
+  writeFileSync(join(dir, "dot.png"), tinyPng);
+  const img = await bridge.call("fs", { op: "image", cwd: dir, path: "dot.png" });
+  assert.ok(!img.isError, `image failed: ${img.text}`);
+  assert.equal(img.images?.length, 1, "bridge must forward MCP image blocks");
+  assert.equal(img.images[0].mimeType, "image/png");
   console.log("pi bridge ok");
 } finally {
   bridge.close();

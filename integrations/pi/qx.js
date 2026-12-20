@@ -147,10 +147,10 @@ export default function (pi) {
       description,
       parameters,
       async execute(toolCallId, params, signal) {
-        const { text, isError, structured } = await bridge.call(tool, params ?? {}, signal);
+        const { text, images, isError, structured } = await bridge.call(tool, params ?? {}, signal);
         if (isError) throw new Error(text || `qx ${tool} failed`);
         return {
-          content: [{ type: "text", text: text || "(no output)" }],
+          content: [{ type: "text", text: text || "(no output)" }, ...(images ?? [])],
           details: structured ?? {},
         };
       },

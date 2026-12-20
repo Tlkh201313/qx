@@ -34,12 +34,46 @@ struct ImgEntry {
     version: Version,
     orig_w: u32,
     orig_h: u32,
+    full_pixel_hash: u64,
     sent_max_edge: u32,
     sent_crop: Option<[u32; 4]>,
     thumb_w: u32,
     thumb_h: u32,
     thumb_rgb: Vec<u8>,
     at: Instant,
+}
+
+thread_local! {
+    static BATCH_IMG_CAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scoped flag set by `run_batch` once 8 images are queued so an auto-routed `read` on a 9th image
+/// fails/skips cleanly before touching `IMG_MEM`.
+pub(super) struct BatchImageCapGuard(bool);
+impl BatchImageCapGuard {
+    pub(super) fn set(capped: bool) -> Self {
+        let prev = BATCH_IMG_CAPPED.with(|c| c.replace(capped));
+        Self(prev)
+    }
+}
+impl Drop for BatchImageCapGuard {
+    fn drop(&mut self) {
+        BATCH_IMG_CAPPED.with(|c| c.set(self.0));
+    }
+}
+
+fn fnv1a_pixels(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn hash_full_pixels(img: &DynamicImage) -> u64 {
+    let rgb = to_rgb_composited(img);
+    fnv1a_pixels(rgb.as_raw())
 }
 
 fn img_mem() -> &'static Mutex<HashMap<PathBuf, ImgEntry>> {
@@ -181,7 +215,15 @@ fn make_thumb(img: &DynamicImage) -> (u32, u32, Vec<u8>) {
     (tw, th, rgb.into_raw())
 }
 
-fn compute_diff(prev: &ImgEntry, cur_tw: u32, cur_th: u32, cur_rgb: &[u8], orig_w: u32, orig_h: u32) -> Option<DiffInfo> {
+fn compute_diff(
+    prev: &ImgEntry,
+    cur_tw: u32,
+    cur_th: u32,
+    cur_rgb: &[u8],
+    orig_w: u32,
+    orig_h: u32,
+    cur_pixel_hash: u64,
+) -> Option<DiffInfo> {
     if prev.orig_w != orig_w || prev.orig_h != orig_h || prev.thumb_w != cur_tw || prev.thumb_h != cur_th {
         return None;
     }
@@ -212,8 +254,12 @@ fn compute_diff(prev: &ImgEntry, cur_tw: u32, cur_th: u32, cur_rgb: &[u8], orig_
             }
         }
     }
-    if exact_diff == 0 {
+    if exact_diff == 0 && prev.full_pixel_hash == cur_pixel_hash {
         return Some(DiffInfo { changed_pct: 0.0, exact_same: true, bbox: None });
+    }
+    if exact_diff == 0 {
+        // Fine sub-pixel change lost in 512px downscale: never falsely claim identical pixels.
+        return Some(DiffInfo { changed_pct: 0.1, exact_same: false, bbox: None });
     }
     let bbox = if sig_diff > 0 && max_x >= min_x && max_y >= min_y {
         let sx = orig_w as f64 / cur_tw as f64;
@@ -334,6 +380,12 @@ pub(super) fn view_single_loaded(
         )
         .fb("read"));
     }
+    if BATCH_IMG_CAPPED.with(std::cell::Cell::get) {
+        return Err(FsError::new(
+            "FS_BATCH_IMAGE_CAP",
+            format!("skipped \"{raw}\": batch image cap (8) reached; request remaining images in another call"),
+        ));
+    }
     let (max_edge, detail_diff) = parse_max_edge(args, DEFAULT_MAX_EDGE)?;
     let explicit_crop = parse_crop(args)?;
     let diff_crop = bool_arg(args, "diff_crop", false) || detail_diff;
@@ -380,6 +432,7 @@ pub(super) fn view_single_loaded(
         .map_err(|e| FsError::new("FS_IMAGE", format!("cannot decode image \"{raw}\": {e}")).fb("read"))?;
     let (orig_w, orig_h) = decoded.dimensions();
     let raw_tok = est_tokens(orig_w, orig_h);
+    let full_pixel_hash = hash_full_pixels(&decoded);
     let (thumb_w, thumb_h, thumb_rgb) = make_thumb(&decoded);
 
     // Compare against prior view of the same path (if overwritten on disk).
@@ -388,7 +441,7 @@ pub(super) fn view_single_loaded(
         map.get(path)
             .filter(|p| p.at.elapsed() < IMG_MEM_IDLE)
             .and_then(|p| {
-                let d = compute_diff(p, thumb_w, thumb_h, &thumb_rgb, orig_w, orig_h)?;
+                let d = compute_diff(p, thumb_w, thumb_h, &thumb_rgb, orig_w, orig_h, full_pixel_hash)?;
                 Some((d, p.sent_max_edge, p.sent_crop))
             })
     };
@@ -403,6 +456,7 @@ pub(super) fn view_single_loaded(
                         version,
                         orig_w,
                         orig_h,
+                        full_pixel_hash,
                         sent_max_edge: prev_edge,
                         sent_crop: prev_crop,
                         thumb_w,
@@ -465,7 +519,7 @@ pub(super) fn view_single_loaded(
     };
     let (cw, ch) = cropped.dimensions();
     // Explicit or diff crop keeps native sharpness up to FULL_MAX_EDGE unless user passed max_edge.
-    let effective_edge = if active_crop.is_some() && args.get("max_edge").is_none() {
+    let effective_edge = if active_crop.is_some() && args.get("max_edge").is_none_or(Value::is_null) {
         FULL_MAX_EDGE
     } else {
         max_edge
@@ -482,13 +536,23 @@ pub(super) fn view_single_loaded(
     let delta = fmt_delta(raw_tok, sent_tok);
 
     if mem_on {
+        // Explicit crops record `effective_edge` so repeat crops stub; auto diff-crops store 0 so
+        // a later full view is never stubbed. Native-res full views satisfy any higher detail tier.
+        let stored_edge = if auto_cropped {
+            0
+        } else if active_crop.is_none() && orig_w.max(orig_h) <= effective_edge {
+            FULL_MAX_EDGE
+        } else {
+            effective_edge
+        };
         record_img_mem(
             path,
             ImgEntry {
                 version,
                 orig_w,
                 orig_h,
-                sent_max_edge: if active_crop.is_none() { effective_edge } else { 0 },
+                full_pixel_hash,
+                sent_max_edge: stored_edge,
                 sent_crop: explicit_crop,
                 thumb_w,
                 thumb_h,
@@ -572,7 +636,9 @@ struct Tile {
     version: Version,
     orig_w: u32,
     orig_h: u32,
-    img: DynamicImage,
+    full_pixel_hash: u64,
+    prev_edge: u32,
+    img: Option<DynamicImage>,
     thumb_w: u32,
     thumb_h: u32,
     thumb_rgb: Vec<u8>,
@@ -587,7 +653,13 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
             raw_paths.len()
         )));
     }
-    let (sheet_edge, _) = parse_max_edge(args, 1440)?;
+    let (sheet_edge, detail_diff) = parse_max_edge(args, 1440)?;
+    if args.get("crop").is_some_and(|v| !v.is_null()) || bool_arg(args, "diff_crop", false) || detail_diff {
+        return Err(FsError::arg(
+            "crop, diff_crop, and detail=\"diff\" apply to a single image path, not a multi-image contact sheet",
+        ));
+    }
+    let has_max_edge = args.get("max_edge").is_some_and(|v| !v.is_null());
     let sheet_w = sheet_edge.clamp(512, FULL_MAX_EDGE);
     let changed_only = bool_arg(args, "changed_only", false);
     let fresh = bool_arg(args, "fresh", false);
@@ -635,17 +707,21 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
         let (orig_w, orig_h) = decoded.dimensions();
         let raw_tok = est_tokens(orig_w, orig_h);
         total_raw_tok += raw_tok;
+        let full_pixel_hash = hash_full_pixels(&decoded);
         let (thumb_w, thumb_h, thumb_rgb) = make_thumb(&decoded);
 
         let diff = {
             let map = img_mem().lock().unwrap_or_else(|e| e.into_inner());
             map.get(&path)
                 .filter(|p| p.at.elapsed() < IMG_MEM_IDLE)
-                .and_then(|p| compute_diff(p, thumb_w, thumb_h, &thumb_rgb, orig_w, orig_h))
+                .and_then(|p| {
+                    let d = compute_diff(p, thumb_w, thumb_h, &thumb_rgb, orig_w, orig_h, full_pixel_hash)?;
+                    Some((d, p.sent_max_edge, p.sent_crop))
+                })
         };
 
-        let (changed, diff_note) = match diff {
-            Some(ref d) if d.exact_same => {
+        let (changed, diff_note, prev_edge) = match diff {
+            Some((ref d, prev_edge, prev_crop)) if d.exact_same => {
                 if changed_only && !fresh {
                     if mem_on {
                         record_img_mem(
@@ -654,8 +730,9 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
                                 version,
                                 orig_w,
                                 orig_h,
-                                sent_max_edge: 0,
-                                sent_crop: None,
+                                full_pixel_hash,
+                                sent_max_edge: prev_edge,
+                                sent_crop: prev_crop,
                                 thumb_w,
                                 thumb_h,
                                 thumb_rgb,
@@ -666,14 +743,23 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
                     skipped_lines.push(format!("#{} {display} ({orig_w}x{orig_h}) [0.0% diff, skipped]", i + 1));
                     continue;
                 }
-                (false, " [unchanged]".to_string())
+                (false, " [unchanged]".to_string(), prev_edge)
             }
-            Some(ref d) => {
+            Some((ref d, _, _)) => {
                 let bb = d.bbox.map_or(String::new(), |[x, y, w, h]| format!(" bbox=[{x},{y},{w},{h}]"));
-                (true, format!(" [diff {:.1}%{bb}]", d.changed_pct))
+                (true, format!(" [diff {:.1}%{bb}]", d.changed_pct), 0)
             }
-            None if prev_same_bytes.is_some() => (false, " [unchanged]".to_string()),
-            None => (false, String::new()),
+            None if prev_same_bytes.is_some() => (false, " [unchanged]".to_string(), 0),
+            None => (false, String::new(), 0),
+        };
+
+        // Pre-cap huge 4K/8K screenshots to `FULL_MAX_EDGE` immediately so holding up to 9 tiles
+        // never keeps 9 full-resolution RGBA buffers live in RAM at once.
+        let bounded = if orig_w.max(orig_h) > FULL_MAX_EDGE {
+            let (bw, bh) = fit_dims(orig_w, orig_h, FULL_MAX_EDGE);
+            decoded.resize_exact(bw, bh, FilterType::Triangle)
+        } else {
+            decoded
         };
 
         tiles.push(Tile {
@@ -683,7 +769,9 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
             version,
             orig_w,
             orig_h,
-            img: decoded,
+            full_pixel_hash,
+            prev_edge,
+            img: Some(bounded),
             thumb_w,
             thumb_h,
             thumb_rgb,
@@ -724,10 +812,11 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
     let pad: u32 = 8;
     let bar_h: u32 = 18;
     let max_cell_w: u32 = ((sheet_w.saturating_sub(pad * (cols + 1))) / cols).max(64);
-    let explicit_hi = args.get("max_edge").is_some()
+    let explicit_hi = (has_max_edge && sheet_edge > 1440)
         || opt_str(args, "detail").is_some_and(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "high" | "full"));
+    let max_sheet_h: u32 = if has_max_edge { sheet_w } else { FULL_MAX_EDGE };
     let row_cap: u32 = if explicit_hi {
-        FULL_MAX_EDGE
+        max_sheet_h
     } else {
         match rows {
             1 => 640,
@@ -735,25 +824,27 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
             _ => 360,
         }
     };
-    let max_cell_img_h: u32 = ((FULL_MAX_EDGE.saturating_sub(pad * (rows + 1) + bar_h * rows)) / rows)
+    let max_cell_img_h: u32 = ((max_sheet_h.saturating_sub(pad * (rows + 1) + bar_h * rows)) / rows)
         .min(row_cap)
         .max(64);
 
-    // Resize each tile preserving aspect ratio, then tight-pack column widths so narrow/portrait
-    // screenshots never waste vision tokens on empty dark margins.
+    // Resize each tile preserving aspect ratio (dropping each source buffer immediately), then
+    // tight-pack column widths so narrow/portrait screenshots never waste tokens on empty margins.
     let mut resized: Vec<RgbImage> = Vec::with_capacity(tiles.len());
     let mut row_heights = vec![0u32; rows as usize];
     let mut col_widths = vec![48u32; cols as usize];
-    for (ti, t) in tiles.iter().enumerate() {
+    for (ti, t) in tiles.iter_mut().enumerate() {
+        let img = t.img.take().expect("tile image present");
         let scale_w = max_cell_w as f64 / t.orig_w.max(1) as f64;
         let scale_h = max_cell_img_h as f64 / t.orig_h.max(1) as f64;
         let scale = scale_w.min(scale_h).min(1.0);
         let tw = ((t.orig_w as f64 * scale).round() as u32).clamp(1, max_cell_w);
         let th = ((t.orig_h as f64 * scale).round() as u32).clamp(1, max_cell_img_h);
-        let r = if (tw, th) == (t.orig_w, t.orig_h) {
-            to_rgb_composited(&t.img)
+        let (iw, ih) = img.dimensions();
+        let r = if (tw, th) == (iw, ih) {
+            to_rgb_composited(&img)
         } else {
-            to_rgb_composited(&t.img.resize_exact(tw, th, FilterType::CatmullRom))
+            to_rgb_composited(&img.resize_exact(tw, th, FilterType::CatmullRom))
         };
         let row = ti / (cols as usize);
         let col = ti % (cols as usize);
@@ -796,13 +887,15 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
             ::image::imageops::replace(&mut canvas, &tile_img, ox as i64, oy as i64);
             legend.push(format!("#{} {} ({}x{}){}", t.idx, t.display, t.orig_w, t.orig_h, t.diff_note));
             if mem_on {
+                let tile_edge = tile_img.width().max(tile_img.height());
                 record_img_mem(
                     &t.path,
                     ImgEntry {
                         version: t.version,
                         orig_w: t.orig_w,
                         orig_h: t.orig_h,
-                        sent_max_edge: tile_img.width().max(tile_img.height()),
+                        full_pixel_hash: t.full_pixel_hash,
+                        sent_max_edge: t.prev_edge.max(tile_edge),
                         sent_crop: None,
                         thumb_w: t.thumb_w,
                         thumb_h: t.thumb_h,
@@ -1045,5 +1138,46 @@ mod tests {
         let rgb = to_rgb_composited(&DynamicImage::ImageRgba8(rgba));
         assert_eq!(rgb.get_pixel(0, 0).0, ALPHA_BG);
         assert_eq!(rgb.get_pixel(1, 1).0, [0, 255, 0]);
+    }
+
+    #[test]
+    fn one_pixel_edit_never_false_stubs_and_repeat_crop_and_sheet_guards_work() {
+        let dir = tmp("img-review-fixes");
+        let file = dir.join("hi.png");
+        write_test_png(&file, 1600, 1200, [20, 20, 25], None);
+
+        let r1 = invoke(&dir, "image", json!({ "path": "hi.png" }));
+        assert_eq!(r1.images.len(), 1);
+
+        // 1-pixel change at 1600x1200 averages to 0 in a 512px Triangle thumb, yet full pixel hash catches it.
+        write_test_png(&file, 1600, 1200, [20, 20, 25], Some((100, 100, 1, 1, [24, 24, 29])));
+        let r2 = invoke(&dir, "image", json!({ "path": "hi.png" }));
+        assert!(!r2.is_error, "{}", r2.text);
+        assert_eq!(r2.images.len(), 1, "1-pixel change must not false-stub: {}", r2.text);
+
+        // Repeat explicit crop hits unchanged stub.
+        let c1 = invoke(&dir, "image", json!({ "path": "hi.png", "crop": [10, 10, 200, 200] }));
+        assert_eq!(c1.images.len(), 1);
+        let c2 = invoke(&dir, "image", json!({ "path": "hi.png", "crop": [10, 10, 200, 200] }));
+        assert!(c2.images.is_empty() && c2.structured["unchanged"] == true, "repeat crop must stub: {}", c2.text);
+
+        // JSON null offset/limit on `op=read` still auto-routes to image op.
+        let rn = invoke(&dir, "read", json!({ "path": "hi.png", "offset": null, "limit": null, "fresh": true }));
+        assert!(!rn.is_error && rn.images.len() == 1, "{}", rn.text);
+
+        // Contact sheet rejects crop/diff_crop and respects small max_edge without height bloat.
+        let file2 = dir.join("hi2.png");
+        write_test_png(&file2, 390, 844, [30, 40, 50], None);
+        let file3 = dir.join("hi3.png");
+        write_test_png(&file3, 390, 844, [40, 50, 60], None);
+        let file4 = dir.join("hi4.png");
+        write_test_png(&file4, 390, 844, [50, 60, 70], None);
+        let bad = invoke(&dir, "image", json!({ "paths": ["hi.png", "hi2.png"], "crop": [0, 0, 50, 50] }));
+        assert!(bad.is_error, "contact sheet must reject crop");
+        let small = invoke(&dir, "image", json!({ "paths": ["hi.png", "hi2.png", "hi3.png", "hi4.png"], "max_edge": 768, "fresh": true }));
+        assert!(!small.is_error, "{}", small.text);
+        assert!(small.structured["sent_height"].as_u64().unwrap() <= 768, "small max_edge must bound sheet height: {}", small.text);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

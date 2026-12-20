@@ -1132,11 +1132,9 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
             (reply, stats::take_raw(), stats::take_reply())
         }) {
             Ok((reply, raw, reply_override)) => {
-                if reply.structured["op"] != "batch" {
-                    stats::note_raw(raw);
-                    if reply_override > 0 {
-                        stats::note_reply(reply_override);
-                    }
+                stats::note_raw(raw);
+                if reply_override > 0 {
+                    stats::note_reply(reply_override);
                 }
                 // A stub stands in for the whole file when it covers every line: the ledger credits those bytes.
                 let s = &reply.structured;

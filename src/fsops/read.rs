@@ -89,8 +89,8 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     }
     let (bytes, version) = read_file(&path, "read")?;
     if super::image::is_image_bytes(&bytes)
-        && args.get("offset").is_none()
-        && args.get("limit").is_none()
+        && args.get("offset").is_none_or(Value::is_null)
+        && args.get("limit").is_none_or(Value::is_null)
         && opt_str(args, "symbol").is_none()
     {
         return super::image::view_single_loaded(root, &path, raw, &bytes, version, args);

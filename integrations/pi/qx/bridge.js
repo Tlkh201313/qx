@@ -159,8 +159,12 @@ export class QxBridge {
       .filter((part) => part?.type === "text")
       .map((part) => part.text)
       .join("\n");
+    const images = content
+      .filter((part) => part?.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string")
+      .map((part) => ({ type: "image", data: part.data, mimeType: part.mimeType }));
     return {
       text,
+      images,
       isError: result?.isError === true,
       structured: result?.structuredContent,
     };

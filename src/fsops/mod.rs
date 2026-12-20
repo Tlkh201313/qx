@@ -322,6 +322,10 @@ fn run_batch(items: &[Value]) -> Reply {
     let mut images: Vec<ImageBlock> = Vec::new();
     let (mut failed, mut stopped) = (0usize, false);
     let mut capped: Vec<usize> = Vec::new();
+    const MAX_BATCH_IMAGES: usize = 8;
+    let mut total_raw = 0usize;
+    let mut total_reply = 0usize;
+    let mut any_reply_override = false;
     for (i, item) in items.iter().enumerate() {
         let op = op_of(item);
         let what = path_arg(item)
@@ -343,22 +347,45 @@ fn run_batch(items: &[Value]) -> Reply {
             failed += 1;
             continue;
         }
+        if op == "image" && images.len() >= MAX_BATCH_IMAGES {
+            text.push_str("skipped: batch image cap (8) reached; request remaining images in another call\n\n");
+            results.push(json!({ "op": op, "path": what, "ok": false, "skipped": true }));
+            failed += 1;
+            continue;
+        }
+        crate::stats::take_raw();
+        crate::stats::take_reply();
+        let _img_guard = image::BatchImageCapGuard::set(images.len() >= MAX_BATCH_IMAGES);
         let r = match dispatch(&op, item) {
             Ok(r) => r,
             Err(e) => e.reply(&op),
         };
+        drop(_img_guard);
+        let item_raw = crate::stats::take_raw();
+        let item_reply = crate::stats::take_reply();
+        total_raw = total_raw.saturating_add(if item_raw > 0 { item_raw } else { r.text.len() });
+        if item_reply > 0 {
+            any_reply_override = true;
+            total_reply = total_reply.saturating_add(item_reply);
+        } else {
+            total_reply = total_reply.saturating_add(r.text.len());
+        }
         if r.is_error {
             failed += 1;
             stopped = mutates;
         }
         results.push(json!({ "op": op, "path": what, "ok": !r.is_error }));
         for img in r.images {
-            if images.len() < 8 {
+            if images.len() < MAX_BATCH_IMAGES {
                 images.push(img);
             }
         }
         text.push_str(r.text.trim_end());
         text.push_str("\n\n");
+    }
+    if any_reply_override {
+        crate::stats::note_raw(total_raw);
+        crate::stats::note_reply(total_reply);
     }
     // The reply may be cut at the client cap, taking the per-op skip lines with it: say it first.
     if let (Some(a), Some(b)) = (capped.first(), capped.last()) {
