@@ -33,6 +33,9 @@ struct Word {
     text: String,
     has_unquoted_glob: bool,
     was_quoted: bool,
+    /// True when this word expanded `HOME`/`TEMP`/`TMP` on Windows (MSYS2 rewrites those to
+    /// POSIX paths like `/c/Users/...` or `/tmp`), so only file-path built-ins may consume it.
+    used_msys_env: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +61,7 @@ struct Step {
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     steps: Vec<Step>,
+    bash_semantics: bool,
 }
 
 /// Spawn-slot acquisition callback receiving the remaining hard timeout.
@@ -98,9 +102,114 @@ const SHELL_KEYWORDS: &[&str] = &[
     "dirs", "hash", "type", "command", "builtin", "time", "!", ":",
 ];
 
+const SAFE_ENV_VARS: &[&str] = &["TEMP", "TMP", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME"];
+/// Env vars MSYS2 rewrites to POSIX paths (`conv_envvars`) when Git Bash starts on Windows.
+/// `LOCALAPPDATA`, `APPDATA` and `USERPROFILE` stay verbatim Windows paths in Git Bash.
+const MSYS_CONVERTED_ENV_VARS: &[&str] = &["HOME", "TEMP", "TMP"];
+const PATH_ONLY_ENV_BUILTINS: &[&str] = &[
+    "cd", "ls", "cat", "head", "tail", "wc", "mkdir", "rm", "cp", "mv", "touch", "stat",
+];
+
+fn env_is_set(name: &str, base_envs: &[(String, String)]) -> bool {
+    base_envs.iter().any(|(k, _)| {
+        if cfg!(windows) {
+            k.eq_ignore_ascii_case(name)
+        } else {
+            k == name
+        }
+    }) || std::env::var_os(name).is_some()
+}
+
+fn resolve_safe_env(name: &str, base_envs: &[(String, String)]) -> Option<String> {
+    if !SAFE_ENV_VARS.contains(&name) {
+        return None;
+    }
+    let val = base_envs
+        .iter()
+        .rev()
+        .find(|(k, _)| {
+            if cfg!(windows) {
+                k.eq_ignore_ascii_case(name)
+            } else {
+                k == name
+            }
+        })
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var(name).ok())?;
+    if val.is_empty() || val.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    Some(val)
+}
+
+/// Expand `$NAME` / `${NAME}` strictly for read-only directory vars in `SAFE_ENV_VARS`.
+/// Unquoted expansions reject values containing whitespace or shell metachars so Bash
+/// word-splitting/globbing never diverges.
+fn expand_safe_dollar(
+    line: &str,
+    start: usize,
+    base_envs: &[(String, String)],
+    in_dq: bool,
+) -> Option<(String, usize, bool)> {
+    let bytes = line.as_bytes();
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let (name, end) = if bytes.get(start + 1) == Some(&b'{') {
+        let close = line[start + 2..].find('}')?;
+        let name = &line[start + 2..start + 2 + close];
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        (name, start + 2 + close + 1)
+    } else {
+        let mut j = start + 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        if j == start + 1 {
+            return None;
+        }
+        (&line[start + 1..j], j)
+    };
+    let val = resolve_safe_env(name, base_envs)?;
+    if !in_dq
+        && (env_is_set("IFS", base_envs)
+            || val.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(c, '*' | '?' | '[' | ']' | '\'' | '"' | '`' | '$' | '&' | '|' | ';' | '<' | '>' | '(' | ')')
+            }))
+    {
+        return None;
+    }
+    let used_msys_env = cfg!(windows) && MSYS_CONVERTED_ENV_VARS.contains(&name) && val.contains(['\\', ':']);
+    Some((val, end, used_msys_env))
+}
+
+#[cfg(windows)]
+fn msys_drive_path(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+        let drive = (b[1] as char).to_ascii_uppercase();
+        let rest = if b.len() == 2 { "/" } else { &s[2..] };
+        return Some(format!("{drive}:{rest}"));
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn msys_drive_path(_s: &str) -> Option<String> {
+    None
+}
+
 /// Tokenize a single-line shell command conservatively. Returns `None` on any shell syntax that
-/// requires a real shell (variables, subshells, file redirects, unclosed/ambiguous quotes, etc.).
-fn tokenize(line: &str, auto_shell: bool, bash_dq_escapes: bool) -> Option<Vec<Tok>> {
+/// requires a real shell (variables outside `SAFE_ENV_VARS`, subshells, file redirects, unclosed/ambiguous quotes, etc.).
+fn tokenize(
+    line: &str,
+    auto_shell: bool,
+    bash_semantics: bool,
+    base_envs: &[(String, String)],
+) -> Option<Vec<Tok>> {
     if line.contains(['\n', '\r']) {
         return None;
     }
@@ -161,6 +270,7 @@ fn tokenize(line: &str, auto_shell: bool, bash_dq_escapes: bool) -> Option<Vec<T
         let mut text = String::new();
         let mut has_unquoted_glob = false;
         let mut had_quote = false;
+        let mut used_msys_env = false;
         while i < n && !matches!(bytes[i], b' ' | b'\t' | b';' | b'|' | b'&') {
             match bytes[i] {
                 b'\'' => {
@@ -179,12 +289,18 @@ fn tokenize(line: &str, auto_shell: bool, bash_dq_escapes: bool) -> Option<Vec<T
                     let mut j = i + 1;
                     while j < n && bytes[j] != b'"' {
                         match bytes[j] {
+                            b'$' if bash_semantics => {
+                                let (val, end, msys) = expand_safe_dollar(line, j, base_envs, true)?;
+                                used_msys_env |= msys;
+                                text.push_str(&val);
+                                j = end;
+                            }
                             b'$' | b'`' | b'%' => return None,
                             // Under Bash (`!auto_shell` or `auto` routed to Bash), POSIX decodes
                             // `\"` -> `"` and `\\` -> `\`; `\$` / `` \` `` stay declined.
                             // Other backslashes (`\|`, `\(`, `\w`, `C:\a`) stay verbatim in Bash.
                             b'\\' => match bytes.get(j + 1) {
-                                Some(b'"' | b'\\') if bash_dq_escapes => {
+                                Some(b'"' | b'\\') if bash_semantics => {
                                     text.push(bytes[j + 1] as char);
                                     j += 2;
                                     continue;
@@ -224,6 +340,12 @@ fn tokenize(line: &str, auto_shell: bool, bash_dq_escapes: bool) -> Option<Vec<T
                     text.push('\\');
                     i += 1;
                 }
+                b'$' if bash_semantics => {
+                    let (val, end, msys) = expand_safe_dollar(line, i, base_envs, false)?;
+                    used_msys_env |= msys;
+                    text.push_str(&val);
+                    i = end;
+                }
                 b'$' | b'`' | b'(' | b')' | b'<' | b'>' | b'!' | b'^' | b'%' | b'{' | b'}' | b'~' | b'[' | b']' => {
                     return None;
                 }
@@ -247,7 +369,7 @@ fn tokenize(line: &str, auto_shell: bool, bash_dq_escapes: bool) -> Option<Vec<T
             return None;
         }
         if !text.is_empty() || had_quote {
-            toks.push(Tok::Word(Word { text, has_unquoted_glob, was_quoted: had_quote }));
+            toks.push(Tok::Word(Word { text, has_unquoted_glob, was_quoted: had_quote, used_msys_env }));
         }
     }
     Some(toks)
@@ -360,7 +482,12 @@ fn expand_glob(cwd: Option<&Path>, pat: &str) -> Option<Vec<String>> {
 }
 
 /// Parse `line` into an executable shell-free `Plan`, or return `None` if a real shell is needed.
+#[cfg(test)]
 pub(crate) fn parse_plan(line: &str, shell: &str) -> Option<Plan> {
+    parse_plan_env(line, shell, &[])
+}
+
+pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, String)]) -> Option<Plan> {
     let s = line.trim();
     if s.is_empty() {
         return None;
@@ -377,8 +504,8 @@ pub(crate) fn parse_plan(line: &str, shell: &str) -> Option<Plan> {
         return None;
     }
 
-    let bash_dq_escapes = !auto_shell || exec::shell_for(exec::peel_env(s).1, "auto") == "bash";
-    let toks = tokenize(s, auto_shell, bash_dq_escapes)?;
+    let bash_semantics = !auto_shell || exec::shell_for(exec::peel_env(s).1, "auto") == "bash";
+    let toks = tokenize(s, auto_shell, bash_semantics, base_envs)?;
     if toks.is_empty() {
         return None;
     }
@@ -486,15 +613,22 @@ pub(crate) fn parse_plan(line: &str, shell: &str) -> Option<Plan> {
                 return None;
             }
             let args: Vec<Word> = words[idx + 1..].to_vec();
+            if prog_word.used_msys_env
+                || (args.iter().any(|a| a.used_msys_env) && !PATH_ONLY_ENV_BUILTINS.contains(&low.as_str()))
+            {
+                return None;
+            }
 
             if low == "cd" {
-                // `cd` is supported only as a standalone step with a single non-root target dir.
+                // `cd` is supported only as a standalone step with a single non-root target dir,
+                // or an MSYS drive path (e.g. `/c/Users/...`) when Bash handles the line on Windows.
                 if stage_idx > 0
                     || !envs.is_empty()
                     || args.len() != 1
                     || args[0].has_unquoted_glob
                     || args[0].text.is_empty()
-                    || args[0].text.starts_with(['-', '/', '\\', '~'])
+                    || (args[0].text.starts_with(['-', '/', '\\', '~'])
+                        && !(bash_semantics && msys_drive_path(&args[0].text).is_some()))
                 {
                     return None;
                 }
@@ -531,7 +665,16 @@ pub(crate) fn parse_plan(line: &str, shell: &str) -> Option<Plan> {
         steps.push(Step { op_before, stages });
     }
 
-    Some(Plan { steps })
+    Some(Plan { steps, bash_semantics })
+}
+
+fn resolve_cd_target(cur_cwd: Option<&Path>, raw: &str, bash_semantics: bool) -> PathBuf {
+    let resolved = bash_semantics.then(|| msys_drive_path(raw)).flatten();
+    let target = resolved.as_deref().unwrap_or(raw);
+    match cur_cwd {
+        Some(c) => c.join(target),
+        None => PathBuf::from(target),
+    }
 }
 
 struct DeadlineGuard;
@@ -581,10 +724,7 @@ fn preflight_chain(plan: &Plan, base_envs: &[(String, String)], base_cwd: Option
     for step in &plan.steps {
         let s0 = &step.stages[0];
         if s0.program.eq_ignore_ascii_case("cd") {
-            let next = match &sim_cwd {
-                Some(c) => c.join(&s0.args[0].text),
-                None => PathBuf::from(&s0.args[0].text),
-            };
+            let next = resolve_cd_target(sim_cwd.as_deref(), &s0.args[0].text, plan.bash_semantics);
             if next.is_dir() {
                 sim_cwd = Some(std::path::absolute(&next).unwrap_or(next));
             }
@@ -610,7 +750,7 @@ fn preflight_chain(plan: &Plan, base_envs: &[(String, String)], base_cwd: Option
 /// Try executing `command` via the unified shell-free plan engine.
 /// Returns `None` when the command should be handed to a real shell instead.
 pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outcome, &'static str), String>> {
-    let plan = parse_plan(command, ctx.shell)?;
+    let plan = parse_plan_env(command, ctx.shell, ctx.base_envs)?;
     // `QX_NO_BUILTINS=1` disables in-process pipe filters and streaming_head.
     if builtins_disabled(ctx.base_envs) && plan.steps.iter().any(|s| s.stages.len() > 1) {
         return None;
@@ -646,10 +786,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
         // Built-in `cd <dir>` updates step-local cwd without mutating qx's process directory.
         if stage0.program.eq_ignore_ascii_case("cd") {
             let dir_arg = &stage0.args[0].text;
-            let next_dir = match &cur_cwd {
-                Some(c) => c.join(dir_arg),
-                None => PathBuf::from(dir_arg),
-            };
+            let next_dir = resolve_cd_target(cur_cwd.as_deref(), dir_arg, plan.bash_semantics);
             if next_dir.is_dir() {
                 cur_cwd = Some(std::path::absolute(&next_dir).unwrap_or(next_dir));
                 last_code = 0;
@@ -1029,6 +1166,52 @@ mod tests {
         // `2>&1` merges stderr into downstream pipe.
         let (out, _) = run_in("cat no_such_file.txt 2>&1 | grep -i no_such_file | wc -l", &d).unwrap();
         assert_eq!(out.stdout, "1\n");
+
+        // Safe env expansion (`$TEMP` / `${TEMP}` in double quotes or unquoted) runs in-process
+        // for file-path built-ins; single quotes stay literal, unknown/empty/IFS-split vars decline,
+        // and on Windows `echo`/`grep`/`sed` decline MSYS-converted vars (`HOME`/`TEMP`/`TMP`).
+        let sub = d.join("envsub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("note.txt"), "hello\n").unwrap();
+        let d_str = d.to_string_lossy().into_owned();
+        let envs_temp = [("TEMP".into(), d_str.clone())];
+        let ctx_env = RunContext {
+            shell: "bash",
+            base_envs: &envs_temp,
+            base_cwd: Some(&d),
+            hard: Some(Duration::from_secs(10)),
+            acquire_slot: None,
+        };
+        let (out, src) = try_run(r#"cat "$TEMP/envsub/note.txt""#, &ctx_env).unwrap().unwrap();
+        assert_eq!((out.code, src, out.stdout.as_str()), (0, "builtin", "hello\n"));
+        let (out, src) = try_run(r#"cat "${TEMP}/envsub/note.txt""#, &ctx_env).unwrap().unwrap();
+        assert_eq!((out.code, src, out.stdout.as_str()), (0, "builtin", "hello\n"));
+        if !d_str.contains(char::is_whitespace) {
+            let (out, src) = try_run("cat $TEMP/envsub/note.txt", &ctx_env).unwrap().unwrap();
+            assert_eq!((out.code, src, out.stdout.as_str()), (0, "builtin", "hello\n"));
+        }
+        let (out, src) = try_run(r#"echo '$TEMP'"#, &ctx_env).unwrap().unwrap();
+        assert_eq!((out.code, src, out.stdout.as_str()), (0, "builtin", "$TEMP\n"));
+        assert!(parse_plan_env(r#"cat "$SECRET_VAR/a""#, "bash", &envs_temp).is_none());
+        assert!(parse_plan_env(r#"cat "$TEMPS/a""#, "bash", &envs_temp).is_none());
+        assert!(parse_plan_env(r#"cat "$TEMP_FOO/a""#, "bash", &envs_temp).is_none());
+        assert!(parse_plan_env(r#"cat "$TEMP/a""#, "bash", &[("TEMP".into(), String::new())]).is_none());
+        assert!(parse_plan_env("cat $TEMP/a", "bash", &[("TEMP".into(), d_str.clone()), ("IFS".into(), "e".into())]).is_none());
+
+        #[cfg(windows)]
+        {
+            assert!(parse_plan_env(r#"echo "$TEMP""#, "bash", &envs_temp).is_none());
+            assert!(parse_plan_env(r#"cd "$TEMP/envsub" && cat note.txt"#, "auto", &envs_temp).is_some());
+            let msys = d_str.replace('\\', "/");
+            if let Some((drv, rest)) = msys.split_once(':') {
+                let msys_path = format!("/{}{rest}", drv.to_ascii_lowercase());
+                let (out, src) = run_in(&format!("cd '{msys_path}/envsub' && cat note.txt"), &d).unwrap();
+                assert_eq!((out.code, src, out.stdout.as_str()), (0, "builtin", "hello\n"));
+            }
+            assert!(parse_plan("cd /tmp && ls", "auto").is_none());
+            assert!(parse_plan("cd /c && echo ok", "auto").is_none());
+            assert!(parse_plan("cd /d && echo ok", "auto").is_none());
+        }
 
         let _ = fs::remove_dir_all(&d);
     }
