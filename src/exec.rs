@@ -76,11 +76,14 @@ pub fn apply_node_cache(cmd: &mut Command) {
     if std::env::var("QX_NODE_CACHE").ok().as_deref() == Some("off") {
         return;
     }
-    if let Some(base) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("TEMP")) {
-        cmd.env(
-            "NODE_COMPILE_CACHE",
-            PathBuf::from(base).join("qx").join("node-cache"),
-        );
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA").or_else(|| var("TEMP"))
+    } else {
+        var("LOCALAPPDATA").or_else(|| var("XDG_CACHE_HOME"))
+    };
+    if let Some(base) = base {
+        cmd.env("NODE_COMPILE_CACHE", base.join("qx").join("node-cache"));
     }
 }
 
@@ -442,6 +445,7 @@ pub fn build_command_env(
             add_args(&mut c, args);
             prepare(&mut c);
             apply_python_fast(&mut c);
+            apply_node_cache(&mut c);
             apply_child_defaults(&mut c, false);
             return Ok(c);
         }
@@ -601,6 +605,7 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
             let mut c = cmd_exe(&line)?;
             prepare(&mut c);
             apply_python_fast(&mut c);
+            apply_node_cache(&mut c);
             apply_child_defaults(&mut c, npmish);
             Ok(c)
         }
@@ -617,6 +622,7 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
             c.args(args);
             prepare(&mut c);
             apply_python_fast(&mut c);
+            apply_node_cache(&mut c);
             apply_child_defaults(&mut c, npmish);
             Ok(c)
         }
@@ -879,6 +885,7 @@ pub fn build_shell_in(command: &str, shell: &str, cwd: Option<&Path>) -> Result<
             add_args(&mut c, &["-c", slash_windows_paths(command, cwd).as_ref()]);
             prepare(&mut c);
             apply_python_fast(&mut c);
+            apply_node_cache(&mut c);
             apply_child_defaults(&mut c, false);
             Ok(c)
         }
@@ -889,6 +896,7 @@ pub fn build_shell_in(command: &str, shell: &str, cwd: Option<&Path>) -> Result<
             let mut c = cmd_exe(command)?;
             prepare(&mut c);
             apply_python_fast(&mut c);
+            apply_node_cache(&mut c);
             apply_child_defaults(&mut c, false);
             Ok(c)
         }
@@ -917,6 +925,7 @@ fn powershell(script: String) -> Command {
     c.args(PS_FLAGS).arg(script);
     prepare(&mut c);
     apply_python_fast(&mut c);
+    apply_node_cache(&mut c);
     apply_child_defaults(&mut c, false);
     c
 }
@@ -2363,6 +2372,17 @@ pub(crate) fn decode_owned(bytes: Vec<u8>) -> String {
 
 /// Give a child the `NAME=value` prefix of its command line. qx's own environment is never touched.
 pub fn apply_envs(cmd: &mut Command, envs: &[(String, String)]) {
+    let disable_node_cache = envs
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("QX_NODE_CACHE"))
+        .is_some_and(|(_, v)| v.eq_ignore_ascii_case("off"));
+    let explicit_node_cache = envs
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("NODE_COMPILE_CACHE"));
+    if disable_node_cache && !explicit_node_cache && std::env::var_os("NODE_COMPILE_CACHE").is_none() {
+        cmd.env_remove("NODE_COMPILE_CACHE");
+    }
     cmd.envs(envs.iter().map(|(k, v)| (k, v)));
 }
 
