@@ -2220,6 +2220,11 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
     if only_matching && (invert || count_only || list_only || context) {
         return None;
     }
+    // GNU grep changed `-m` + `-A`/`-B`/`-C` trailing-context behavior across versions (3.0 stops
+    // before the next matching line; newer builds differ). Let the installed grep answer `-m -A/-B/-C`.
+    if max_count.is_some() && context {
+        return None;
+    }
     let mut words = words.into_iter();
     if patterns.is_empty() {
         let p = words.next()?;
@@ -2309,23 +2314,12 @@ fn grep_body(
     }
     let mut is_sel = vec![false; raw_lines.len()];
     let mut selected = Vec::new();
-    let mut tail_limit: Option<usize> = None;
     for (idx, raw) in raw_lines.iter().enumerate() {
         let line = trim_eol(raw);
         if spec.matcher.is_match(line) != spec.invert {
             is_sel[idx] = true;
             selected.push(idx);
             if spec.max_count.is_some_and(|lim| selected.len() >= lim) {
-                // GNU grep stops trailing -A context before the next matching line after -m.
-                if spec.actx > 0 && !spec.count_only && !spec.list_only && !spec.quiet {
-                    let end = raw_lines.len().min(idx + 1 + spec.actx);
-                    for (j, tail_raw) in raw_lines.iter().enumerate().take(end).skip(idx + 1) {
-                        if spec.matcher.is_match(trim_eol(tail_raw)) != spec.invert {
-                            tail_limit = Some(j);
-                            break;
-                        }
-                    }
-                }
                 break;
             }
         }
@@ -2360,10 +2354,7 @@ fn grep_body(
     let mut show = vec![false; raw_lines.len()];
     for &i in &selected {
         let from = i.saturating_sub(spec.bctx);
-        let mut to = (i + spec.actx).min(raw_lines.len() - 1);
-        if let Some(lim) = tail_limit {
-            to = to.min(lim - 1);
-        }
+        let to = (i + spec.actx).min(raw_lines.len() - 1);
         for s in &mut show[from..=to] {
             *s = true;
         }
@@ -5023,9 +5014,6 @@ mod tests {
             vec!["-m0", "-c", "alpha", "a.txt"],
             vec!["-m1", "-c", "alpha", "a.txt"],
             vec!["-m1", "-o", "alpha", "a.txt"],
-            vec!["-m1", "-A1", "alpha", "a.txt"],
-            vec!["-m1", "-A2", "alpha", "a.txt"],
-            vec!["-m1", "-A2", "-v", "alpha", "a.txt"],
         ];
         for case in ordered {
             let mine = run("grep", &case, &d).unwrap_or_else(|| panic!("built-in declined {case:?}, a context shape it claims"));
@@ -5048,6 +5036,8 @@ mod tests {
             vec!["alpha"],
             vec!["-rn", "alpha", "missing"],
             vec!["-rn", "alpha", "."],
+            // `-m` with context differs across GNU grep versions.
+            vec!["-m1", "-A2", "alpha", "a.txt"],
             // GNU reads a newline as two patterns.
             vec!["alpha\nbeta", "a.txt"],
         ];
