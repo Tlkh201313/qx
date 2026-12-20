@@ -245,6 +245,19 @@ impl Client {
 
     /// Server instructions, kept under 1024 bytes: Codex reads the first 512, Claude
     /// Code truncates at 4096, dsh fails above 32 KiB, and all three are paid per request.
+    /// This client's names for `roles`, deduplicated and joined as prose ("`A`, `B` and `C`").
+    /// Codex maps several roles to one tool.
+    pub fn natives(self, roles: &[Native]) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for &n in roles {
+            if !names.contains(&self.native(n)) {
+                names.push(self.native(n));
+            }
+        }
+        let last = names.pop().unwrap_or_default();
+        if names.is_empty() { last.to_string() } else { format!("{} and {last}", names.join(", ")) }
+    }
+
     pub fn instructions(self) -> String {
         if self == Client::Omp {
             // `qx setup omp` hooks omp's own `bash` (integrations/omp/qx.js), and omp's file tools
@@ -261,18 +274,12 @@ impl Client {
         }
         let (shell, read) = (self.native(Native::Shell), self.native(Native::Read));
         // Naming Edit/Glob/Grep too keeps the model off its own tools: native Edit waited a median
-        // 7 s on a permission prompt and wanted a prior Read. Codex maps several roles to one tool.
-        let mut names: Vec<&str> = Vec::new();
-        for n in [Native::Shell, Native::Read, Native::Write, Native::Edit, Native::Glob, Native::Grep] {
-            if !names.contains(&self.native(n)) {
-                names.push(self.native(n));
-            }
-        }
-        let last = names.pop().unwrap_or_default();
-        let replaced = if names.is_empty() { last.to_string() } else { format!("{} and {last}", names.join(", ")) };
+        // 7 s on a permission prompt and wanted a prior Read.
+        let replaced = self.natives(&[Native::Shell, Native::Read, Native::Write, Native::Edit, Native::Glob, Native::Grep]);
         format!(
             "qx replaces {replaced} for this session. Call {} for every command \
-             (shell lines and pipes work; `program` + `args` is fastest; default `mode: \"compact\"`) \
+             (shell lines and pipes work; `program` + `args` is fastest; a script that counts or filters \
+             big data is `python -c`/`node -e` printing only the answer; default `mode: \"compact\"`) \
              and {} for files (`op=read|write|edit|glob|grep|list|stat|image`; batch with \
              `ops`/`paths`/`edits`). Images via `op=image` (or `read` on PNG/JPEG/WebP) save vision \
              tokens (auto-stub unchanged, 1024px default, `paths` contact sheet, `crop`/`detail=\"full\"`). \

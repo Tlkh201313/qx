@@ -85,14 +85,7 @@ pub(super) fn glob(root: &Root, args: &Value) -> Result<Reply, FsError> {
 
 fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError> {
     if pattern.starts_with('!') {
-        return Err(FsError::new(
-            "FS_UNSUPPORTED",
-            format!(
-                "negated glob patterns are not supported by qx; use the native {} tool",
-                native(Native::Glob)
-            ),
-        )
-        .fb("glob"));
+        return Err(FsError::new("FS_UNSUPPORTED", "negated glob patterns are not supported by qx").fb("glob"));
     }
     let raw_path = path_arg(args).unwrap_or(".");
     let root_path = root.resolve_read(raw_path).map_err(|e| e.fb("glob"))?;
@@ -190,11 +183,15 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
         out.push_str("No files found.\n");
         out.push_str(&outside_note(&patterns, &root_path));
     } else if count > shown {
+        // Point at qx's own knob: a native glob returns fewer paths, not more.
+        let more = if shown < MAX_GLOB_RESULTS {
+            format!("raise `max_results` (up to {MAX_GLOB_RESULTS}) or narrow the pattern")
+        } else {
+            "narrow the pattern".to_string()
+        };
         out.push_str(&format!(
-            "[qx] showing {shown} of {}{} paths; narrow the pattern or use the native {} tool.\n",
+            "[qx] showing {shown} of {}{count} paths; {more}.\n",
             if scan_capped { "at least " } else { "" },
-            count,
-            native(Native::Glob)
         ));
     }
     if scan_capped {

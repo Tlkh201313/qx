@@ -68,18 +68,12 @@ fn check_observed(path: &Path, current: Version, display: &str) -> Result<(), Fs
     match map.get(path).map(|(v, _)| v) {
         None => Err(FsError::new(
             "FS_NOT_OBSERVED",
-            format!(
-                "cannot modify \"{display}\": read it first (op=read; a partial read counts), then write; or use the native {} tool",
-                native(Native::Write)
-            ),
+            format!("cannot modify \"{display}\": read it first (op=read; a partial read counts), then write"),
         )),
         // Content decides, not the clock: a `touch` or a save without changes is not a conflict.
         Some(v) if v.len != current.len || v.hash != current.hash => Err(FsError::new(
             "FS_STALE",
-            format!(
-                "cannot modify \"{display}\": file changed since it was read — re-read it, or use the native {} tool",
-                native(Native::Write)
-            ),
+            format!("cannot modify \"{display}\": file changed since it was read; re-read it, then write"),
         )),
         Some(_) => Ok(()),
     }
@@ -174,11 +168,10 @@ pub(super) fn read_file(path: &Path, fallback: &'static str) -> Result<(Vec<u8>,
         return Err(FsError::new(
             "FS_TOO_LARGE",
             format!(
-                "cannot read \"{}\": file is {} bytes (qx cap {}); use the native {} tool",
+                "cannot read \"{}\": file is {} bytes (qx cap {})",
                 path.display(),
                 md.len(),
                 MAX_READ_BYTES,
-                native(Native::Read)
             ),
         )
         .fb(fallback));
@@ -493,10 +486,9 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
         return Err(FsError::new(
             "FS_TOO_LARGE",
             format!(
-                "content is {} bytes (qx cap {}); use the native {} tool",
+                "content is {} bytes (qx cap {})",
                 content.len(),
                 MAX_WRITE_BYTES,
-                native(Native::Write)
             ),
         )
         .fb("write"));
@@ -668,7 +660,7 @@ fn apply_edit(text: &str, path: &Path, raw: &str, e: &Value, label: &str) -> Res
         if updated.len() > cap {
             return Err(FsError::new(
                 "FS_TOO_LARGE",
-                format!("{label}the edited file would pass {cap} bytes; use the native {} tool", native(Native::Edit)),
+                format!("{label}the edited file would pass {cap} bytes"),
             )
             .fb("edit"));
         }
@@ -820,7 +812,7 @@ fn apply_symbol_edit(
     if next_len > cap {
         return Err(FsError::new(
             "FS_TOO_LARGE",
-            format!("{label}the edited file would pass {cap} bytes; use the native {} tool", native(Native::Edit)),
+            format!("{label}the edited file would pass {cap} bytes"),
         )
         .fb("edit"));
     }
@@ -1107,14 +1099,14 @@ mod tests {
                 invoke(&dir, "write", json!({"path":"a.txt","content":"new\n"}))
             })
         };
-        let r = refused(crate::client::Client::Dsh);
-        assert!(r.is_error);
-        assert_eq!(r.structured["code"], "FS_NOT_OBSERVED");
-        assert!(r.text.contains("native `write`"), "{}", r.text);
-        let codex = refused(crate::client::Client::Codex);
-        assert!(codex.text.contains("native `apply_patch`"), "{}", codex.text);
-        let generic = refused(crate::client::Client::Generic);
-        assert!(generic.text.contains("native write tool"), "{}", generic.text);
+        // The fix is a read through qx; a native write would skip the very check that refused it.
+        for c in [crate::client::Client::ClaudeCode, crate::client::Client::Codex, crate::client::Client::Generic] {
+            let r = refused(c);
+            assert!(r.is_error);
+            assert_eq!(r.structured["code"], "FS_NOT_OBSERVED");
+            assert!(r.text.contains("read it first") && !r.text.contains("native"), "{c:?}: {}", r.text);
+            assert!(r.structured["fallback"].is_null(), "{c:?}");
+        }
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "old\n");
         let _ = fs::remove_dir_all(&dir);
     }

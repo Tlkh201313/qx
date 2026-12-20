@@ -118,13 +118,11 @@ impl Root {
         if path == self.cwd || path.starts_with(&self.cwd) || path.starts_with(scratch_root()) {
             Ok(())
         } else {
+            // qx writes skip the client's permission prompt, so they stay inside cwd; the reply's
+            // fallback names the native tool, which asks.
             Err(FsError::new(
                 "FS_OUTSIDE_WORKSPACE",
-                format!(
-                    "path escapes the workspace: {} (use the native {} for paths outside cwd)",
-                    path.display(),
-                    native(Native::Shell)
-                ),
+                format!("path escapes the workspace: {}", self.display(path)),
             ))
         }
     }
@@ -194,13 +192,7 @@ impl Root {
 
         if let Ok(md) = fs::symlink_metadata(&candidate) {
             if md.file_type().is_symlink() {
-                return Err(FsError::new(
-                    "FS_SYMLINK",
-                    format!(
-                        "refusing to replace symlink \"{raw}\"; use the native {} tool",
-                        native(Native::Write)
-                    ),
-                ));
+                return Err(FsError::new("FS_SYMLINK", format!("refusing to replace symlink \"{raw}\"")).fb("write"));
             }
             if !md.is_file() {
                 return Err(FsError::new(
@@ -348,9 +340,18 @@ mod tests {
         // Reads may go anywhere; only mutations are confined to cwd.
         let r = invoke(&cwd, "read", json!({"path": base.join("secret.txt")}));
         assert!(!r.is_error && r.text.contains("1: nope"), "{}", r.text);
-        let r = invoke(&cwd, "write", json!({"path": base.join("new.txt"), "content": "x"}));
-        assert!(r.is_error);
-        assert_eq!(r.structured["code"], "FS_OUTSIDE_WORKSPACE");
+        // A native write asks the user first, so the refusal points at the one this client has.
+        let write = |c| crate::client::scoped(c, || invoke(&cwd, "write", json!({"path": base.join("new.txt"), "content": "x"})));
+        for (c, tool) in [
+            (crate::client::Client::ClaudeCode, "native `Write` tool"),
+            (crate::client::Client::Codex, "native `apply_patch` tool"),
+            (crate::client::Client::Generic, "native write tool"),
+        ] {
+            let r = write(c);
+            assert!(r.is_error);
+            assert_eq!(r.structured["code"], "FS_OUTSIDE_WORKSPACE");
+            assert!(r.text.contains(tool), "{c:?}: {}", r.text);
+        }
         assert!(!base.join("new.txt").exists());
         let _ = fs::remove_dir_all(&base);
     }

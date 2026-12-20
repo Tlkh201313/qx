@@ -715,9 +715,8 @@ pub(super) fn list(root: &Root, args: &Value) -> Result<Reply, FsError> {
     }
     if rows.len() > shown {
         out.push_str(&format!(
-            "[qx] showing {shown} of {} entries; use the native {} tool for the rest.\n",
+            "[qx] showing {shown} of {} entries; list a subfolder or `glob` a pattern for the rest.\n",
             rows.len(),
-            native(Native::Glob)
         ));
     }
     Ok(Reply {
