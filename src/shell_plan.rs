@@ -100,7 +100,7 @@ const SHELL_KEYWORDS: &[&str] = &[
 
 /// Tokenize a single-line shell command conservatively. Returns `None` on any shell syntax that
 /// requires a real shell (variables, subshells, file redirects, unclosed/ambiguous quotes, etc.).
-fn tokenize(line: &str, auto_shell: bool) -> Option<Vec<Tok>> {
+fn tokenize(line: &str, auto_shell: bool, bash_dq_escapes: bool) -> Option<Vec<Tok>> {
     if line.contains(['\n', '\r']) {
         return None;
     }
@@ -180,16 +180,32 @@ fn tokenize(line: &str, auto_shell: bool) -> Option<Vec<Tok>> {
                     while j < n && bytes[j] != b'"' {
                         match bytes[j] {
                             b'$' | b'`' | b'%' => return None,
-                            // Backslash escapes before these differ across bash/cmd/PowerShell;
-                            // other backslashes (`\|`, `\(`, `\w`, `C:\a`) stay verbatim in bash.
-                            b'\\' if matches!(bytes.get(j + 1), Some(b'"' | b'\\' | b'$' | b'`')) => return None,
-                            _ => j += 1,
+                            // Under Bash (`!auto_shell` or `auto` routed to Bash), POSIX decodes
+                            // `\"` -> `"` and `\\` -> `\`; `\$` / `` \` `` stay declined.
+                            // Other backslashes (`\|`, `\(`, `\w`, `C:\a`) stay verbatim in Bash.
+                            b'\\' => match bytes.get(j + 1) {
+                                Some(b'"' | b'\\') if bash_dq_escapes => {
+                                    text.push(bytes[j + 1] as char);
+                                    j += 2;
+                                    continue;
+                                }
+                                Some(b'"' | b'\\' | b'$' | b'`') => return None,
+                                _ => {
+                                    text.push('\\');
+                                    j += 1;
+                                    continue;
+                                }
+                            },
+                            _ => {
+                                let ch = line[j..].chars().next()?;
+                                text.push(ch);
+                                j += ch.len_utf8();
+                            }
                         }
                     }
                     if j >= n {
                         return None;
                     }
-                    text.push_str(&line[i + 1..j]);
                     had_quote = true;
                     i = j + 1;
                 }
@@ -256,6 +272,11 @@ fn stderr_merge_len(rest: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn is_grep_pattern_flag(program: &str, word: &str) -> bool {
+    program.eq_ignore_ascii_case("grep")
+        && (word.starts_with("--include=") || word.starts_with("--exclude="))
 }
 
 fn glob_syntax_safe(pat: &str) -> bool {
@@ -356,7 +377,8 @@ pub(crate) fn parse_plan(line: &str, shell: &str) -> Option<Plan> {
         return None;
     }
 
-    let toks = tokenize(s, auto_shell)?;
+    let bash_dq_escapes = !auto_shell || exec::shell_for(exec::peel_env(s).1, "auto") == "bash";
+    let toks = tokenize(s, auto_shell, bash_dq_escapes)?;
     if toks.is_empty() {
         return None;
     }
@@ -649,6 +671,9 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             if w.has_unquoted_glob {
                 match expand_glob(cur_cwd.as_deref(), &w.text) {
                     Some(hits) => s0_args.extend(hits),
+                    // Unmatched `--include=*.ext` / `--exclude=*.ext` stays literal in POSIX (no
+                    // file named `--include=...` exists in practice).
+                    None if is_grep_pattern_flag(&stage0.program, &w.text) => s0_args.push(w.text.clone()),
                     // Before any side effect, let real bash apply its unmatched-glob rules; after
                     // an earlier step ran, keep literal per POSIX default.
                     None if !any_ran => return None,
@@ -929,6 +954,8 @@ mod tests {
             r#"ls -la dir 2>/dev/null | head -5"#,
             r#"cd sub && cat file.txt | wc -l"#,
             r#"grep -E "fn |^pub" src/*.rs | cut -c1-80 | sort -u | head -10"#,
+            r#"grep -n "\"description\"\|instructions" src/mcp.rs | cut -c1-150 | head -30"#,
+            r#"grep -rn "native(" src --include=*.rs | grep -v "fn native" | cut -c1-170"#,
             r#"FOO=bar echo ok"#,
         ] {
             assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
