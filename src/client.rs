@@ -342,7 +342,6 @@ pub fn current() -> Client {
     }
 }
 
-#[cfg(test)]
 pub fn scoped<T>(c: Client, f: impl FnOnce() -> T) -> T {
     SCOPED.with(|cell| {
         let previous = cell.replace(Some(c));

@@ -55,6 +55,14 @@ const RUN_PARAMETERS = Type.Object({
     Type.Number({ description: "With `job`: wait for it this long (default 15000)." }),
   ),
   kill: Type.Optional(Type.Boolean({ description: "With `job`: stop it." })),
+  save: Type.Optional(Type.String({ description: "Save command as @name for this session." })),
+  cmds: Type.Optional(
+    Type.Array(Type.Union([Type.String(), Type.Object({})]), {
+      description: "Batch commands (max 16).",
+    }),
+  ),
+  parallel: Type.Optional(Type.Boolean({ description: "Run `cmds` concurrently (max 4)." })),
+  stop_on_error: Type.Optional(Type.Boolean({ description: "Stop `cmds` on first fail (default true)." })),
 });
 
 const FS_PARAMETERS = Type.Object({

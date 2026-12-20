@@ -28,7 +28,7 @@ mod search;
 use mutate::*;
 pub use mutate::patch_cli;
 use orient::*;
-pub use orient::detect_verify_plan;
+pub use orient::{detect_verify_plan, VerifyKind, VerifyPlan, VerifyStep};
 use outline::*;
 pub use outline::{outline_cli, slice_cli};
 use path::*;

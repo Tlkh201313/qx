@@ -7,6 +7,7 @@ use crate::client::{self, Client, Native, Structured};
 use crate::{builtin, compact, digest, exec, guard, npm, redact, runmem, stats};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -253,18 +254,31 @@ impl Drop for Pending {
     }
 }
 
-struct Inflight(Option<String>, Option<Arc<AtomicBool>>);
+struct Inflight {
+    key: Option<String>,
+    flag: Option<Arc<AtomicBool>>,
+    owns_entry: bool,
+}
 
 impl Inflight {
     /// Whether the client cancelled this call (or went away) before it started: it must not run at all.
     fn cancelled(&self) -> bool {
-        self.1.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+        self.flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    fn flag(&self) -> Option<Arc<AtomicBool>> {
+        self.flag.clone()
+    }
+
+    /// Child view sharing a parent call's cancel flag without registering or clearing `INFLIGHT`.
+    fn child(flag: Option<Arc<AtomicBool>>) -> Self {
+        Inflight { key: None, flag, owns_entry: false }
     }
 
     /// Registers the calling worker thread's command for cancellation until dropped.
     fn begin(id: &Option<Value>) -> Self {
         let Some(key) = id.as_ref().map(Value::to_string) else {
-            return Inflight(None, None);
+            return Inflight { key: None, flag: None, owns_entry: false };
         };
         // Lock order is always INFLIGHT then PENDING, held across check-and-insert, so a cancel
         // lands either in the flag or in the pending entry this reads, never between the two.
@@ -276,15 +290,17 @@ impl Inflight {
             flag
         };
         exec::set_cancel(Some(flag.clone()));
-        Inflight(Some(key), Some(flag))
+        Inflight { key: Some(key), flag: Some(flag), owns_entry: true }
     }
 }
 
 impl Drop for Inflight {
     fn drop(&mut self) {
-        if let Some(key) = &self.0 {
-            INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| k != key);
-            exec::set_cancel(None);
+        if self.owns_entry {
+            if let Some(key) = &self.key {
+                INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| k != key);
+                exec::set_cancel(None);
+            }
         }
     }
 }
@@ -488,6 +504,8 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
             "run",
             if args.get("job").is_some() {
                 "job".to_string()
+            } else if args.get("cmds").is_some_and(|v| !v.is_null()) {
+                "batch".to_string()
             } else {
                 stats::first_word(
                     args.get("program").or_else(|| args.get("command")).and_then(Value::as_str).unwrap_or("?"),
@@ -555,7 +573,7 @@ fn run_schema() -> Value {
         "name": "run",
         "title": "qx run",
         "description": format!(
-            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains of them run in-process. Scripts that count or filter big data: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]; print only the answer. Output is compacted and secrets redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
+            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains of them run in-process. Scripts that count or filter big data: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]; print only the answer. Shortcuts: `@verify`/`@verify:fast`/`@test`/`@lint`/`@list`, `save` then `@name`, or `cmds:[..]` (`parallel:true`). Output is compacted and secrets redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
             c.native(Native::Shell),
             human(Duration::from_millis(soft_ms()))
         ),
@@ -575,7 +593,11 @@ fn run_schema() -> Value {
                 "background": { "type": "boolean", "description": "Start as job immediately." },
                 "job": { "type": "string", "description": "Job id or `list`." },
                 "wait_ms": { "type": "integer", "description": "Wait ms on `job` (default 15000)." },
-                "kill": { "type": "boolean", "description": "Kill `job`." }
+                "kill": { "type": "boolean", "description": "Kill `job`." },
+                "save": { "type": "string", "description": "Save command as @name for this session." },
+                "cmds": { "type": "array", "items": { "anyOf": [{ "type": "string" }, { "type": "object" }] }, "description": "Batch commands (max 16)." },
+                "parallel": { "type": "boolean", "description": "Run `cmds` concurrently (max 4)." },
+                "stop_on_error": { "type": "boolean", "description": "Stop `cmds` on first fail (default true)." }
             }
         },
         "outputSchema": {
@@ -597,7 +619,12 @@ fn run_schema() -> Value {
                 "stdout": { "type": "string" },
                 "stderr": { "type": "string" },
                 "guard_warning": { "type": ["string", "null"] },
-                "error": { "type": "string" }
+                "error": { "type": "string" },
+                "batch": { "type": "boolean" },
+                "count": { "type": "integer" },
+                "failed": { "type": "integer" },
+                "skipped": { "type": "integer" },
+                "items": { "type": "array", "items": { "type": "object" } }
             }
         }
     });
@@ -1044,9 +1071,518 @@ fn flag_arg(args: &Value, keys: &[&str]) -> bool {
 const RUN_KEYS: &[&str] = &[
     "program", "args", "command", "shell", "cwd", "workdir", "env", "timeout_ms", "timeoutMs", "kill_on_timeout", "mode",
     "background", "run_in_background", "job", "wait_ms", "kill", "fresh",
+    "save", "cmds", "parallel", "stop_on_error",
     // Other agents' shell tools carry it; a note about the command, harmless to ignore.
     "description",
 ];
+
+const MAX_MACROS: usize = 64;
+const MAX_BATCH_CMDS: usize = 16;
+const MAX_BATCH_PARALLEL: usize = 4;
+const RESERVED_VERBS: &[&str] = &["verify", "verify:fast", "test", "lint", "list", "macros"];
+const CMD_AT_BUILTINS: &[&str] = &[
+    "echo", "cls", "dir", "set", "ver", "rem", "exit", "type", "del", "copy", "move", "md",
+    "mkdir", "rd", "rmdir", "call", "for", "if", "goto", "pause", "pushd", "popd", "title",
+    "color", "prompt", "path",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SavedCmd {
+    Direct { program: String, args: Vec<String> },
+    Shell { command: String, shell: String },
+}
+
+#[derive(Clone, Copy, Default)]
+struct StepMeta {
+    exit_code: i32,
+    blocked: bool,
+    timed_out: bool,
+    raw_bytes: usize,
+}
+
+impl StepMeta {
+    fn exit(code: i32) -> Self {
+        Self { exit_code: code, ..Self::default() }
+    }
+}
+
+struct BatchCtx {
+    parent_cancel: Option<Arc<AtomicBool>>,
+    suppress_cwd_note: bool,
+}
+
+fn macro_store() -> &'static Mutex<Vec<(String, SavedCmd)>> {
+    static STORE: OnceLock<Mutex<Vec<(String, SavedCmd)>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn valid_macro_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+        && !RESERVED_VERBS.iter().any(|v| v.eq_ignore_ascii_case(name))
+}
+
+fn is_cmd_at_builtin(name: &str) -> bool {
+    CMD_AT_BUILTINS.iter().any(|b| b.eq_ignore_ascii_case(name))
+}
+
+/// Exact `@name` shortcut reference (never matches PowerShell `@'`, `@"`, `@(` or multi-word lines).
+fn macro_ref(cmd: &str) -> Option<&str> {
+    let t = cmd.trim();
+    let name = t.strip_prefix('@')?;
+    (!name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')))
+    .then_some(name)
+}
+
+fn save_macro(name: &str, cmd: SavedCmd) {
+    let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(k, _)| k != name);
+    if g.len() >= MAX_MACROS {
+        g.remove(0);
+    }
+    g.push((name.to_string(), cmd));
+}
+
+fn load_macro(name: &str) -> Option<SavedCmd> {
+    let g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
+    g.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+
+fn list_macro_names() -> Vec<String> {
+    let g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
+    g.iter().map(|(k, _)| format!("@{k}")).collect()
+}
+
+fn filter_verify_steps(verb: &str, plan: &crate::fsops::VerifyPlan) -> Option<Vec<crate::fsops::VerifyStep>> {
+    use crate::fsops::VerifyKind;
+    match verb {
+        "verify" => Some(plan.steps.clone()),
+        "verify:fast" => Some(plan.steps.iter().filter(|s| s.kind != VerifyKind::Test).cloned().collect()),
+        "test" => Some(plan.steps.iter().filter(|s| s.kind == VerifyKind::Test).cloned().collect()),
+        "lint" => Some(plan.steps.iter().filter(|s| s.kind == VerifyKind::Lint).cloned().collect()),
+        _ => None,
+    }
+}
+
+fn list_macros_reply(id: Option<Value>, dir: &Path) -> Value {
+    let plan = crate::fsops::detect_verify_plan(dir, false);
+    let mut out = String::new();
+    if plan.steps.is_empty() {
+        out.push_str("built-in verbs: (no supported manifest in cwd)\n");
+    } else {
+        out.push_str(&format!("built-in verbs ({}):\n", plan.ecosystems.join(", ")));
+        for verb in ["verify", "verify:fast", "test", "lint"] {
+            let steps = filter_verify_steps(verb, &plan).unwrap_or_default();
+            if !steps.is_empty() {
+                let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
+                out.push_str(&format!("  @{verb}: {}\n", labels.join(" && ")));
+            }
+        }
+    }
+    let saved = macro_store().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if saved.is_empty() {
+        out.push_str("saved macros: (none; pass `save: \"name\"` on any `run` call)\n");
+    } else {
+        let do_redact = std::env::var("QX_REDACT").ok().as_deref() != Some("off");
+        out.push_str("saved macros:\n");
+        for (k, v) in saved {
+            let raw_desc = match v {
+                SavedCmd::Direct { program, args } => {
+                    if args.is_empty() { program } else { format!("{program} {}", args.join(" ")) }
+                }
+                SavedCmd::Shell { command, shell } => {
+                    if shell == "auto" { command } else { format!("[{shell}] {command}") }
+                }
+            };
+            let desc = if do_redact { redact::redact(&raw_desc).0 } else { raw_desc };
+            out.push_str(&format!("  @{k}: {desc}\n"));
+        }
+    }
+    tool_result(id, &out, false, json!({"source": "macros", "exit_code": 0}))
+}
+
+fn inherit_outer_keys(obj: &mut serde_json::Map<String, Value>, outer: &Value) {
+    const GROUPS: &[&[&str]] = &[
+        &["cwd", "workdir"],
+        &["timeout_ms", "timeoutMs"],
+        &["shell"],
+        &["mode"],
+        &["fresh"],
+        &["kill_on_timeout"],
+        &["env"],
+    ];
+    for group in GROUPS {
+        let has_item_val = group.iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        if has_item_val {
+            continue;
+        }
+        for k in *group {
+            if let Some(v) = outer.get(*k).filter(|v| !v.is_null()) {
+                obj.insert((*k).to_string(), v.clone());
+                break;
+            }
+        }
+    }
+}
+
+fn saved_to_obj(saved: SavedCmd, mut obj: serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    obj.remove("command");
+    match saved {
+        SavedCmd::Direct { program, args } => {
+            obj.insert("program".into(), Value::String(program));
+            obj.insert("args".into(), json!(args));
+        }
+        SavedCmd::Shell { command, shell } => {
+            obj.insert("command".into(), Value::String(command));
+            if obj.get("shell").and_then(Value::as_str).unwrap_or("auto") == "auto" && shell != "auto" {
+                obj.insert("shell".into(), Value::String(shell));
+            }
+        }
+    }
+    obj
+}
+
+fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Value>, String> {
+    let mut obj = match item {
+        Value::String(s) => {
+            if let Some(name) = macro_ref(s) {
+                if let Some(steps) = filter_verify_steps(name, &crate::fsops::detect_verify_plan(dir, false)) {
+                    if steps.is_empty() {
+                        return Err(format!("no @{name} steps detected in {}", dir.display()));
+                    }
+                    return Ok(steps
+                        .into_iter()
+                        .map(|st| {
+                            let mut m = serde_json::Map::new();
+                            m.insert("program".into(), Value::String(st.program));
+                            m.insert("args".into(), json!(st.args));
+                            inherit_outer_keys(&mut m, outer);
+                            Value::Object(m)
+                        })
+                        .collect());
+                }
+                if let Some(saved) = load_macro(name) {
+                    let mut m = saved_to_obj(saved, serde_json::Map::new());
+                    inherit_outer_keys(&mut m, outer);
+                    return Ok(vec![Value::Object(m)]);
+                }
+            }
+            let mut m = serde_json::Map::new();
+            m.insert("command".into(), Value::String(s.clone()));
+            m
+        }
+        Value::Object(map) => {
+            for bad in ["cmds", "job", "background", "run_in_background", "parallel", "stop_on_error", "save"] {
+                if map.get(bad).is_some_and(|v| !v.is_null()) {
+                    return Err(format!("`{bad}` is not allowed inside `cmds` items"));
+                }
+            }
+            let mut m = map.clone();
+            if m.get("program").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()) {
+                if let Some(s) = m.get("command").and_then(Value::as_str) {
+                    if let Some(name) = macro_ref(s) {
+                        if matches!(name, "verify" | "verify:fast" | "test" | "lint") {
+                            return Err(format!("pass \"@{name}\" as a string item in `cmds` to expand it"));
+                        }
+                        if let Some(saved) = load_macro(name) {
+                            m = saved_to_obj(saved, m);
+                        }
+                    }
+                }
+            }
+            m
+        }
+        _ => return Err("each item in `cmds` must be a command string or object".into()),
+    };
+    inherit_outer_keys(&mut obj, outer);
+    Ok(vec![Value::Object(obj)])
+}
+
+fn judge_call(
+    program: Option<&str>,
+    list: &[String],
+    cmdline: Option<&str>,
+    shell: &str,
+    cwd: Option<&Path>,
+    user_env: &[(String, String)],
+) -> (guard::Decision, String) {
+    let guard_cmd = match program {
+        Some(p) => std::iter::once(p).chain(list.iter().map(String::as_str)).collect::<Vec<_>>().join(" "),
+        None => cmdline.unwrap_or("").to_string(),
+    };
+    let mut decision = if let Some(p) = program {
+        guard::check(p, list, cwd)
+    } else if let Some(c) = cmdline {
+        guard::check_shell(c, shell, cwd)
+    } else {
+        guard::Decision::allow()
+    };
+    guard::merge(&mut decision, guard::check_env(user_env));
+    if let Some(c) = cmdline.filter(|_| program.is_none()) {
+        guard::merge(&mut decision, guard::check_env(&exec::peel_env(c).0));
+    }
+    (decision, guard_cmd)
+}
+
+fn args_list(args: &Value) -> Result<Vec<String>, String> {
+    match args.get("args") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => {
+            let mut list = Vec::with_capacity(a.len());
+            for (i, x) in a.iter().enumerate() {
+                match x.as_str() {
+                    Some(s) => list.push(s.to_string()),
+                    None => return Err(format!("args[{i}] must be a string, got {x}")),
+                }
+            }
+            Ok(list)
+        }
+        Some(Value::String(s)) => Ok(crate::guard::args_from_text(s)),
+        Some(_) => Err("`args` must be an array of strings".into()),
+    }
+}
+
+fn blocked_reply(id: Option<Value>, decision: &guard::Decision) -> (Value, StepMeta) {
+    let reply = tool_result(
+        id,
+        &format!(
+            "[qx guard] BLOCKED: {}\nThe command was not executed. Rewrite it with explicit paths (no pipes into delete, no computed targets), or use the native shell tool if the user really wants it.",
+            decision.summary()
+        ),
+        true,
+        json!({
+            "blocked": true,
+            "source": "guard",
+            "exit_code": 126,
+            "guard_warning": decision.summary()
+        }),
+    );
+    (reply, StepMeta { exit_code: 126, blocked: true, timed_out: false, raw_bytes: 0 })
+}
+
+fn preflight_batch_guard(id: &Option<Value>, items: &[Value], default_dir: &Path) -> Option<(Value, StepMeta)> {
+    for item in items {
+        let user_env = env_arg(item).ok()?;
+        let program = text_arg(item, &["program"]).ok().flatten().filter(|p| !p.trim().is_empty());
+        let cmdline = text_arg(item, &["command"]).ok().flatten().filter(|c| !c.trim().is_empty());
+        let list = args_list(item).ok()?;
+        let shell = item.get("shell").and_then(Value::as_str).unwrap_or("auto");
+        let cwd_buf = text_arg(item, &["cwd", "workdir"])
+            .ok()
+            .flatten()
+            .map(|t| std::path::absolute(t).unwrap_or_else(|_| t.into()));
+        let cwd_ref = cwd_buf.as_deref().or(Some(default_dir));
+        let (decision, guard_cmd) = judge_call(program, &list, cmdline, shell, cwd_ref, &user_env);
+        if !decision.allowed() {
+            guard::record("mcp", &guard_cmd, &decision);
+            return Some(blocked_reply(id.clone(), &decision));
+        }
+    }
+    None
+}
+
+fn batch_item_label(v: &Value) -> String {
+    if let Some(p) = v.get("program").and_then(Value::as_str) {
+        let mut s = p.to_string();
+        if let Some(arr) = v.get("args").and_then(Value::as_array) {
+            for a in arr.iter().filter_map(Value::as_str) {
+                s.push(' ');
+                s.push_str(a);
+            }
+        }
+        return s.chars().take(80).collect();
+    }
+    v.get("command").and_then(Value::as_str).unwrap_or("").chars().take(80).collect()
+}
+
+fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path, outer_no_cwd: bool) -> (Value, StepMeta) {
+    if items.is_empty() {
+        return (tool_text(id, "`cmds` must not be empty", true), StepMeta::exit(1));
+    }
+    if items.len() > MAX_BATCH_CMDS {
+        return (
+            tool_text(id, &format!("`cmds` supports at most {MAX_BATCH_CMDS} items (got {})", items.len()), true),
+            StepMeta::exit(1),
+        );
+    }
+    let stop_on_error = match outer.get("stop_on_error") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => true,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
+        Some(other) => {
+            return (tool_text(id, &format!("`stop_on_error` must be a boolean, got {other}"), true), StepMeta::exit(1));
+        }
+    };
+    let mut expanded: Vec<Value> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        match expand_item_to_args(item, outer, dir) {
+            Ok(mut xs) => expanded.append(&mut xs),
+            Err(e) => return (tool_text(id, &format!("cmds[{i}]: {e}"), true), StepMeta::exit(1)),
+        }
+        if expanded.len() > MAX_BATCH_CMDS {
+            return (tool_text(id, &format!("expanded `cmds` exceeds {MAX_BATCH_CMDS} steps"), true), StepMeta::exit(1));
+        }
+    }
+    if let Some(blocked) = preflight_batch_guard(&id, &expanded, dir) {
+        return blocked;
+    }
+    let parallel = flag_arg(outer, &["parallel"]);
+    let inflight = Inflight::begin(&id);
+    if inflight.cancelled() {
+        let reply = tool_result(
+            id,
+            "exit_code: 124\ntimed_out: true\n(cancelled before it started; not run)\n",
+            true,
+            json!({"timed_out": true, "exit_code": 124, "source": "cancelled", "batch": true}),
+        );
+        return (reply, StepMeta { exit_code: 124, blocked: false, timed_out: true, raw_bytes: 0 });
+    }
+    let cli = client::current();
+    let parent_cancel = inflight.flag();
+    let total = expanded.len();
+    type BatchResult = (String, StepMeta, u64, String);
+    let exec_one = |item: &Value| -> BatchResult {
+        let lbl = batch_item_label(item);
+        let t0 = std::time::Instant::now();
+        let batch_ctx = BatchCtx { parent_cancel: parent_cancel.clone(), suppress_cwd_note: true };
+        let (resp, meta) = run_call_inner(None, item, Some(&batch_ctx));
+        let ms = t0.elapsed().as_millis() as u64;
+        let text = resp
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim_end()
+            .to_string();
+        (lbl, meta, ms, text)
+    };
+
+    let mut results: Vec<Option<BatchResult>> = vec![None; total];
+    if parallel && total > 1 {
+        let workers = total.min(MAX_BATCH_PARALLEL);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let stopped = AtomicBool::new(false);
+        let slots: Vec<Mutex<Option<BatchResult>>> = (0..total).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let expanded = &expanded;
+                let next = &next;
+                let stopped = &stopped;
+                let slots = &slots;
+                let inflight = &inflight;
+                scope.spawn(move || {
+                    client::scoped(cli, || loop {
+                        if inflight.cancelled() || (stop_on_error && stopped.load(Ordering::Relaxed)) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = expanded.get(idx) else { break };
+                        let r = exec_one(item);
+                        if stop_on_error && (r.1.exit_code != 0 || r.1.blocked || r.1.timed_out) {
+                            stopped.store(true, Ordering::Relaxed);
+                        }
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                    });
+                });
+            }
+        });
+        for (i, slot) in slots.into_iter().enumerate() {
+            results[i] = slot.into_inner().unwrap_or(None);
+        }
+    } else {
+        for (i, item) in expanded.iter().enumerate() {
+            if inflight.cancelled() {
+                break;
+            }
+            let r = exec_one(item);
+            let failed = r.1.exit_code != 0 || r.1.blocked || r.1.timed_out;
+            results[i] = Some(r);
+            if failed && stop_on_error {
+                break;
+            }
+        }
+    }
+
+    let skipped = results.iter().filter(|r| r.is_none()).count();
+    let mut out = String::new();
+    if outer_no_cwd {
+        out.push_str(&format!("[qx] no cwd given: ran in {}\n", dir.display()));
+    }
+    let mut items_j = Vec::with_capacity(total);
+    let mut failed_n = 0usize;
+    let mut any_blocked = false;
+    let mut any_timed_out = false;
+    let mut first_fail_code = 0i32;
+    let mut total_ms = 0u64;
+    let mut total_raw = 0usize;
+    for (i, res) in results.into_iter().enumerate() {
+        let Some((lbl, meta, ms, body)) = res else { continue };
+        total_ms = total_ms.saturating_add(ms);
+        total_raw = total_raw.saturating_add(meta.raw_bytes);
+        any_blocked |= meta.blocked;
+        any_timed_out |= meta.timed_out;
+        let code = meta.exit_code;
+        if code != 0 || meta.blocked || meta.timed_out {
+            failed_n += 1;
+            if first_fail_code == 0 {
+                first_fail_code = if code != 0 { code } else if meta.timed_out { 124 } else { 126 };
+            }
+        }
+        out.push_str(&format!("== [{}/{total}] {lbl} (exit {code}, {ms}ms) ==\n", i + 1));
+        if !body.is_empty() {
+            out.push_str(&body);
+            out.push('\n');
+        }
+        items_j.push(json!({"label": lbl, "exit_code": code, "duration_ms": ms, "blocked": meta.blocked}));
+    }
+    if skipped > 0 {
+        out.push_str(&format!("[qx] skipped {skipped} remaining command(s)\n"));
+    }
+    stats::note_raw(total_raw);
+    let mut room = crate::fsops::CLIENT_REPLY_BYTES - REPLY_FRAME_BYTES;
+    if matches!(cli.structured(), Structured::Full) {
+        room /= 2;
+    }
+    let mut truncated = false;
+    let mut spool = None;
+    if out.len() > room {
+        spool = compact::spool(&out, "");
+        truncated = cap_text(&mut out, room);
+        if let Some(p) = &spool {
+            out.push_str(&format!("[qx] full output: {}\n", p.display()));
+        }
+    }
+    let fault = any_blocked || any_timed_out || (first_fail_code != 0 && cli.exit_is_error());
+    let mut extra = json!({
+        "batch": true,
+        "source": if parallel { "batch-parallel" } else { "batch" },
+        "count": items_j.len(),
+        "failed": failed_n,
+        "skipped": skipped,
+        "exit_code": first_fail_code,
+        "duration_ms": total_ms,
+        "items": items_j,
+    });
+    if truncated {
+        extra["truncated"] = json!(true);
+    }
+    if let Some(p) = spool {
+        extra["full_output"] = json!(p.display().to_string());
+    }
+    if any_blocked {
+        extra["blocked"] = json!(true);
+    }
+    if any_timed_out {
+        extra["timed_out"] = json!(true);
+    }
+    (
+        tool_result(id, &out, fault, extra),
+        StepMeta { exit_code: first_fail_code, blocked: any_blocked, timed_out: any_timed_out, raw_bytes: total_raw },
+    )
+}
 
 /// `env`: an object of strings. A name with `=` or nothing in it cannot be an environment variable.
 fn env_arg(args: &Value) -> Result<Vec<(String, String)>, String> {
@@ -1154,124 +1690,195 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
     if name != "run" {
         return tool_text(id, "unknown tool (expected `run` or `fs`)", true);
     }
+    run_call(id, args)
+}
+
+fn run_call(id: Option<Value>, args: &Value) -> Value {
+    run_call_inner(id, args, None).0
+}
+
+fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> (Value, StepMeta) {
+    let inside_batch = batch.is_some();
+    let err = |id, msg: &str| (tool_text(id, msg, true), StepMeta::exit(1));
     // A misspelt key (`cwdd`, `timeout`) would run the command in the wrong place or for the wrong time.
     if let Some(bad) = args.as_object().and_then(|m| m.keys().find(|k| !RUN_KEYS.contains(&k.as_str()))) {
-        return tool_text(id, &format!("unknown argument `{bad}`; `run` takes: {}", RUN_KEYS.join(", ")), true);
+        return err(id, &format!("unknown argument `{bad}`; `run` takes: {}", RUN_KEYS.join(", ")));
     }
     let user_env = match env_arg(args) {
         Ok(e) => e,
-        Err(e) => return tool_text(id, &e, true),
+        Err(e) => return err(id, &e),
     };
 
     // A field of the wrong type is an error: ignoring it would run the command somewhere else
     // (`cwd`), for another time (`timeout_ms`), or as a different command (`program`).
-    let (program, cmdline, cwd_text) = match (
+    let (program, cmdline, cwd_text, save_name) = match (
         text_arg(args, &["program"]),
         text_arg(args, &["command"]),
         text_arg(args, &["cwd", "workdir"]),
+        text_arg(args, &["save"]),
     ) {
-        (Ok(p), Ok(c), Ok(d)) => (p, c, d),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return tool_text(id, &e, true),
+        (Ok(p), Ok(c), Ok(d), Ok(s)) => (p, c, d, s),
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => return err(id, &e),
     };
     let (timeout_arg, wait_arg) = match (number_arg(args, &["timeout_ms", "timeoutMs"]), number_arg(args, &["wait_ms"])) {
         (Ok(t), Ok(w)) => (t, w),
-        (Err(e), _) | (_, Err(e)) => return tool_text(id, &e, true),
+        (Err(e), _) | (_, Err(e)) => return err(id, &e),
     };
+    let has_cmds = args.get("cmds").is_some_and(|v| !v.is_null());
     if let Some(job) = text_arg(args, &["job"]).ok().flatten().filter(|j| !j.trim().is_empty()) {
-        return job_call(id, job.trim(), wait_arg.unwrap_or(15_000), flag_arg(args, &["kill"]));
+        if inside_batch {
+            return err(id, "`job` is not allowed inside `cmds` items");
+        }
+        if has_cmds {
+            return err(id, "use `job` alone (not with `cmds`)");
+        }
+        let reply = job_call(id, job.trim(), wait_arg.unwrap_or(15_000), flag_arg(args, &["kill"]));
+        let code = reply.pointer("/result/structuredContent/exit_code").and_then(Value::as_i64).unwrap_or(0) as i32;
+        return (reply, StepMeta::exit(code));
     }
+    let save_name = save_name.filter(|s| !s.trim().is_empty()).map(str::trim);
+    if let Some(s) = save_name {
+        if inside_batch {
+            return err(id, "`save` is not allowed inside `cmds` items");
+        }
+        if !valid_macro_name(s) {
+            return err(
+                id,
+                &format!("invalid `save` name {s:?}: use 1..32 of [A-Za-z0-9_:-], not a reserved verb ({})", RESERVED_VERBS.join(", ")),
+            );
+        }
+    }
+    // A dropped non-string argument would silently run a different command.
+    let list = match args_list(args) {
+        Ok(l) => l,
+        Err(e) => return err(id, &e),
+    };
     // An empty `program` or `command` is an absent one.
     let program = program.filter(|p| !p.trim().is_empty());
     let cmdline = cmdline.filter(|c| !c.trim().is_empty());
+    let background = flag_arg(args, &["background", "run_in_background"]);
+    if let Some(cmds_val) = args.get("cmds").filter(|v| !v.is_null()) {
+        if inside_batch {
+            return err(id, "nested `cmds` is not supported");
+        }
+        if program.is_some() || cmdline.is_some() || !list.is_empty() || save_name.is_some() || background {
+            return err(id, "use `cmds` alone (not with `program`, `args`, `command`, `save`, or `background`)");
+        }
+        let Some(items) = cmds_val.as_array() else {
+            return err(id, "`cmds` must be an array of command strings or objects");
+        };
+        let dir = match cwd_text.map(|t| std::path::absolute(t).unwrap_or_else(|_| t.into())) {
+            Some(d) if !d.is_dir() => return err(id, &format!("cwd is not a directory: {}", d.display())),
+            Some(d) => {
+                crate::fsops::note_cwd(&d);
+                d
+            }
+            None => crate::fsops::last_cwd()
+                .filter(|d| d.is_dir())
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from(".")),
+        };
+        return run_cmds_batch(id, items, args, &dir, cwd_text.is_none());
+    }
     if program.is_some() && cmdline.is_some() {
-        return tool_text(id, "give `program` + `args`, or `command`, not both", true);
+        return err(id, "give `program` + `args`, or `command`, not both");
     }
     let shell = args.get("shell").and_then(|v| v.as_str()).unwrap_or("auto");
 
-    // A dropped non-string argument would silently run a different command.
-    let list: Vec<String> = match args.get("args") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(a)) => {
-            let mut list = Vec::with_capacity(a.len());
-            for (i, x) in a.iter().enumerate() {
-                match x.as_str() {
-                    Some(s) => list.push(s.to_string()),
-                    None => return tool_text(id, &format!("args[{i}] must be a string, got {x}"), true),
-                }
-            }
-            list
-        }
-        Some(Value::String(s)) => crate::guard::args_from_text(s),
-        Some(_) => return tool_text(id, "`args` must be an array of strings", true),
-    };
     if program.is_none() && !list.is_empty() {
         // `{"command":"git stash","args":["pop"]}` would otherwise run `git stash`.
-        return tool_text(id, "`args` go with `program`; with `command`, put the arguments in the command line", true);
+        return err(id, "`args` go with `program`; with `command`, put the arguments in the command line");
     }
     // Absolute from here on: the guard, the built-ins and the child all mean the same directory.
     let cwd = cwd_text.map(|t| std::path::absolute(t).unwrap_or_else(|_| t.into()));
     // A bad cwd must fail loudly: built-ins would otherwise run against the wrong place.
     if let Some(d) = cwd.as_ref().filter(|d| !d.is_dir()) {
-        return tool_text(id, &format!("cwd is not a directory: {}", d.display()), true);
+        return err(id, &format!("cwd is not a directory: {}", d.display()));
     }
     // No `cwd`: the one the session last named (see `fsops::last_cwd`), else qx's own directory.
-    let cwd = match (cwd, cwd_text) {
-        (Some(d), _) => {
-            crate::fsops::note_cwd(&d);
+    let cwd = match cwd {
+        Some(d) => {
+            if !inside_batch {
+                crate::fsops::note_cwd(&d);
+            }
             Some(d)
         }
-        (None, _) => crate::fsops::last_cwd().filter(|d| d.is_dir()),
+        None => crate::fsops::last_cwd().filter(|d| d.is_dir()),
+    };
+
+    // Expand `@verb` / saved `@name` shortcuts BEFORE guard so guard always checks the real command.
+    let mut expanded_direct: Option<(String, Vec<String>)> = None;
+    let mut expanded_shell: Option<(String, String)> = None;
+    if program.is_none() {
+        if let Some(name) = cmdline.and_then(macro_ref) {
+            let dir = cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."));
+            if matches!(name, "list" | "macros") {
+                if save_name.is_some() || background {
+                    return err(id, "`save` and `background` cannot be used with @list");
+                }
+                return (list_macros_reply(id, &dir), StepMeta::exit(0));
+            }
+            if let Some(steps) = filter_verify_steps(name, &crate::fsops::detect_verify_plan(&dir, false)) {
+                if save_name.is_some() || background {
+                    return err(id, "cannot use `save` or `background` with a built-in @verb");
+                }
+                if inside_batch {
+                    return err(id, &format!("cannot nest @{name} inside a batch item"));
+                }
+                if steps.is_empty() {
+                    return err(id, &format!("@{name}: no matching steps detected in {} (call `@list` to inspect)", dir.display()));
+                }
+                let step_vals: Vec<Value> = steps
+                    .into_iter()
+                    .map(|s| json!({"program": s.program, "args": s.args}))
+                    .collect();
+                return run_cmds_batch(id, &step_vals, args, &dir, cwd_text.is_none());
+            }
+            match load_macro(name) {
+                Some(SavedCmd::Direct { program: p, args: a }) => expanded_direct = Some((p, a)),
+                Some(SavedCmd::Shell { command: c, shell: sh }) => expanded_shell = Some((c, sh)),
+                None if is_cmd_at_builtin(name) => {}
+                None => {
+                    let saved = list_macro_names();
+                    let extra = if saved.is_empty() { String::new() } else { format!("; saved: {}", saved.join(", ")) };
+                    return err(
+                        id,
+                        &format!("unknown shortcut @{name} (built-in: @verify, @verify:fast, @test, @lint, @list{extra})"),
+                    );
+                }
+            }
+        }
+    }
+    let (program, list, cmdline, shell): (Option<&str>, Vec<String>, Option<&str>, &str) = match (&expanded_direct, &expanded_shell) {
+        (Some((p, a)), _) => (Some(p.as_str()), a.clone(), None, shell),
+        (None, Some((c, sh))) => (None, Vec::new(), Some(c.as_str()), if shell == "auto" { sh.as_str() } else { shell }),
+        (None, None) => (program, list, cmdline, shell),
     };
     let timeout_ms = timeout_arg.unwrap_or(120_000).clamp(1_000, 3_600_000);
     let full = args.get("mode").and_then(|v| v.as_str()) == Some("full");
-    let background = flag_arg(args, &["background", "run_in_background"]);
     let kill_on_timeout = flag_arg(args, &["kill_on_timeout"]);
     let label = run_label(program, &list, cmdline);
 
-    let guard_cmd = match program {
-        Some(p) => std::iter::once(p).chain(list.iter().map(String::as_str)).collect::<Vec<_>>().join(" "),
-        None => cmdline.unwrap_or("").to_string(),
+    let inflight = match batch {
+        Some(b) => Inflight::child(b.parent_cancel.clone()),
+        None => Inflight::begin(&id),
     };
-    let guard_cmd = guard_cmd.as_str();
-    let inflight = Inflight::begin(&id);
     // Cancelled while it waited for a worker slot, or the client already left: run nothing.
     // Built-ins would otherwise finish their file changes and a program would be spawned just to be killed.
     if inflight.cancelled() {
-        return tool_result(
+        let reply = tool_result(
             id,
             "exit_code: 124\ntimed_out: true\n(cancelled before it started; not run)\n",
             true,
             json!({"timed_out": true, "exit_code": 124, "source": "cancelled"}),
         );
+        return (reply, StepMeta { exit_code: 124, blocked: false, timed_out: true, raw_bytes: 0 });
     }
-    let mut decision = if let Some(p) = program {
-        guard::check(p, &list, cwd.as_deref())
-    } else if let Some(c) = cmdline {
-        guard::check_shell(c, shell, cwd.as_deref())
-    } else {
-        guard::Decision::allow()
-    };
-    // The environment the command receives is judged too: the line alone never shows it.
-    guard::merge(&mut decision, guard::check_env(&user_env));
-    if let Some(c) = cmdline.filter(|_| program.is_none()) {
-        guard::merge(&mut decision, guard::check_env(&exec::peel_env(c).0));
-    }
+    let (decision, guard_cmd) = judge_call(program, &list, cmdline, shell, cwd.as_deref(), &user_env);
+    let guard_cmd = guard_cmd.as_str();
     if !decision.allowed() {
         guard::record("mcp", guard_cmd, &decision);
-        return tool_result(
-            id,
-            &format!(
-                "[qx guard] BLOCKED: {}\nThe command was not executed. Rewrite it with explicit paths (no pipes into delete, no computed targets), or use the native shell tool if the user really wants it.",
-                decision.summary()
-            ),
-            true,
-            json!({
-                "blocked": true,
-                "source": "guard",
-                "exit_code": 126,
-                "guard_warning": decision.summary()
-            }),
-        );
+        return blocked_reply(id, &decision);
     }
     let guard_warning = if decision.level == guard::Level::Warn {
         Some(decision.summary())
@@ -1280,8 +1887,19 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
     };
     guard::record("mcp", guard_cmd, &decision);
     if program.is_none() && cmdline.is_none() {
-        return tool_text(id, "provide `program` + `args`, or `command`", true);
+        return err(id, "provide `program` + `args`, `command`, or `cmds`");
     }
+    // Save only after the guard clears the command; future `@name` calls still re-run the guard.
+    let saved_prefix = if let Some(s) = save_name {
+        let saved = match program {
+            Some(p) => SavedCmd::Direct { program: p.to_string(), args: list.clone() },
+            None => SavedCmd::Shell { command: cmdline.unwrap_or("").to_string(), shell: shell.to_string() },
+        };
+        save_macro(s, saved);
+        format!("[qx] saved @{s}\n")
+    } else {
+        String::new()
+    };
     // A repeat of a passing test/lint run in an unchanged tree is answered from memory. `mode: full` and a
     // custom `env` change what comes back, and a background call wants a job: none of them replay or record.
     // Args with whitespace are not told apart once joined (`cat "a b"` vs `cat a b`): no history either.
@@ -1295,7 +1913,11 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
         Some((dir, cmd)) => match crate::history::before(&dir, &cmd, flag_arg(args, &["fresh"])) {
             crate::history::Before::Replay(code, text) => {
                 let fault = code != 0 && client::current().exit_is_error();
-                return tool_result(id, &text, fault, json!({"source": "replay", "exit_code": code}));
+                let full_text = if saved_prefix.is_empty() { text } else { format!("{saved_prefix}{text}") };
+                return (
+                    tool_result(id, &full_text, fault, json!({"source": "replay", "exit_code": code})),
+                    StepMeta::exit(code),
+                );
             }
             crate::history::Before::Run(fp) => Some((dir, cmd, fp)),
         },
@@ -1303,7 +1925,8 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
     };
 
     // The foreground wait never passes dsh's own limit; what is still running then is a job.
-    let promote = std::env::var("QX_PROMOTE").ok().as_deref() != Some("off") && !kill_on_timeout;
+    // Batch items never promote to background jobs: timeouts kill them and report exit 124.
+    let promote = !inside_batch && std::env::var("QX_PROMOTE").ok().as_deref() != Some("off") && !kill_on_timeout;
     let window = Duration::from_millis(if promote { timeout_ms.min(soft_ms()) } else { timeout_ms });
     let hard = if promote { Duration::from_millis(JOB_MAX_MS) } else { window };
     // mode "full" promises the untouched text: built-ins must not sample their own output either.
@@ -1316,7 +1939,7 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
         cwd: cwd.clone(),
         full,
         guard_warning,
-        cwd_note: if cwd_text.is_none() {
+        cwd_note: if cwd_text.is_none() && !batch.is_some_and(|b| b.suppress_cwd_note) {
             cwd.clone()
                 .or_else(|| std::env::current_dir().ok())
                 .map(|d| format!("[qx] no cwd given: ran in {}\n", d.display()))
@@ -1371,15 +1994,30 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
         },
     );
 
+    let meta_of = |res: &RunResult| match res {
+        Ok((o, _)) => StepMeta {
+            exit_code: o.code,
+            blocked: false,
+            timed_out: o.timed_out,
+            raw_bytes: o.stdout.len() + o.stderr.len(),
+        },
+        Err(_) => StepMeta::exit(1),
+    };
     // `background` still gives a command that ends at once a plain answer.
     let wait = if background { Duration::from_millis(300) } else { window + Duration::from_millis(400) };
     match rec.wait(std::time::Instant::now() + wait, &inflight, true) {
-        Some(res) => finish(id, res, &ctx, ""),
-        None if inflight.cancelled() => tool_result(
-            id,
-            "exit_code: 124\ntimed_out: true\n(cancelled)\n",
-            true,
-            json!({"timed_out": true, "exit_code": 124, "source": "cancelled"}),
+        Some(res) => {
+            let meta = meta_of(&res);
+            (finish(id, res, &ctx, &saved_prefix), meta)
+        }
+        None if inflight.cancelled() => (
+            tool_result(
+                id,
+                "exit_code: 124\ntimed_out: true\n(cancelled)\n",
+                true,
+                json!({"timed_out": true, "exit_code": 124, "source": "cancelled"}),
+            ),
+            StepMeta { exit_code: 124, blocked: false, timed_out: true, raw_bytes: 0 },
         ),
         None => {
             if !promote || !register_job(&rec) {
@@ -1387,8 +2025,23 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
                 rec.cancel.store(true, Ordering::Relaxed);
                 let until = std::time::Instant::now() + Duration::from_secs(5);
                 return match rec.wait(until, &inflight, true) {
-                    Some(res) => finish(id, res, &ctx, ""),
-                    None => tool_result(id, "exit_code: 124\ntimed_out: true\n(stopped; too many background jobs)\n", true, json!({"timed_out": true, "exit_code": 124})),
+                    Some(res) => {
+                        let meta = meta_of(&res);
+                        (finish(id, res, &ctx, &saved_prefix), meta)
+                    }
+                    None => (
+                        tool_result(
+                            id,
+                            if inside_batch {
+                                "exit_code: 124\ntimed_out: true\n(stopped after timeout)\n"
+                            } else {
+                                "exit_code: 124\ntimed_out: true\n(stopped; too many background jobs)\n"
+                            },
+                            true,
+                            json!({"timed_out": true, "exit_code": 124}),
+                        ),
+                        StepMeta { exit_code: 124, blocked: false, timed_out: true, raw_bytes: 0 },
+                    ),
                 };
             }
             let headline = if background {
@@ -1396,7 +2049,7 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
             } else {
                 format!("still running after {}; moved to background job {}", human(rec.started.elapsed()), rec.id())
             };
-            running_reply(id, &rec, &headline)
+            (running_reply(id, &rec, &headline), StepMeta::default())
         }
     }
 }
@@ -2107,7 +2760,7 @@ mod tests {
     #[test]
     fn cancelled_fs_work_left_running_is_capped() {
         let _server = server_lock();
-        let call = Inflight(None, Some(Arc::new(AtomicBool::new(true))));
+        let call = Inflight::child(Some(Arc::new(AtomicBool::new(true))));
         let hold = Arc::new(AtomicBool::new(true));
         for _ in 0..MAX_FS_STRAYS {
             let h = hold.clone();
@@ -2125,7 +2778,7 @@ mod tests {
         while FS_STRAYS.load(Ordering::SeqCst) > 0 && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(cancellable(&Inflight(None, None), || 5), Ok(5));
+        assert_eq!(cancellable(&Inflight::child(None), || 5), Ok(5));
     }
 
     #[test]
@@ -2307,7 +2960,7 @@ mod tests {
         assert!(got.is_none(), "a cancelled poll reports nothing");
         assert!(t.elapsed() < Duration::from_millis(400), "and returns at once");
         assert!(!rec.cancel.load(Ordering::Relaxed), "the job itself was not cancelled");
-        let live = Inflight(None, None);
+        let live = Inflight::child(None);
         let r = rec.wait(std::time::Instant::now() + Duration::from_secs(5), &live, false);
         assert_eq!(r.map(|x| x.err()), Some(Some("finished".to_string())));
     }
@@ -2322,7 +2975,7 @@ mod tests {
         });
         let poll = |rec: Arc<JobRec>| {
             std::thread::spawn(move || {
-                let live = Inflight(None, None);
+                let live = Inflight::child(None);
                 rec.wait(std::time::Instant::now() + Duration::from_secs(5), &live, false).map(|r| r.err())
             })
         };
@@ -2356,7 +3009,7 @@ mod tests {
         canceller.join().unwrap();
         std::thread::sleep(Duration::from_millis(1700));
         assert!(done.load(Ordering::SeqCst), "the worker was left to finish");
-        let live = Inflight(None, None);
+        let live = Inflight::child(None);
         assert_eq!(cancellable(&live, || 5), Ok(5));
     }
 
@@ -2714,6 +3367,206 @@ mod tests {
         assert_ne!(r2.pointer("/result/isError"), Some(&json!(true)), "{r2}");
         assert_eq!(r2.pointer("/result/content").and_then(Value::as_array).map(Vec::len), Some(1));
         assert!(r2.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("unchanged"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn smart_run_macros_verbs_and_batch_work_and_enforce_guard() {
+        let _server = server_lock();
+        let d = std::env::temp_dir().join(format!("qx-smart-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let cwd = d.to_string_lossy().to_string();
+
+        // Save + recall a shell command and a direct program command.
+        let r = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "echo saved-ok", "save": "hi_sh", "cwd": cwd}}}),
+            Some(json!(9501)),
+        );
+        assert!(r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("saved-ok"));
+        let r = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@hi_sh", "cwd": cwd}}}),
+            Some(json!(9502)),
+        );
+        assert!(r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("saved-ok"));
+        let r = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"program": "echo", "args": ["direct-ok"], "save": "hi_dir", "cwd": cwd}}}),
+            Some(json!(9503)),
+        );
+        assert!(r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("direct-ok"));
+        let r = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@hi_dir", "cwd": cwd}}}),
+            Some(json!(9504)),
+        );
+        assert!(r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("direct-ok"));
+
+        // Blocked commands are never saved, and reserved names cannot be overwritten.
+        let bad = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": r"rm -rf C:\Windows", "save": "bad_rm", "cwd": cwd}}}),
+            Some(json!(9505)),
+        );
+        assert_eq!(bad.pointer("/result/isError"), Some(&json!(true)));
+        let missing = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@bad_rm", "cwd": cwd}}}),
+            Some(json!(9506)),
+        );
+        assert_eq!(missing.pointer("/result/isError"), Some(&json!(true)));
+        let resv = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "echo x", "save": "verify", "cwd": cwd}}}),
+            Some(json!(9507)),
+        );
+        assert_eq!(resv.pointer("/result/isError"), Some(&json!(true)));
+
+        // PowerShell `@'...'` / `@(...)` are never treated as macro references.
+        assert_eq!(macro_ref("@verify"), Some("verify"));
+        assert_eq!(macro_ref("@hi_sh"), Some("hi_sh"));
+        assert_eq!(macro_ref("@'hello'"), None);
+        assert_eq!(macro_ref("@(1,2)"), None);
+        assert_eq!(macro_ref("@hi echo extra"), None);
+
+        // `@list` detects project verbs from Cargo.toml and lists saved macros.
+        std::fs::write(d.join("Cargo.toml"), "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n").unwrap();
+        let lst = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@list", "cwd": cwd}}}),
+            Some(json!(9508)),
+        );
+        let ltxt = lst.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(ltxt.contains("@verify") && ltxt.contains("@hi_sh") && ltxt.contains("@hi_dir"), "{ltxt}");
+
+        // Sequential `cmds` stops on first failure by default and keeps going when stop_on_error=false.
+        let seq_stop = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"cmds": ["@hi_sh", "cat missing_qx_file_xyz", "echo after"], "cwd": cwd}}}),
+            Some(json!(9509)),
+        );
+        let stxt = seq_stop.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(stxt.contains("saved-ok") && stxt.contains("skipped 1"), "{stxt}");
+        assert!(!stxt.contains("== [3/3]"), "{stxt}");
+
+        let seq_go = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"cmds": ["cat missing_qx_file_xyz", "@hi_dir"], "stop_on_error": false, "cwd": cwd}}}),
+            Some(json!(9510)),
+        );
+        let gtxt = seq_go.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(gtxt.contains("== [1/2]") && gtxt.contains("== [2/2]") && gtxt.contains("direct-ok"), "{gtxt}");
+
+        // Parallel `cmds` executes concurrently and preserves input order.
+        let par = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"cmds": ["echo first", "echo second", "echo third"], "parallel": true, "cwd": cwd}}}),
+            Some(json!(9511)),
+        );
+        let ptxt = par.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        let p1 = ptxt.find("== [1/3]").unwrap();
+        let p2 = ptxt.find("== [2/3]").unwrap();
+        let p3 = ptxt.find("== [3/3]").unwrap();
+        assert!(p1 < p2 && p2 < p3 && ptxt.contains("first") && ptxt.contains("third"), "{ptxt}");
+
+        // Mixing `cmds` with `command`/`args`/`job`/`background`, nesting `cmds`, or `save` inside `cmds` is rejected.
+        for bad_args in [
+            json!({"cmds": ["echo a"], "command": "echo b", "cwd": cwd}),
+            json!({"cmds": ["echo a"], "args": ["x"], "cwd": cwd}),
+            json!({"cmds": ["echo a"], "job": "j1", "cwd": cwd}),
+            json!({"cmds": [{"cmds": ["echo a"]}], "cwd": cwd}),
+            json!({"cmds": [{"command": "echo a", "save": "leak"}], "cwd": cwd}),
+            json!({"cmds": ["echo a"], "stop_on_error": "nope", "cwd": cwd}),
+            json!({"command": "echo x", "save": "VERIFY", "cwd": cwd}),
+            json!({"command": "@verify", "background": true, "cwd": cwd}),
+            json!({"command": "@list", "save": "lst", "cwd": cwd}),
+        ] {
+            let resp = call_tool(&json!({"params": {"name": "run", "arguments": bad_args}}), Some(json!(9512)));
+            assert_eq!(resp.pointer("/result/isError"), Some(&json!(true)), "expected error for {bad_args}: {resp}");
+        }
+
+        // Structured::Off clients (e.g. Claude Code) still enforce exit_code, stop_on_error, and blocked faults.
+        let off_res = client::scoped(Client::ClaudeCode, || {
+            call_tool(
+                &json!({"params": {"name": "run", "arguments": {"cmds": ["cat missing_qx_file_xyz", "echo must_skip"], "cwd": cwd}}}),
+                Some(json!(9514)),
+            )
+        });
+        assert!(off_res.pointer("/result/structuredContent").is_none());
+        let off_txt = off_res.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(off_txt.contains("skipped 1") && !off_txt.contains("must_skip"), "{off_txt}");
+
+        // Preflight guard blocks the whole batch before running item 0 side effects.
+        let side = d.join("side.txt");
+        let pf = client::scoped(Client::ClaudeCode, || {
+            call_tool(
+                &json!({"params": {"name": "run", "arguments": {"cmds": ["touch side.txt", r"rm -rf C:\Windows"], "cwd": cwd}}}),
+                Some(json!(9515)),
+            )
+        });
+        assert_eq!(pf.pointer("/result/isError"), Some(&json!(true)), "{pf}");
+        assert!(!side.exists(), "preflight must prevent item 0 side effect");
+
+        // Alias inheritance: item `workdir` wins over outer `cwd`, and explicit null inherits outer `cwd`.
+        let sub = d.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_str = sub.to_string_lossy().to_string();
+        std::fs::write(sub.join("only_sub.txt"), "found-sub").unwrap();
+        let alias_r = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"cmds": [{"command": "cat only_sub.txt", "workdir": sub_str}], "cwd": cwd}}}),
+            Some(json!(9516)),
+        );
+        let alias_txt = alias_r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(alias_txt.contains("found-sub"), "{alias_txt}");
+        assert_eq!(alias_r.pointer("/result/structuredContent/exit_code"), Some(&json!(0)), "{alias_r}");
+        // Batch item cwd must not overwrite global last_cwd.
+        assert_ne!(crate::fsops::last_cwd().as_deref(), Some(sub.as_path()));
+
+        let null_inh = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"cmds": [{"command": "cat only_sub.txt", "cwd": null}], "cwd": sub_str}}}),
+            Some(json!(9517)),
+        );
+        assert!(null_inh.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("found-sub"), "{null_inh}");
+
+        // Parallel `cmds` with `stop_on_error: true` respects failure and records nonzero exit_code.
+        let par_raw = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"cmds": ["echo aaa", "cat missing_qx_file_xyz", "echo bbb"], "parallel": true, "cwd": cwd}}}),
+            Some(json!(9518)),
+        );
+        assert!(par_raw.pointer("/result/structuredContent/failed").and_then(Value::as_u64).unwrap_or(0) >= 1, "{par_raw}");
+
+        // Saved command output in `@list` redacts secrets.
+        let _ = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "echo sk-proj-1234567890abcdefghijklmnop", "save": "sec_cmd", "cwd": cwd}}}),
+            Some(json!(9519)),
+        );
+        let lst2 = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@list", "cwd": cwd}}}),
+            Some(json!(9520)),
+        );
+        let ltxt2 = lst2.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(!ltxt2.contains("sk-proj-1234567890"), "{ltxt2}");
+
+        // Bare cmd.exe `@echo` passes through instead of failing as unknown shortcut.
+        assert!(is_cmd_at_builtin("echo"));
+        assert!(!is_cmd_at_builtin("verfy"));
+
+        // VerifyKind filters work cleanly without re-reading manifests.
+        let plan = crate::fsops::detect_verify_plan(&d, false);
+        let lint_steps = filter_verify_steps("lint", &plan).unwrap();
+        let test_steps = filter_verify_steps("test", &plan).unwrap();
+        let fast_steps = filter_verify_steps("verify:fast", &plan).unwrap();
+        assert_eq!(lint_steps.len(), 1);
+        assert_eq!(test_steps.len(), 1);
+        assert_eq!(fast_steps, lint_steps);
+
+        // Batch item timeout does not promote to a background job.
+        let jobs_before = JOBS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let tout = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"cmds": [{"program": "python", "args": ["-c", "import time; time.sleep(5)"], "timeout_ms": 1000}], "cwd": cwd}}}),
+            Some(json!(9521)),
+        );
+        assert_eq!(tout.pointer("/result/isError"), Some(&json!(true)), "{tout}");
+        assert_eq!(tout.pointer("/result/structuredContent/timed_out"), Some(&json!(true)), "{tout}");
+        assert_eq!(tout.pointer("/result/structuredContent/exit_code"), Some(&json!(124)), "{tout}");
+        assert_eq!(JOBS.lock().unwrap_or_else(|e| e.into_inner()).len(), jobs_before, "batch timeout must not leak background job");
+
+        // `call_logged` keys `cmds` as "batch".
+        let req = json!({"method": "tools/call", "id": 9522, "params": {"name": "run", "arguments": {"cmds": ["echo ok"], "cwd": cwd}}});
+        let logged = call_logged(&req, Some(json!(9522)));
+        assert!(logged.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("ok"));
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }
