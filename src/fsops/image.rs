@@ -47,11 +47,6 @@ fn img_mem() -> &'static Mutex<HashMap<PathBuf, ImgEntry>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(test)]
-pub(super) fn clear_img_mem() {
-    img_mem().lock().unwrap_or_else(|e| e.into_inner()).clear();
-}
-
 /// True when `bytes` begins with a PNG, JPEG, or WebP magic header.
 pub(super) fn is_image_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
@@ -917,7 +912,6 @@ mod tests {
 
     #[test]
     fn resizes_large_screenshot_and_stubs_unchanged_reread() {
-        clear_img_mem();
         let dir = tmp("img-resize-stub");
         let file = dir.join("shot.png");
         write_test_png(&file, 1440, 770, [20, 30, 40], Some((100, 100, 200, 100, [255, 80, 40])));
@@ -954,7 +948,6 @@ mod tests {
 
     #[test]
     fn pixel_diff_detects_identical_resave_and_crops_small_change() {
-        clear_img_mem();
         let dir = tmp("img-diff");
         let file = dir.join("ui.png");
         write_test_png(&file, 1200, 800, [15, 15, 20], None);
@@ -998,7 +991,6 @@ mod tests {
 
     #[test]
     fn contact_sheet_stitches_multiple_images_into_one_grid() {
-        clear_img_mem();
         let dir = tmp("img-sheet");
         for i in 1..=6 {
             write_test_png(
@@ -1030,15 +1022,13 @@ mod tests {
 
     #[test]
     fn portrait_contact_sheets_tight_pack_and_never_bloat_tokens() {
-        clear_img_mem();
         let dir = tmp("img-portrait-sheet");
         for i in 1..=3 {
             write_test_png(&dir.join(format!("m{i}.png")), 390, 844, [(i * 50) as u8, 30, 80], None);
         }
         for n in [2usize, 3] {
-            clear_img_mem();
             let paths: Vec<String> = (1..=n).map(|i| format!("m{i}.png")).collect();
-            let r = invoke(&dir, "image", json!({ "paths": paths }));
+            let r = invoke(&dir, "image", json!({ "paths": paths, "fresh": true }));
             assert!(!r.is_error, "{}", r.text);
             let raw = r.structured["raw_tokens"].as_u64().unwrap();
             let sent = r.structured["sent_tokens"].as_u64().unwrap();
