@@ -494,6 +494,9 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
                 acquire_slot: None,
             };
             if let Some(res) = shell_plan::try_run(&sh, &plan_ctx) {
+                if std::env::var_os("QX_TRACE").is_some() {
+                    eprintln!("[trace] plan: {sh:?}");
+                }
                 return match res {
                     Ok((out, _)) => emit(out, &o, &sh),
                     Err(e) => {

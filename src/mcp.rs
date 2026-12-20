@@ -1334,8 +1334,9 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
                 run_direct(&p, &list, &full_env, cwd.as_deref(), window, hard, "program")
             } else {
                 let c = cmdline.unwrap_or_default();
-                let acquire = || {
-                    spawn_slot(std::time::Instant::now() + window)
+                let acquire = |rem: Option<Duration>| {
+                    let budget = rem.map_or(window, |r| window.min(r));
+                    spawn_slot(std::time::Instant::now() + budget)
                         .map(|s| Box::new(s) as Box<dyn std::any::Any>)
                 };
                 let plan_ctx = crate::shell_plan::RunContext {

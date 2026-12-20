@@ -1776,14 +1776,23 @@ pub fn run_captured_head(
     drop_stderr: bool,
     timeout: Option<Duration>,
 ) -> std::io::Result<Outcome> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     let start = Instant::now();
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(if drop_stderr { Stdio::null() } else { Stdio::piped() });
+    cmd.stdin(if INHERIT_STDIN.load(std::sync::atomic::Ordering::Relaxed) {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(if drop_stderr { Stdio::null() } else { Stdio::piped() });
     let mut child = cmd.spawn()?;
     let job = job::Job::assign(&child);
     let out = child.stdout.take().expect("stdout piped");
+    #[cfg(windows)]
+    let out_raw = {
+        use std::os::windows::io::AsRawHandle;
+        out.as_raw_handle()
+    };
     let err_cap = child.stderr.take().map(|err| {
         #[cfg(windows)]
         let raw = {
@@ -1800,20 +1809,28 @@ pub fn run_captured_head(
             (sink, done)
         }
     });
-    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool)>();
+    let out_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let out_stop_r = out_stop.clone();
+    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool, bool, std::process::ChildStdout)>();
     std::thread::spawn(move || {
-        let mut reader = std::io::BufReader::new(out);
+        let mut reader = std::io::BufReader::new(out.take(CAPTURE_CAP as u64 + 1));
         let mut buf = Vec::new();
         let mut line = Vec::new();
         let mut lines = 0usize;
         let mut hit_limit = false;
-        while lines < max_lines && buf.len() < CAPTURE_CAP {
+        let mut cut = false;
+        while lines < max_lines && buf.len() < CAPTURE_CAP && !out_stop_r.load(std::sync::atomic::Ordering::Relaxed) {
             line.clear();
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let room = CAPTURE_CAP.saturating_sub(buf.len());
-                    buf.extend_from_slice(&line[..line.len().min(room)]);
+                    if line.len() > room {
+                        buf.extend_from_slice(&line[..room]);
+                        cut = true;
+                        break;
+                    }
+                    buf.extend_from_slice(&line);
                     lines += 1;
                     if lines >= max_lines {
                         hit_limit = true;
@@ -1822,39 +1839,59 @@ pub fn run_captured_head(
                 }
             }
         }
-        drop(reader);
-        let _ = out_tx.send((buf, hit_limit));
+        let raw_out = reader.into_inner().into_inner();
+        let _ = out_tx.send((buf, hit_limit, cut, raw_out));
     });
 
     let deadline = timeout.map(|t| start + t);
     let mut timed_out = false;
     let mut so = Vec::new();
+    let mut so_cut = false;
     loop {
-        if let Ok((bytes, hit_limit)) = out_rx.try_recv() {
+        if let Ok((bytes, hit_limit, cut, raw_out)) = out_rx.try_recv() {
+            drop(raw_out); // close stdout pipe immediately so producer gets broken pipe
             so = bytes;
+            so_cut = cut;
             if hit_limit {
                 // Give the producer a moment to exit on broken pipe, then tear down its tree.
                 if !reap(&mut child, Duration::from_millis(20)) {
-                    if let Some(j) = job.as_ref() {
-                        j.terminate(1);
-                    }
-                    let _ = child.kill();
-                    let _ = reap(&mut child, Duration::from_millis(200));
+                    let _ = wait_or_kill(&mut child, job, Some(Duration::ZERO));
                 }
             } else {
-                let _ = wait_or_kill(&mut child, job, deadline.map(|d| d.saturating_duration_since(Instant::now())));
+                let (_, to) = wait_or_kill(&mut child, job, deadline.map(|d| d.saturating_duration_since(Instant::now())))?;
+                timed_out |= to;
             }
             break;
         }
         if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
             timed_out = true;
-            if let Some(j) = job.as_ref() {
-                j.terminate(124);
-            }
-            let _ = child.kill();
-            let _ = reap(&mut child, Duration::from_millis(200));
-            if let Ok((bytes, _)) = out_rx.recv_timeout(Duration::from_millis(100)) {
-                so = bytes;
+            out_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = wait_or_kill(&mut child, job, Some(Duration::ZERO));
+            match out_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((bytes, _, cut, raw_out)) => {
+                    drop(raw_out);
+                    so = bytes;
+                    so_cut = cut;
+                }
+                Err(_) => {
+                    #[cfg(windows)]
+                    {
+                        #[link(name = "kernel32")]
+                        extern "system" {
+                            fn CancelIoEx(file: *mut std::ffi::c_void, overlapped: *mut std::ffi::c_void) -> i32;
+                        }
+                        for _ in 0..20 {
+                            // SAFETY: reader owns `out_raw` until sent on `out_tx`.
+                            unsafe { CancelIoEx(out_raw, std::ptr::null_mut()) };
+                            if let Ok((bytes, _, cut, raw_out)) = out_rx.recv_timeout(Duration::from_millis(5)) {
+                                so = bytes;
+                                so_cut = cut;
+                                orphans::adopt(Box::new(raw_out));
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             break;
         }
@@ -1885,7 +1922,7 @@ pub fn run_captured_head(
         stderr,
         elapsed: start.elapsed(),
         timed_out,
-        cut: se_cut,
+        cut: so_cut || se_cut,
     })
 }
 

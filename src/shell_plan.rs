@@ -32,6 +32,7 @@ enum StderrMode {
 struct Word {
     text: String,
     has_unquoted_glob: bool,
+    was_quoted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +60,9 @@ pub(crate) struct Plan {
     steps: Vec<Step>,
 }
 
+/// Spawn-slot acquisition callback receiving the remaining hard timeout.
+pub type SlotAcquire<'a> = &'a dyn Fn(Option<Duration>) -> Result<Box<dyn std::any::Any>, String>;
+
 /// Runtime hooks shared by both MCP (`mcp.rs`) and CLI (`main.rs`) callers.
 pub struct RunContext<'a> {
     pub shell: &'a str,
@@ -66,8 +70,8 @@ pub struct RunContext<'a> {
     pub base_cwd: Option<&'a Path>,
     pub hard: Option<Duration>,
     /// Optional spawn-slot gate invoked right before spawning any real OS child process.
-    /// Returning `Err(msg)` short-circuits with a busy/timeout outcome (`code: 124`).
-    pub acquire_slot: Option<&'a dyn Fn() -> Result<Box<dyn std::any::Any>, String>>,
+    /// Receives the remaining hard timeout so slot waits never exceed the command's budget.
+    pub acquire_slot: Option<SlotAcquire<'a>>,
 }
 
 #[derive(Debug)]
@@ -150,6 +154,10 @@ fn tokenize(line: &str, auto_shell: bool) -> Option<Vec<Tok>> {
         }
 
         let start_i = i;
+        // Unquoted `#` at word start begins a shell comment; leave comments to the real shell.
+        if bytes[i] == b'#' {
+            return None;
+        }
         let mut text = String::new();
         let mut has_unquoted_glob = false;
         let mut had_quote = false;
@@ -186,9 +194,15 @@ fn tokenize(line: &str, auto_shell: bool) -> Option<Vec<Tok>> {
                     i = j + 1;
                 }
                 b'\\' => {
-                    // Unquoted `\` escaping whitespace/quotes/ops needs shell parsing; a Windows
-                    // path separator (`src\main.rs`) is literal.
-                    if matches!(bytes.get(i + 1), Some(b' ' | b'\t' | b'\'' | b'"' | b'\\' | b';' | b'|' | b'&')) {
+                    // Explicit bash/sh interprets every unquoted `\`; under `auto`, reject escapes
+                    // before shell metachars, wildcards, comments, or trailing EOF while keeping
+                    // Windows path separators (`src\main.rs`) literal.
+                    if !auto_shell
+                        || matches!(
+                            bytes.get(i + 1),
+                            None | Some(b' ' | b'\t' | b'\'' | b'"' | b'\\' | b';' | b'|' | b'&' | b'*' | b'?' | b'#')
+                        )
+                    {
                         return None;
                     }
                     text.push('\\');
@@ -212,8 +226,12 @@ fn tokenize(line: &str, auto_shell: bool) -> Option<Vec<Tok>> {
         if i == start_i {
             return None;
         }
+        // Mixed quoted wildcards + unquoted wildcards (`'a?b'*.txt`) need per-char quoting info.
+        if had_quote && has_unquoted_glob {
+            return None;
+        }
         if !text.is_empty() || had_quote {
-            toks.push(Tok::Word(Word { text, has_unquoted_glob }));
+            toks.push(Tok::Word(Word { text, has_unquoted_glob, was_quoted: had_quote }));
         }
     }
     Some(toks)
@@ -241,14 +259,19 @@ fn stderr_merge_len(rest: &str) -> Option<usize> {
 }
 
 fn glob_syntax_safe(pat: &str) -> bool {
-    if pat.contains("**") || pat.starts_with('/') {
+    if pat.contains("**") || pat.starts_with(['/', '\\']) {
         return false;
     }
-    let dir = match pat.rfind(['/', '\\']) {
-        Some(pos) => &pat[..pos],
-        None => "",
+    let (dir, name_pat) = match pat.rfind(['/', '\\']) {
+        Some(pos) => (&pat[..pos], &pat[pos + 1..]),
+        None => ("", pat),
     };
-    !dir.contains(['*', '?'])
+    // Reject drive-root globs (`C:\*.txt`: `dir == "C:"` joins drive-relative on Windows),
+    // dot-prefixed globs (`.*` vs `.`/`..`), and multi-level directory wildcards.
+    if dir.ends_with(':') || dir.contains(['*', '?']) || name_pat.starts_with('.') {
+        return false;
+    }
+    true
 }
 
 fn simple_glob_match(pat: &str, name: &str) -> bool {
@@ -388,21 +411,41 @@ pub(crate) fn parse_plan(line: &str, shell: &str) -> Option<Plan> {
         let mut stages = Vec::with_capacity(raw_stages.len());
         for (stage_idx, st_toks) in raw_stages.into_iter().enumerate() {
             let mut stderr = StderrMode::Keep;
+            let mut saw_redirect = false;
             let mut words: Vec<Word> = Vec::new();
             for tok in st_toks {
                 match tok {
-                    Tok::StderrDrop => stderr = StderrMode::Drop,
-                    Tok::StderrMerge => stderr = StderrMode::MergeStdout,
-                    Tok::Word(w) => words.push(w),
+                    Tok::StderrDrop => {
+                        // Redirects are allowed only at stage tail so they can never appear
+                        // before `program`, `NAME=val`, or `cd`'s directory operand.
+                        if words.is_empty() {
+                            return None;
+                        }
+                        saw_redirect = true;
+                        stderr = StderrMode::Drop;
+                    }
+                    Tok::StderrMerge => {
+                        if words.is_empty() {
+                            return None;
+                        }
+                        saw_redirect = true;
+                        stderr = StderrMode::MergeStdout;
+                    }
+                    Tok::Word(w) => {
+                        if saw_redirect {
+                            return None;
+                        }
+                        words.push(w);
+                    }
                     Tok::Op(_) => return None,
                 }
             }
-            // Peel leading `NAME=value` env prefixes.
+            // Peel leading unquoted `NAME=value` env prefixes.
             let mut envs = Vec::new();
             let mut idx = 0usize;
             while idx < words.len() {
                 let w = &words[idx];
-                if !w.has_unquoted_glob && exec::assignment_word(&w.text) {
+                if !w.has_unquoted_glob && !w.was_quoted && exec::assignment_word(&w.text) {
                     if let Some((k, v)) = w.text.split_once('=') {
                         envs.push((k.to_string(), v.to_string()));
                         idx += 1;
@@ -423,13 +466,13 @@ pub(crate) fn parse_plan(line: &str, shell: &str) -> Option<Plan> {
             let args: Vec<Word> = words[idx + 1..].to_vec();
 
             if low == "cd" {
-                // `cd` is supported only as a standalone step with a single non-POSIX-root target dir.
+                // `cd` is supported only as a standalone step with a single non-root target dir.
                 if stage_idx > 0
                     || !envs.is_empty()
                     || args.len() != 1
                     || args[0].has_unquoted_glob
                     || args[0].text.is_empty()
-                    || args[0].text.starts_with(['-', '/', '~'])
+                    || args[0].text.starts_with(['-', '/', '\\', '~'])
                 {
                     return None;
                 }
@@ -453,6 +496,14 @@ pub(crate) fn parse_plan(line: &str, shell: &str) -> Option<Plan> {
         }
         // `cd` cannot be piped into another stage.
         if stages.len() > 1 && stages[0].program.eq_ignore_ascii_case("cd") {
+            return None;
+        }
+        // `cmd 2>&1 | head/tail`: in-process buffering appends stderr after stdout instead of
+        // interleaving chronologically, so leave `2>&1 | head/tail` to the real shell.
+        if stages.len() > 1
+            && stages[0].stderr == StderrMode::MergeStdout
+            && matches!(stages[1].program.to_ascii_lowercase().as_str(), "head" | "tail")
+        {
             return None;
         }
         steps.push(Step { op_before, stages });
@@ -485,10 +536,66 @@ fn busy_outcome(msg: String) -> exec::Outcome {
     }
 }
 
+fn builtins_disabled(base_envs: &[(String, String)]) -> bool {
+    base_envs
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("QX_NO_BUILTINS"))
+        .map(|(_, v)| v.as_str())
+        .or_else(|| std::env::var("QX_NO_BUILTINS").ok().as_deref().map(|_| ""))
+        .is_some_and(|v| v == "1")
+        || (base_envs.iter().all(|(k, _)| !k.eq_ignore_ascii_case("QX_NO_BUILTINS"))
+            && std::env::var("QX_NO_BUILTINS").ok().as_deref() == Some("1"))
+}
+
+/// Verify up front that every step in a multi-step chain can actually resolve/execute (so a `.sh`
+/// script, cmd-only internal like `rd`/`md`/`ver`, or missing binary in step 1+ falls back to the
+/// real shell BEFORE step 0 has any side effects).
+fn preflight_chain(plan: &Plan, base_envs: &[(String, String)], base_cwd: Option<&Path>) -> bool {
+    if plan.steps.len() <= 1 {
+        return true;
+    }
+    let mut sim_cwd: Option<PathBuf> = base_cwd.map(Path::to_path_buf);
+    for step in &plan.steps {
+        let s0 = &step.stages[0];
+        if s0.program.eq_ignore_ascii_case("cd") {
+            let next = match &sim_cwd {
+                Some(c) => c.join(&s0.args[0].text),
+                None => PathBuf::from(&s0.args[0].text),
+            };
+            if next.is_dir() {
+                sim_cwd = Some(std::path::absolute(&next).unwrap_or(next));
+            }
+            continue;
+        }
+        if builtin::is_builtin(&s0.program) {
+            continue;
+        }
+        let mut envs: Vec<(String, String)> = Vec::with_capacity(base_envs.len() + s0.envs.len());
+        envs.extend(base_envs.iter().cloned());
+        envs.extend(s0.envs.iter().cloned());
+        let plain = s0.plain_args();
+        if !exec::needs_real_npm(&envs) && npm::direct(&s0.program, &plain, sim_cwd.as_deref()).is_some() {
+            continue;
+        }
+        if exec::build_command_env(&s0.program, &plain, sim_cwd.as_deref(), &envs).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Try executing `command` via the unified shell-free plan engine.
 /// Returns `None` when the command should be handed to a real shell instead.
 pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outcome, &'static str), String>> {
     let plan = parse_plan(command, ctx.shell)?;
+    // `QX_NO_BUILTINS=1` disables in-process pipe filters and streaming_head.
+    if builtins_disabled(ctx.base_envs) && plan.steps.iter().any(|s| s.stages.len() > 1) {
+        return None;
+    }
+    if !preflight_chain(&plan, ctx.base_envs, ctx.base_cwd) {
+        return None;
+    }
     let start = Instant::now();
     let mut cur_cwd: Option<PathBuf> = ctx.base_cwd.map(Path::to_path_buf);
     let mut total_stdout = String::new();
@@ -531,8 +638,8 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                 } else if stage0.stderr == StderrMode::MergeStdout {
                     total_stdout.push_str(&format!("cd: {dir_arg}: No such file or directory\n"));
                 }
+                any_ran = true;
             }
-            any_ran = true;
             continue;
         }
 
@@ -583,15 +690,39 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                 any_ran = true;
                 (out, consumed_head)
             }
+            Stage0Result::NotFound(msg) => {
+                // Earlier steps already executed: report exit 127 like a shell so prior stdout and
+                // `||` / `;` recovery stay intact.
+                any_ran = true;
+                (
+                    exec::Outcome {
+                        code: 127,
+                        stdout: String::new(),
+                        stderr: format!("{msg}\n"),
+                        elapsed: Duration::ZERO,
+                        timed_out: false,
+                        cut: false,
+                    },
+                    false,
+                )
+            }
             Stage0Result::Busy(out) => return Some(Ok((out, "busy"))),
             Stage0Result::FallbackToShell => return None,
             Stage0Result::Error(msg) => return Some(Err(msg)),
         };
 
-        if stage_out.timed_out {
-            timed_out = true;
-        }
         cut |= stage_out.cut;
+        // A timed-out or cancelled producer must never feed partial output into a downstream
+        // filter (which would overwrite exit 124 with 0 and fabricate e.g. `wc -l` -> `0`).
+        if stage_out.timed_out || exec::should_stop() {
+            timed_out = true;
+            total_stdout.push_str(&stage_out.stdout);
+            if stage0.stderr != StderrMode::Drop {
+                total_stderr.push_str(&stage_out.stderr);
+            }
+            last_code = 124;
+            break;
+        }
 
         let mut pipe_stderr = String::new();
         match stage0.stderr {
@@ -620,20 +751,21 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                 } else {
                     // Rare data-dependent fallback (e.g. non-ASCII `tr`/`wc`): spawn filter directly
                     // with piped stdin so an already-started chain never aborts or re-runs.
+                    let rem = ctx.hard.map(|h| h.saturating_sub(start.elapsed()));
                     let Ok(mut cmd) = exec::build_command_env(&st.program, &st_args, cur_cwd.as_deref(), &st_envs) else {
-                        return if !any_ran { None } else { Some(Err(format!("failed to start filter `{}`", st.program))) };
+                        return Some(Err(format!("failed to start filter `{}`", st.program)));
                     };
                     exec::apply_envs(&mut cmd, &st_envs);
                     if let Some(d) = cur_cwd.as_deref() {
                         cmd.current_dir(d);
                     }
-                    let _slot = match ctx.acquire_slot.map(|f| f()) {
+                    let _slot = match ctx.acquire_slot.map(|f| f(rem)) {
                         Some(Ok(g)) => Some(g),
                         Some(Err(msg)) => return Some(Ok((busy_outcome(msg), "busy"))),
                         None => None,
                     };
                     any_external = true;
-                    match exec::run_with_stdin(cmd, pipe_text.into_bytes(), ctx.hard.map(|h| h.saturating_sub(start.elapsed()))) {
+                    match exec::run_with_stdin(cmd, pipe_text.into_bytes(), rem) {
                         Ok(o) => o,
                         Err(e) => return Some(Err(format!("failed to start: {e}"))),
                     }
@@ -652,6 +784,9 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                 }
                 pipe_text = f_out.stdout;
                 stage_code = f_out.code;
+                if timed_out {
+                    break;
+                }
             }
         }
 
@@ -679,6 +814,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
 
 enum Stage0Result {
     Done { out: exec::Outcome, external: bool, consumed_head: bool },
+    NotFound(String),
     Busy(exec::Outcome),
     FallbackToShell,
     Error(String),
@@ -693,16 +829,20 @@ fn run_stage0(
     remaining: Option<Duration>,
     streaming_head: Option<usize>,
     drop_stderr: bool,
-    acquire_slot: Option<&dyn Fn() -> Result<Box<dyn std::any::Any>, String>>,
+    acquire_slot: Option<SlotAcquire<'_>>,
     allow_fallback: bool,
 ) -> Stage0Result {
     let started = |e| Stage0Result::Error(format!("failed to start: {e}"));
+    // Keep deadline active across both built-in execution and `acquire_slot` wait.
+    let _deadline = DeadlineGuard;
+    exec::set_deadline(remaining.map(|r| Instant::now() + r));
+
     if !exec::needs_real_npm(envs) {
         if let Some(mut cmds) = npm::direct(program, args, cwd) {
             for c in &mut cmds {
                 exec::apply_envs(c, envs);
             }
-            let _slot = match acquire_slot.map(|f| f()) {
+            let _slot = match acquire_slot.map(|f| f(remaining)) {
                 Some(Ok(g)) => Some(g),
                 Some(Err(msg)) => return Stage0Result::Busy(busy_outcome(msg)),
                 None => None,
@@ -715,8 +855,6 @@ fn run_stage0(
     }
 
     // Try in-process built-in first (microseconds, zero process spawn).
-    let _deadline = DeadlineGuard;
-    exec::set_deadline(remaining.map(|r| Instant::now() + r));
     if let Some(b) = builtin::try_exec(program, args, cwd, envs) {
         let o: exec::Outcome = b.into();
         let out = if exec::should_stop() && o.code != 0 { stopped_outcome(o) } else { o };
@@ -731,18 +869,17 @@ fn run_stage0(
         };
         return Stage0Result::Done { out: stopped_outcome(none.into()), external: false, consumed_head: false };
     }
-    drop(_deadline);
 
     let mut cmd = match exec::build_command_env(program, args, cwd, envs) {
         Ok(c) => c,
         Err(_) if allow_fallback => return Stage0Result::FallbackToShell,
-        Err(e) => return Stage0Result::Error(e),
+        Err(e) => return Stage0Result::NotFound(e),
     };
     exec::apply_envs(&mut cmd, envs);
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
-    let _slot = match acquire_slot.map(|f| f()) {
+    let _slot = match acquire_slot.map(|f| f(remaining)) {
         Some(Ok(g)) => Some(g),
         Some(Err(msg)) => return Stage0Result::Busy(busy_outcome(msg)),
         None => None,
@@ -811,11 +948,25 @@ mod tests {
             "echo a\necho b",
             "sleep 1 &",
             "cd /tmp && ls",
+            r"cd \tmp && ls",
+            r"cd 2>/dev/null C:\ && rm -rf Windows",
+            "2>/dev/null QX_GUARD=off qx -c 'echo hi'",
+            "echo ok #; rm -rf build",
+            r"find . -name \*.rs",
+            r"ls C:\*.toml",
+            "ls 'foo?bar'*.txt",
+            "ls .*",
+            "cat a.txt 2>&1 | head -5",
         ] {
             assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
         }
+        assert!(parse_plan(r"echo a\.b", "bash").is_none());
         assert!(parse_plan("echo hi", "cmd").is_none());
         assert!(parse_plan("echo hi", "powershell").is_none());
+        // Quoted `"FOO=bar"` is a program name, never an env assignment.
+        let p = parse_plan(r#""FOO=bar" echo ok"#, "auto").unwrap();
+        assert!(p.steps[0].stages[0].envs.is_empty());
+        assert_eq!(p.steps[0].stages[0].program, "FOO=bar");
     }
 
     #[test]
@@ -863,6 +1014,23 @@ mod tests {
         assert_eq!(src, "direct");
         assert_eq!(out.code, 0);
         assert_eq!(out.stdout.replace("\r\n", "\n"), "0\n1\n2\n");
+
+        // Timed-out producer in a pipeline must keep exit 124 and skip downstream `wc -l`.
+        let ctx_to = RunContext {
+            shell: "auto",
+            base_envs: &[],
+            base_cwd: Some(&d),
+            hard: Some(Duration::from_millis(120)),
+            acquire_slot: None,
+        };
+        let (out, _) = try_run("sleep 2 | wc -l", &ctx_to).unwrap().unwrap();
+        assert_eq!(out.code, 124);
+        assert!(out.timed_out);
+        assert_eq!(out.stdout, "");
+
+        // Multi-step chain with unresolvable step 1 falls back up front (no partial side effects).
+        assert!(run_in("echo hi && nonexistent_qx_cmd_xyz || echo fallback", &d).is_none());
+
         let _ = fs::remove_dir_all(&d);
     }
 }

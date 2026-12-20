@@ -1717,7 +1717,14 @@ fn ignored_dirs_cached(root: &Path, store: Option<&Path>) -> std::collections::H
 }
 
 /// Nearest enclosing git repository root (normal checkout or linked worktree), pure Rust.
+/// Returns `None` when git discovery env vars override the layout so callers fall back to `git`.
 pub(crate) fn find_repo_top(dir: &Path) -> Option<PathBuf> {
+    if ["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some())
+    {
+        return None;
+    }
     dir.ancestors().find(|d| is_repo_top(d)).map(Path::to_path_buf)
 }
 

@@ -219,6 +219,9 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 /// `gitdir:` pointers with loose branch refs). Returns `None` for packed-only refs, unborn HEAD, or
 /// unusual layouts so the caller falls back to `git rev-parse HEAD`.
 fn read_head_oid(root: &Path) -> Option<Vec<u8>> {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_COMMON_DIR").is_some() {
+        return None;
+    }
     let dot_git = root.join(".git");
     let git_dir = if dot_git.is_dir() {
         dot_git

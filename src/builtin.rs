@@ -1602,7 +1602,7 @@ fn parse_head_args(args: &[String], allow_plus: bool) -> Option<(Window, Vec<&st
         };
         match spec {
             Some((false, rest)) if allow_plus && rest.starts_with('+') => {
-                let n: usize = rest[1..].parse().ok()?;
+                let n = count_arg(&rest[1..])?;
                 window = Window::FromLine(n.max(1));
                 i += 1;
             }
@@ -1867,57 +1867,109 @@ impl GrepMatcher {
     }
 }
 
+/// Escapes with identical meaning in GNU grep (BRE/ERE) and Rust `regex`.
+/// Perl escapes (`\d`, `\n`, `\r`, `\t`, `\x`, `\A`, `\z`, `\p`) and backrefs (`\1`..`\9`)
+/// differ from GNU grep and are declined.
+fn is_gnu_escape(ch: char) -> bool {
+    matches!(
+        ch,
+        'w' | 'W' | 's' | 'S' | 'b' | 'B' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' | '\\' | '-'
+    )
+}
+
+/// Reject Rust `regex` character-class set operators (`--`, `&&`, `~~`), POSIX bracket classes
+/// (`[:`, `[.`, `[=`), and backslashes inside `[...]` where POSIX/GNU and Rust `regex` diverge.
+fn scan_char_class(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if i < bytes.len() && bytes[i] == b'^' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b']' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            return None;
+        }
+        if b == b'[' && matches!(bytes.get(i + 1), Some(b':' | b'.' | b'=')) {
+            return None;
+        }
+        if matches!(b, b'-' | b'&' | b'~') && bytes.get(i + 1) == Some(&b) {
+            return None;
+        }
+        if b == b']' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Translate a POSIX/GNU Basic Regular Expression (BRE) into Rust `regex` syntax, returning `None`
-/// for backreferences, POSIX character classes, word-angle anchors or anything ambiguous so the real
-/// `grep` handles it.
+/// for backreferences, POSIX/Perl/Rust-only constructs or anything ambiguous so real `grep` handles it.
 fn bre_to_regex(pat: &str) -> Option<String> {
     let bytes = pat.as_bytes();
     let mut out = String::with_capacity(pat.len() + 8);
     let mut i = 0;
+    let mut at_anchor_start = true;
     while i < bytes.len() {
         let ch = pat[i..].chars().next()?;
         let len = ch.len_utf8();
         match ch {
             '[' => {
-                let start = i;
-                i += 1;
-                if i < bytes.len() && bytes[i] == b'^' {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b']' {
-                    i += 1;
-                }
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        // POSIX treats `\` inside `[...]` literally; Rust regex escapes it.
-                        return None;
-                    }
-                    if bytes[i] == b'[' && matches!(bytes.get(i + 1), Some(b':' | b'.' | b'=')) {
-                        return None;
-                    }
-                    if bytes[i] == b']' {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return None;
-                }
-                out.push_str(&pat[start..i]);
+                let end = scan_char_class(bytes, i)?;
+                out.push_str(&pat[i..end]);
+                i = end;
+                at_anchor_start = false;
             }
             '\\' => {
                 i += 1;
                 let next = pat[i..].chars().next()?;
                 i += next.len_utf8();
+                if !is_gnu_escape(next) {
+                    return None;
+                }
                 match next {
-                    '0'..='9' | '<' | '>' => return None,
-                    '+' | '?' | '(' | ')' | '{' | '}' | '|' => out.push(next),
+                    '+' | '?' => {
+                        // Reject lazy-quantifier sequences (`\+\?`, etc.).
+                        if out.ends_with(['*', '+', '?', '}']) {
+                            return None;
+                        }
+                        out.push(next);
+                        at_anchor_start = false;
+                    }
+                    '(' => {
+                        if pat[i..].starts_with('?') {
+                            return None;
+                        }
+                        out.push('(');
+                        at_anchor_start = true;
+                    }
+                    '|' => {
+                        out.push('|');
+                        at_anchor_start = true;
+                    }
+                    ')' => {
+                        out.push(')');
+                        at_anchor_start = false;
+                    }
+                    '{' => {
+                        // GNU `\{,n\}` is not valid Rust regex quantifier syntax.
+                        if pat[i..].starts_with(',') {
+                            return None;
+                        }
+                        out.push('{');
+                        at_anchor_start = false;
+                    }
+                    '}' => {
+                        out.push('}');
+                        at_anchor_start = false;
+                    }
                     _ => {
                         out.push('\\');
                         out.push(next);
+                        at_anchor_start = false;
                     }
                 }
             }
@@ -1925,27 +1977,30 @@ fn bre_to_regex(pat: &str) -> Option<String> {
                 out.push('\\');
                 out.push(ch);
                 i += len;
+                at_anchor_start = false;
             }
             '^' => {
-                let at_start = i == 0 || (i >= 2 && matches!(&bytes[i - 2..i], b"\\(" | b"\\|"));
-                if !at_start {
+                if !at_anchor_start {
                     return None;
                 }
                 out.push('^');
                 i += 1;
+                at_anchor_start = false;
             }
             '$' => {
                 let at_end = i + 1 == bytes.len()
-                    || (i + 2 < bytes.len() && matches!(&bytes[i + 1..i + 3], b"\\)" | b"\\|"));
+                    || (i + 2 < bytes.len() && bytes[i + 1] == b'\\' && matches!(bytes[i + 2], b')' | b'|'));
                 if !at_end {
                     return None;
                 }
                 out.push('$');
                 i += 1;
+                at_anchor_start = false;
             }
             _ => {
                 out.push(ch);
                 i += len;
+                at_anchor_start = false;
             }
         }
     }
@@ -1955,44 +2010,27 @@ fn bre_to_regex(pat: &str) -> Option<String> {
 /// Guard ERE (`grep -E`) syntax against constructs where GNU grep and Rust `regex` diverge.
 fn ere_safe(pat: &str) -> bool {
     let bytes = pat.as_bytes();
-    let mut in_class = false;
     let mut i = 0;
     while i < bytes.len() {
-        if in_class {
-            if bytes[i] == b'\\' {
-                return false;
-            }
-            if bytes[i] == b'[' && matches!(bytes.get(i + 1), Some(b':' | b'.' | b'=')) {
-                return false;
-            }
-            if bytes[i] == b']' {
-                in_class = false;
-            }
-            i += 1;
-            continue;
-        }
         match bytes[i] {
             b'[' => {
-                in_class = true;
-                i += 1;
-                if bytes.get(i) == Some(&b'^') {
-                    i += 1;
-                }
-                if bytes.get(i) == Some(&b']') {
-                    i += 1;
-                }
+                let Some(end) = scan_char_class(bytes, i) else { return false };
+                i = end;
             }
             b'\\' => {
-                let Some(&next) = bytes.get(i + 1) else { return false };
-                if matches!(next, b'0'..=b'9' | b'<' | b'>') {
+                let Some(next) = pat[i + 1..].chars().next() else { return false };
+                if !is_gnu_escape(next) {
                     return false;
                 }
-                i += 2;
+                i += 1 + next.len_utf8();
             }
+            b'(' if bytes.get(i + 1) == Some(&b'?') => return false,
+            b'*' | b'+' | b'?' | b'}' if bytes.get(i + 1) == Some(&b'?') => return false,
+            b'{' if bytes.get(i + 1) == Some(&b',') => return false,
             _ => i += 1,
         }
     }
-    !in_class
+    true
 }
 
 fn compile_grep_matcher(
@@ -2029,11 +2067,12 @@ fn compile_grep_matcher(
         parts.into_iter().map(|p| format!("(?:{p})")).collect::<Vec<_>>().join("|")
     };
     let expr = if word_regexp {
-        // `-w` on non-word edge chars differs between GNU and `\b`; decline anything subtle.
-        if only_matching || patterns.iter().any(|p| !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '|' || c == '-')) {
+        // `-w` matches whole words bounded by start/end or non-word chars (even for `-foo`/`foo-`).
+        // Decline `-o` (capturing boundary chars would distort `-o`) and empty branches (`foo|`).
+        if only_matching || joined.starts_with('|') || joined.ends_with('|') || joined.contains("||") {
             return None;
         }
-        format!(r"(?-u)\b(?:{joined})\b")
+        format!(r"(?:^|[^A-Za-z0-9_])(?:{joined})(?:$|[^A-Za-z0-9_])")
     } else {
         joined
     };
@@ -2060,7 +2099,6 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
     let mut filename_mode: Option<bool> = None;
     let mut before: Option<usize> = None;
     let mut after: Option<usize> = None;
-    let mut around: Option<usize> = None;
     let mut include: Option<String> = None;
     let mut patterns: Vec<String> = Vec::new();
     let mut words: Vec<&String> = Vec::new();
@@ -2096,7 +2134,11 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
                 "count" => count_only = true,
                 "after-context" => after = Some(count_arg(val?)?),
                 "before-context" => before = Some(count_arg(val?)?),
-                "context" => around = Some(count_arg(val?)?),
+                "context" => {
+                    let n = Some(count_arg(val?)?);
+                    before = n;
+                    after = n;
+                }
                 "line-number" => number = true,
                 "ignore-case" => insensitive = true,
                 "files-with-matches" => list_only = true,
@@ -2109,7 +2151,9 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
         } else if a.len() > 1 && a.starts_with('-') {
             let body = &a[1..];
             if body.chars().all(|c| c.is_ascii_digit()) {
-                around = Some(count_arg(body)?);
+                let n = Some(count_arg(body)?);
+                before = n;
+                after = n;
                 i += 1;
                 continue;
             }
@@ -2153,7 +2197,10 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
                         match ch {
                             'A' => after = n,
                             'B' => before = n,
-                            _ => around = n,
+                            _ => {
+                                before = n;
+                                after = n;
+                            }
                         }
                         break;
                     }
@@ -2168,9 +2215,9 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
     if fixed && extended {
         return None;
     }
-    let context = before.is_some() || after.is_some() || around.is_some();
-    let bctx = before.or(around).unwrap_or(0);
-    let actx = after.or(around).unwrap_or(0);
+    let context = before.is_some() || after.is_some();
+    let bctx = before.unwrap_or(0);
+    let actx = after.unwrap_or(0);
     if context && (count_only || list_only) {
         return None;
     }
@@ -2220,12 +2267,12 @@ fn grep_body(
         for (idx, raw) in raw_lines.iter().enumerate() {
             let line = raw.strip_suffix('\n').unwrap_or(raw).strip_suffix('\r').unwrap_or(raw.strip_suffix('\n').unwrap_or(raw));
             for m in re.find_iter(line) {
-                if m.is_empty() {
-                    continue;
-                }
                 *hits += 1;
                 if spec.quiet {
                     return false;
+                }
+                if m.is_empty() {
+                    continue;
                 }
                 if let Some(d) = disp {
                     out.push_str(d);
@@ -2407,13 +2454,23 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                 if spec.invert || !spec.matcher.is_ascii_safe() {
                     return None;
                 }
-                if spec.matcher.is_match(&String::from_utf8_lossy(&bytes)) {
+                if String::from_utf8_lossy(&bytes)
+                    .split('\n')
+                    .any(|l| spec.matcher.is_match(l.strip_suffix('\r').unwrap_or(l)))
+                {
                     return None;
                 }
                 ""
             }
         };
-        let capped = grep_body(text, multiple.then_some(disp.as_str()), &spec, &mut out, &mut hits, &mut printed);
+        let capped = grep_body(
+            text,
+            (multiple || spec.list_only).then_some(disp.as_str()),
+            &spec,
+            &mut out,
+            &mut hits,
+            &mut printed,
+        );
         if capped {
             return Some(ok(out));
         }
@@ -2689,9 +2746,6 @@ fn filter_grep(args: &[String], stdin: &str) -> Option<BuiltinOut> {
 fn filter_wc(args: &[String], stdin: &str) -> Option<BuiltinOut> {
     let (mut lines_f, mut words_f, mut bytes_f) = (false, false, false);
     for a in args {
-        if a == "-" {
-            continue;
-        }
         if a.starts_with('-') && a.len() > 1 {
             for ch in a[1..].chars() {
                 match ch {
@@ -2772,11 +2826,11 @@ fn parse_cut_ranges(spec: &str) -> Option<Vec<(usize, usize)>> {
     for part in spec.split(',') {
         let (lo, hi) = match part.split_once('-') {
             Some(("", "")) => return None,
-            Some(("", b)) => (1, b.parse::<usize>().ok()?),
-            Some((a, "")) => (a.parse::<usize>().ok()?, usize::MAX),
-            Some((a, b)) => (a.parse::<usize>().ok()?, b.parse::<usize>().ok()?),
+            Some(("", b)) => (1, count_arg(b)?),
+            Some((a, "")) => (count_arg(a)?, usize::MAX),
+            Some((a, b)) => (count_arg(a)?, count_arg(b)?),
             None => {
-                let n = part.parse::<usize>().ok()?;
+                let n = count_arg(part)?;
                 (n, n)
             }
         };
@@ -2815,14 +2869,26 @@ fn filter_cut(args: &[String], stdin: &str) -> Option<BuiltinOut> {
         if a == "-s" || a == "--only-delimited" {
             only_delimited = true;
         } else if a == "-c" || a == "--characters" {
+            if chars_spec.is_some() {
+                return None;
+            }
             i += 1;
             chars_spec = Some(args.get(i)?.clone());
         } else if let Some(rest) = a.strip_prefix("-c").or_else(|| a.strip_prefix("--characters=")) {
+            if chars_spec.is_some() {
+                return None;
+            }
             chars_spec = Some(rest.to_string());
         } else if a == "-f" || a == "--fields" {
+            if fields_spec.is_some() {
+                return None;
+            }
             i += 1;
             fields_spec = Some(args.get(i)?.clone());
         } else if let Some(rest) = a.strip_prefix("-f").or_else(|| a.strip_prefix("--fields=")) {
+            if fields_spec.is_some() {
+                return None;
+            }
             fields_spec = Some(rest.to_string());
         } else if a == "-d" || a == "--delimiter" {
             i += 1;
@@ -2893,32 +2959,60 @@ fn filter_cut(args: &[String], stdin: &str) -> Option<BuiltinOut> {
     Some(ok(out))
 }
 
-fn leading_num(s: &str) -> f64 {
-    let s = s.trim_start();
+/// GNU `sort -n` leading number: skips only ASCII space/tab (never `+`), normalizes `-0.0` to
+/// `0.0`, and declines numbers with >15 significant digits where `f64` loses integer precision.
+fn leading_num(s: &str) -> Option<f64> {
+    let s = s.trim_start_matches([' ', '\t']);
     let mut end = 0;
     let b = s.as_bytes();
-    if b.get(end) == Some(&b'-') || b.get(end) == Some(&b'+') {
+    if b.get(end) == Some(&b'-') {
         end += 1;
     }
+    let mut sig_digits = 0usize;
+    let mut nonzero = false;
     let mut saw_digit = false;
     while end < b.len() && b[end].is_ascii_digit() {
         saw_digit = true;
+        if b[end] != b'0' {
+            nonzero = true;
+        }
+        if nonzero {
+            sig_digits += 1;
+        }
         end += 1;
     }
     if b.get(end) == Some(&b'.') {
         end += 1;
         while end < b.len() && b[end].is_ascii_digit() {
             saw_digit = true;
+            if b[end] != b'0' {
+                nonzero = true;
+            }
+            if nonzero {
+                sig_digits += 1;
+            }
             end += 1;
         }
     }
-    if !saw_digit { 0.0 } else { s[..end].parse::<f64>().unwrap_or(0.0) }
+    if !saw_digit {
+        return Some(0.0);
+    }
+    if sig_digits > 15 {
+        return None;
+    }
+    let v = s[..end].parse::<f64>().ok()?;
+    Some(if v == 0.0 { 0.0 } else { v })
 }
 
 fn filter_sort(args: &[String], stdin: &str) -> Option<BuiltinOut> {
     let (mut reverse, mut numeric, mut unique, mut fold) = (false, false, false, false);
+    let mut saw_dash = false;
     for a in args {
         if a == "-" {
+            if saw_dash {
+                return None;
+            }
+            saw_dash = true;
             continue;
         }
         if let Some(rest) = a.strip_prefix("--") {
@@ -2947,29 +3041,51 @@ fn filter_sort(args: &[String], stdin: &str) -> Option<BuiltinOut> {
         .split_inclusive('\n')
         .map(|l| l.strip_suffix('\n').unwrap_or(l))
         .collect();
-    let cmp_key = |a: &&str, b: &&str| {
-        let ord = if numeric {
-            leading_num(a)
-                .total_cmp(&leading_num(b))
-                .then_with(|| if fold { a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()) } else { a.cmp(b) })
-        } else if fold {
-            a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+    if numeric {
+        // Pre-validate every line fits safely in exact f64 precision; decline >53-bit ints.
+        let mut keyed: Vec<(f64, &str)> = Vec::with_capacity(lines.len());
+        for l in lines {
+            keyed.push((leading_num(l)?, l));
+        }
+        keyed.sort_by(|(na, a), (nb, b)| {
+            // GNU sort -u disables the last-resort full-line comparison and keeps the first
+            // input line for each equal key (Rust's `sort_by` is stable, preserving input order).
+            let ord = if unique {
+                na.total_cmp(nb)
+            } else {
+                na.total_cmp(nb).then_with(|| {
+                    if fold {
+                        a.to_ascii_lowercase()
+                            .cmp(&b.to_ascii_lowercase())
+                            .then_with(|| a.cmp(b))
+                    } else {
+                        a.cmp(b)
+                    }
+                })
+            };
+            if reverse { ord.reverse() } else { ord }
+        });
+        if unique {
+            keyed.dedup_by(|(na, _), (nb, _)| na.total_cmp(nb).is_eq());
+        }
+        let mut out = String::with_capacity(stdin.len() + 1);
+        for (_, l) in keyed {
+            out.push_str(l);
+            out.push('\n');
+        }
+        return Some(ok(out));
+    }
+    lines.sort_by(|a, b| {
+        let ord = if fold {
+            let base = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+            if unique { base } else { base.then_with(|| a.cmp(b)) }
         } else {
             a.cmp(b)
         };
         if reverse { ord.reverse() } else { ord }
-    };
-    lines.sort_by(cmp_key);
+    });
     if unique {
-        lines.dedup_by(|a, b| {
-            if numeric {
-                leading_num(a).total_cmp(&leading_num(b)).is_eq()
-            } else if fold {
-                a.eq_ignore_ascii_case(b)
-            } else {
-                a == b
-            }
-        });
+        lines.dedup_by(|a, b| if fold { a.eq_ignore_ascii_case(b) } else { a == b });
     }
     let mut out = String::with_capacity(stdin.len() + 1);
     for l in lines {
@@ -2981,8 +3097,13 @@ fn filter_sort(args: &[String], stdin: &str) -> Option<BuiltinOut> {
 
 fn filter_uniq(args: &[String], stdin: &str) -> Option<BuiltinOut> {
     let (mut count, mut repeated, mut unique_only, mut fold) = (false, false, false, false);
+    let mut saw_dash = false;
     for a in args {
         if a == "-" {
+            if saw_dash {
+                return None;
+            }
+            saw_dash = true;
             continue;
         }
         if let Some(rest) = a.strip_prefix("--") {
@@ -3038,7 +3159,8 @@ fn filter_uniq(args: &[String], stdin: &str) -> Option<BuiltinOut> {
 }
 
 fn expand_tr_set(s: &str) -> Option<Vec<u8>> {
-    if !s.is_ascii() || s.contains("[:") {
+    // Decline POSIX classes `[:...]`, equivalence `[=c=]`, and repeat syntax `[c*n]`.
+    if !s.is_ascii() || s.contains('[') {
         return None;
     }
     let b = s.as_bytes();
@@ -3091,7 +3213,7 @@ fn filter_tr(args: &[String], stdin: &str) -> Option<BuiltinOut> {
         return None;
     }
     match args {
-        [flag, set] if flag == "-d" || flag == "--delete" => {
+        [flag, set] if (flag == "-d" || flag == "--delete") && !(set.len() > 1 && set.starts_with('-')) => {
             let del = expand_tr_set(set)?;
             let mut drop = [false; 128];
             for b in del {
@@ -5473,7 +5595,24 @@ mod tests {
         assert_eq!(f("cat", &[], "hi\n").stdout, "hi\n");
         // Unsupported constructs decline cleanly.
         assert!(try_filter("grep", &[r"\(a\)\1".into()], "aa\n", &[]).is_none());
+        assert!(try_filter("grep", &["-E".into(), r"\d+".into()], "123\n", &[]).is_none());
+        assert!(try_filter("grep", &["-Eo".into(), "a.*?b".into()], "axbxb\n", &[]).is_none());
+        assert!(try_filter("grep", &["-E".into(), "a{,3}".into()], "aa\n", &[]).is_none());
+        assert!(try_filter("grep", &["[a-z--c]".into()], "c\n", &[]).is_none());
         assert!(try_filter("sort", &["-k2".into()], "a 2\nb 1\n", &[]).is_none());
+        assert!(try_filter("sort", &["-nu".into()], "9007199254740993\n9007199254740992\n", &[]).is_none());
+        assert!(try_filter("tr", &["-d".into(), "-s".into()], "test-s\n", &[]).is_none());
+        assert!(try_filter("tr", &["a-z".into(), "[A*]".into()], "abc\n", &[]).is_none());
+        assert!(try_filter("cut", &["-c".into(), "+1".into()], "abc\n", &[]).is_none());
+        assert!(try_filter("tail", &["-n".into(), "++1".into()], "a\nb\n", &[]).is_none());
+        assert!(try_filter("wc", &["-l".into(), "-".into()], "a\n", &[]).is_none());
+        assert!(try_filter("uniq", &["-".into(), "-".into()], "a\n", &[]).is_none());
+        // Regression checks for review fixes:
+        assert_eq!(run("grep", &["-l", "1", "nums.txt"], &d).unwrap().stdout, "nums.txt\n");
+        assert_eq!(f("grep", &["-w", "-e", "-foo"], "-foo\na-foo\n").stdout, "-foo\n");
+        assert_eq!(f("grep", &["-Eo", "z*"], "abc\n").code, 0);
+        assert_eq!(f("sort", &["-nu"], "0\n-0\n").stdout, "0\n");
+        assert_eq!(f("sort", &["-n"], "+5\n2\n").stdout, "+5\n2\n");
         let _ = fs::remove_dir_all(&d);
     }
 }

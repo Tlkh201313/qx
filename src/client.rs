@@ -122,7 +122,7 @@ impl Client {
             "pi" => Client::Pi,
             "cursor" => Client::Cursor,
             "omp" | "oh-my-pi" => Client::Omp,
-            "antigravity" | "gemini" | "gemini-cli" => Client::Antigravity,
+            "antigravity" => Client::Antigravity,
             "generic" => Client::Generic,
             "bench" => Client::Bench,
             _ => return None,

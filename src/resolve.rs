@@ -935,25 +935,31 @@ fn generic_shim(shim: &Path) -> Option<Target> {
     })
 }
 
-/// Locate Git Bash without going through WSL's system32\bash.exe (cached once per process).
+/// Locate Git Bash without going through WSL's system32\bash.exe (cached with liveness check).
 pub fn git_bash() -> Option<PathBuf> {
-    static BASH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    BASH.get_or_init(|| {
-        const CANDIDATES: &[&str] = &[
-            r"C:\Program Files\Git\bin\bash.exe",
-            r"C:\Program Files\Git\usr\bin\bash.exe",
-            r"C:\Program Files (x86)\Git\bin\bash.exe",
-        ];
-        for c in CANDIDATES {
-            let p = PathBuf::from(c);
+    static BASH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    let lock = BASH.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(p) = guard.as_ref() {
             if p.is_file() {
-                return Some(p);
+                return Some(p.clone());
             }
         }
-        // A per-user, Scoop or other-drive install: the root the `git` on PATH implies.
-        find_on_path("git").and_then(|git| git_root_above(&git)).and_then(|root| bash_in(&root))
-    })
-    .clone()
+    }
+    const CANDIDATES: &[&str] = &[
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+    ];
+    let found = CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .or_else(|| find_on_path("git").and_then(|git| git_root_above(&git)).and_then(|root| bash_in(&root)));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = found.clone();
+    }
+    found
 }
 
 #[cfg(test)]

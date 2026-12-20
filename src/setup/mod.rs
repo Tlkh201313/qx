@@ -1148,7 +1148,7 @@ fn installed(c: Client, p: &Paths) -> bool {
         Client::Pi => pi::pi_version().is_some(),
         Client::Cursor => p.home.join(".cursor").is_dir(),
         Client::Omp => p.omp_agent_dir.is_dir(),
-        Client::Antigravity => p.home.join(".gemini").is_dir(),
+        Client::Antigravity => p.home.join(".gemini").join("config").is_dir(),
         Client::Generic | Client::Bench => false,
     }
 }
