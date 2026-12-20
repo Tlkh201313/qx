@@ -666,11 +666,19 @@ fn orient_json(d: &OrientData) -> Value {
 
 // ------------------------------------------------------------------ verify plan
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyKind {
+    Lint,
+    Test,
+    Build,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyStep {
     pub label: String,
     pub program: String,
     pub args: Vec<String>,
+    pub kind: VerifyKind,
 }
 
 #[derive(Clone, Debug)]
@@ -679,7 +687,7 @@ pub struct VerifyPlan {
     pub steps: Vec<VerifyStep>,
 }
 
-fn make_step(program: &str, args: &[&str]) -> VerifyStep {
+fn make_step(program: &str, args: &[&str], kind: VerifyKind) -> VerifyStep {
     let args_vec: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let label = if args_vec.is_empty() {
         program.to_string()
@@ -690,6 +698,7 @@ fn make_step(program: &str, args: &[&str]) -> VerifyStep {
         label,
         program: program.to_string(),
         args: args_vec,
+        kind,
     }
 }
 
@@ -700,9 +709,9 @@ pub fn detect_verify_plan(dir: &Path, fast: bool) -> VerifyPlan {
 
     if dir.join("Cargo.toml").is_file() {
         ecosystems.push("rust");
-        steps.push(make_step("cargo", &["check", "--all-targets"]));
+        steps.push(make_step("cargo", &["check", "--all-targets"], VerifyKind::Lint));
         if !fast {
-            steps.push(make_step("cargo", &["test", "--quiet"]));
+            steps.push(make_step("cargo", &["test", "--quiet"], VerifyKind::Test));
         }
     }
 
@@ -724,17 +733,17 @@ pub fn detect_verify_plan(dir: &Path, fast: bool) -> VerifyPlan {
             let mut added_static = false;
             for key in ["typecheck", "check"] {
                 if scripts.get(key).and_then(Value::as_str).is_some() {
-                    steps.push(make_step(pm, &["run", key]));
+                    steps.push(make_step(pm, &["run", key], VerifyKind::Lint));
                     added_static = true;
                     break;
                 }
             }
             if scripts.get("lint").and_then(Value::as_str).is_some() {
-                steps.push(make_step(pm, &["run", "lint"]));
+                steps.push(make_step(pm, &["run", "lint"], VerifyKind::Lint));
                 added_static = true;
             }
             if !added_static && scripts.get("build").and_then(Value::as_str).is_some() {
-                steps.push(make_step(pm, &["run", "build"]));
+                steps.push(make_step(pm, &["run", "build"], VerifyKind::Build));
             }
             if !fast
                 && scripts
@@ -743,9 +752,9 @@ pub fn detect_verify_plan(dir: &Path, fast: bool) -> VerifyPlan {
                     .is_some_and(|body| !body.contains("no test specified"))
             {
                 if pm == "npm" {
-                    steps.push(make_step("npm", &["test"]));
+                    steps.push(make_step("npm", &["test"], VerifyKind::Test));
                 } else {
-                    steps.push(make_step(pm, &["run", "test"]));
+                    steps.push(make_step(pm, &["run", "test"], VerifyKind::Test));
                 }
             }
         }
@@ -755,20 +764,20 @@ pub fn detect_verify_plan(dir: &Path, fast: bool) -> VerifyPlan {
         ecosystems.push("python");
         if !fast {
             if dir.join("uv.lock").is_file() {
-                steps.push(make_step("uv", &["run", "pytest", "-q"]));
+                steps.push(make_step("uv", &["run", "pytest", "-q"], VerifyKind::Test));
             } else if dir.join("poetry.lock").is_file() {
-                steps.push(make_step("poetry", &["run", "pytest", "-q"]));
+                steps.push(make_step("poetry", &["run", "pytest", "-q"], VerifyKind::Test));
             } else {
-                steps.push(make_step("pytest", &["-q"]));
+                steps.push(make_step("pytest", &["-q"], VerifyKind::Test));
             }
         }
     }
 
     if dir.join("go.mod").is_file() {
         ecosystems.push("go");
-        steps.push(make_step("go", &["vet", "./..."]));
+        steps.push(make_step("go", &["vet", "./..."], VerifyKind::Lint));
         if !fast {
-            steps.push(make_step("go", &["test", "./..."]));
+            steps.push(make_step("go", &["test", "./..."], VerifyKind::Test));
         }
     }
 
