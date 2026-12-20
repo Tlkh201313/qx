@@ -2,18 +2,19 @@
 
 use super::*;
 
-/// What `read` already sent for one file: which lines, of which content. A repeat read of lines the
-/// agent already holds, from a file that has not changed, answers with one line instead of the text.
+/// What `read` already sent for one file: sorted, merged inclusive line ranges of one exact content.
+/// Keeping multiple disjoint windows avoids forgetting lines 1..100 when the agent later jumps to
+/// lines 500..600.
 struct Served {
     version: Version,
-    lo: usize,
-    hi: usize,
+    ranges: Vec<(usize, usize)>,
     max_line_chars: usize,
     at: std::time::Instant,
 }
 
 const SERVED_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const SERVED_MAX: usize = 256;
+const SERVED_MAX_RANGES: usize = 32;
 
 fn served() -> &'static Mutex<HashMap<PathBuf, Served>> {
     static MAP: OnceLock<Mutex<HashMap<PathBuf, Served>>> = OnceLock::new();
@@ -32,13 +33,32 @@ fn already_served(path: &Path, version: Version, lo: usize, hi: usize, max_line_
         s.version.len == version.len
             && s.version.hash == version.hash
             && s.at.elapsed() < SERVED_IDLE
-            && s.lo <= lo
-            && hi <= s.hi
             && s.max_line_chars >= max_line_chars
+            && s.ranges.iter().any(|&(a, b)| a <= lo && hi <= b)
     })
 }
 
-/// Note that lines `lo..=hi` reached the agent. Adjacent or overlapping windows of the same content merge.
+fn insert_merged_range(ranges: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
+    ranges.push((lo, hi));
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1.saturating_add(1) {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    if merged.len() > SERVED_MAX_RANGES {
+        merged.drain(..merged.len() - SERVED_MAX_RANGES);
+    }
+    *ranges = merged;
+}
+
+/// Note that lines `lo..=hi` reached the agent. Disjoint ranges are kept; adjacent/overlapping
+/// ranges of the same content merge.
 fn note_served(path: &Path, version: Version, lo: usize, hi: usize, max_line_chars: usize) {
     if hi < lo {
         return;
@@ -50,19 +70,22 @@ fn note_served(path: &Path, version: Version, lo: usize, hi: usize, max_line_cha
             map.clear();
         }
     }
-    let same = |s: &Served| {
-        s.version.len == version.len
+    let now = std::time::Instant::now();
+    if let Some(s) = map.get_mut(path) {
+        if s.version.len == version.len
             && s.version.hash == version.hash
             && s.at.elapsed() < SERVED_IDLE
             && s.max_line_chars == max_line_chars
-            && lo <= s.hi + 1
-            && s.lo <= hi + 1
-    };
-    let (lo, hi) = match map.get(path) {
-        Some(s) if same(s) => (lo.min(s.lo), hi.max(s.hi)),
-        _ => (lo, hi),
-    };
-    map.insert(path.to_path_buf(), Served { version, lo, hi, max_line_chars, at: std::time::Instant::now() });
+        {
+            insert_merged_range(&mut s.ranges, lo, hi);
+            s.at = now;
+            return;
+        }
+    }
+    map.insert(
+        path.to_path_buf(),
+        Served { version, ranges: vec![(lo, hi)], max_line_chars, at: now },
+    );
 }
 
 // --------------------------------------------------------------------- read
@@ -820,6 +843,28 @@ mod tests {
         assert!(!r.is_error, "{}", r.text);
         assert!(r.text.contains("type: file"));
         assert!(r.text.contains("size: 3"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_memory_keeps_disjoint_ranges_and_merges_adjacent_ones() {
+        let dir = tmp("read-multirange");
+        let body: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.join("m.txt"), &body).unwrap();
+
+        let r1 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 1, "limit": 5}));
+        assert!(!r1.is_error && r1.structured["unchanged"] != true);
+        // Jump to a disjoint window (20..25); earlier 1..5 must remain remembered.
+        let r2 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 20, "limit": 5}));
+        assert!(!r2.is_error && r2.structured["unchanged"] != true);
+        let r3 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 1, "limit": 5}));
+        assert_eq!(r3.structured["unchanged"], true, "disjoint window must not evict earlier window");
+        // Adjacent read 6..10 merges with 1..5 so 1..10 is now cached as one range.
+        let r4 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 6, "limit": 5}));
+        assert!(!r4.is_error && r4.structured["unchanged"] != true);
+        let r5 = invoke(&dir, "read", json!({"path": "m.txt", "offset": 1, "limit": 10}));
+        assert_eq!(r5.structured["unchanged"], true, "adjacent windows should merge");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

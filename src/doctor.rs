@@ -137,6 +137,8 @@ pub fn run() -> i32 {
     install_section();
     clients_section();
     claude_hooks_section();
+    claude_plugin_hooks_section();
+    gemini_hooks_section();
 
     if ms >= 600 {
         println!("\nWhat to do:");
@@ -312,6 +314,166 @@ fn has_rtk_hook(text: &str) -> bool {
     let events = settings["hooks"].as_object().into_iter().flat_map(|events| events.values());
     let groups = events.flat_map(|groups| groups.as_array().into_iter().flatten());
     groups.flat_map(|group| group["hooks"].as_array().into_iter().flatten()).any(is_rtk)
+}
+
+/// Scan installed Claude Code plugin hook manifests for synchronous shell-form hooks (which pay a
+/// Git Bash startup on every matching tool call on Windows).
+fn claude_plugin_hooks_section() {
+    if !cfg!(windows) {
+        return;
+    }
+    let paths = crate::setup::Paths::from_env();
+    if paths.home.as_os_str().is_empty() {
+        return;
+    }
+    let cache = paths.claude_config_dir.clone().unwrap_or_else(|| paths.home.join(".claude")).join("plugins").join("cache");
+    let lines = claude_plugin_hooks_report(&cache);
+    if !lines.is_empty() {
+        println!();
+        for line in lines {
+            println!("{line}");
+        }
+    }
+}
+
+fn claude_plugin_hooks_report(cache_dir: &Path) -> Vec<String> {
+    let mut findings: Vec<String> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_plugin_hook_files(cache_dir, 0, &mut files);
+    files.sort();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&crate::setup::jsonc::to_strict_json(&text)) else {
+            continue;
+        };
+        let Some(events) = doc["hooks"].as_object() else { continue };
+        let label_file = file
+            .strip_prefix(cache_dir)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (event, groups) in events {
+            let Some(groups) = groups.as_array() else { continue };
+            for group in groups {
+                let matcher = group["matcher"].as_str().unwrap_or("");
+                let Some(hooks) = group["hooks"].as_array() else { continue };
+                for hook in hooks {
+                    if hook.get("async").and_then(serde_json::Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if hook.get("args").and_then(serde_json::Value::as_array).is_some() {
+                        continue;
+                    }
+                    let Some(cmd) = hook.get("command").and_then(serde_json::Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                        continue;
+                    };
+                    let short = if cmd.chars().count() > 64 {
+                        format!("{}...", cmd.chars().take(61).collect::<String>())
+                    } else {
+                        cmd.to_string()
+                    };
+                    findings.push(format!("  {label_file} {event}[{matcher}]: {short}"));
+                }
+            }
+        }
+    }
+    if findings.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        "[claude plugin hooks]".to_string(),
+        format!(
+            "  {} synchronous shell-form plugin hook(s) start Git Bash on every matching call (consider exec-form `args` or `\"async\": true`):",
+            findings.len()
+        ),
+    ];
+    lines.extend(findings.into_iter().take(12));
+    lines
+}
+
+fn collect_plugin_hook_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            // Skip sibling-client folders bundled inside Claude plugins (`.gemini`, `.codex`, `.cursor`).
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.') && !n.eq_ignore_ascii_case(".claude"))
+            {
+                continue;
+            }
+            collect_plugin_hook_files(&p, depth + 1, out);
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            && p.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("hooks"))
+        {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+            // Claude Code reads `hooks.json` / `claude-code.json`, not sibling-client manifests.
+            if !["codex", "gemini", "cursor", "opencode", "windsurf"].iter().any(|k| name.contains(k)) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+/// Flag duplicate hook entries in `~/.gemini/settings.json` (accumulated plugin hooks multiply
+/// shell startup latency on every SessionStart/AfterAgent/SessionEnd).
+fn gemini_hooks_section() {
+    let paths = crate::setup::Paths::from_env();
+    if paths.home.as_os_str().is_empty() {
+        return;
+    }
+    let file = paths.home.join(".gemini").join("settings.json");
+    let Ok(text) = std::fs::read_to_string(&file) else { return };
+    let lines = gemini_hooks_report(&text);
+    if !lines.is_empty() {
+        println!();
+        for line in lines {
+            println!("{line}");
+        }
+    }
+}
+
+fn gemini_hooks_report(text: &str) -> Vec<String> {
+    use serde_json::Value;
+    let Ok(doc) = serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(text)) else {
+        return Vec::new();
+    };
+    let Some(events) = doc["hooks"].as_object() else {
+        return Vec::new();
+    };
+    let mut dup_lines = Vec::new();
+    for (event, groups) in events {
+        let Some(groups) = groups.as_array() else { continue };
+        let mut seen = std::collections::HashSet::new();
+        let mut dups = 0usize;
+        for group in groups {
+            let matcher = group["matcher"].as_str().unwrap_or("");
+            let Some(hooks) = group["hooks"].as_array() else { continue };
+            for hook in hooks {
+                let Some(cmd) = hook.get("command").and_then(Value::as_str) else { continue };
+                if !seen.insert((matcher.to_string(), cmd.to_string())) {
+                    dups += 1;
+                }
+            }
+        }
+        if dups > 0 {
+            dup_lines.push(format!("  {event}: {dups} duplicate hook entry(s)"));
+        }
+    }
+    if dup_lines.is_empty() {
+        return Vec::new();
+    }
+    dup_lines.sort();
+    let mut lines = vec![
+        "[gemini hooks]".to_string(),
+        "  duplicate hooks in ~/.gemini/settings.json re-run the same command multiple times:".to_string(),
+    ];
+    lines.extend(dup_lines);
+    lines
 }
 
 struct ImportTime {
@@ -755,5 +917,42 @@ mod tests {
             let lines = claude_hooks_report(&settings(entry), qx, &nothing);
             assert!(!lines.iter().any(|l| l.contains("rtk hook:")), "{entry}: {lines:?}");
         }
+    }
+
+    #[test]
+    fn plugin_and_gemini_hook_reports_flag_sync_shell_and_duplicates() {
+        let tmp = std::env::temp_dir().join(format!("qx-doc-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let hooks_dir = tmp.join("mkt").join("remember").join("1.0").join("hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        std::fs::write(
+            hooks_dir.join("hooks.json"),
+            r#"{"hooks":{"PostToolUse":[
+                {"matcher":"*","hooks":[{"type":"command","command":"bash slow.sh"}]},
+                {"matcher":"*","hooks":[{"type":"command","command":"bash bg.sh","async":true}]},
+                {"matcher":"*","hooks":[{"type":"command","command":"C:/node.exe","args":["fast.js"]}]}
+            ]}}"#,
+        )
+        .unwrap();
+        // Sibling-client manifests bundled in the plugin cache must be ignored.
+        std::fs::write(
+            hooks_dir.join("hooks.codex.json"),
+            r#"{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"bash codex-only.sh"}]}]}}"#,
+        )
+        .unwrap();
+        let report = claude_plugin_hooks_report(&tmp).join("\n");
+        assert!(report.contains("1 synchronous shell-form plugin hook(s)"), "{report}");
+        assert!(report.contains("bash slow.sh"), "{report}");
+        assert!(!report.contains("bg.sh") && !report.contains("fast.js") && !report.contains("codex-only.sh"), "{report}");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let gemini = r#"{"hooks":{"SessionStart":[
+            {"hooks":[{"type":"command","command":"pwsh a.ps1"}]},
+            {"hooks":[{"type":"command","command":"pwsh a.ps1"}]},
+            {"hooks":[{"type":"command","command":"pwsh b.ps1"}]}
+        ]}}"#;
+        let g = gemini_hooks_report(gemini).join("\n");
+        assert!(g.contains("SessionStart: 1 duplicate hook entry(s)"), "{g}");
+        assert!(gemini_hooks_report(r#"{"hooks":{"SessionStart":[{"hooks":[{"command":"x"}]}]}}"#).is_empty());
     }
 }

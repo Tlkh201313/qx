@@ -75,7 +75,7 @@ impl Native {
 
 impl Client {
     // Used by `qx setup` to walk every client it can register.
-    pub const ALL: [Client; 8] = [
+    pub const ALL: [Client; 9] = [
         Client::Dsh,
         Client::ClaudeCode,
         Client::Codex,
@@ -84,6 +84,7 @@ impl Client {
         Client::Pi,
         Client::Cursor,
         Client::Omp,
+        Client::Antigravity,
     ];
 
     // Used by `qx setup` to name each client in its own config.
