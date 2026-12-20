@@ -60,7 +60,7 @@ const RUN_PARAMETERS = Type.Object({
 const FS_PARAMETERS = Type.Object({
   op: Type.Optional(
     Type.Union(
-      ["read", "write", "edit", "glob", "grep", "list", "stat", "outline", "orient", "symbols", "refs", "diff_symbols", "context", "impact", "history"].map((name) =>
+      ["read", "image", "write", "edit", "glob", "grep", "list", "stat", "outline", "orient", "symbols", "refs", "diff_symbols", "context", "impact", "history"].map((name) =>
         Type.Literal(name),
       ),
     ),
@@ -121,6 +121,16 @@ const FS_PARAMETERS = Type.Object({
   ),
   searches: Type.Optional(Type.Boolean({ description: "history: search commands only." })),
   show: Type.Optional(Type.String({ description: "history: key of one entry, to print it whole." })),
+  detail: Type.Optional(
+    Type.Union(
+      ["low", "medium", "high", "full", "diff"].map((name) => Type.Literal(name)),
+      { description: "image: resolution tier (low=768, medium=1024, high/full=1568, diff=auto-crop)." },
+    ),
+  ),
+  max_edge: Type.Optional(Type.Number({ description: "image: max long edge px (128..1568)." })),
+  crop: Type.Optional(Type.Array(Type.Number(), { description: "image: native crop [x,y,w,h]." })),
+  diff_crop: Type.Optional(Type.Boolean({ description: "image: auto-crop changed bbox." })),
+  changed_only: Type.Optional(Type.Boolean({ description: "image contact sheet: skip unchanged tiles." })),
 });
 
 const RUN_DESCRIPTION =
