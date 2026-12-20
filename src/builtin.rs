@@ -1842,6 +1842,7 @@ struct GrepSpec<'a> {
     context: bool,
     bctx: usize,
     actx: usize,
+    max_count: Option<usize>,
     include: Option<String>,
     operands: Vec<&'a String>,
 }
@@ -2100,6 +2101,7 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
     let mut before: Option<usize> = None;
     let mut after: Option<usize> = None;
     let mut default_ctx: Option<usize> = None;
+    let mut max_count: Option<usize> = None;
     let mut include: Option<String> = None;
     let mut patterns: Vec<String> = Vec::new();
     let mut words: Vec<&String> = Vec::new();
@@ -2136,6 +2138,7 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
                 "after-context" => after = Some(count_arg(val?)?),
                 "before-context" => before = Some(count_arg(val?)?),
                 "context" => default_ctx = Some(count_arg(val?)?),
+                "max-count" => max_count = Some(count_arg(val?)?),
                 "line-number" => number = true,
                 "ignore-case" => insensitive = true,
                 "files-with-matches" => list_only = true,
@@ -2180,7 +2183,7 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
                         patterns.push(p);
                         break;
                     }
-                    'A' | 'B' | 'C' => {
+                    'A' | 'B' | 'C' | 'm' => {
                         let rest = &body[pos + ch.len_utf8()..];
                         let n = if rest.is_empty() {
                             i += 1;
@@ -2192,6 +2195,7 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
                         match ch {
                             'A' => after = n,
                             'B' => before = n,
+                            'm' => max_count = n,
                             _ => default_ctx = n,
                         }
                         break;
@@ -2216,6 +2220,11 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
     if only_matching && (invert || count_only || list_only || context) {
         return None;
     }
+    // GNU grep changed `-m` + `-A`/`-B`/`-C` trailing-context behavior across versions (3.0 stops
+    // before the next matching line; newer builds differ). Let the installed grep answer `-m -A/-B/-C`.
+    if max_count.is_some() && context {
+        return None;
+    }
     let mut words = words.into_iter();
     if patterns.is_empty() {
         let p = words.next()?;
@@ -2238,9 +2247,16 @@ fn parse_grep_args(args: &[String]) -> Option<GrepSpec<'_>> {
         context,
         bctx,
         actx,
+        max_count,
         include,
         operands: words.collect(),
     })
+}
+
+/// Strip one trailing `\n` (and optional preceding `\r`).
+fn trim_eol(raw: &str) -> &str {
+    let line = raw.strip_suffix('\n').unwrap_or(raw);
+    line.strip_suffix('\r').unwrap_or(line)
 }
 
 /// Emit matches from one text body (a file or stdin) into `out`. Returns `true` when output hit
@@ -2254,11 +2270,18 @@ fn grep_body(
     printed: &mut bool,
 ) -> bool {
     let raw_lines: Vec<&str> = text.split_inclusive('\n').collect();
+    // GNU grep -m0 exits 1 with no output at all, even under -c.
+    if spec.max_count == Some(0) {
+        return false;
+    }
     if spec.only_matching {
         let GrepMatcher::Regex(re) = &spec.matcher else { return false };
+        let mut matched_lines = 0usize;
         for (idx, raw) in raw_lines.iter().enumerate() {
-            let line = raw.strip_suffix('\n').unwrap_or(raw).strip_suffix('\r').unwrap_or(raw.strip_suffix('\n').unwrap_or(raw));
+            let line = trim_eol(raw);
+            let mut line_matched = false;
             for m in re.find_iter(line) {
+                line_matched = true;
                 *hits += 1;
                 if spec.quiet {
                     return false;
@@ -2280,17 +2303,25 @@ fn grep_body(
                     return true;
                 }
             }
+            if line_matched {
+                matched_lines += 1;
+                if spec.max_count.is_some_and(|lim| matched_lines >= lim) {
+                    break;
+                }
+            }
         }
         return false;
     }
     let mut is_sel = vec![false; raw_lines.len()];
     let mut selected = Vec::new();
     for (idx, raw) in raw_lines.iter().enumerate() {
-        let line = raw.strip_suffix('\n').unwrap_or(raw);
-        let line = line.strip_suffix('\r').unwrap_or(line);
+        let line = trim_eol(raw);
         if spec.matcher.is_match(line) != spec.invert {
             is_sel[idx] = true;
             selected.push(idx);
+            if spec.max_count.is_some_and(|lim| selected.len() >= lim) {
+                break;
+            }
         }
     }
     if selected.is_empty() {
@@ -2559,10 +2590,310 @@ fn parse_sed_range(args: &[String]) -> Option<(usize, usize, &[String])> {
     Some((from, to, &args[i..]))
 }
 
-/// `sed -n 'A,Bp'` (and `-n Ap`) prints one line range. Every other script, flag, `$`
-/// address or multi-address form returns `None`: a wrong slice costs more than the 60 ms
-/// process it saves, and agents read files with exactly this shape.
+struct SedSubst<'a> {
+    re: regex::Regex,
+    replacement: String,
+    global: bool,
+    in_place: bool,
+    files: &'a [String],
+}
+
+/// Parse a single GNU `sed` substitution command: `[-E|-r] [-i] 's<d><pat><d><rep><d>[g]' [files...]`.
+/// Declines backup suffixes (`-i.bak`), addresses, extra flags (`p`/`i`/`I`/`w`/`e`), non-ASCII
+/// delimiters, Perl escapes, backreferences in the pattern, and unsupported replacement escapes.
+fn parse_sed_subst(args: &[String]) -> Option<SedSubst<'_>> {
+    let mut extended = false;
+    let mut in_place = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-E" | "-r" | "--regexp-extended" => extended = true,
+            "-i" | "--in-place" => in_place = true,
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ if a.starts_with('-') && a.len() > 1 => {
+                if a.starts_with("--") {
+                    return None;
+                }
+                for ch in a[1..].chars() {
+                    match ch {
+                        'E' | 'r' => extended = true,
+                        'i' => return None, // `-i` bundled with other flags or suffix is ambiguous
+                        _ => return None,
+                    }
+                }
+            }
+            _ => break,
+        }
+        i += 1;
+    }
+    let script = args.get(i)?.as_str();
+    i += 1;
+    let rest = script.strip_prefix('s')?;
+    let delim = rest.chars().next()?;
+    if !delim.is_ascii_punctuation() || matches!(delim, '\\' | '[' | ']') {
+        return None;
+    }
+    let body = &rest[1..];
+    let (raw_pat, after_pat) = split_sed_delim(body, delim, true)?;
+    let (raw_rep, flags) = split_sed_delim(after_pat, delim, false)?;
+    if raw_pat.is_empty() || raw_pat.contains('\n') || raw_rep.contains('\n') {
+        return None;
+    }
+    // In BRE, an escaped delimiter that is also a BRE operator (`\|`, `\(`, `\+`, etc.) means the
+    // literal character, not the operator; decline so `bre_to_regex` never misinterprets it.
+    if !extended && "|()+?{}".contains(delim) && has_escaped_char(raw_pat, delim) {
+        return None;
+    }
+    let global = match flags {
+        "" => false,
+        "g" => true,
+        _ => return None,
+    };
+    let pat = unescape_sed_delim(raw_pat, delim);
+    let expr = if extended {
+        if !ere_safe(&pat) {
+            return None;
+        }
+        pat
+    } else {
+        bre_to_regex(&pat)?
+    };
+    let re = regex::RegexBuilder::new(&expr)
+        .size_limit(8 * 1024 * 1024)
+        .build()
+        .ok()?;
+    let replacement = translate_sed_replacement(raw_rep, delim, re.captures_len())?;
+    Some(SedSubst {
+        re,
+        replacement,
+        global,
+        in_place,
+        files: &args[i..],
+    })
+}
+
+fn has_escaped_char(s: &str, ch: char) -> bool {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.next() == Some(ch) {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_sed_delim(s: &str, delim: char, track_class: bool) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let d = delim as u8;
+    let mut i = 0usize;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            let next = s[i + 1..].chars().next()?;
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if track_class && b == b'[' && !in_class {
+            in_class = true;
+            i += 1;
+            if bytes.get(i) == Some(&b'^') {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b']') {
+                i += 1;
+            }
+            continue;
+        }
+        if track_class && b == b']' && in_class {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if b == d && !in_class {
+            return Some((&s[..i], &s[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unescape_sed_delim(raw: &str, delim: char) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some(n) if n == delim => {
+                    chars.next();
+                    // Escaped delimiter only needs regex escaping if it is a regex metachar.
+                    if ".[]()*+?^${}|\\".contains(delim) {
+                        out.push('\\');
+                    }
+                    out.push(delim);
+                }
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                    chars.next();
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn translate_sed_replacement(raw: &str, delim: char, captures_len: usize) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '&' => out.push_str("${0}"),
+            '$' => out.push_str("$$"),
+            '\\' => match chars.next()? {
+                '&' => out.push('&'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                d @ '1'..='9' => {
+                    let idx = (d as u8 - b'0') as usize;
+                    if idx >= captures_len {
+                        return None;
+                    }
+                    let _ = write!(out, "${{{idx}}}");
+                }
+                ch if ch == delim => {
+                    if ch == '$' {
+                        out.push_str("$$");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                _ => return None,
+            },
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+fn apply_sed_subst(subst: &SedSubst<'_>, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for raw in text.split_inclusive('\n') {
+        let (line, has_nl) = match raw.strip_suffix('\n') {
+            Some(l) => (l, true),
+            None => (raw, false),
+        };
+        let replaced = if subst.global {
+            subst.re.replace_all(line, subst.replacement.as_str())
+        } else {
+            subst.re.replace(line, subst.replacement.as_str())
+        };
+        out.push_str(&replaced);
+        if has_nl {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn write_atomic_sed(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let target_md = fs::symlink_metadata(path)?;
+    if !target_md.is_file() || target_md.file_type().is_symlink() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".qx-sed-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let res = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            opts.mode(target_md.permissions().mode());
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// `sed -n 'A,Bp'` (and `-n Ap`) prints one line range, and `sed [-E|-r] [-i] 's/pat/rep/[g]'`
+/// applies a simple substitution. Every other script, flag, `$` address or multi-address form
+/// returns `None` so real `sed` answers.
 fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+    if let Some(subst) = parse_sed_subst(args) {
+        if subst.files.is_empty() {
+            return None;
+        }
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(subst.files.len());
+        for raw in subst.files {
+            if raw == "-" || raw.starts_with('-') || wildcard(raw) {
+                return None;
+            }
+            let path = path_of(cwd, raw);
+            let md = fs::symlink_metadata(&path).ok()?;
+            if !md.is_file() || md.file_type().is_symlink() || md.len() > READ_CAP {
+                return None;
+            }
+            paths.push(path);
+        }
+        // Read & validate every file before mutating any of them in `-i` mode.
+        let mut loaded: Vec<(PathBuf, String)> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let md = fs::symlink_metadata(&path).ok()?;
+            if !md.is_file() || md.file_type().is_symlink() || md.len() > READ_CAP {
+                return None;
+            }
+            let bytes = fs::read(&path).ok()?;
+            if bytes.contains(&0) {
+                return None;
+            }
+            let text = std::str::from_utf8(&bytes).ok()?.to_string();
+            loaded.push((path, text));
+        }
+        if subst.in_place {
+            let mut err = String::new();
+            let mut code = 0;
+            for (path, text) in loaded {
+                let updated = apply_sed_subst(&subst, &text);
+                // Avoid rewriting unchanged files so dev watchers and cargo rebuilds stay idle.
+                if updated == text {
+                    continue;
+                }
+                if let Err(e) = write_atomic_sed(&path, &updated) {
+                    let _ = writeln!(err, "sed: {}: {e}", path.display());
+                    code = 1;
+                }
+            }
+            return Some(BuiltinOut {
+                code,
+                stdout: String::new(),
+                stderr: err,
+                elapsed: Duration::ZERO,
+            });
+        }
+        let mut out = String::new();
+        for (_, text) in loaded {
+            out.push_str(&apply_sed_subst(&subst, &text));
+        }
+        return Some(ok(out));
+    }
     let (from, to, rest) = parse_sed_range(args)?;
     let mut paths: Vec<&str> = Vec::new();
     for raw in rest {
@@ -2791,6 +3122,12 @@ fn filter_wc(args: &[String], stdin: &str) -> Option<BuiltinOut> {
 }
 
 fn filter_sed(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+    if let Some(subst) = parse_sed_subst(args) {
+        if subst.in_place || !(subst.files.is_empty() || subst.files == ["-"]) {
+            return None;
+        }
+        return Some(ok(apply_sed_subst(&subst, stdin)));
+    }
     let (from, to, rest) = parse_sed_range(args)?;
     if !(rest.is_empty() || rest == ["-"]) {
         return None;
@@ -4671,6 +5008,12 @@ mod tests {
             vec!["-rA1", "alpha", "."],
             vec!["-A1", "nope", "a.txt"],
             vec!["-vA1", "alpha", "a.txt"],
+            vec!["-m1", "alpha", "a.txt"],
+            vec!["--max-count=1", "alpha", "a.txt"],
+            vec!["-m0", "alpha", "a.txt"],
+            vec!["-m0", "-c", "alpha", "a.txt"],
+            vec!["-m1", "-c", "alpha", "a.txt"],
+            vec!["-m1", "-o", "alpha", "a.txt"],
         ];
         for case in ordered {
             let mine = run("grep", &case, &d).unwrap_or_else(|| panic!("built-in declined {case:?}, a context shape it claims"));
@@ -4693,6 +5036,8 @@ mod tests {
             vec!["alpha"],
             vec!["-rn", "alpha", "missing"],
             vec!["-rn", "alpha", "."],
+            // `-m` with context differs across GNU grep versions.
+            vec!["-m1", "-A2", "alpha", "a.txt"],
             // GNU reads a newline as two patterns.
             vec!["alpha\nbeta", "a.txt"],
         ];
@@ -4815,6 +5160,79 @@ mod tests {
         ];
         for case in declined {
             assert!(run("sed", &case, &d).is_none(), "built-in took {case:?}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sed_subst_and_in_place_match_real_tool_or_decline() {
+        let d = scratch("sed-subst");
+        fs::write(d.join("a.txt"), "foo 123 foo\nbar 456\nFS_NOT_FOUND\" here\na/b path\n").unwrap();
+        let cases: Vec<(&[&str], &str)> = vec![
+            (&["s/foo/baz/"], "baz 123 foo\nbar 456\nFS_NOT_FOUND\" here\na/b path\n"),
+            (&["s/foo/baz/g"], "baz 123 baz\nbar 456\nFS_NOT_FOUND\" here\na/b path\n"),
+            (&["s/foo//g"], " 123 \nbar 456\nFS_NOT_FOUND\" here\na/b path\n"),
+            (&["s|bar|qux|"], "foo 123 foo\nqux 456\nFS_NOT_FOUND\" here\na/b path\n"),
+            (&[r"s/a\/b/c\/d/"], "foo 123 foo\nbar 456\nFS_NOT_FOUND\" here\nc/d path\n"),
+            (&["s/foo/[&]/g"], "[foo] 123 [foo]\nbar 456\nFS_NOT_FOUND\" here\na/b path\n"),
+            (&["s/foo/arr[0/g"], "arr[0 123 arr[0\nbar 456\nFS_NOT_FOUND\" here\na/b path\n"),
+            (&["-E", r"s/.*(FS_[A-Z_]+).*/\1/"], "foo 123 foo\nbar 456\nFS_NOT_FOUND\na/b path\n"),
+            (&["s/foo/$&/"], "$foo 123 foo\nbar 456\nFS_NOT_FOUND\" here\na/b path\n"),
+            (&[r"s/foo/$\&/"], "$& 123 foo\nbar 456\nFS_NOT_FOUND\" here\na/b path\n"),
+        ];
+        for (flags, want) in &cases {
+            let mut argv: Vec<&str> = flags.to_vec();
+            argv.push("a.txt");
+            let mine = run("sed", &argv, &d).unwrap_or_else(|| panic!("declined {argv:?}"));
+            assert_eq!(mine.code, 0);
+            assert_eq!(mine.stdout, *want, "case {argv:?}");
+            if let Some(sed) = real_sed() {
+                // Pass the script via `-f` so MSYS2's native-argv parser cannot strip backslashes (`\1`, `\/`, `\&`).
+                let sp = d.join("script.sed");
+                let (opt, script) = if flags[0].starts_with('-') {
+                    (Some(flags[0]), flags[1])
+                } else {
+                    (None, flags[0])
+                };
+                fs::write(&sp, format!("{script}\n")).unwrap();
+                let mut oargv: Vec<&str> = Vec::new();
+                if let Some(o) = opt {
+                    oargv.push(o);
+                }
+                oargv.extend(["-f", "script.sed", "a.txt"]);
+                if let Some((code, theirs, why)) = real_tool_run(sed, &oargv, &d) {
+                    assert_eq!(mine.stdout, theirs, "oracle stdout differs for {argv:?} ({why:?})");
+                    assert_eq!(mine.code, code, "oracle exit differs for {argv:?} ({why:?})");
+                }
+            }
+        }
+        // In-place substitution writes updated bytes and returns empty stdout.
+        let copy = d.join("edit.txt");
+        fs::write(&copy, "alpha one\nalpha two\r\n").unwrap();
+        let mine = run("sed", &["-i", "s/alpha/omega/g", "edit.txt"], &d).unwrap();
+        assert_eq!((mine.code, mine.stdout.as_str()), (0, ""));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "omega one\nomega two\r\n");
+
+        // Filter mode (`sed -E 's/.../'` on stdin).
+        let args: Vec<String> = vec!["-E".into(), r"s/.*(FS_[A-Z_]+).*/\1/".into()];
+        let f = try_filter("sed", &args, "err FS_STALE\" x\n", &[]).unwrap();
+        assert_eq!((f.code, f.stdout.as_str()), (0, "FS_STALE\n"));
+
+        // Declined forms (backup suffix, extra flags, bad backref, unknown escape, address).
+        for bad in [
+            vec!["-i.bak", "s/a/b/", "a.txt"],
+            vec!["-n", "s/a/b/p", "a.txt"],
+            vec!["2s/a/b/", "a.txt"],
+            vec!["s/a/\\1/", "a.txt"],
+            vec!["s/a/\\U&/", "a.txt"],
+            vec!["s/a/b/i", "a.txt"],
+            vec!["s/a/b/", "missing.txt"],
+            vec![r"s|a\|b|X|", "a.txt"],
+            vec![r"s+a\+b+X+", "a.txt"],
+            vec!["s/foo/[a/b]/", "a.txt"],
+            vec!["s[foo[bar[", "a.txt"],
+        ] {
+            assert!(run("sed", &bad, &d).is_none(), "should decline {bad:?}");
         }
         let _ = fs::remove_dir_all(&d);
     }

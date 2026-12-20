@@ -68,13 +68,15 @@ pub fn path() -> Option<PathBuf> {
 /// The first word of a command line, cut to a bare program name: no path, no `.exe`, no arguments.
 pub fn first_word(line: &str) -> String {
     let mut rest = line.trim_start();
-    // `NAME=value` words in front hold values (a token, a password) and are never the key.
-    loop {
-        let word = rest.split_whitespace().next().unwrap_or("");
-        if crate::exec::assignment_word(word) {
-            rest = rest[word.len()..].trim_start();
-        } else {
-            break;
+    // `NAME=value` words in front hold values (a token, a password) and are never the key,
+    // including quoted values (`f="/c/Program Files/a.txt"; cmd`) and `&&`/`||`/`|` separators.
+    while let Some(len) = leading_assignment_len(rest) {
+        rest = rest[len..].trim_start();
+        for sep in ["&&", "||", ";", "|", "&"] {
+            if let Some(after) = rest.strip_prefix(sep) {
+                rest = after.trim_start();
+                break;
+            }
         }
     }
     let word = match rest.chars().next() {
@@ -86,6 +88,46 @@ pub fn first_word(line: &str) -> String {
     let name = name.strip_suffix(".exe").unwrap_or(name);
     let key: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(32).collect();
     if key.is_empty() { "?".to_string() } else { key }
+}
+
+/// Byte length of a leading shell assignment (`NAME=val`, `NAME="a b"`, `NAME='a b'`), stopping
+/// before whitespace or shell separators outside quotes. An unclosed quote consumes the rest of
+/// the line so a secret value is never logged as a command key.
+fn leading_assignment_len(s: &str) -> Option<usize> {
+    let eq = s.find('=')?;
+    let name = &s[..eq];
+    if name.is_empty()
+        || !name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[0] != b'_'
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let mut i = eq + 1;
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' => break,
+            _ => i += 1,
+        }
+    }
+    Some(i)
 }
 
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -661,6 +703,12 @@ mod tests {
         // A value assigned in front is never recorded, not even in part.
         assert_eq!(first_word("TOKEN=abc123 API_KEY=zzz ls -la"), "ls");
         assert_eq!(first_word("TOKEN=abc123"), "?");
+        assert_eq!(first_word(r#"TOKEN="abc123"#), "?");
+        assert_eq!(first_word("FOO=a&&git status"), "git");
+        assert_eq!(first_word("FOO=a||git status"), "git");
+        assert_eq!(first_word("FOO=a|cat"), "cat");
+        assert_eq!(first_word(r#"f="/c/Program Files/LibreOffice/share/registry/main.xcd"; grep foo "$f""#), "grep");
+        assert_eq!(first_word(r"sw=[System.Diagnostics.Stopwatch]::StartNew(); git status"), "git");
     }
 
     #[test]

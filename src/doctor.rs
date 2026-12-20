@@ -549,9 +549,10 @@ struct HookScan {
 }
 
 /// Whether a Claude Code hook matcher selects qx's MCP tools. Claude Code reads "" and "*" as every
-/// tool, a plain `A|B` list as exact names, and anything else as a JavaScript regex. A regex the
-/// `regex` crate cannot compile (a look-ahead such as `mcp__(?!qx__).*`, the usual way to exclude
-/// qx) counts as not selecting it.
+/// tool, a plain `A|B` list as exact names, and anything else as a JavaScript regex. When the
+/// `regex` crate cannot compile a matcher (look-ahead/look-behind/backref), return `false` only
+/// when the whole matcher is proven to exclude both `mcp__qx__run` and `mcp__qx__fs` via balanced
+/// top-level negative look-aheads; otherwise conservatively return `true`.
 fn matcher_selects_qx(matcher: &str) -> bool {
     const QX_TOOLS: [&str; 2] = ["mcp__qx__run", "mcp__qx__fs"];
     if matcher.is_empty() || matcher == "*" {
@@ -560,7 +561,146 @@ fn matcher_selects_qx(matcher: &str) -> bool {
     if matcher.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '|') {
         return matcher.split('|').any(|name| QX_TOOLS.contains(&name));
     }
-    regex::Regex::new(matcher).is_ok_and(|re| QX_TOOLS.iter().any(|t| re.is_match(t)))
+    match regex::Regex::new(matcher) {
+        Ok(re) => QX_TOOLS.iter().any(|t| re.is_match(t)),
+        Err(_) => !proven_excludes_qx(matcher),
+    }
+}
+
+/// Conservatively recognize top-level exclusion matchers of the forms:
+/// - `^(?!<alts>)...$` where every `mcp__qx__run`/`mcp__qx__fs` is rejected at position 0,
+/// - `mcp__(?!<alts>).*$` where `qx__run`/`qx__fs` are rejected right after `mcp__`,
+/// - `^(<branch>|<branch>...)$` where every outer branch individually excludes qx.
+fn proven_excludes_qx(matcher: &str) -> bool {
+    const QX_TOOLS: [&str; 2] = ["mcp__qx__run", "mcp__qx__fs"];
+    let s = matcher.trim();
+    // Unwrap outer `^(...)$` if it wraps the entire matcher cleanly.
+    if let Some(inner) = s.strip_prefix("^(").and_then(|t| t.strip_suffix(")$")) {
+        if find_matching_paren(s, 1) == Some(s.len() - 2) {
+            let branches = split_top_level_alt(inner);
+            if !branches.is_empty() && branches.iter().all(|b| branch_excludes_qx(b, &QX_TOOLS)) {
+                return true;
+            }
+        }
+    }
+    branch_excludes_qx(s, &QX_TOOLS)
+}
+
+fn branch_excludes_qx(branch: &str, qx_tools: &[&str]) -> bool {
+    if let Ok(re) = regex::Regex::new(branch) {
+        return qx_tools.iter().all(|t| !re.is_match(t));
+    }
+    // Single `^` prefix + negative lookahead: `^(?!...)...`
+    if let Some(rest) = branch.strip_prefix("^(") {
+        if rest.starts_with("?!") {
+            if let Some(end) = find_matching_paren(branch, 1) {
+                let inner = &branch[4..end];
+                if inner.contains("(?") || inner.contains('\\') {
+                    return false;
+                }
+                let tail = &branch[end + 1..];
+                if tail.contains("(?") {
+                    return false;
+                }
+                return qx_tools.iter().all(|t| lookahead_blocks_all(inner, t));
+            }
+        }
+    }
+    // `mcp__(?!...)...` (optionally anchored with `^`)
+    let no_caret = branch.strip_prefix('^').unwrap_or(branch);
+    if let Some(rest) = no_caret.strip_prefix("mcp__(") {
+        if rest.starts_with("?!") {
+            if let Some(end) = find_matching_paren(no_caret, 5) {
+                let inner = &no_caret[8..end];
+                if inner.contains("(?") || inner.contains('\\') {
+                    return false;
+                }
+                let tail = &no_caret[end + 1..];
+                if tail.contains("(?") {
+                    return false;
+                }
+                return qx_tools
+                    .iter()
+                    .filter_map(|t| t.strip_prefix("mcp__"))
+                    .all(|suffix| lookahead_blocks_all(inner, suffix));
+            }
+        }
+    }
+    false
+}
+
+/// True only when the negative-lookahead body `inner` definitely matches at the start of `target`.
+fn lookahead_blocks_all(inner: &str, target: &str) -> bool {
+    let alts = split_top_level_alt(inner);
+    alts.iter().any(|alt| {
+        if let Ok(re) = regex::Regex::new(&format!("^(?:{alt})")) {
+            re.is_match(target)
+        } else {
+            false
+        }
+    })
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    let mut in_class = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            in_class = true;
+        } else if bytes[i] == b']' && in_class {
+            in_class = false;
+        } else if !in_class {
+            if bytes[i] == b'(' {
+                depth += 1;
+            } else if bytes[i] == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_alt(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            in_class = true;
+        } else if bytes[i] == b']' && in_class {
+            in_class = false;
+        } else if !in_class {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b'|' if depth == 0 => {
+                    out.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
 }
 
 fn collect_plugin_roots(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -1102,6 +1242,16 @@ mod tests {
             // Look-aheads are how a matcher excludes qx; this crate cannot compile them.
             ("^(Bash|mcp__(?!qx__).*)$", false),
             ("^(?!mcp__qx__|Read$|Grep$)", false),
+            // A look-ahead that excludes something else, or misses `mcp__`, still selects qx.
+            ("^(?!Bash).*$", true),
+            ("^(?!Read$|Write$).*$", true),
+            ("^(?!qx__).*$", true),
+            ("mcp__(?!qx__foo).*$", true),
+            ("^(?!Bash(?:foo|mcp__qx__)).*$", true),
+            ("^(?:(?!qx__).*|mcp__qx__run)$", true),
+            ("^(?!(?!qx__)).*$", true),
+            ("(?<!Bash)mcp__qx__run", true),
+            ("^(?!.*qx__).*$", false),
         ] {
             assert_eq!(matcher_selects_qx(matcher), selects, "{matcher}");
         }

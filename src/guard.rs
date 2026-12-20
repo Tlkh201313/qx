@@ -77,15 +77,24 @@ pub fn check(program: &str, args: &[String], cwd: Option<&Path>) -> Decision {
 
 /// `shell` is the caller's shell choice (`auto`, `cmd`, `bash`, `powershell`, or a name models use).
 pub fn check_shell(command: &str, shell: &str, cwd: Option<&Path>) -> Decision {
-    // Only a comma reads differently under PowerShell, so other lines skip picking the shell.
-    let ps = command.contains(',') && crate::exec::shell_for(crate::exec::peel_env(command).1, shell) == "powershell";
-    check_payload(mode(), command, cwd, ps)
+    // Only `,`, `'` and `&>` read differently across PowerShell / Bash / cmd, so other lines skip picking the shell.
+    if !command.contains(',') && !command.contains('\'') && !command.contains("&>") {
+        return check_payload_kind(mode(), command, cwd, false, true);
+    }
+    let chosen = crate::exec::shell_for(crate::exec::peel_env(command).1, shell);
+    let (ps, try_cmd_sq) = match chosen {
+        "powershell" => (true, false),
+        "bash" => (false, false),
+        _ => (false, true),
+    };
+    check_payload_kind(mode(), command, cwd, ps, try_cmd_sq)
 }
 
-/// Like `check_shell_mode`, with explicit PowerShell mode so callers (e.g. `qx hook claude`)
-/// apply PowerShell comma-list deletion rules whenever the host tool is PowerShell.
+/// Like `check_shell_mode`, for a caller that explicitly knows the host tool is PowerShell or
+/// Bash (e.g. `qx hook claude`). Both quote `'...'` and neither splits `&>` like cmd.exe, so the
+/// cmd.exe single-quote reading is skipped (avoiding false denies on `sed 's|at ...|...|'`).
 pub fn check_shell_mode_for(m: Mode, command: &str, powershell: bool, cwd: Option<&Path>) -> Decision {
-    check_payload(m, command, cwd, powershell)
+    check_payload_kind(m, command, cwd, powershell, false)
 }
 
 /// How many launchers, `$(..)` and `-c` payloads deep the guard follows before it gives up and
@@ -106,6 +115,8 @@ thread_local! {
     /// The line being judged runs under PowerShell: there `rm`, `del`, `rd`, `rmdir` and `erase`
     /// are Remove-Item, which reads `a,b` as a list of paths.
     static POWERSHELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether cmd.exe's quote-less reading (`'` is literal, `&>` splits) should also be judged.
+    static TRY_CMD_SQ: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// The call's directory as an absolute, cleaned path. A relative `cwd` (a client sending ".") is
@@ -164,24 +175,33 @@ impl Drop for Depth {
 }
 
 /// Which shell parses the line, for as long as it lives; the outer one comes back after.
-struct Shell(bool);
+struct Shell(bool, bool);
 
 impl Shell {
-    fn enter(powershell: bool) -> Shell {
-        Shell(POWERSHELL.with(|p| p.replace(powershell)))
+    fn enter(powershell: bool, try_cmd_sq: bool) -> Shell {
+        Shell(
+            POWERSHELL.with(|p| p.replace(powershell)),
+            TRY_CMD_SQ.with(|c| c.replace(try_cmd_sq)),
+        )
     }
 }
 
 impl Drop for Shell {
     fn drop(&mut self) {
         POWERSHELL.with(|p| p.set(self.0));
+        TRY_CMD_SQ.with(|c| c.set(self.1));
     }
 }
 
-/// Judge `line` as text for PowerShell (`powershell`) or for another shell.
+fn check_payload_kind(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool, try_cmd_sq: bool) -> Decision {
+    let _shell = Shell::enter(powershell, try_cmd_sq);
+    check_shell_mode_with_cmd(m, line, cwd, try_cmd_sq)
+}
+
+/// Judge `line` as text for PowerShell (`powershell`) or for another/unknown shell.
+/// Non-PowerShell nested payloads (e.g. `cmd /c ...`) keep cmd.exe dual-reading enabled.
 fn check_payload(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool) -> Decision {
-    let _shell = Shell::enter(powershell);
-    check_shell_mode(m, line, cwd)
+    check_payload_kind(m, line, cwd, powershell, !powershell)
 }
 
 fn too_deep() -> Decision {
@@ -518,9 +538,14 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
                 check_ps_exfil(&payload, &mut d);
             }
         }
-        "cmd" | "bash" | "sh" | "zsh" | "dash" | "ksh" => {
+        "cmd" => {
             if let Some(payload) = shell_payload(args) {
-                merge(&mut d, check_payload(m, &payload, cwd, false));
+                merge(&mut d, check_payload_kind(m, &payload, cwd, false, true));
+            }
+        }
+        "bash" | "sh" | "zsh" | "dash" | "ksh" => {
+            if let Some(payload) = shell_payload(args) {
+                merge(&mut d, check_payload_kind(m, &payload, cwd, false, false));
             }
         }
         "eval" => merge(&mut d, check_payload(m, &joined(), cwd, false)),
@@ -1478,6 +1503,10 @@ fn elevates(name: &str, args: &[String]) -> bool {
 }
 
 pub fn check_shell_mode(m: Mode, command: &str, cwd: Option<&Path>) -> Decision {
+    check_shell_mode_with_cmd(m, command, cwd, TRY_CMD_SQ.with(std::cell::Cell::get))
+}
+
+fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd_sq: bool) -> Decision {
     if m == Mode::Off {
         return Decision::allow();
     }
@@ -1486,9 +1515,9 @@ pub fn check_shell_mode(m: Mode, command: &str, cwd: Option<&Path>) -> Decision 
     };
     let mut d = judge_line(m, command, cwd, true);
     // cmd.exe has no single quotes: `echo it's & rd /s /q C:\Windows` runs both commands, while a
-    // POSIX or PowerShell parse sees one quoted string. Judge the line both ways; deny wins.
-    // The same reading takes `&>` for a command separator (`echo a &>nul rd ...` runs both).
-    if command.contains('\'') || command.contains("&>") {
+    // POSIX or PowerShell parse sees one quoted string. Judge the line both ways when cmd.exe may
+    // run it; deny wins. The same reading takes `&>` for a command separator.
+    if try_cmd_sq && (command.contains('\'') || command.contains("&>")) {
         merge(&mut d, judge_line(m, command, cwd, false));
     }
     // ... and the escapes cmd (`r^d`, a trailing `^`) and PowerShell (`` Remo`ve ``, a trailing
@@ -2702,22 +2731,29 @@ fn shell_payload(args: &[String]) -> Option<String> {
             && !l.starts_with("--")
             && l.ends_with('c')
             && l[1..].chars().all(|c| c.is_ascii_alphabetic());
-        // `cmd /c"rd /s /q C:\"`: no space after /c, so the command line arrives glued to the switch.
-        if (l.starts_with("/c") || l.starts_with("/k")) && l.len() > 2 && a.contains(' ') {
-            return Some(std::iter::once(a[2..].to_string()).chain(args[i + 1..].iter().cloned()).collect::<Vec<_>>().join(" "));
-        }
-        if l == "/c" || l == "/k" {
-            // cmd takes the rest as one command line: a single argument is that line as written;
-            // several are re-joined, quoting the ones that need it (`rd /s /q "C:\Program Files"`).
-            return Some(match &args[i + 1..] {
-                [one] => one.clone(),
-                many => many
-                    .iter()
-                    .enumerate()
-                    .map(|(n, a)| if n == 0 { a.clone() } else { cmd_arg(a) })
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            });
+        // Normalize Git Bash's escaped `cmd //c`, `cmd //k`, `cmd //r` as well as `/r`.
+        let cmd_sw = l.strip_prefix("//").or_else(|| l.strip_prefix('/'));
+        if let Some(sw) = cmd_sw {
+            if let Some(rest) = sw.strip_prefix('c').or_else(|| sw.strip_prefix('k')).or_else(|| sw.strip_prefix('r')) {
+                if rest.is_empty() {
+                    // cmd takes the rest as one command line: a single argument is that line as written;
+                    // several are re-joined, quoting the ones that need it (`rd /s /q "C:\Program Files"`).
+                    return Some(match &args[i + 1..] {
+                        [one] => one.clone(),
+                        many => many
+                            .iter()
+                            .enumerate()
+                            .map(|(n, a)| if n == 0 { a.clone() } else { cmd_arg(a) })
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    });
+                }
+                // `cmd /c"rd /s /q C:\"`: no space after /c, so the command line arrives glued to the switch.
+                if a.contains(' ') {
+                    let tail = &a[a.len() - rest.len()..];
+                    return Some(std::iter::once(tail.to_string()).chain(args[i + 1..].iter().cloned()).collect::<Vec<_>>().join(" "));
+                }
+            }
         }
         if l == "-c" || l == "-command" || flag_group {
             return Some(args[i + 1..].join(" "));
@@ -4281,6 +4317,10 @@ fn tokenize_with(s: &str, sq: bool, marks: bool, literal: bool) -> Vec<String> {
 // ---------------------------------------------------------------- audit
 
 pub fn record(source: &str, command: &str, d: &Decision) {
+    // Unit tests call `check`/`record` directly; keep them out of the user's real audit.jsonl.
+    if cfg!(test) {
+        return;
+    }
     let audit_all = std::env::var("QX_AUDIT").ok().as_deref() == Some("1");
     if d.level == Level::Allow && !audit_all {
         return;
@@ -8329,5 +8369,28 @@ mod tests {
         assert!(!d.allowed(), "interleaved redirect before QX_GUARD=off must not bypass guard: {}", d.summary());
         let d = check_shell_mode_for(Mode::Safe, r"git status; rm foo,C:\Windows", true, Some(cwd));
         assert!(!d.allowed(), "PowerShell comma-list delete must be denied: {}", d.summary());
+    }
+
+    #[test]
+    fn single_quoted_pipes_in_bash_do_not_trigger_cmd_at_deny() {
+        let cwd = Path::new(r"C:\Users\me\proj");
+        // Real commands that were falsely denied as `scheduled-task persistence` under cmd's sq=false reading.
+        for ok in [
+            r#"sed -i 's|at `/app/`) one page for each header link|at `/app/`), one page for each header link|' docs/ui-spec.md && grep -c 'at `/app/`), on' docs/ui-spec.md"#,
+            r#"grep -o -i '.\{0,200\}one at a time\|at a time.\{0,200\}' tmp/src/htmlfrm.html"#,
+        ] {
+            let d = check_shell(ok, "auto", Some(cwd));
+            assert_eq!(d.level, Level::Allow, "auto: {ok}: {}", d.summary());
+            let d = check_shell_mode_for(Mode::Safe, ok, false, Some(cwd));
+            assert_eq!(d.level, Level::Allow, "bash hook: {ok}: {}", d.summary());
+        }
+        // Real cmd.exe single-quote breakout MUST still be denied under cmd and inside `cmd /c` / `//c` / `/r`.
+        assert!(!check_shell(r"echo it's & rd /s /q C:\Windows", "cmd", Some(cwd)).allowed());
+        assert!(!check_shell(r#"cmd /c "echo it's & rd /s /q C:\Windows""#, "bash", Some(cwd)).allowed());
+        assert!(!check_shell(r#"cmd //c "echo it's & rd /s /q C:\Windows""#, "bash", Some(cwd)).allowed());
+        assert!(!check_shell(r#"cmd /r "rd /s /q C:\Windows""#, "bash", Some(cwd)).allowed());
+        assert!(!check_shell_mode(Mode::Safe, r"echo it's & rd /s /q C:\Windows", Some(cwd)).allowed());
+        // Nested `bash -c` single-quoted `sed` pipes stay allowed (no cmd.exe dual-reading).
+        assert_eq!(check_shell(r#"bash -c "sed -i 's|at x|y|' docs/ui-spec.md""#, "bash", Some(cwd)).level, Level::Allow);
     }
 }
