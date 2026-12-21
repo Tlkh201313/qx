@@ -969,7 +969,7 @@ pub(crate) fn is_powershell_line(s: &str) -> bool {
 /// `auto` picks the shell that can parse the line: PowerShell syntax, else a POSIX
 /// utility cmd.exe cannot run, else cmd. Getting this wrong is the usual cause of a
 /// wasted "'$x' is not recognized" round trip.
-fn pick_shell(s: &str) -> &'static str {
+pub(crate) fn pick_shell(s: &str) -> &'static str {
     if powershell_syntax(s) {
         return "powershell";
     }

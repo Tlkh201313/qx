@@ -520,7 +520,7 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
         .map_or(i32::from(reply.pointer("/result/isError") == Some(&json!(true))), |c| c as i32);
     let raw = stats::take_raw();
     let reply_override = stats::take_reply();
-    let flags = if reply_text.starts_with("[qx] unchanged since your last read") {
+    let flags = if reply_text.starts_with("[qx] unchanged since your last ") {
         "unchanged"
     } else if reply_text.starts_with("[qx] unchanged since") && reply_text.contains("same tree") {
         "replay"
@@ -573,7 +573,7 @@ fn run_schema() -> Value {
         "name": "run",
         "title": "qx run",
         "description": format!(
-            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains of them run in-process. Scripts that count or filter big data: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]; print only the answer. Shortcuts: `@verify`/`@verify:fast`/`@test`/`@lint`/`@status`/`@diff`/`@log`/`@list`/`@drop:name`, `save` then `@name` (persists across sessions), or `cmds:[..]` (`parallel:true`). Output is compacted and secrets redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
+            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains of them run in-process. Scripts that count or filter big data: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]; print only the answer. Shortcuts: `@verify`/`@verify:fast`/`@test`/`@lint`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists), or `cmds:[..]` (`parallel:true`). Output is compacted and secrets redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
             c.native(Native::Shell),
             human(Duration::from_millis(soft_ms()))
         ),
@@ -1082,7 +1082,7 @@ const MAX_BATCH_CMDS: usize = 16;
 const MAX_BATCH_PARALLEL: usize = 4;
 const MAX_REPEAT_TRACK: usize = 256;
 const REPEAT_HINT_MIN_CHARS: usize = 60;
-const RESERVED_VERBS: &[&str] = &["verify", "verify:fast", "test", "lint", "status", "diff", "log", "list", "macros"];
+const RESERVED_VERBS: &[&str] = &["verify", "verify:fast", "test", "lint", "status", "diff", "log", "hist", "list", "macros"];
 const CMD_AT_BUILTINS: &[&str] = &[
     "echo", "cls", "dir", "set", "ver", "rem", "exit", "type", "del", "copy", "move", "md",
     "mkdir", "rd", "rmdir", "call", "for", "if", "goto", "pause", "pushd", "popd", "title",
@@ -1335,8 +1335,18 @@ fn sync_macros(g: &mut MacroStore, path: Option<&Path>) {
     }
 }
 
+fn ci_prefix_rest<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    name.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(prefix)).map(|_| &name[prefix.len()..])
+}
+
 fn drop_prefix_rest(name: &str) -> Option<&str> {
-    name.get(..5).filter(|p| p.eq_ignore_ascii_case("drop:")).map(|_| &name[5..])
+    ci_prefix_rest(name, "drop:")
+}
+
+fn is_history_verb(name: &str) -> bool {
+    name.eq_ignore_ascii_case("hist")
+        || ci_prefix_rest(name, "hist:").is_some()
+        || ci_prefix_rest(name, "show:").is_some()
 }
 
 fn valid_macro_name(name: &str) -> bool {
@@ -1345,6 +1355,8 @@ fn valid_macro_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
         && !RESERVED_VERBS.iter().any(|v| v.eq_ignore_ascii_case(name))
         && drop_prefix_rest(name).is_none()
+        && ci_prefix_rest(name, "hist:").is_none()
+        && ci_prefix_rest(name, "show:").is_none()
 }
 
 fn builtin_git_verb(name: &str) -> Option<(&'static str, &'static [&'static str])> {
@@ -1360,15 +1372,125 @@ fn is_cmd_at_builtin(name: &str) -> bool {
     CMD_AT_BUILTINS.iter().any(|b| b.eq_ignore_ascii_case(name))
 }
 
-/// Exact `@name` shortcut reference (never matches PowerShell `@'`, `@"`, `@(` or multi-word lines).
-fn macro_ref(cmd: &str) -> Option<&str> {
+/// `@name` optionally followed by whitespace and trailing arguments (`@diff --stat`, `@test foo::bar`).
+/// Declines lines containing shell metacharacters so pipelines, chains, redirects, and expansions
+/// still go to `shell_plan` / shell untouched.
+fn macro_ref_with_args(cmd: &str) -> Option<(&str, &str)> {
     let t = cmd.trim();
-    let name = t.strip_prefix('@')?;
-    let max_len = if drop_prefix_rest(name).is_some() { 37 } else { 32 };
-    (!name.is_empty()
-        && name.len() <= max_len
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')))
-    .then_some(name)
+    let rest = t.strip_prefix('@')?;
+    let (head, tail) = match rest.find(|c: char| c.is_ascii_whitespace()) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    if !tail.is_empty() && tail.contains(['|', '>', '<', ';', '&', '`', '$', '%', '\n', '\r']) {
+        return None;
+    }
+    let max_len = if drop_prefix_rest(head).is_some() { 37 } else { 32 };
+    (!head.is_empty()
+        && head.len() <= max_len
+        && head.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')))
+    .then_some((head, tail))
+}
+
+/// Peels a single leading `cd [/d] <existing-dir> &&|; <rest>` solely for memory/history keying,
+/// respecting the resolved shell's exact `cd` semantics. Guard and execution always see the original line.
+fn peel_simple_cd<'a>(cmd: &'a str, base_cwd: Option<&Path>, shell: &str) -> Option<(PathBuf, &'a str)> {
+    let eff = if shell == "auto" { exec::pick_shell(cmd) } else { shell };
+    let is_cmd = eff.eq_ignore_ascii_case("cmd");
+    let is_bash = eff.eq_ignore_ascii_case("bash");
+    let mut s = cmd.trim_start();
+    if !s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("cd")) {
+        return None;
+    }
+    s = &s[2..];
+    if !s.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    s = s.trim_start();
+    let mut has_slash_d = false;
+    if is_cmd
+        && s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("/d"))
+        && s.as_bytes().get(2).is_some_and(u8::is_ascii_whitespace)
+    {
+        has_slash_d = true;
+        s = s[2..].trim_start();
+    }
+    let (raw_dir, mut after) = match s.chars().next()? {
+        '"' => {
+            let close = s[1..].find('"')?;
+            (&s[1..1 + close], &s[2 + close..])
+        }
+        '\'' if !is_cmd => {
+            let close = s[1..].find('\'')?;
+            (&s[1..1 + close], &s[2 + close..])
+        }
+        '\'' => return None,
+        _ => {
+            let end = s.find(|c: char| c.is_ascii_whitespace() || matches!(c, '&' | ';' | '|'))?;
+            (&s[..end], &s[end..])
+        }
+    };
+    if raw_dir.is_empty() || raw_dir == "-" || raw_dir.contains(['$', '%', '`', '*', '?', '\0']) {
+        return None;
+    }
+    // Reject Windows drive-relative paths (`C:foo`), which resolve against per-drive cwd instead of `base_cwd`.
+    if cfg!(windows)
+        && raw_dir.len() >= 2
+        && raw_dir.as_bytes()[0].is_ascii_alphabetic()
+        && raw_dir.as_bytes()[1] == b':'
+        && !raw_dir.as_bytes().get(2).is_some_and(|b| matches!(b, b'\\' | b'/'))
+    {
+        return None;
+    }
+    after = after.trim_start();
+    let rest = if let Some(r) = after.strip_prefix("&&") {
+        r.trim_start()
+    } else if !is_cmd {
+        after.strip_prefix(';')?.trim_start()
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let dir_owned: PathBuf = if is_bash
+        && cfg!(windows)
+        && raw_dir.len() >= 3
+        && raw_dir.as_bytes()[0] == b'/'
+        && raw_dir.as_bytes()[1].is_ascii_alphabetic()
+        && raw_dir.as_bytes()[2] == b'/'
+    {
+        let drive = raw_dir.as_bytes()[1].to_ascii_uppercase() as char;
+        PathBuf::from(format!("{drive}:{}", &raw_dir[2..]))
+    } else {
+        PathBuf::from(raw_dir)
+    };
+    // `cmd.exe` without `/d` does not change drive letter.
+    if is_cmd && !has_slash_d && cfg!(windows) && dir_owned.is_absolute() {
+        let cur = base_cwd.map(PathBuf::from).or_else(|| std::env::current_dir().ok())?;
+        let drive_of = |p: &Path| {
+            let s = crate::fsops::norm_dir_key(p);
+            (s.len() >= 2 && s.as_bytes()[1] == b':').then(|| s.as_bytes()[0])
+        };
+        if drive_of(&dir_owned) != drive_of(&cur) {
+            return None;
+        }
+    }
+    let abs = if dir_owned.is_absolute() {
+        dir_owned
+    } else {
+        base_cwd?.join(dir_owned)
+    };
+    let abs = std::path::absolute(&abs).ok()?;
+    abs.is_dir().then_some((abs, rest))
+}
+
+fn runmem_key(cwd: Option<&Path>, label: &str) -> String {
+    if let Some((dir, rest)) = peel_simple_cd(label, cwd, "auto") {
+        return format!("{}\0{rest}", crate::fsops::norm_dir_key(&dir));
+    }
+    let dir = cwd.map(crate::fsops::norm_dir_key).unwrap_or_default();
+    format!("{dir}\0{label}")
 }
 
 fn save_macro(name: &str, cmd: SavedCmd) -> SaveStatus {
@@ -1483,7 +1605,8 @@ fn filter_verify_steps(verb: &str, plan: &crate::fsops::VerifyPlan) -> Option<Ve
 
 fn list_macros_reply(id: Option<Value>, dir: &Path) -> Value {
     let plan = crate::fsops::detect_verify_plan(dir, false);
-    let mut out = String::from("built-in git verbs: @status, @diff, @log\n");
+    let mut out = String::from("built-in git verbs: @status, @diff, @log (accept extra args)\n");
+    out.push_str("memory verbs: @hist, @hist:<query>, @show:<key>\n");
     if plan.steps.is_empty() {
         out.push_str("built-in verify verbs: (no supported manifest in cwd)\n");
     } else {
@@ -1561,33 +1684,63 @@ fn saved_to_obj(saved: SavedCmd, mut obj: serde_json::Map<String, Value>) -> ser
 fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Value>, String> {
     let mut obj = match item {
         Value::String(s) => {
-            if s.trim().strip_prefix('@').and_then(drop_prefix_rest).is_some() {
-                return Err("@drop:<name> is not allowed inside `cmds`".into());
+            let trimmed = s.trim();
+            if let Some(after_at) = trimmed.strip_prefix('@') {
+                if drop_prefix_rest(after_at).is_some() {
+                    return Err("@drop:<name> is not allowed inside `cmds`".into());
+                }
+                if is_history_verb(after_at) {
+                    return Err("@hist/@show are not allowed inside `cmds`".into());
+                }
             }
-            if let Some(name) = macro_ref(s) {
+            if let Some((name, tail)) = macro_ref_with_args(s) {
+                if name.eq_ignore_ascii_case("hist") && !tail.is_empty() {
+                    return Err("use @hist:<query> (no space) to filter history".into());
+                }
+                let extra_args = if tail.is_empty() { Vec::new() } else { crate::guard::args_from_text(tail) };
                 if let Some(steps) = filter_verify_steps(name, &crate::fsops::detect_verify_plan(dir, false)) {
                     if steps.is_empty() {
                         return Err(format!("no @{name} steps detected in {}", dir.display()));
                     }
+                    if !extra_args.is_empty() && (!matches!(name, "test" | "lint") || steps.len() != 1) {
+                        return Err(format!("@{name} accepts extra args only when one step is detected (got {})", steps.len()));
+                    }
                     return Ok(steps
                         .into_iter()
                         .map(|st| {
+                            let mut argv = st.args;
+                            argv.extend(extra_args.iter().cloned());
                             let mut m = serde_json::Map::new();
                             m.insert("program".into(), Value::String(st.program));
-                            m.insert("args".into(), json!(st.args));
+                            m.insert("args".into(), json!(argv));
                             inherit_outer_keys(&mut m, outer);
                             Value::Object(m)
                         })
                         .collect());
                 }
                 if let Some((prog, args)) = builtin_git_verb(name) {
+                    let mut argv: Vec<String> = args.iter().map(|x| (*x).to_string()).collect();
+                    argv.extend(extra_args);
                     let mut m = serde_json::Map::new();
                     m.insert("program".into(), Value::String(prog.to_string()));
-                    m.insert("args".into(), json!(args));
+                    m.insert("args".into(), json!(argv));
                     inherit_outer_keys(&mut m, outer);
                     return Ok(vec![Value::Object(m)]);
                 }
                 if let Some(saved) = load_macro(name) {
+                    if !extra_args.is_empty() {
+                        match saved {
+                            SavedCmd::Direct { program, mut args } => {
+                                args.extend(extra_args);
+                                let mut m = saved_to_obj(SavedCmd::Direct { program, args }, serde_json::Map::new());
+                                inherit_outer_keys(&mut m, outer);
+                                return Ok(vec![Value::Object(m)]);
+                            }
+                            SavedCmd::Shell { .. } => {
+                                return Err(format!("@{name} was saved as a shell line; save with `program`+`args` to pass extra arguments"));
+                            }
+                        }
+                    }
                     let mut m = saved_to_obj(saved, serde_json::Map::new());
                     inherit_outer_keys(&mut m, outer);
                     return Ok(vec![Value::Object(m)]);
@@ -1606,15 +1759,41 @@ fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Va
             let mut m = map.clone();
             if m.get("program").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()) {
                 if let Some(s) = m.get("command").and_then(Value::as_str) {
-                    if s.trim().strip_prefix('@').and_then(drop_prefix_rest).is_some() {
-                        return Err("@drop:<name> is not allowed inside `cmds`".into());
+                    let trimmed = s.trim();
+                    if let Some(after_at) = trimmed.strip_prefix('@') {
+                        if drop_prefix_rest(after_at).is_some() {
+                            return Err("@drop:<name> is not allowed inside `cmds`".into());
+                        }
+                        if is_history_verb(after_at) {
+                            return Err("@hist/@show are not allowed inside `cmds`".into());
+                        }
                     }
-                    if let Some(name) = macro_ref(s) {
+                    if let Some((name, tail)) = macro_ref_with_args(s) {
+                        if name.eq_ignore_ascii_case("hist") {
+                            return Err(if tail.is_empty() {
+                                "@hist/@show are not allowed inside `cmds`".into()
+                            } else {
+                                "use @hist:<query> (no space) to filter history".into()
+                            });
+                        }
                         if matches!(name.to_ascii_lowercase().as_str(), "verify" | "verify:fast" | "test" | "lint" | "status" | "diff" | "log") {
                             return Err(format!("pass \"@{name}\" as a string item in `cmds` to expand it"));
                         }
                         if let Some(saved) = load_macro(name) {
-                            m = saved_to_obj(saved, m);
+                            if !tail.is_empty() {
+                                let extra_args = crate::guard::args_from_text(tail);
+                                m = match saved {
+                                    SavedCmd::Direct { program, mut args } => {
+                                        args.extend(extra_args);
+                                        saved_to_obj(SavedCmd::Direct { program, args }, m)
+                                    }
+                                    SavedCmd::Shell { .. } => {
+                                        return Err(format!("@{name} was saved as a shell line; save with `program`+`args` to pass extra arguments"));
+                                    }
+                                };
+                            } else {
+                                m = saved_to_obj(saved, m);
+                            }
                         }
                     }
                 }
@@ -1998,12 +2177,13 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
                 if reply_override > 0 {
                     stats::note_reply(reply_override);
                 }
-                // A stub stands in for the whole file when it covers every line: the ledger credits those bytes.
+                // A stub stands in for the whole file (or an unchanged read-only op): credit those bytes.
                 let s = &reply.structured;
-                if s.get("unchanged") == Some(&json!(true))
+                let whole_read = s.get("op") == Some(&json!("read"))
                     && s.get("start_line") == Some(&json!(1))
-                    && s.get("end_line") == s.get("total_lines")
-                {
+                    && s.get("end_line") == s.get("total_lines");
+                let other_mem = s.get("op") != Some(&json!("read")) && s.get("op") != Some(&json!("image"));
+                if s.get("unchanged") == Some(&json!(true)) && (whole_read || other_mem) {
                     if let Some(b) = s.get("bytes").and_then(Value::as_u64) {
                         stats::note_raw(b as usize);
                     }
@@ -2137,22 +2317,55 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
     let mut expanded_shell: Option<(String, String)> = None;
     let mut was_shortcut = false;
     if program.is_none() {
-        if let Some(target) = cmdline.map(str::trim).and_then(|t| t.strip_prefix('@')).and_then(drop_prefix_rest) {
-            if save_name.is_some() || background || inside_batch {
-                return err(id, "@drop:<name> cannot be used with `save`, `background`, or inside `cmds`");
+        if let Some(after_at) = cmdline.map(str::trim).and_then(|t| t.strip_prefix('@')) {
+            if let Some(target) = drop_prefix_rest(after_at) {
+                if save_name.is_some() || background || inside_batch {
+                    return err(id, "@drop:<name> cannot be used with `save`, `background`, or inside `cmds`");
+                }
+                if !valid_macro_name(target) {
+                    return err(id, &format!("invalid macro name {target:?} for @drop"));
+                }
+                return match drop_macro(target) {
+                    Ok(true) => (tool_result(id, &format!("[qx] removed @{target}\n"), false, json!({"source": "macros", "exit_code": 0})), StepMeta::exit(0)),
+                    Ok(false) => err(id, &format!("unknown saved macro @{target}")),
+                    Err(msg) => err(id, &msg),
+                };
             }
-            if !valid_macro_name(target) {
-                return err(id, &format!("invalid macro name {target:?} for @drop"));
+            if is_history_verb(after_at) {
+                if save_name.is_some() || background || inside_batch {
+                    return err(id, "@hist/@show cannot be used with `save`, `background`, or inside `cmds`");
+                }
+                let dir = cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."));
+                if after_at.eq_ignore_ascii_case("hist") {
+                    let out = crate::history::list(&dir, 15, None, false, false);
+                    return (tool_result(id, &out, false, json!({"source": "history", "exit_code": 0})), StepMeta::exit(0));
+                }
+                if let Some(q) = ci_prefix_rest(after_at, "hist:") {
+                    if q.len() > 64 {
+                        return err(id, "@hist:<query> must be at most 64 bytes");
+                    }
+                    let filter = (!q.trim().is_empty()).then_some(q.trim());
+                    let out = crate::history::list(&dir, 15, filter, false, false);
+                    return (tool_result(id, &out, false, json!({"source": "history", "exit_code": 0})), StepMeta::exit(0));
+                }
+                if let Some(k) = ci_prefix_rest(after_at, "show:") {
+                    return match crate::history::show(&dir, k.trim()) {
+                        Some(out) => (tool_result(id, &out, false, json!({"source": "history", "exit_code": 0})), StepMeta::exit(0)),
+                        None => err(id, &format!("no history entry {}", k.trim())),
+                    };
+                }
             }
-            return match drop_macro(target) {
-                Ok(true) => (tool_result(id, &format!("[qx] removed @{target}\n"), false, json!({"source": "macros", "exit_code": 0})), StepMeta::exit(0)),
-                Ok(false) => err(id, &format!("unknown saved macro @{target}")),
-                Err(msg) => err(id, &msg),
-            };
         }
-        if let Some(name) = cmdline.and_then(macro_ref) {
+        if let Some((name, tail)) = cmdline.and_then(macro_ref_with_args) {
+            if name.eq_ignore_ascii_case("hist") && !tail.is_empty() {
+                return err(id, "use @hist:<query> (no space) to filter history");
+            }
+            let extra_args = if tail.is_empty() { Vec::new() } else { crate::guard::args_from_text(tail) };
             let dir = cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."));
             if matches!(name, "list" | "macros") {
+                if !extra_args.is_empty() {
+                    return err(id, &format!("@{name} takes no arguments"));
+                }
                 if save_name.is_some() || background {
                     return err(id, "`save` and `background` cannot be used with @list");
                 }
@@ -2162,7 +2375,9 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                 if save_name.is_some() || background {
                     return err(id, "cannot use `save` or `background` with a built-in @verb");
                 }
-                expanded_direct = Some((prog.to_string(), gargs.iter().map(|s| (*s).to_string()).collect()));
+                let mut argv: Vec<String> = gargs.iter().map(|s| (*s).to_string()).collect();
+                argv.extend(extra_args);
+                expanded_direct = Some((prog.to_string(), argv));
                 was_shortcut = true;
             } else if let Some(steps) = filter_verify_steps(name, &crate::fsops::detect_verify_plan(&dir, false)) {
                 if save_name.is_some() || background {
@@ -2174,28 +2389,43 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                 if steps.is_empty() {
                     return err(id, &format!("@{name}: no matching steps detected in {} (call `@list` to inspect)", dir.display()));
                 }
-                let step_vals: Vec<Value> = steps
-                    .into_iter()
-                    .map(|s| json!({"program": s.program, "args": s.args}))
-                    .collect();
-                return run_cmds_batch(id, &step_vals, args, &dir, cwd_text.is_none());
+                if !extra_args.is_empty() {
+                    if !matches!(name, "test" | "lint") || steps.len() != 1 {
+                        return err(id, &format!("@{name} accepts extra args only when one step is detected (got {})", steps.len()));
+                    }
+                    let mut argv = steps[0].args.clone();
+                    argv.extend(extra_args);
+                    expanded_direct = Some((steps[0].program.clone(), argv));
+                    was_shortcut = true;
+                } else {
+                    let step_vals: Vec<Value> = steps
+                        .into_iter()
+                        .map(|s| json!({"program": s.program, "args": s.args}))
+                        .collect();
+                    return run_cmds_batch(id, &step_vals, args, &dir, cwd_text.is_none());
+                }
             } else {
                 match load_macro(name) {
-                    Some(SavedCmd::Direct { program: p, args: a }) => {
+                    Some(SavedCmd::Direct { program: p, args: mut a }) => {
+                        a.extend(extra_args);
                         expanded_direct = Some((p, a));
                         was_shortcut = true;
                     }
                     Some(SavedCmd::Shell { command: c, shell: sh }) => {
+                        if !extra_args.is_empty() {
+                            return err(id, &format!("@{name} was saved as a shell line; save with `program`+`args` to pass extra arguments"));
+                        }
                         expanded_shell = Some((c, sh));
                         was_shortcut = true;
                     }
-                    None if is_cmd_at_builtin(name) => {}
+                    None if extra_args.is_empty() && is_cmd_at_builtin(name) => {}
+                    None if !extra_args.is_empty() => {}
                     None => {
                         let saved = list_macro_names();
                         let extra = if saved.is_empty() { String::new() } else { format!("; saved: {}", saved.join(", ")) };
                         return err(
                             id,
-                            &format!("unknown shortcut @{name} (built-in: @verify, @verify:fast, @test, @lint, @status, @diff, @log, @list, @drop:<name>{extra})"),
+                            &format!("unknown shortcut @{name} (built-in: @verify, @verify:fast, @test, @lint, @status, @diff, @log, @hist, @hist:<q>, @show:<k>, @list, @drop:<name>{extra})"),
                         );
                     }
                 }
@@ -2257,15 +2487,30 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
     } else {
         String::new()
     };
+    let peeled_cd = if program.is_none() {
+        cmdline.and_then(|c| peel_simple_cd(c, cwd.as_deref(), shell))
+    } else {
+        None
+    };
     let repeat_hint = if !inside_batch && save_name.is_none() && !was_shortcut && !background {
-        let key_text = serde_json::json!([
-            cwd.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
-            shell,
-            program,
-            list,
-            cmdline,
-        ])
-        .to_string();
+        let key_text = match peeled_cd {
+            Some((ref pdir, rest)) => serde_json::json!([
+                crate::fsops::norm_dir_key(pdir),
+                shell,
+                Option::<&str>::None,
+                Vec::<String>::new(),
+                Some(rest),
+            ])
+            .to_string(),
+            None => serde_json::json!([
+                cwd.as_deref().map(crate::fsops::norm_dir_key).unwrap_or_default(),
+                shell,
+                program,
+                list,
+                cmdline,
+            ])
+            .to_string(),
+        };
         note_repeat_hint(&key_text, guard_cmd)
     } else {
         None
@@ -2276,6 +2521,8 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
     let spaced = program.is_some() && list.iter().any(|a| a.contains(char::is_whitespace));
     let history = if full || background || spaced || !user_env.is_empty() {
         None
+    } else if let Some((pdir, rest)) = peeled_cd {
+        Some((pdir, rest.to_string()))
     } else {
         cwd.clone().or_else(|| std::env::current_dir().ok()).map(|d| (d, guard_cmd.to_string()))
     };
@@ -2488,7 +2735,7 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
         truncated |= cap_text(&mut se, cap_se);
         // The same text as the last run of this command: a note instead (its spool file, if any, was named then).
         if !runmem::off() {
-            let key = format!("{}\0{label}", cwd.map(|c| c.display().to_string()).unwrap_or_default());
+            let key = runmem_key(cwd, label);
             if let Some(note) = runmem::seen(&key, &so, &se, outcome.code, matches!(profile, "test" | "build")) {
                 (so, se, truncated, lossy, redactions) = (note, String::new(), false, false, 0);
                 repeat_note = true;
@@ -3801,11 +4048,11 @@ mod tests {
         assert_eq!(resv.pointer("/result/isError"), Some(&json!(true)));
 
         // PowerShell `@'...'` / `@(...)` are never treated as macro references.
-        assert_eq!(macro_ref("@verify"), Some("verify"));
-        assert_eq!(macro_ref("@hi_sh"), Some("hi_sh"));
-        assert_eq!(macro_ref("@'hello'"), None);
-        assert_eq!(macro_ref("@(1,2)"), None);
-        assert_eq!(macro_ref("@hi echo extra"), None);
+        assert_eq!(macro_ref_with_args("@verify"), Some(("verify", "")));
+        assert_eq!(macro_ref_with_args("@hi_sh"), Some(("hi_sh", "")));
+        assert_eq!(macro_ref_with_args("@'hello'"), None);
+        assert_eq!(macro_ref_with_args("@(1,2)"), None);
+        assert_eq!(macro_ref_with_args("@hi echo extra"), Some(("hi", "echo extra")));
 
         // `@list` detects project verbs from Cargo.toml and lists saved macros.
         std::fs::write(d.join("Cargo.toml"), "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n").unwrap();
@@ -3958,7 +4205,9 @@ mod tests {
         assert_eq!(bad_drop_save.pointer("/result/isError"), Some(&json!(true)), "{bad_drop_save}");
         assert!(!valid_macro_name("status") && !valid_macro_name("diff") && !valid_macro_name("log"));
         assert!(!valid_macro_name("drop:foo") && !valid_macro_name("DROP:foo"));
-        assert_eq!(macro_ref(&format!("@drop:{}", "a".repeat(32))), Some(format!("drop:{}", "a".repeat(32)).as_str()));
+        let long_drop_name = format!("drop:{}", "a".repeat(32));
+        let long_drop_cmd = format!("@{long_drop_name}");
+        assert_eq!(macro_ref_with_args(&long_drop_cmd), Some((long_drop_name.as_str(), "")));
 
         // Persistent macro file write + reload + external delete + @drop:<name>.
         let mf = d.join("macros.json");
@@ -3981,8 +4230,8 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "ok");
         // Non-ASCII `@` shortcut must never panic.
-        assert_eq!(macro_ref("@aaa\u{1f980}"), None);
-        assert_eq!(macro_ref("@aa\u{00e9}\u{00e9}"), None);
+        assert_eq!(macro_ref_with_args("@aaa\u{1f980}"), None);
+        assert_eq!(macro_ref_with_args("@aa\u{00e9}\u{00e9}"), None);
         // Oversized `@drop:...` fails cleanly instead of falling through to shell.
         let big_drop = call_tool(
             &json!({"params": {"name": "run", "arguments": {"command": format!("@drop:{}", "a".repeat(40)), "cwd": cwd}}}),
@@ -4032,12 +4281,109 @@ mod tests {
         assert_eq!(exp.len(), 1);
         assert_eq!(exp[0]["program"], "git");
         assert_eq!(exp[0]["args"], json!(["status", "-sb"]));
+        let exp_diff = expand_item_to_args(&json!("@diff --stat"), &json!({"cwd": cwd}), &d).unwrap();
+        assert_eq!(exp_diff[0]["program"], "git");
+        assert_eq!(exp_diff[0]["args"], json!(["diff", "--stat"]));
         // `@drop` on unknown saved macro returns error.
         let drop_miss = call_tool(
             &json!({"params": {"name": "run", "arguments": {"command": "@drop:nope", "cwd": cwd}}}),
             Some(json!(9526)),
         );
         assert_eq!(drop_miss.pointer("/result/isError"), Some(&json!(true)), "{drop_miss}");
+
+        // History verb reservations + `cmds` preflight rejection before side effects.
+        assert!(!valid_macro_name("hist") && !valid_macro_name("hist:foo") && !valid_macro_name("SHOW:1234"));
+        let h_marker = d.join("hist_side_effect.txt");
+        let h_batch = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"cmds": [format!("echo x > \"{}\"", h_marker.display()), "@hist"], "cwd": cwd}}}),
+            Some(json!(9529)),
+        );
+        assert_eq!(h_batch.pointer("/result/isError"), Some(&json!(true)), "{h_batch}");
+        assert!(!h_marker.exists(), "prior step ran before @hist rejection");
+        let h_ok = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@hist", "cwd": cwd}}}),
+            Some(json!(9530)),
+        );
+        assert_eq!(h_ok.pointer("/result/isError"), Some(&json!(false)), "{h_ok}");
+        let h_bad_save = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@hist:foo", "save": "hf", "cwd": cwd}}}),
+            Some(json!(9531)),
+        );
+        assert_eq!(h_bad_save.pointer("/result/isError"), Some(&json!(true)), "{h_bad_save}");
+        let h_big = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": format!("@hist:{}", "a".repeat(70)), "cwd": cwd}}}),
+            Some(json!(9532)),
+        );
+        assert_eq!(h_big.pointer("/result/isError"), Some(&json!(true)), "{h_big}");
+        let s_miss = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@show:deadbeef", "cwd": cwd}}}),
+            Some(json!(9533)),
+        );
+        assert_eq!(s_miss.pointer("/result/isError"), Some(&json!(true)), "{s_miss}");
+
+        // `macro_ref_with_args` accepts extra args on clean lines and declines shell operators.
+        assert_eq!(macro_ref_with_args("@diff --stat"), Some(("diff", "--stat")));
+        assert_eq!(macro_ref_with_args("@test foo::bar"), Some(("test", "foo::bar")));
+        assert_eq!(macro_ref_with_args("@diff src/a.rs | head"), None);
+        assert_eq!(macro_ref_with_args("@foo && bar"), None);
+
+        // Saving a direct macro and invoking it with extra args forwards cleanly (and shell macros refuse).
+        let sv_dir = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"program": "echo", "args": ["base"], "save": "ec", "cwd": cwd}}}),
+            Some(json!(9534)),
+        );
+        assert_eq!(sv_dir.pointer("/result/isError"), Some(&json!(false)), "{sv_dir}");
+        let run_ec = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@ec extra \"two words\"", "cwd": cwd}}}),
+            Some(json!(9535)),
+        );
+        let ec_txt = run_ec.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(ec_txt.contains("base extra two words"), "{ec_txt}");
+
+        let sv_sh = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "echo base", "save": "ecsh", "cwd": cwd}}}),
+            Some(json!(9536)),
+        );
+        assert_eq!(sv_sh.pointer("/result/isError"), Some(&json!(false)), "{sv_sh}");
+        let run_ecsh = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@ecsh extra", "cwd": cwd}}}),
+            Some(json!(9537)),
+        );
+        assert_eq!(run_ecsh.pointer("/result/isError"), Some(&json!(true)), "{run_ecsh}");
+
+        // `peel_simple_cd` + `runmem_key` respect shell semantics and unify `cd <dir> && <cmd>` with explicit `cwd`.
+        let sub_quoted = format!("\"{}\"", sub.display());
+        let cd_line = format!("cd {sub_quoted} && cargo test");
+        let (pdir, rest) = peel_simple_cd(&cd_line, Some(&d), "auto").unwrap();
+        assert_eq!(crate::fsops::norm_dir_key(&pdir), crate::fsops::norm_dir_key(&sub));
+        assert_eq!(rest, "cargo test");
+        assert_eq!(
+            runmem_key(None, &format!("cd {sub_quoted} && git status")),
+            runmem_key(Some(&sub), "git status")
+        );
+        assert!(peel_simple_cd("cd - && ls", None, "bash").is_none());
+        assert!(peel_simple_cd("cd $HOME && ls", None, "bash").is_none());
+        assert!(peel_simple_cd(&format!("cd {sub_quoted} || echo fail"), Some(&d), "auto").is_none());
+        // Shell-specific rejections prevent cross-dir/failed-cd false history replays.
+        assert!(peel_simple_cd(&format!("cd /d {sub_quoted} && cargo test"), Some(&d), "bash").is_none());
+        assert!(peel_simple_cd(&format!("cd '{sub_str}' && cargo test"), Some(&d), "cmd").is_none());
+        assert!(peel_simple_cd(&format!("cd {sub_quoted}; cargo test"), Some(&d), "cmd").is_none());
+        assert!(peel_simple_cd("cd /c/Windows && cargo test", Some(&d), "cmd").is_none());
+        if cfg!(windows) {
+            assert!(peel_simple_cd("cd C:foo && cargo test", Some(&d), "cmd").is_none());
+        }
+        // `@hist <arg>` fails cleanly (standalone and inside `cmds`), never reaching the shell.
+        let h_sp = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@hist foo", "cwd": cwd}}}),
+            Some(json!(9538)),
+        );
+        assert_eq!(h_sp.pointer("/result/isError"), Some(&json!(true)), "{h_sp}");
+        assert!(expand_item_to_args(&json!("@hist foo"), &json!({"cwd": cwd}), &d).is_err());
+        // Object-form `cmds` expands direct macros with extra args and rejects shell macros with extra args.
+        let obj_ec = expand_item_to_args(&json!({"command": "@ec more"}), &json!({"cwd": cwd}), &d).unwrap();
+        assert_eq!(obj_ec[0]["program"], "echo");
+        assert_eq!(obj_ec[0]["args"], json!(["base", "more"]));
+        assert!(expand_item_to_args(&json!({"command": "@ecsh more"}), &json!({"cwd": cwd}), &d).is_err());
 
         let _ = std::fs::remove_dir_all(&d);
     }

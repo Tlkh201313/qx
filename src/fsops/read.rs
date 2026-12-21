@@ -15,6 +15,147 @@ struct Served {
 const SERVED_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const SERVED_MAX: usize = 256;
 const SERVED_MAX_RANGES: usize = 32;
+const RESULT_MEM_MAX: usize = 256;
+const RESULT_MEM_MIN_BYTES: usize = 256;
+const RESULT_MEM_MAX_KEY: usize = 512;
+
+struct ResultSeen {
+    hash: u64,
+    len: usize,
+    at: std::time::Instant,
+}
+
+fn result_mem() -> &'static Mutex<HashMap<String, ResultSeen>> {
+    static MAP: OnceLock<Mutex<HashMap<String, ResultSeen>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_json(v: &Value, out: &mut String) {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            out.push('{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = serde_json::to_string(k).map(|s| out.push_str(&s));
+                out.push(':');
+                canonical_json(&m[*k], out);
+            }
+            out.push('}');
+        }
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_json(x, out);
+            }
+            out.push(']');
+        }
+        other => {
+            if let Ok(s) = serde_json::to_string(other) {
+                out.push_str(&s);
+            }
+        }
+    }
+}
+
+fn result_mem_key(op: &str, cwd: &Path, args: &Value) -> Option<String> {
+    let map = args.as_object()?;
+    let norm = super::norm_dir_key(cwd);
+    let mut keys: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !matches!(*k, "fresh" | "cwd" | "op"))
+        .collect();
+    keys.sort_unstable();
+    let mut out = String::with_capacity(op.len() + norm.len() + 32);
+    out.push_str(op);
+    out.push('\0');
+    out.push_str(&norm);
+    out.push('\0');
+    for k in keys {
+        if map[k].is_null() {
+            continue;
+        }
+        let _ = serde_json::to_string(k).map(|s| out.push_str(&s));
+        out.push('=');
+        canonical_json(&map[k], &mut out);
+        out.push(';');
+        if out.len() > RESULT_MEM_MAX_KEY {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Hash-only repeat suppression for read-only `fs` ops (`glob`, `grep`, `list`, `outline`, etc.).
+/// Because the op already ran and we hash its rendered reply bytes, any edit that changes output by
+/// even one byte automatically returns the fresh reply. No reply text is retained in memory.
+pub(super) fn check_result_mem(op: &str, root: &Root, args: &Value, reply: &mut Reply) {
+    use std::hash::{Hash, Hasher};
+    if !matches!(
+        op,
+        "glob" | "grep" | "list" | "stat" | "outline" | "orient" | "symbols" | "refs" | "diff_symbols" | "context" | "impact"
+    ) || !read_memory_on()
+        || reply.is_error
+        || !reply.images.is_empty()
+    {
+        return;
+    }
+    let Some(key) = result_mem_key(op, &root.cwd, args) else {
+        return;
+    };
+    let len = reply.text.len();
+    let mut map = result_mem().lock().unwrap_or_else(|e| e.into_inner());
+    if len < RESULT_MEM_MIN_BYTES {
+        map.remove(&key);
+        return;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    reply.text.hash(&mut h);
+    let hash = h.finish();
+    let now = std::time::Instant::now();
+    let fresh = bool_arg(args, "fresh", false);
+    if !fresh {
+        if let Some(prev) = map.get(&key) {
+            if prev.hash == hash && prev.len == len && now.duration_since(prev.at) < SERVED_IDLE {
+                let secs = now.duration_since(prev.at).as_secs();
+                let age = if secs < 90 { format!("{secs}s") } else { format!("{}m", secs / 60) };
+                reply.text = format!(
+                    "[qx] unchanged since your last {op} ({age} ago, {len}B); fresh=true shows it again"
+                );
+                // Replace full structured payload (e.g. `context`'s `text` or symbol arrays) so
+                // `Structured::Full` clients get the same token savings.
+                let mut mini = json!({ "op": op, "unchanged": true, "bytes": len });
+                if let (Value::Object(dst), Value::Object(src)) = (&mut mini, &reply.structured) {
+                    if let Some(p) = src.get("path").filter(|v| v.is_string()) {
+                        dst.insert("path".into(), p.clone());
+                    }
+                    if let Some(c) = src.get("count").filter(|v| v.is_number()) {
+                        dst.insert("count".into(), c.clone());
+                    }
+                }
+                reply.structured = mini;
+                crate::stats::note_raw(len);
+                return;
+            }
+        }
+    }
+    if map.len() >= RESULT_MEM_MAX && !map.contains_key(&key) {
+        map.retain(|_, s| now.duration_since(s.at) < SERVED_IDLE);
+        if map.len() >= RESULT_MEM_MAX {
+            if let Some(oldest) = map.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            }
+        }
+    }
+    map.insert(key, ResultSeen { hash, len, at: now });
+}
 
 fn served() -> &'static Mutex<HashMap<PathBuf, Served>> {
     static MAP: OnceLock<Mutex<HashMap<PathBuf, Served>>> = OnceLock::new();
@@ -941,6 +1082,46 @@ mod tests {
         }
         assert!(ranges.len() <= SERVED_MAX_RANGES);
         assert!(ranges_cover(&ranges, 3, 3, 400), "newest low-line range must survive eviction: {ranges:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn result_mem_stubs_unchanged_search_and_resends_on_change_or_fresh() {
+        let dir = tmp("result-mem-grep");
+        let body: String = (1..=20).map(|i| format!("pub fn fn_{i}() -> usize {{ {i} }}\n")).collect();
+        fs::write(dir.join("lib.rs"), &body).unwrap();
+
+        let r1 = invoke(&dir, "grep", json!({"pattern": "pub fn"}));
+        assert!(!r1.is_error && r1.text.len() >= RESULT_MEM_MIN_BYTES, "{}", r1.text);
+        assert!(r1.structured["unchanged"] != true);
+
+        let r2 = invoke(&dir, "grep", json!({"pattern": "pub fn"}));
+        assert!(r2.text.starts_with("[qx] unchanged since your last grep"), "{}", r2.text);
+        assert_eq!(r2.structured["unchanged"], true);
+        assert_eq!(r2.structured["bytes"], r1.text.len());
+
+        // `fresh: true` sends full output again.
+        let r3 = invoke(&dir, "grep", json!({"pattern": "pub fn", "fresh": true}));
+        assert!(r3.text.contains("fn_20") && r3.structured["unchanged"] != true, "{}", r3.text);
+
+        // Any edit invalidates automatically because output hash changes.
+        fs::write(dir.join("lib.rs"), format!("{body}pub fn fn_21() -> usize {{ 21 }}\n")).unwrap();
+        let r4 = invoke(&dir, "grep", json!({"pattern": "pub fn"}));
+        assert!(r4.text.contains("fn_21") && r4.structured["unchanged"] != true, "{}", r4.text);
+
+        // Different option produces distinct key (not falsely stubbed).
+        let r5 = invoke(&dir, "grep", json!({"pattern": "pub fn", "include": "*.rs"}));
+        assert!(r5.text.contains("fn_21") && r5.structured["unchanged"] != true, "{}", r5.text);
+
+        // Canonical key ignores `fresh` and key ordering, and quotes keys against separator injection.
+        let k1 = result_mem_key("grep", &dir, &json!({"pattern": "a", "include": "*.rs"})).unwrap();
+        let k2 = result_mem_key("grep", &dir, &json!({"include": "*.rs", "pattern": "a", "fresh": true})).unwrap();
+        assert_eq!(k1, k2);
+        let k3 = result_mem_key("grep", &dir, &json!({"a=true;b": 1})).unwrap();
+        let k4 = result_mem_key("grep", &dir, &json!({"a": true, "b": 1})).unwrap();
+        assert_ne!(k3, k4);
+        assert!(r2.structured.get("matches").is_none() && r2.structured.get("text").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

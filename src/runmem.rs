@@ -9,11 +9,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Entries kept; the oldest goes first.
-const MAX_ENTRIES: usize = 32;
+const MAX_ENTRIES: usize = 256;
 /// After this long the text is sent again: the agent may have lost it to compaction.
 const IDLE: Duration = Duration::from_secs(30 * 60);
 /// A shorter reply is not worth a note: the note would be about as long.
-const MIN_BYTES: usize = 600;
+const MIN_BYTES: usize = 256;
 
 struct Seen {
     hash: u64,
@@ -49,7 +49,7 @@ pub fn seen(key: &str, stdout: &str, stderr: &str, code: i32, timing: bool) -> O
     if let Some(s) = t.get(key) {
         if s.hash == hash && s.code == code && now.duration_since(s.sent) < IDLE {
             return Some(format!(
-                "[qx] same output as the run {} ago (exit {code}, {len} bytes); not repeated. mode:\"full\" shows it again.",
+                "[qx] unchanged ({} ago, exit {code}, {len}B); mode:\"full\" shows it again",
                 age(now.duration_since(s.sent))
             ));
         }
@@ -125,7 +125,11 @@ mod tests {
         let text = big(30);
         assert!(seen("rm-a", &text, "", 1, false).is_none());
         let note = seen("rm-a", &text, "", 1, false).expect("same text twice");
-        assert!(note.contains("same output") && note.contains("exit 1") && note.contains("mode:\"full\""));
+        assert!(note.contains("unchanged") && note.contains("exit 1") && note.contains("mode:\"full\""), "{note}");
+        // 300-byte reply is now worth a stub; tiny reply is not.
+        let mid = "m".repeat(300);
+        assert!(seen("rm-mid", &mid, "", 0, false).is_none());
+        assert!(seen("rm-mid", &mid, "", 0, false).is_some());
         // Different text, a different exit code and a different command all send the text.
         assert!(seen("rm-a", &big(31), "", 1, false).is_none());
         assert!(seen("rm-a", &big(31), "", 2, false).is_none());

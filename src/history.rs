@@ -1,6 +1,7 @@
 //! Command history memory: what ran in which repo, and what qx answered.
 //!
-//! One append-only file per repo root in `%LOCALAPPDATA%\qx\history\` (fallback `%TEMP%`), lines of
+//! One append-only file per repo root under `stats::data_dir()/history/` (`%LOCALAPPDATA%\qx\history\`
+//! on Windows, `$XDG_DATA_HOME`/`$HOME/.local/share/qx/history/` on Unix, fallback temp dir), lines of
 //! `<key:16 hex> <json>`. Only a passing slow test/lint run (`cargo test`, `pytest`, ...) is answered
 //! from the file (`before`), and only when the tree is unchanged since that run started; `list`/`show`
 //! let an agent find what it already ran.
@@ -33,7 +34,7 @@ impl Kind {
     }
 }
 
-const REPLY_CAP: usize = 2048;
+const REPLY_CAP: usize = 4096;
 /// A replay is only offered while the stored run is younger than this.
 const REPLAY_MAX_AGE: u64 = 24 * 3600;
 const BRIEF_MAX: usize = 10;
@@ -143,10 +144,11 @@ fn enabled() -> bool {
     !cfg!(test) && !std::env::var("QX_HISTORY").is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0")
 }
 
-/// Same base as `stats::path()` (`%LOCALAPPDATA%\qx`), with `%TEMP%` as the fallback.
+/// Same base as `stats::data_dir()`, with `%TEMP%\qx` as the fallback.
 fn dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    base.join("qx").join("history")
+    crate::stats::data_dir()
+        .map(|d| d.join("history"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qx").join("history"))
 }
 
 fn now() -> u64 {
@@ -316,9 +318,36 @@ fn allowlisted(cmd: &str) -> bool {
     let args = &words[1..];
     let any = |bad: &[&str]| args.iter().any(|a| bad.iter().any(|b| a == b || a.starts_with(&format!("{b}="))));
     match prog {
-        "cargo" => matches!(sub, "test" | "check" | "clippy") && !any(&["--fix"]),
+        "cargo" => {
+            (matches!(sub, "test" | "check" | "clippy") && !any(&["--fix"]))
+                || (sub == "fmt" && args.contains(&"--check") && !any(&["--emit", "--backup"]))
+        }
         "go" => matches!(sub, "test" | "vet"),
-        "dotnet" | "npm" => sub == "test",
+        "dotnet" => sub == "test",
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            sub == "test" && !any(&["-u", "--update-snapshots", "--updateSnapshot"])
+        }
+        "tsc" => {
+            let no_emit_false = any(&["--noEmit=false"])
+                || args.windows(2).any(|w| w[0] == "--noEmit" && w[1].eq_ignore_ascii_case("false"));
+            args.contains(&"--noEmit") && !no_emit_false && !any(&["--incremental", "--tsBuildInfoFile"])
+        }
+        // `ruff.toml`/`pyproject.toml` can enable `fix = true`; require explicit `--no-fix`.
+        "ruff" => {
+            sub == "check"
+                && args.contains(&"--no-fix")
+                && !any(&["--fix", "--fix-only", "--unsafe-fixes", "--add-noqa", "-o", "--output-file"])
+        }
+        "mypy" => !any(&[
+            "--install-types",
+            "--junit-xml",
+            "--html-report",
+            "--txt-report",
+            "--cobertura-xml-report",
+            "--any-exprs-report",
+            "--linecount-report",
+            "--linecoverage-report",
+        ]),
         "pytest" => true,
         "python" | "python3" | "py" => sub == "-m" && words.get(2) == Some(&"pytest"),
         _ => false,
@@ -579,8 +608,9 @@ fn list_in(file: &Path, now: u64, q: &Query) -> String {
         rows.push(if q.brief {
             format!("{cmd} → exit {code} ({age})")
         } else {
+            let key = String::from_utf8_lossy(&l[..8]);
             let hits = if search { format!("  {} hits", num("hits")) } else { String::new() };
-            format!("{age:>4}  {code:>4}  {:>6}ms  {}  {cmd}{hits}", num("ms"), text("cwd"))
+            format!("{key}  {age:>4}  {code:>4}  {:>6}ms  {}  {cmd}{hits}", num("ms"), text("cwd"))
         });
     }
     if rows.is_empty() {
@@ -774,7 +804,25 @@ mod tests {
 
     #[test]
     fn only_slow_test_and_lint_commands_are_allowlisted() {
-        for yes in ["cargo test --release", "cargo clippy", "cargo check", "python -m pytest -q", "pytest", "go vet ./...", "go test ./...", "npm test", "dotnet test"] {
+        for yes in [
+            "cargo test --release",
+            "cargo clippy",
+            "cargo check",
+            "cargo fmt --check",
+            "cargo fmt --all --check",
+            "python -m pytest -q",
+            "pytest",
+            "go vet ./...",
+            "go test ./...",
+            "npm test",
+            "pnpm test",
+            "yarn test",
+            "bun test",
+            "tsc --noEmit",
+            "ruff check --no-fix src",
+            "mypy src",
+            "dotnet test",
+        ] {
             assert!(allowlisted(yes), "{yes}");
         }
         for no in [
@@ -784,7 +832,23 @@ mod tests {
             "cat x",
             "rg foo",
             "cargo build",
+            "cargo fmt",
+            "cargo fmt --all",
+            "cargo fmt --check --emit files",
+            "cargo fmt --check --backup",
             "tsc",
+            "tsc --noEmit --noEmit false",
+            "tsc --noEmit --noEmit=false",
+            "tsc --noEmit --incremental",
+            "tsc --noEmit --tsBuildInfoFile a.tsbuildinfo",
+            "ruff check src",
+            "ruff check --no-fix --add-noqa src",
+            "ruff check --no-fix -o out.json src",
+            "ruff check --fix src",
+            "mypy --install-types src",
+            "mypy --junit-xml r.xml src",
+            "pnpm test -u",
+            "npm test --update-snapshots",
             "cargo clippy --fix",
             "cargo test $X",
             "cargo test %X%",
@@ -895,6 +959,10 @@ mod tests {
 
         let shown = show_in(&file, &key_of(".", "cargo test"), 220).unwrap();
         assert!(shown.starts_with("cargo test\n") && shown.ends_with("ok\nall passed"), "{shown}");
+        // 8-hex key prefix printed by `list_in` resolves directly in `show_in`.
+        let key8 = lines[1].split_whitespace().next().unwrap();
+        assert_eq!(key8.len(), 8, "{all}");
+        assert!(show_in(&file, key8, 220).unwrap().starts_with("cargo test\n"));
         assert!(show_in(&file, "zz", 220).is_none());
         assert!(show_in(&file, "0000000000000000", 220).is_none());
     }
