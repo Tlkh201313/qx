@@ -424,7 +424,7 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         return Err(FsError::arg("write and edit with a relative path need `cwd` (or an absolute path)"));
     }
     let root = Root::new(args)?;
-    match op {
+    let mut reply = match op {
         "read" => read(&root, args),
         "image" => image::view(&root, args),
         "write" => write(&root, args),
@@ -444,7 +444,9 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
         _ => Err(FsError::arg(
             "op must be one of read, image, write, edit, glob, grep, list, stat, outline, orient, symbols, refs, diff_symbols, context, impact, history",
         )),
-    }
+    }?;
+    check_result_mem(op, &root, args, &mut reply);
+    Ok(reply)
 }
 
 pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Result<String, String> {
@@ -467,6 +469,102 @@ pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Resu
     serde_json::to_string(&reply.structured).map_err(|e| format!("json error: {e}"))
 }
 
+pub(crate) fn norm_dir_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s.trim_start_matches("//?/").trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_string()
+    }
+}
+
+fn is_grep_body_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    // Folded match line numbers: `12,40: ...`.
+    while i < b.len() && b[i] == b',' {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    b[i..].starts_with(b": ") || b[i..].starts_with(b"- ")
+}
+
+fn strip_grep_cap_suffix(line: &str) -> &str {
+    let Some(inner) = line.strip_suffix(')') else { return line };
+    let Some(open) = inner.rfind(" (") else { return line };
+    let tag = &inner[open + 2..];
+    let Some((a, b)) = tag.split_once(" of ") else { return line };
+    if !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()) {
+        &line[..open]
+    } else {
+        line
+    }
+}
+
+/// Compact unique file-path list (<=384 B) saved with `glob`/`grep` history entries so
+/// `@hist` / `@show:<key>` point agents at where matches lived without re-searching blindly.
+fn compact_search_summary(op: &str, text: &str) -> String {
+    const CAP: usize = 384;
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut out = String::new();
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.is_empty()
+            || line.starts_with("[qx]")
+            || line.starts_with('(')
+            || line.starts_with([' ', '\t'])
+        {
+            continue;
+        }
+        let path = if op == "grep" {
+            if line.starts_with("Found ")
+                || line == "No matches found."
+                || line == "--"
+                || is_grep_body_line(line)
+            {
+                continue;
+            }
+            strip_grep_cap_suffix(line)
+        } else {
+            if line == "No files found." {
+                continue;
+            }
+            line
+        };
+        if path.is_empty() || !seen.insert(path) {
+            continue;
+        }
+        let add = usize::from(!out.is_empty()) + path.len();
+        if out.len() + add > CAP {
+            if !out.is_empty() {
+                out.push_str("\n…");
+            }
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(path);
+    }
+    out
+}
+
 /// Runs a `glob`/`grep` and notes it in the repo history (never replayed: the tree may differ next time).
 fn searched(root: &Root, args: &Value, op: &str, run: fn(&Root, &Value) -> Result<Reply, FsError>) -> Result<Reply, FsError> {
     let started = Instant::now();
@@ -478,7 +576,8 @@ fn searched(root: &Root, args: &Value, op: &str, run: fn(&Root, &Value) -> Resul
             None => format!("{op} {pattern}"),
         };
         let hits = reply.structured["count"].as_u64();
-        crate::history::record(&root.cwd, &cmd, crate::history::Kind::Search, 0, started.elapsed().as_millis() as u64, "", hits, None);
+        let summary = compact_search_summary(op, &reply.text);
+        crate::history::record(&root.cwd, &cmd, crate::history::Kind::Search, 0, started.elapsed().as_millis() as u64, &summary, hits, None);
     }
     Ok(reply)
 }
@@ -603,6 +702,34 @@ mod tests {
         // The command line says it too.
         let e = outline_cli(&["src/raed.rs".to_string()], Some(&dir), None, 10, false).unwrap_err();
         assert_eq!(e, "cannot access \"src/raed.rs\": not found; did you mean: src/read.rs");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_search_summary_parses_real_grep_and_glob_output() {
+        let dir = tmp("search-summary");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), "alpha\nneedle one\nneedle one\nbeta\n").unwrap();
+        fs::write(dir.join("src/b.rs"), "gamma\nneedle two\n").unwrap();
+
+        let sorted = |s: String| {
+            let mut v: Vec<String> = s.lines().map(str::to_string).collect();
+            v.sort();
+            v
+        };
+        let gr = invoke(&dir, "grep", json!({"pattern": "needle", "context": 1}));
+        assert_eq!(sorted(compact_search_summary("grep", &gr.text)), vec!["src/a.rs", "src/b.rs"], "{}", gr.text);
+        assert_eq!(compact_search_summary("grep", "src/x.rs (2 of 5)\n1: foo\n3,4: bar (x2)\n--\n5- ctx: val\nNo matches found.\n"), "src/x.rs");
+        assert_eq!(compact_search_summary("grep", "Found 1 match in 1 file\n\nC:\\repo\\b.rs\n9: baz\n"), "C:\\repo\\b.rs");
+
+        let gl = invoke(&dir, "glob", json!({"pattern": "**/*.rs"}));
+        assert_eq!(sorted(compact_search_summary("glob", &gl.text)), vec!["src/a.rs", "src/b.rs"], "{}", gl.text);
+        let gl_empty = invoke(&dir, "glob", json!({"pattern": "**/*.nope"}));
+        assert_eq!(compact_search_summary("glob", &gl_empty.text), "", "{}", gl_empty.text);
+
+        let many: String = (0..100).map(|i| format!("src/long_module_name_{i:03}.rs\n")).collect();
+        let capped = compact_search_summary("glob", &many);
+        assert!(capped.len() <= 390 && capped.ends_with('…'), "{capped}");
         let _ = fs::remove_dir_all(&dir);
     }
 
