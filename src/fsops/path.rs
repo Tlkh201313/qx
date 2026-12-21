@@ -48,11 +48,12 @@ impl Root {
         // Omitting `cwd` means "where the server was started", like the CLI. Every fs call
         // otherwise fails on a field the model has no reason to know.
         let p = match args.get("cwd") {
-            None | Some(Value::Null) => match last_cwd() {
-                Some(d) => d,
-                None => std::env::current_dir().map_err(|e| FsError::io("cannot resolve cwd", e))?,
+            None | Some(Value::Null) => match default_cwd() {
+                Ok(Some(d)) => d,
+                Ok(None) => std::env::current_dir().map_err(|e| FsError::io("cannot resolve cwd", e))?,
+                Err(msg) => return Err(FsError::new("FS_BAD_CWD", msg)),
             },
-            Some(Value::String(s)) if !s.trim().is_empty() => PathBuf::from(s),
+            Some(Value::String(s)) if !s.trim().is_empty() => call_cwd(s),
             Some(_) => {
                 return Err(FsError::arg("cwd must be a non-empty string").fb("tool"));
             }

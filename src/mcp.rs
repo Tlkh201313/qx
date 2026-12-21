@@ -522,7 +522,7 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
     let reply_override = stats::take_reply();
     let flags = if reply_text.starts_with("[qx] unchanged since your last ") {
         "unchanged"
-    } else if reply_text.starts_with("[qx] unchanged since") && reply_text.contains("same tree") {
+    } else if reply.pointer("/result/structuredContent/source") == Some(&json!("replay")) {
         "replay"
     } else if reply_text.contains("moved to background job") || reply_text.contains(" started") && args.get("background").is_some() {
         "job"
@@ -573,7 +573,7 @@ fn run_schema() -> Value {
         "name": "run",
         "title": "qx run",
         "description": format!(
-            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains of them run in-process. Scripts that count or filter big data: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]; print only the answer. Shortcuts: `@verify`/`@verify:fast`/`@test`/`@lint`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists), or `cmds:[..]` (`parallel:true`). Output is compacted and secrets redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
+            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains run in-process. Scripts: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]. Shortcuts: `@cd <dir>` (default `cwd`; relative fs writes still need one), `@verify`/`@verify:fast`/`@test`/`@lint`/`@build`/`@check`/`@fmt`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists, with its `cwd`), `cmds:[..]` (`parallel:true`). Output compacted/redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
             c.native(Native::Shell),
             human(Duration::from_millis(soft_ms()))
         ),
@@ -1082,7 +1082,9 @@ const MAX_BATCH_CMDS: usize = 16;
 const MAX_BATCH_PARALLEL: usize = 4;
 const MAX_REPEAT_TRACK: usize = 256;
 const REPEAT_HINT_MIN_CHARS: usize = 60;
-const RESERVED_VERBS: &[&str] = &["verify", "verify:fast", "test", "lint", "status", "diff", "log", "hist", "list", "macros"];
+// `build`, `check` and `fmt` are not reserved: a macro saved under one of those names before they
+// became verbs keeps working and wins over the detected command (see `detected_verb`).
+const RESERVED_VERBS: &[&str] = &["verify", "verify:fast", "test", "lint", "status", "diff", "log", "cd", "hist", "list", "macros"];
 const CMD_AT_BUILTINS: &[&str] = &[
     "echo", "cls", "dir", "set", "ver", "rem", "exit", "type", "del", "copy", "move", "md",
     "mkdir", "rd", "rmdir", "call", "for", "if", "goto", "pause", "pushd", "popd", "title",
@@ -1118,7 +1120,61 @@ struct BatchCtx {
 struct MacroEntry {
     name: String,
     cmd: SavedCmd,
+    /// Optional working directory captured when `save` was called with an explicit `cwd`.
+    cwd: Option<String>,
     persisted: bool,
+}
+
+/// The argument of an `@cd` line, empty for a bare `@cd`, whatever characters it holds: an `@cd`
+/// line is never handed to a shell (cmd would run `cd` there, pin nothing and exit 0).
+fn cd_arg(cmdline: &str) -> Option<&str> {
+    let rest = cmdline.trim().strip_prefix('@')?;
+    let tail = rest.get(2..)?;
+    // cmd reads `@cd..`, `@cd\x`, `@cd/d x`, `@cd,x` and `@cd"x"` as `cd` too: anything that cannot
+    // go on a macro name (`valid_macro_name`) ends the verb.
+    let next = tail.chars().next();
+    let is_cd = rest.get(..2).is_some_and(|v| v.eq_ignore_ascii_case("cd"))
+        && next.is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':')));
+    is_cd.then(|| tail.trim())
+}
+
+/// `@cd`'s argument as an existing absolute folder: one literal path, `~` for the home folder, `/c/x`
+/// for `C:\x` on Windows. A relative path resolves against `base`, which is `None` only when the
+/// folder `@cd` pinned is gone.
+fn resolve_cd_arg(raw: &str, base: Option<&Path>) -> Result<PathBuf, String> {
+    if raw.contains(['$', '%', '\0', '\n', '\r']) {
+        return Err("@cd takes one literal folder path (no $VAR or %VAR%)".into());
+    }
+    // cmd's `cd /d <path>` habit: the switch is dropped. A lone `/d` stays the `D:` drive.
+    let raw = match raw.get(..2) {
+        Some(sw) if sw.eq_ignore_ascii_case("/d") && raw[2..].starts_with(char::is_whitespace) => raw[2..].trim_start(),
+        _ => raw,
+    };
+    let parts = crate::guard::args_from_text(raw);
+    let [s] = parts.as_slice() else {
+        return Err("@cd takes one folder path (quote a path with spaces)".into());
+    };
+    let home = || crate::resolve::home_dir().ok_or_else(|| "@cd: no home folder set (USERPROFILE or HOME)".to_string());
+    let b = s.as_bytes();
+    let p = if s == "~" {
+        home()?
+    } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        home()?.join(rest)
+    } else if cfg!(windows) && b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+        PathBuf::from(format!("{}:\\{}", (b[1] as char).to_ascii_uppercase(), s.get(3..).unwrap_or("")))
+    } else {
+        PathBuf::from(s)
+    };
+    let p = match base {
+        _ if p.is_absolute() => p,
+        Some(base) => base.join(p),
+        None => return Err("@cd: the folder it pinned is gone; give an absolute path".into()),
+    };
+    let p = std::path::absolute(&p).unwrap_or(p);
+    if !p.is_dir() {
+        return Err(format!("@cd: not a directory: {}", p.display()));
+    }
+    Ok(p)
 }
 
 type FileSig = (std::time::SystemTime, u64, u64);
@@ -1228,11 +1284,16 @@ fn read_macros_file(path: &Path) -> Option<(Vec<MacroEntry>, FileSig)> {
             }
             _ => continue,
         };
+        let cwd = item
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned);
         out.retain(|e: &MacroEntry| e.name != name);
         if out.len() >= MAX_MACROS {
             out.remove(0);
         }
-        out.push(MacroEntry { name: name.to_string(), cmd, persisted: true });
+        out.push(MacroEntry { name: name.to_string(), cmd, cwd, persisted: true });
     }
     Some((out, sig))
 }
@@ -1244,13 +1305,19 @@ fn write_macros_file(path: &Path, entries: &[MacroEntry]) -> std::io::Result<Opt
     let arr: Vec<Value> = entries
         .iter()
         .filter(|e| e.persisted)
-        .map(|e| match &e.cmd {
-            SavedCmd::Direct { program, args } => json!({
-                "name": e.name, "kind": "direct", "program": program, "args": args
-            }),
-            SavedCmd::Shell { command, shell } => json!({
-                "name": e.name, "kind": "shell", "command": command, "shell": shell
-            }),
+        .map(|e| {
+            let mut obj = match &e.cmd {
+                SavedCmd::Direct { program, args } => json!({
+                    "name": e.name, "kind": "direct", "program": program, "args": args
+                }),
+                SavedCmd::Shell { command, shell } => json!({
+                    "name": e.name, "kind": "shell", "command": command, "shell": shell
+                }),
+            };
+            if let Some(cwd) = &e.cwd {
+                obj["cwd"] = Value::String(cwd.clone());
+            }
+            obj
         })
         .collect();
     let body = serde_json::to_vec(&arr).map_err(std::io::Error::other)?;
@@ -1347,6 +1414,12 @@ fn is_history_verb(name: &str) -> bool {
     name.eq_ignore_ascii_case("hist")
         || ci_prefix_rest(name, "hist:").is_some()
         || ci_prefix_rest(name, "show:").is_some()
+}
+
+/// `@build`, `@check` or `@fmt`, unless a macro saved under that name takes it.
+fn detected_verb(name: &str) -> Option<&'static str> {
+    let verb = ["build", "check", "fmt"].into_iter().find(|v| v.eq_ignore_ascii_case(name))?;
+    load_macro(name).is_none().then_some(verb)
 }
 
 fn valid_macro_name(name: &str) -> bool {
@@ -1493,9 +1566,10 @@ fn runmem_key(cwd: Option<&Path>, label: &str) -> String {
     format!("{dir}\0{label}")
 }
 
-fn save_macro(name: &str, cmd: SavedCmd) -> SaveStatus {
+fn save_macro(name: &str, cmd: SavedCmd, cwd: Option<String>) -> SaveStatus {
     let path = macros_path();
-    let has_secret = redact::redact(&saved_cmd_desc(&cmd)).1 > 0;
+    let has_secret = redact::redact(&saved_cmd_desc(&cmd)).1 > 0
+        || cwd.as_deref().is_some_and(|c| redact::redact(c).1 > 0);
     let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
     sync_macros(&mut g, path.as_deref());
     let Some(p) = &path else {
@@ -1503,7 +1577,7 @@ fn save_macro(name: &str, cmd: SavedCmd) -> SaveStatus {
         if g.entries.len() >= MAX_MACROS {
             g.entries.remove(0);
         }
-        g.entries.push(MacroEntry { name: name.to_string(), cmd, persisted: false });
+        g.entries.push(MacroEntry { name: name.to_string(), cmd, cwd, persisted: false });
         return SaveStatus::SessionOnly(String::new());
     };
     if has_secret {
@@ -1511,7 +1585,7 @@ fn save_macro(name: &str, cmd: SavedCmd) -> SaveStatus {
         if g.entries.len() >= MAX_MACROS {
             g.entries.remove(0);
         }
-        g.entries.push(MacroEntry { name: name.to_string(), cmd, persisted: false });
+        g.entries.push(MacroEntry { name: name.to_string(), cmd, cwd, persisted: false });
         return SaveStatus::SessionSecret;
     }
     let mut next = g.entries.clone();
@@ -1521,7 +1595,7 @@ fn save_macro(name: &str, cmd: SavedCmd) -> SaveStatus {
             next.remove(pos);
         }
     }
-    next.push(MacroEntry { name: name.to_string(), cmd: cmd.clone(), persisted: true });
+    next.push(MacroEntry { name: name.to_string(), cmd: cmd.clone(), cwd: cwd.clone(), persisted: true });
     match write_macros_file(p, &next) {
         Ok(sig) => {
             g.entries = next;
@@ -1533,7 +1607,7 @@ fn save_macro(name: &str, cmd: SavedCmd) -> SaveStatus {
             if g.entries.len() >= MAX_MACROS {
                 g.entries.remove(0);
             }
-            g.entries.push(MacroEntry { name: name.to_string(), cmd, persisted: false });
+            g.entries.push(MacroEntry { name: name.to_string(), cmd, cwd, persisted: false });
             SaveStatus::SessionOnly(e.to_string())
         }
     }
@@ -1559,11 +1633,11 @@ fn drop_macro(name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn load_macro(name: &str) -> Option<SavedCmd> {
+fn load_macro(name: &str) -> Option<(SavedCmd, Option<String>)> {
     let path = macros_path();
     let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
     sync_macros(&mut g, path.as_deref());
-    g.entries.iter().find(|e| e.name == name).map(|e| e.cmd.clone())
+    g.entries.iter().find(|e| e.name == name).map(|e| (e.cmd.clone(), e.cwd.clone()))
 }
 
 fn list_macro_names() -> Vec<String> {
@@ -1606,25 +1680,35 @@ fn filter_verify_steps(verb: &str, plan: &crate::fsops::VerifyPlan) -> Option<Ve
 fn list_macros_reply(id: Option<Value>, dir: &Path) -> Value {
     let plan = crate::fsops::detect_verify_plan(dir, false);
     let mut out = String::from("built-in git verbs: @status, @diff, @log (accept extra args)\n");
-    out.push_str("memory verbs: @hist, @hist:<query>, @show:<key>\n");
-    if plan.steps.is_empty() {
-        out.push_str("built-in verify verbs: (no supported manifest in cwd)\n");
-    } else {
-        out.push_str(&format!("built-in verbs ({}):\n", plan.ecosystems.join(", ")));
-        for verb in ["verify", "verify:fast", "test", "lint"] {
-            let steps = filter_verify_steps(verb, &plan).unwrap_or_default();
-            if !steps.is_empty() {
-                let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
-                out.push_str(&format!("  @{verb}: {}\n", labels.join(" && ")));
-            }
-        }
-    }
+    out.push_str("session/memory verbs: @cd <dir>, @hist, @hist:<query>, @show:<key>\n");
     let path = macros_path();
     let saved = {
         let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
         sync_macros(&mut g, path.as_deref());
         g.entries.clone()
     };
+    let mut verbs = String::new();
+    for verb in ["verify", "verify:fast", "test", "lint"] {
+        let steps = filter_verify_steps(verb, &plan).unwrap_or_default();
+        if !steps.is_empty() {
+            let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
+            verbs.push_str(&format!("  @{verb}: {}\n", labels.join(" && ")));
+        }
+    }
+    // A saved macro of the same name wins over a detected `@build`/`@check`/`@fmt`.
+    for verb in ["build", "check", "fmt"] {
+        if saved.iter().any(|e| e.name == verb) {
+            continue;
+        }
+        if let Some(st) = crate::fsops::detect_verb_step(dir, verb) {
+            verbs.push_str(&format!("  @{verb}: {}\n", st.label));
+        }
+    }
+    if verbs.is_empty() {
+        out.push_str("built-in project verbs: (no supported manifest in cwd)\n");
+    } else {
+        out.push_str(&format!("built-in project verbs ({}):\n{verbs}", plan.ecosystems.join(", ")));
+    }
     if saved.is_empty() {
         out.push_str("saved macros: (none; pass `save: \"name\"` on any `run` call)\n");
     } else {
@@ -1634,7 +1718,11 @@ fn list_macros_reply(id: Option<Value>, dir: &Path) -> Value {
             let raw_desc = saved_cmd_desc(&e.cmd);
             let desc = if do_redact { redact::redact(&raw_desc).0 } else { raw_desc };
             let tag = if e.persisted { "" } else { " (session)" };
-            out.push_str(&format!("  @{}{tag}: {desc}\n", e.name));
+            let cwd_tag = match e.cwd {
+                Some(c) => format!(" [in {}]", if do_redact { redact::redact(&c).0 } else { c }),
+                None => String::new(),
+            };
+            out.push_str(&format!("  @{}{tag}: {desc}{cwd_tag}\n", e.name));
         }
     }
     tool_result(id, &out, false, json!({"source": "macros", "exit_code": 0}))
@@ -1664,8 +1752,18 @@ fn inherit_outer_keys(obj: &mut serde_json::Map<String, Value>, outer: &Value) {
     }
 }
 
-fn saved_to_obj(saved: SavedCmd, mut obj: serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+/// A saved macro as a `cmds` item. Its saved `cwd` applies only when neither the item nor the call names one.
+fn saved_to_obj(
+    saved: SavedCmd,
+    saved_cwd: Option<String>,
+    mut obj: serde_json::Map<String, Value>,
+    outer: &Value,
+) -> serde_json::Map<String, Value> {
     obj.remove("command");
+    inherit_outer_keys(&mut obj, outer);
+    if let Some(c) = saved_cwd.filter(|_| ["cwd", "workdir"].iter().all(|k| obj.get(*k).is_none_or(Value::is_null))) {
+        obj.insert("cwd".into(), Value::String(c));
+    }
     match saved {
         SavedCmd::Direct { program, args } => {
             obj.insert("program".into(), Value::String(program));
@@ -1693,11 +1791,26 @@ fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Va
                     return Err("@hist/@show are not allowed inside `cmds`".into());
                 }
             }
+            if cd_arg(s).is_some() {
+                return Err("@cd is not allowed inside `cmds`; pass `cwd` on the call or item".into());
+            }
             if let Some((name, tail)) = macro_ref_with_args(s) {
                 if name.eq_ignore_ascii_case("hist") && !tail.is_empty() {
                     return Err("use @hist:<query> (no space) to filter history".into());
                 }
                 let extra_args = if tail.is_empty() { Vec::new() } else { crate::guard::args_from_text(tail) };
+                if let Some(verb) = detected_verb(name) {
+                    let Some(st) = crate::fsops::detect_verb_step(dir, verb) else {
+                        return Err(format!("no @{verb} step detected in {}", dir.display()));
+                    };
+                    let mut argv = st.args;
+                    argv.extend(extra_args);
+                    let mut m = serde_json::Map::new();
+                    m.insert("program".into(), Value::String(st.program));
+                    m.insert("args".into(), json!(argv));
+                    inherit_outer_keys(&mut m, outer);
+                    return Ok(vec![Value::Object(m)]);
+                }
                 if let Some(steps) = filter_verify_steps(name, &crate::fsops::detect_verify_plan(dir, false)) {
                     if steps.is_empty() {
                         return Err(format!("no @{name} steps detected in {}", dir.display()));
@@ -1727,13 +1840,12 @@ fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Va
                     inherit_outer_keys(&mut m, outer);
                     return Ok(vec![Value::Object(m)]);
                 }
-                if let Some(saved) = load_macro(name) {
+                if let Some((saved, saved_cwd)) = load_macro(name) {
                     if !extra_args.is_empty() {
                         match saved {
                             SavedCmd::Direct { program, mut args } => {
                                 args.extend(extra_args);
-                                let mut m = saved_to_obj(SavedCmd::Direct { program, args }, serde_json::Map::new());
-                                inherit_outer_keys(&mut m, outer);
+                                let m = saved_to_obj(SavedCmd::Direct { program, args }, saved_cwd, serde_json::Map::new(), outer);
                                 return Ok(vec![Value::Object(m)]);
                             }
                             SavedCmd::Shell { .. } => {
@@ -1741,8 +1853,7 @@ fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Va
                             }
                         }
                     }
-                    let mut m = saved_to_obj(saved, serde_json::Map::new());
-                    inherit_outer_keys(&mut m, outer);
+                    let m = saved_to_obj(saved, saved_cwd, serde_json::Map::new(), outer);
                     return Ok(vec![Value::Object(m)]);
                 }
             }
@@ -1759,6 +1870,9 @@ fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Va
             let mut m = map.clone();
             if m.get("program").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()) {
                 if let Some(s) = m.get("command").and_then(Value::as_str) {
+                    if cd_arg(s).is_some() {
+                        return Err("@cd is not allowed inside `cmds`; pass `cwd` on the call or item".into());
+                    }
                     let trimmed = s.trim();
                     if let Some(after_at) = trimmed.strip_prefix('@') {
                         if drop_prefix_rest(after_at).is_some() {
@@ -1776,23 +1890,27 @@ fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Va
                                 "use @hist:<query> (no space) to filter history".into()
                             });
                         }
-                        if matches!(name.to_ascii_lowercase().as_str(), "verify" | "verify:fast" | "test" | "lint" | "status" | "diff" | "log") {
+                        if matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "verify" | "verify:fast" | "test" | "lint" | "status" | "diff" | "log"
+                        ) || detected_verb(name).is_some()
+                        {
                             return Err(format!("pass \"@{name}\" as a string item in `cmds` to expand it"));
                         }
-                        if let Some(saved) = load_macro(name) {
+                        if let Some((saved, saved_cwd)) = load_macro(name) {
                             if !tail.is_empty() {
                                 let extra_args = crate::guard::args_from_text(tail);
                                 m = match saved {
                                     SavedCmd::Direct { program, mut args } => {
                                         args.extend(extra_args);
-                                        saved_to_obj(SavedCmd::Direct { program, args }, m)
+                                        saved_to_obj(SavedCmd::Direct { program, args }, saved_cwd, m, outer)
                                     }
                                     SavedCmd::Shell { .. } => {
                                         return Err(format!("@{name} was saved as a shell line; save with `program`+`args` to pass extra arguments"));
                                     }
                                 };
                             } else {
-                                m = saved_to_obj(saved, m);
+                                m = saved_to_obj(saved, saved_cwd, m, outer);
                             }
                         }
                     }
@@ -1878,7 +1996,7 @@ fn preflight_batch_guard(id: &Option<Value>, items: &[Value], default_dir: &Path
         let cwd_buf = text_arg(item, &["cwd", "workdir"])
             .ok()
             .flatten()
-            .map(|t| std::path::absolute(t).unwrap_or_else(|_| t.into()));
+            .map(crate::fsops::call_cwd);
         let cwd_ref = cwd_buf.as_deref().or(Some(default_dir));
         let (decision, guard_cmd) = judge_call(program, &list, cmdline, shell, cwd_ref, &user_env);
         if !decision.allowed() {
@@ -1930,6 +2048,12 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
         }
         if expanded.len() > MAX_BATCH_CMDS {
             return (tool_text(id, &format!("expanded `cmds` exceeds {MAX_BATCH_CMDS} steps"), true), StepMeta::exit(1));
+        }
+    }
+    // Every step runs where the batch was judged, even if an `@cd` moves the default mid-batch.
+    for m in expanded.iter_mut().filter_map(Value::as_object_mut) {
+        if ["cwd", "workdir"].iter().all(|k| m.get(*k).is_none_or(Value::is_null)) {
+            m.insert("cwd".into(), Value::String(dir.to_string_lossy().into_owned()));
         }
     }
     if let Some(blocked) = preflight_batch_guard(&id, &expanded, dir) {
@@ -2273,16 +2397,16 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
         let Some(items) = cmds_val.as_array() else {
             return err(id, "`cmds` must be an array of command strings or objects");
         };
-        let dir = match cwd_text.map(|t| std::path::absolute(t).unwrap_or_else(|_| t.into())) {
+        let dir = match cwd_text.map(crate::fsops::call_cwd) {
             Some(d) if !d.is_dir() => return err(id, &format!("cwd is not a directory: {}", d.display())),
             Some(d) => {
                 crate::fsops::note_cwd(&d);
                 d
             }
-            None => crate::fsops::last_cwd()
-                .filter(|d| d.is_dir())
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from(".")),
+            None => match crate::fsops::default_cwd() {
+                Ok(d) => d.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from(".")),
+                Err(msg) => return err(id, &msg),
+            },
         };
         return run_cmds_batch(id, items, args, &dir, cwd_text.is_none());
     }
@@ -2296,23 +2420,52 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
         return err(id, "`args` go with `program`; with `command`, put the arguments in the command line");
     }
     // Absolute from here on: the guard, the built-ins and the child all mean the same directory.
-    let cwd = cwd_text.map(|t| std::path::absolute(t).unwrap_or_else(|_| t.into()));
+    let cwd = cwd_text.map(crate::fsops::call_cwd);
     // A bad cwd must fail loudly: built-ins would otherwise run against the wrong place.
     if let Some(d) = cwd.as_ref().filter(|d| !d.is_dir()) {
         return err(id, &format!("cwd is not a directory: {}", d.display()));
     }
-    // No `cwd`: the one the session last named (see `fsops::last_cwd`), else qx's own directory.
-    let cwd = match cwd {
+    // No `cwd`: the session default (`@cd`, else the last one named; see `fsops::default_cwd`), else qx's own directory.
+    let explicit_cwd = cwd.is_some();
+    let mut default_err = None;
+    let mut cwd = match cwd {
         Some(d) => {
             if !inside_batch {
                 crate::fsops::note_cwd(&d);
             }
             Some(d)
         }
-        None => crate::fsops::last_cwd().filter(|d| d.is_dir()),
+        None => crate::fsops::default_cwd().unwrap_or_else(|msg| {
+            default_err = Some(msg);
+            None
+        }),
     };
+    // A pinned folder that is gone fails every call but an `@cd <dir>` that moves off it.
+    let cd_line = if program.is_none() { cmdline.and_then(cd_arg) } else { None };
+    if let Some(msg) = default_err.as_ref().filter(|_| cd_line.is_none_or(str::is_empty)) {
+        return err(id, msg);
+    }
+    if let Some(arg) = cd_line {
+        if save_name.is_some() || background || inside_batch {
+            return err(id, "@cd cannot be used with `save`, `background`, or inside `cmds`");
+        }
+        let base = if default_err.is_some() { None } else { cwd.clone().or_else(|| std::env::current_dir().ok()) };
+        let target = if arg.is_empty() {
+            base.unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            match resolve_cd_arg(arg, base.as_deref()) {
+                Ok(t) => {
+                    crate::fsops::pin_cwd(&t);
+                    t
+                }
+                Err(msg) => return err(id, &msg),
+            }
+        };
+        let text = format!("[qx] cwd: {}\n", target.display());
+        return (tool_result(id, &text, false, json!({"source": "cwd", "cwd": target.to_string_lossy(), "exit_code": 0})), StepMeta::exit(0));
+    }
 
-    // Expand `@verb` / `@drop:name` / saved `@name` shortcuts BEFORE guard so guard always checks the real command.
+    // Expand `@verb` / `@cd` / `@drop:name` / saved `@name` shortcuts BEFORE guard so guard always checks the real command.
     let mut expanded_direct: Option<(String, Vec<String>)> = None;
     let mut expanded_shell: Option<(String, String)> = None;
     let mut was_shortcut = false;
@@ -2371,7 +2524,18 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                 }
                 return (list_macros_reply(id, &dir), StepMeta::exit(0));
             }
-            if let Some((prog, gargs)) = builtin_git_verb(name) {
+            if let Some(verb) = detected_verb(name) {
+                if save_name.is_some() || background {
+                    return err(id, "cannot use `save` or `background` with a built-in @verb");
+                }
+                let Some(st) = crate::fsops::detect_verb_step(&dir, verb) else {
+                    return err(id, &format!("@{verb}: no matching step detected in {} (call `@list` to inspect)", dir.display()));
+                };
+                let mut argv = st.args;
+                argv.extend(extra_args);
+                expanded_direct = Some((st.program, argv));
+                was_shortcut = true;
+            } else if let Some((prog, gargs)) = builtin_git_verb(name) {
                 if save_name.is_some() || background {
                     return err(id, "cannot use `save` or `background` with a built-in @verb");
                 }
@@ -2406,16 +2570,25 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                 }
             } else {
                 match load_macro(name) {
-                    Some(SavedCmd::Direct { program: p, args: mut a }) => {
-                        a.extend(extra_args);
-                        expanded_direct = Some((p, a));
-                        was_shortcut = true;
-                    }
-                    Some(SavedCmd::Shell { command: c, shell: sh }) => {
-                        if !extra_args.is_empty() {
+                    Some((saved, saved_cwd)) => {
+                        if matches!(saved, SavedCmd::Shell { .. }) && !extra_args.is_empty() {
                             return err(id, &format!("@{name} was saved as a shell line; save with `program`+`args` to pass extra arguments"));
                         }
-                        expanded_shell = Some((c, sh));
+                        // A macro saved with a `cwd` runs there unless this call names its own.
+                        if let Some(sc) = saved_cwd.filter(|_| !explicit_cwd) {
+                            let d = PathBuf::from(&sc);
+                            if !d.is_dir() {
+                                return err(id, &format!("@{name} saved cwd is missing: {sc}"));
+                            }
+                            cwd = Some(d);
+                        }
+                        match saved {
+                            SavedCmd::Direct { program: p, args: mut a } => {
+                                a.extend(extra_args);
+                                expanded_direct = Some((p, a));
+                            }
+                            SavedCmd::Shell { command: c, shell: sh } => expanded_shell = Some((c, sh)),
+                        }
                         was_shortcut = true;
                     }
                     None if extra_args.is_empty() && is_cmd_at_builtin(name) => {}
@@ -2425,7 +2598,7 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                         let extra = if saved.is_empty() { String::new() } else { format!("; saved: {}", saved.join(", ")) };
                         return err(
                             id,
-                            &format!("unknown shortcut @{name} (built-in: @verify, @verify:fast, @test, @lint, @status, @diff, @log, @hist, @hist:<q>, @show:<k>, @list, @drop:<name>{extra})"),
+                            &format!("unknown shortcut @{name} (built-in: @cd, @verify, @verify:fast, @test, @lint, @build, @check, @fmt, @status, @diff, @log, @hist, @hist:<q>, @show:<k>, @list, @drop:<name>{extra})"),
                         );
                     }
                 }
@@ -2478,7 +2651,10 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
             Some(p) => SavedCmd::Direct { program: p.to_string(), args: list.clone() },
             None => SavedCmd::Shell { command: cmdline.unwrap_or("").to_string(), shell: shell.to_string() },
         };
-        match save_macro(s, saved) {
+        let saved_cwd = explicit_cwd
+            .then(|| cwd.as_ref().map(|d| d.to_string_lossy().into_owned()))
+            .flatten();
+        match save_macro(s, saved, saved_cwd) {
             SaveStatus::Persisted => format!("[qx] saved @{s} (persisted)\n"),
             SaveStatus::SessionSecret => format!("[qx] saved @{s} (session only: secret detected, not persisted)\n"),
             SaveStatus::SessionOnly(e) if e.is_empty() => format!("[qx] saved @{s}\n"),
@@ -2526,11 +2702,19 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
     } else {
         cwd.clone().or_else(|| std::env::current_dir().ok()).map(|d| (d, guard_cmd.to_string()))
     };
+    // Said on every reply, a replay too, so history keeps it out of what it records.
+    let cwd_note = if cwd_text.is_none() && !batch.is_some_and(|b| b.suppress_cwd_note) {
+        cwd.clone()
+            .or_else(|| std::env::current_dir().ok())
+            .map(|d| format!("[qx] no cwd given: ran in {}\n", d.display()))
+    } else {
+        None
+    };
     let history = match history {
         Some((dir, cmd)) => match crate::history::before(&dir, &cmd, flag_arg(args, &["fresh"])) {
             crate::history::Before::Replay(code, text) => {
                 let fault = code != 0 && client::current().exit_is_error();
-                let mut full_text = if saved_prefix.is_empty() { text } else { format!("{saved_prefix}{text}") };
+                let mut full_text = format!("{saved_prefix}{}{text}", cwd_note.as_deref().unwrap_or(""));
                 if let Some(hint) = &repeat_hint {
                     full_text.push_str(hint);
                 }
@@ -2559,13 +2743,7 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
         cwd: cwd.clone(),
         full,
         guard_warning,
-        cwd_note: if cwd_text.is_none() && !batch.is_some_and(|b| b.suppress_cwd_note) {
-            cwd.clone()
-                .or_else(|| std::env::current_dir().ok())
-                .map(|d| format!("[qx] no cwd given: ran in {}\n", d.display()))
-        } else {
-            None
-        },
+        cwd_note,
         history,
         repeat_hint,
     };
@@ -2756,10 +2934,8 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
         }
     }
 
-    let mut text = String::from(prefix);
-    if let Some(n) = &ctx.cwd_note {
-        text.push_str(n);
-    }
+    // The prefix and the cwd note are about this call, not the command: history records the text without them.
+    let mut text = String::new();
     if let Some(w) = &guard_warning {
         text.push_str(&format!("[qx guard] warning: {w}\n"));
     }
@@ -2795,6 +2971,7 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
         let ms = outcome.elapsed.as_millis() as u64;
         crate::history::record_output(dir, cmd, outcome.code, ms, &so, &text, fp.clone());
     }
+    text.insert_str(0, &format!("{prefix}{}", ctx.cwd_note.as_deref().unwrap_or("")));
     if let Some(p) = &spool {
         text.push_str(&format!("[qx] full output: {}\n", p.display()));
     } else if (truncated || lossy) && !full {
@@ -3571,6 +3748,9 @@ mod tests {
         let global = client::lock_global();
         let guard = SERVER.lock().unwrap_or_else(|e| e.into_inner());
         SHUTDOWN.store(false, Ordering::SeqCst);
+        // An earlier test's `initialize` picks the client from this process's env (`CLAUDECODE=1`
+        // under Claude Code), which drops `structuredContent`: start each from the startup client.
+        client::set_current(Client::Generic);
         (guard, global)
     }
 
@@ -4216,6 +4396,7 @@ mod tests {
             &[MacroEntry {
                 name: "hello".into(),
                 cmd: SavedCmd::Shell { command: "echo persist".into(), shell: "auto".into() },
+                cwd: None,
                 persisted: true,
             }],
         );
@@ -4391,6 +4572,113 @@ mod tests {
         assert_eq!(obj_ec[0]["args"], json!(["base", "more"]));
         assert!(expand_item_to_args(&json!({"command": "@ecsh more"}), &json!({"cwd": cwd}), &d).is_err());
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cd_pins_the_default_cwd_and_saved_macros_keep_theirs() {
+        let _server = server_lock();
+        struct Restore((Option<PathBuf>, bool));
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let (dir, pinned) = self.0.clone();
+                crate::fsops::swap_default_cwd(dir, pinned);
+            }
+        }
+        let _restore = Restore(crate::fsops::swap_default_cwd(None, false));
+        let d = std::env::temp_dir().join(format!("qx-short-verbs-{}", std::process::id()));
+        let sub = d.join("sub");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let d_str = d.to_string_lossy().into_owned();
+        let sub_str = sub.to_string_lossy().into_owned();
+        let run = |arguments: Value, n: i64| call_tool(&json!({"params": {"name": "run", "arguments": arguments}}), Some(json!(n)));
+        let text = |r: &Value| r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("").to_string();
+        let ends_in = |t: &str, dir: &str| t.lines().any(|l| l.trim_end().ends_with(dir.rsplit(['/', '\\']).next().unwrap()));
+
+        // `@cd` pins the default: later calls without `cwd` run there, the reply still names it (a
+        // subagent sharing this server may have moved it), and a call naming its own `cwd` does not move it.
+        let cd_r = run(json!({"command": format!("@cd {sub_str}")}), 9601);
+        assert_eq!(cd_r.pointer("/result/isError"), Some(&json!(false)), "{cd_r}");
+        assert!(text(&run(json!({"command": "@cd"}), 9602)).contains(&sub_str));
+        let _ = run(json!({"program": "pwd", "args": [], "cwd": d_str}), 9603);
+        let pwd_txt = text(&run(json!({"program": "pwd", "args": []}), 9604));
+        assert!(pwd_txt.contains(&format!("ran in {sub_str}")) && ends_in(&pwd_txt, &sub_str), "{pwd_txt}");
+        // `fs` shares the default.
+        let fs_r = call_tool(&json!({"params": {"name": "fs", "arguments": {"op": "stat", "path": "Cargo.toml"}}}), Some(json!(9605)));
+        assert_eq!(fs_r.pointer("/result/isError"), Some(&json!(false)), "{fs_r}");
+        assert!(text(&fs_r).contains(&format!("used {sub_str}")), "{fs_r}");
+
+        // A missing dir fails, and `@cd` has no meaning inside `cmds`.
+        let bad_cd = run(json!({"command": format!("@cd \"{d_str}/nope\"")}), 9606);
+        assert_eq!(bad_cd.pointer("/result/isError"), Some(&json!(true)), "{bad_cd}");
+        assert!(expand_item_to_args(&json!("@cd sub"), &json!({"cwd": d_str}), &d).is_err());
+
+        // `@list` names the project verbs it found.
+        let list_txt = text(&run(json!({"command": "@list"}), 9607));
+        for want in ["@build: cargo build", "@check: cargo check --all-targets", "@fmt: cargo fmt --check", "@cd"] {
+            assert!(list_txt.contains(want), "missing {want} in {list_txt}");
+        }
+
+        // A macro saved with a `cwd` runs there after `@cd` moves elsewhere, unless the call names one.
+        let save_r = run(json!({"program": "pwd", "args": [], "cwd": sub_str, "save": "subpwd"}), 9608);
+        assert_eq!(save_r.pointer("/result/isError"), Some(&json!(false)), "{save_r}");
+        let _ = run(json!({"command": format!("@cd \"{d_str}\"")}), 9609);
+        let saved_txt = text(&run(json!({"command": "@subpwd"}), 9610));
+        assert!(ends_in(&saved_txt, &sub_str) && saved_txt.contains(&format!("ran in {sub_str}")), "{saved_txt}");
+        let here_txt = text(&run(json!({"command": "@subpwd", "cwd": d_str}), 9611));
+        assert!(ends_in(&here_txt, &d_str), "{here_txt}");
+        // In `cmds` the same order holds: item, then call, then the macro's own.
+        let item_cwd = |outer: Value| expand_item_to_args(&json!("@subpwd"), &outer, &d).unwrap()[0]["cwd"].clone();
+        assert_eq!(item_cwd(json!({"cwd": d_str})), json!(d_str));
+        assert_eq!(item_cwd(json!({})), json!(sub_str));
+
+        // A relative `cwd` resolves against the pinned folder, like a shell after `cd`.
+        let rel_txt = text(&run(json!({"program": "pwd", "args": [], "cwd": "sub"}), 9612));
+        assert!(ends_in(&rel_txt, &sub_str), "{rel_txt}");
+        // An `@cd` line is never handed to a shell, whatever it holds.
+        let var_cd = run(json!({"command": "@cd %TEMP%"}), 9613);
+        assert_eq!(var_cd.pointer("/result/isError"), Some(&json!(true)), "{var_cd}");
+        assert!(text(&var_cd).contains("literal"), "{var_cd}");
+        assert!(expand_item_to_args(&json!("@cd %TEMP%"), &json!({}), &d).is_err());
+        assert!(expand_item_to_args(&json!({"command": "@CD \"a&b\""}), &json!({}), &d).is_err());
+        assert!(expand_item_to_args(&json!("@cd.."), &json!({}), &d).is_err());
+        assert_eq!(cd_arg("@cd.."), Some(".."));
+        assert_eq!(cd_arg("@cd/d D:\\x"), Some("/d D:\\x"));
+        assert_eq!(cd_arg("@cdx"), None);
+        // cmd ends `cd` at any character a macro name cannot hold; `-`, `_` and `:` still name a macro.
+        assert_eq!(cd_arg("@cd,x"), Some(",x"));
+        assert_eq!(cd_arg("@cd-x"), None);
+        // cmd's `/d` switch is dropped; a lone `/d` stays the drive.
+        let slash_d = run(json!({"command": format!("@cd /D \"{sub_str}\"")}), 9626);
+        assert_eq!(slash_d.pointer("/result/isError"), Some(&json!(false)), "{slash_d}");
+        assert!(text(&run(json!({"command": "@cd"}), 9627)).contains(&sub_str));
+        assert_eq!(resolve_cd_arg("/d", None).ok(), cfg!(windows).then(|| PathBuf::from("D:\\")).filter(|p| p.is_dir()));
+
+        // A macro saved as `build` before `@build` existed keeps working and wins.
+        assert!(valid_macro_name("build") && !valid_macro_name("cd"));
+        let _ = run(json!({"program": "echo", "args": ["mine"], "save": "build"}), 9614);
+        assert!(text(&run(json!({"command": "@build"}), 9615)).contains("mine"));
+        assert!(!text(&run(json!({"command": "@list"}), 9616)).contains("@build: cargo build"));
+        let _ = run(json!({"command": "@drop:build"}), 9617);
+
+        // A pinned folder that is gone fails loudly in both tools until `@cd` moves off it.
+        let gone = d.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        let _ = run(json!({"command": format!("@cd {}", gone.display())}), 9618);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let stale = run(json!({"program": "pwd", "args": []}), 9619);
+        assert_eq!(stale.pointer("/result/isError"), Some(&json!(true)), "{stale}");
+        assert!(text(&stale).contains("pinned is gone"), "{stale}");
+        let stale_fs = call_tool(&json!({"params": {"name": "fs", "arguments": {"op": "stat", "path": "x"}}}), Some(json!(9620)));
+        assert_eq!(stale_fs.pointer("/result/isError"), Some(&json!(true)), "{stale_fs}");
+        let stale_batch = run(json!({"cmds": ["pwd"]}), 9621);
+        assert_eq!(stale_batch.pointer("/result/isError"), Some(&json!(true)), "{stale_batch}");
+        assert_eq!(run(json!({"command": "@cd sub"}), 9622).pointer("/result/isError"), Some(&json!(true)));
+        let back = run(json!({"command": format!("@cd \"{d_str}\"")}), 9623);
+        assert_eq!(back.pointer("/result/isError"), Some(&json!(false)), "{back}");
+        assert!(ends_in(&text(&run(json!({"program": "pwd", "args": []}), 9624)), &d_str));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

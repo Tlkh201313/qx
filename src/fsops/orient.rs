@@ -702,6 +702,98 @@ fn make_step(program: &str, args: &[&str], kind: VerifyKind) -> VerifyStep {
     }
 }
 
+fn node_pm_and_scripts(dir: &Path) -> Option<(&'static str, serde_json::Map<String, Value>)> {
+    let pkg = read_small_text(&dir.join("package.json"))?;
+    let pm = if dir.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if dir.join("yarn.lock").is_file() {
+        "yarn"
+    } else if dir.join("bun.lockb").is_file() || dir.join("bun.lock").is_file() {
+        "bun"
+    } else {
+        "npm"
+    };
+    let scripts = serde_json::from_str::<Value>(&pkg)
+        .ok()
+        .and_then(|v| v.get("scripts").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+    Some((pm, scripts))
+}
+
+fn has_ruff_config(dir: &Path) -> bool {
+    dir.join("ruff.toml").is_file()
+        || dir.join(".ruff.toml").is_file()
+        || read_small_text(&dir.join("pyproject.toml")).is_some_and(|t| t.contains("[tool.ruff]"))
+}
+
+/// Deterministically infer one project command for `@build`, `@check`, or `@fmt`.
+pub fn detect_verb_step(dir: &Path, verb: &str) -> Option<VerifyStep> {
+    match verb {
+        "build" => {
+            if dir.join("Cargo.toml").is_file() {
+                return Some(make_step("cargo", &["build"], VerifyKind::Build));
+            }
+            if let Some((pm, scripts)) = node_pm_and_scripts(dir) {
+                if scripts.get("build").and_then(Value::as_str).is_some() {
+                    return Some(make_step(pm, &["run", "build"], VerifyKind::Build));
+                }
+            }
+            if dir.join("go.mod").is_file() {
+                return Some(make_step("go", &["build", "./..."], VerifyKind::Build));
+            }
+            None
+        }
+        "check" => {
+            if dir.join("Cargo.toml").is_file() {
+                return Some(make_step("cargo", &["check", "--all-targets"], VerifyKind::Lint));
+            }
+            if let Some((pm, scripts)) = node_pm_and_scripts(dir) {
+                for key in ["typecheck", "check"] {
+                    if scripts.get(key).and_then(Value::as_str).is_some() {
+                        return Some(make_step(pm, &["run", key], VerifyKind::Lint));
+                    }
+                }
+                // Only a local TypeScript: without one, npx would fetch the unrelated `tsc` package.
+                let bin = dir.join("node_modules").join(".bin");
+                if dir.join("tsconfig.json").is_file() && (bin.join("tsc").is_file() || bin.join("tsc.cmd").is_file()) {
+                    return Some(make_step("npx", &["tsc", "--noEmit"], VerifyKind::Lint));
+                }
+            }
+            if has_ruff_config(dir) {
+                return if dir.join("uv.lock").is_file() {
+                    Some(make_step("uv", &["run", "ruff", "check", "--no-fix"], VerifyKind::Lint))
+                } else {
+                    Some(make_step("ruff", &["check", "--no-fix"], VerifyKind::Lint))
+                };
+            }
+            if dir.join("go.mod").is_file() {
+                return Some(make_step("go", &["vet", "./..."], VerifyKind::Lint));
+            }
+            None
+        }
+        "fmt" => {
+            if dir.join("Cargo.toml").is_file() {
+                return Some(make_step("cargo", &["fmt", "--check"], VerifyKind::Lint));
+            }
+            if let Some((pm, scripts)) = node_pm_and_scripts(dir) {
+                if scripts.get("format:check").and_then(Value::as_str).is_some() {
+                    return Some(make_step(pm, &["run", "format:check"], VerifyKind::Lint));
+                }
+            }
+            if has_ruff_config(dir) {
+                return if dir.join("uv.lock").is_file() {
+                    Some(make_step("uv", &["run", "ruff", "format", "--check"], VerifyKind::Lint))
+                } else {
+                    Some(make_step("ruff", &["format", "--check"], VerifyKind::Lint))
+                };
+            }
+            // No Go arm: `gofmt -l` exits 0 even when it lists unformatted files.
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Deterministically infer build/typecheck/lint/test verification steps from workspace manifests.
 pub fn detect_verify_plan(dir: &Path, fast: bool) -> VerifyPlan {
     let mut ecosystems: Vec<&'static str> = Vec::new();
@@ -715,21 +807,9 @@ pub fn detect_verify_plan(dir: &Path, fast: bool) -> VerifyPlan {
         }
     }
 
-    if let Some(pkg) = read_small_text(&dir.join("package.json")) {
+    if let Some((pm, scripts)) = node_pm_and_scripts(dir) {
         ecosystems.push("node");
-        let pm = if dir.join("pnpm-lock.yaml").is_file() {
-            "pnpm"
-        } else if dir.join("yarn.lock").is_file() {
-            "yarn"
-        } else if dir.join("bun.lockb").is_file() || dir.join("bun.lock").is_file() {
-            "bun"
-        } else {
-            "npm"
-        };
-        if let Some(scripts) = serde_json::from_str::<Value>(&pkg)
-            .ok()
-            .and_then(|v| v.get("scripts").and_then(Value::as_object).cloned())
-        {
+        if !scripts.is_empty() {
             let mut added_static = false;
             for key in ["typecheck", "check"] {
                 if scripts.get(key).and_then(Value::as_str).is_some() {
