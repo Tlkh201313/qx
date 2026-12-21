@@ -4358,9 +4358,15 @@ mod tests {
         assert_eq!(crate::fsops::norm_dir_key(&pdir), crate::fsops::norm_dir_key(&sub));
         assert_eq!(rest, "cargo test");
         assert_eq!(
-            runmem_key(None, &format!("cd {sub_quoted} && git status")),
+            runmem_key(Some(&d), &format!("cd {sub_quoted} && git status")),
             runmem_key(Some(&sub), "git status")
         );
+        if cfg!(windows) {
+            assert_eq!(
+                runmem_key(Some(&d), &format!("cd /d {sub_quoted} && git status")),
+                runmem_key(Some(&sub), "git status")
+            );
+        }
         assert!(peel_simple_cd("cd - && ls", None, "bash").is_none());
         assert!(peel_simple_cd("cd $HOME && ls", None, "bash").is_none());
         assert!(peel_simple_cd(&format!("cd {sub_quoted} || echo fail"), Some(&d), "auto").is_none());
