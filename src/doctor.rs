@@ -138,6 +138,7 @@ pub fn run() -> i32 {
     clients_section();
     claude_hooks_section();
     claude_plugin_hooks_section();
+    opencode_plugins_section();
     gemini_hooks_section();
 
     if ms >= 600 {
@@ -314,6 +315,112 @@ fn has_rtk_hook(text: &str) -> bool {
     let events = settings["hooks"].as_object().into_iter().flat_map(|events| events.values());
     let groups = events.flat_map(|groups| groups.as_array().into_iter().flatten());
     groups.flat_map(|group| group["hooks"].as_array().into_iter().flatten()).any(is_rtk)
+}
+
+/// OpenCode plugins run inside its tool loop. One that hooks tool calls (`"tool.execute.before"` in
+/// the v1 API, `tool.hook("execute.before", …)` in v2) and starts a process synchronously there, with
+/// no early `tool !== "x") return`, makes every qx call wait for that process to start and exit.
+fn opencode_plugins_section() {
+    let home = crate::setup::Paths::from_env().home;
+    if home.as_os_str().is_empty() {
+        return;
+    }
+    let base = home.join(".config").join("opencode");
+    for line in opencode_plugins_report(&[base.join("plugins"), base.join("plugin")]) {
+        println!("{line}");
+    }
+}
+
+/// `cond` split on `sep` outside parentheses, each part trimmed and freed of parentheses that wrap it whole.
+fn split_top<'a>(cond: &'a str, sep: &str) -> Vec<&'a str> {
+    let unwrap = |mut s: &'a str| loop {
+        s = s.trim();
+        let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else { return s };
+        // `(a) && (b)` starts and ends with a parenthesis that are not a pair.
+        let mut depth = 0i32;
+        if inner.chars().any(|c| {
+            depth += match c {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+            depth < 0
+        }) {
+            return s;
+        }
+        s = inner;
+    };
+    let (mut parts, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    let bytes = cond.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 && bytes[i..].starts_with(sep.as_bytes()) => {
+                parts.push(unwrap(&cond[start..i]));
+                i += sep.len();
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(unwrap(&cond[start..]));
+    parts
+}
+
+fn opencode_plugins_report(dirs: &[PathBuf]) -> Vec<String> {
+    // Early returns decide which tools a hook runs on. `if (A || B) return` returns when any part is
+    // true, so it spares qx when one part is true for both qx tools: `input.tool !== "bash"`, or
+    // several such tests joined by `&&`, none naming a qx tool; `input.tool.startsWith("qx_")`; or
+    // `input.tool === "qx_run"` and `=== "qx_fs"` as two parts. Anything else in a part (`!force`)
+    // may let the hook run on qx.
+    let early = regex::Regex::new(r#"if\s*\(([^{};]*?)\)\s*\{?\s*return"#).expect("valid regex");
+    let tool_ne = regex::Regex::new(r#"^[\w.]*\.tool\s*!==?\s*["']([^"']+)["']$"#).expect("valid regex");
+    let tool_eq = regex::Regex::new(r#"^[\w.]*\.tool\s*===?\s*["'](qx_run|qx_fs)["']$"#).expect("valid regex");
+    let tool_prefix = regex::Regex::new(r#"^[\w.]*\.tool\.startsWith\(\s*["']qx_["']\s*\)$"#).expect("valid regex");
+    let spares_qx = |cond: &str| {
+        let parts = split_top(cond, "||");
+        let not_qx = |part: &str| {
+            split_top(part, "&&")
+                .iter()
+                .all(|t| tool_ne.captures(t).is_some_and(|c| !c[1].starts_with("qx_")))
+        };
+        let names = |part: &&str| tool_eq.captures(part).map(|c| c[1].to_string());
+        let named: Vec<String> = parts.iter().filter_map(names).collect();
+        parts.iter().any(|p| not_qx(p) || tool_prefix.is_match(p))
+            || (named.iter().any(|n| n == "qx_run") && named.iter().any(|n| n == "qx_fs"))
+    };
+    let mut hits = Vec::new();
+    for entry in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten() {
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !path.is_file() || !matches!(ext, "js" | "mjs" | "ts") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let hooks_tools = text.contains("execute.before") || text.contains("execute.after");
+        let sync_spawn = ["execFileSync", "execSync", "spawnSync"].iter().any(|s| text.contains(s));
+        let spared = early.captures_iter(&text).any(|c| spares_qx(&c[1]));
+        if !hooks_tools || !sync_spawn || spared {
+            continue;
+        }
+        let rewrites = ["output.output =", "output.output +=", ".result = "].iter().any(|s| text.contains(s));
+        hits.push(format!("  {}{}", path.display(), if rewrites { " (can rewrite qx's reply)" } else { "" }));
+    }
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    hits.sort();
+    let mut lines = vec![
+        String::new(),
+        "[opencode plugins]".to_string(),
+        format!("  {} plugin(s) start a process synchronously on every tool call, qx's included:", hits.len()),
+    ];
+    lines.extend(hits);
+    lines
 }
 
 /// Scan enabled Claude Code plugin hook manifests for synchronous shell-form hooks (which pay a
@@ -1375,5 +1482,56 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn opencode_plugins_report_flags_only_ungated_sync_tool_hooks() {
+        let root = std::env::temp_dir().join(format!("qx-oc-plug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (v2, v1) = (root.join("plugins"), root.join("plugin"));
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::create_dir_all(&v1).unwrap();
+        // v2 API, spawns on every tool call and rewrites the result: the one that costs qx.
+        std::fs::write(
+            v2.join("every-call.js"),
+            "await ctx.tool.hook(\"execute.after\", (event) => { if (event.status !== \"completed\") return; \
+             const raw = execFileSync(node, [\"hook\"]); event.result = { ...event.result, content: raw }; });",
+        )
+        .unwrap();
+        // v1 API, returns early for every tool but bash.
+        std::fs::write(
+            v2.join("bash-only.js"),
+            "\"tool.execute.before\": async (input, output) => { if (input.tool !== \"bash\") return; spawnSync(bin); },",
+        )
+        .unwrap();
+        // Skips both qx tools, or by prefix, or spawns without waiting.
+        std::fs::write(
+            v2.join("skips-qx.js"),
+            "\"tool.execute.after\": async (i) => { if (i.tool === 'qx_run' || i.tool === 'qx_fs') return; execSync('x'); }",
+        )
+        .unwrap();
+        std::fs::write(v2.join("skips-prefix.js"), "\"tool.execute.after\": async (i) => { if (i.tool.startsWith(\"qx_\")) return; execSync('x'); }").unwrap();
+        // Runs on qx calls only, or skips qx_run but still hooks qx_fs: both cost qx.
+        std::fs::write(v2.join("qx-only.js"), "\"tool.execute.before\": async (i) => { if (i.tool !== \"qx_run\") return; execSync('x'); }").unwrap();
+        std::fs::write(v2.join("half-skip.js"), "\"tool.execute.after\": async (i) => { if (i.tool === 'qx_run') return; execSync('x'); }").unwrap();
+        // A negated skip runs on qx only; a chain that keeps qx_run costs it too.
+        std::fs::write(v1.join("negated.ts"), "\"tool.execute.after\": async (i) => { if (!i.tool.startsWith(\"qx_\")) return; execSync('x'); }").unwrap();
+        std::fs::write(v1.join("chain.ts"), "\"tool.execute.after\": async (i) => { if (i.tool !== \"qx_run\" && i.tool !== \"bash\") return; execSync('x'); }").unwrap();
+        // `!force` can be false on a qx call, so this hook may run there; `|| !on` returns for qx whatever `on` is.
+        std::fs::write(v1.join("force-gate.ts"), "\"tool.execute.after\": async (i) => { if (i.tool !== \"bash\" && !force) return; execSync('x'); }").unwrap();
+        std::fs::write(v1.join("or-gate.ts"), "\"tool.execute.after\": async (i) => { if ((i.tool !== \"bash\") || !on) { return; } execSync('x'); }").unwrap();
+        std::fs::write(v1.join("async.ts"), "\"tool.execute.before\": async (input) => { Bun.spawn([\"osascript\"]); }").unwrap();
+        std::fs::write(v1.join("v1-sync.ts"), "\"tool.execute.before\": async () => { execFileSync('git'); }").unwrap();
+        let report = opencode_plugins_report(&[v2.clone(), v1.clone(), root.join("missing")]).join("\n");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(report.contains("7 plugin(s)"), "{report}");
+        assert!(report.contains("negated.ts") && report.contains("chain.ts") && report.contains("force-gate.ts"), "{report}");
+        assert!(report.contains("every-call.js (can rewrite qx's reply)"), "{report}");
+        assert!(report.contains("v1-sync.ts") && !report.contains("v1-sync.ts (can"), "{report}");
+        assert!(report.contains("qx-only.js") && report.contains("half-skip.js"), "{report}");
+        for quiet in ["bash-only.js", "skips-qx.js", "skips-prefix.js", "or-gate.ts", "async.ts"] {
+            assert!(!report.contains(quiet), "{quiet} flagged: {report}");
+        }
+        assert!(opencode_plugins_report(&[root.join("missing")]).is_empty());
     }
 }

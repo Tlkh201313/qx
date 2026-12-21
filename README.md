@@ -559,6 +559,12 @@ Keep
 approval. Restart OpenCode after replacing `qx.exe`: a running MCP process
 holds the old executable image until it is restarted.
 
+An OpenCode plugin that hooks tool calls and starts a process synchronously
+there (`execFileSync`, `execSync`, `spawnSync`) makes every qx call wait for
+that process. `qx doctor` lists such plugins from `~\.config\opencode\plugins`
+and `plugin` under `[opencode plugins]`, skipping one that returns early for
+every tool but its own (`if (input.tool !== "bash") return`).
+
 ### DeepSeek Harness (dsh)
 
 `qx setup dsh` rewrites the `mcp-qx` item in `$DSH_HOME/cordis.patch.yml`:
