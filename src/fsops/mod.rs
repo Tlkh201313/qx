@@ -638,7 +638,9 @@ mod tests {
     fn no_reply_goes_past_the_cap_claude_code_rejects() {
         let dir = tmp("reply-cap");
         let line = format!("needle {}\n", "x".repeat(1_500));
-        fs::write(dir.join("a.txt"), line.repeat(200)).unwrap();
+        // Distinct lines so duplicate folding does not shrink the reply below the cap.
+        let distinct: String = (0..200).map(|i| format!("needle {i:03} {}\n", "x".repeat(1_500))).collect();
+        fs::write(dir.join("a.txt"), distinct).unwrap();
         let r = invoke(&dir, "grep", json!({"pattern": "needle"}));
         assert!(r.text.len() <= CLIENT_REPLY_BYTES + 200, "{} bytes", r.text.len());
         assert!(r.text.contains("[qx] reply cut at"), "{}", &r.text[r.text.len().saturating_sub(200)..]);

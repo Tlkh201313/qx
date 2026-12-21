@@ -573,7 +573,7 @@ fn run_schema() -> Value {
         "name": "run",
         "title": "qx run",
         "description": format!(
-            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains of them run in-process. Scripts that count or filter big data: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]; print only the answer. Shortcuts: `@verify`/`@verify:fast`/`@test`/`@lint`/`@list`, `save` then `@name`, or `cmds:[..]` (`parallel:true`). Output is compacted and secrets redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
+            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains of them run in-process. Scripts that count or filter big data: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]; print only the answer. Shortcuts: `@verify`/`@verify:fast`/`@test`/`@lint`/`@status`/`@diff`/`@log`/`@list`/`@drop:name`, `save` then `@name` (persists across sessions), or `cmds:[..]` (`parallel:true`). Output is compacted and secrets redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
             c.native(Native::Shell),
             human(Duration::from_millis(soft_ms()))
         ),
@@ -594,7 +594,7 @@ fn run_schema() -> Value {
                 "job": { "type": "string", "description": "Job id or `list`." },
                 "wait_ms": { "type": "integer", "description": "Wait ms on `job` (default 15000)." },
                 "kill": { "type": "boolean", "description": "Kill `job`." },
-                "save": { "type": "string", "description": "Save command as @name for this session." },
+                "save": { "type": "string", "description": "Save command as @name (persists across sessions)." },
                 "cmds": { "type": "array", "items": { "anyOf": [{ "type": "string" }, { "type": "object" }] }, "description": "Batch commands (max 16)." },
                 "parallel": { "type": "boolean", "description": "Run `cmds` concurrently (max 4)." },
                 "stop_on_error": { "type": "boolean", "description": "Stop `cmds` on first fail (default true)." }
@@ -763,6 +763,7 @@ struct RunCtx {
     /// Directory and command text to record in the repo history once the command ends; `None` for
     /// calls that must not be remembered (`mode: full`, a custom `env`).
     history: Option<(std::path::PathBuf, String, Option<String>)>,
+    repeat_hint: Option<String>,
 }
 
 /// One command running on its own thread. The call that started it waits a while; when the command
@@ -1079,7 +1080,9 @@ const RUN_KEYS: &[&str] = &[
 const MAX_MACROS: usize = 64;
 const MAX_BATCH_CMDS: usize = 16;
 const MAX_BATCH_PARALLEL: usize = 4;
-const RESERVED_VERBS: &[&str] = &["verify", "verify:fast", "test", "lint", "list", "macros"];
+const MAX_REPEAT_TRACK: usize = 256;
+const REPEAT_HINT_MIN_CHARS: usize = 60;
+const RESERVED_VERBS: &[&str] = &["verify", "verify:fast", "test", "lint", "status", "diff", "log", "list", "macros"];
 const CMD_AT_BUILTINS: &[&str] = &[
     "echo", "cls", "dir", "set", "ver", "rem", "exit", "type", "del", "copy", "move", "md",
     "mkdir", "rd", "rmdir", "call", "for", "if", "goto", "pause", "pushd", "popd", "title",
@@ -1111,9 +1114,229 @@ struct BatchCtx {
     suppress_cwd_note: bool,
 }
 
-fn macro_store() -> &'static Mutex<Vec<(String, SavedCmd)>> {
-    static STORE: OnceLock<Mutex<Vec<(String, SavedCmd)>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(Vec::new()))
+#[derive(Clone)]
+struct MacroEntry {
+    name: String,
+    cmd: SavedCmd,
+    persisted: bool,
+}
+
+type FileSig = (std::time::SystemTime, u64, u64);
+
+#[derive(Default)]
+struct MacroStore {
+    loaded: Option<(PathBuf, Option<FileSig>)>,
+    entries: Vec<MacroEntry>,
+}
+
+enum SaveStatus {
+    Persisted,
+    SessionOnly(String),
+    SessionSecret,
+}
+
+fn macro_store() -> &'static Mutex<MacroStore> {
+    static STORE: OnceLock<Mutex<MacroStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(MacroStore::default()))
+}
+
+fn macros_path() -> Option<PathBuf> {
+    if std::env::var("QX_MACROS").is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0") {
+        return None;
+    }
+    if let Some(p) = std::env::var_os("QX_MACROS_FILE").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    if cfg!(test) {
+        return None;
+    }
+    stats::data_dir().map(|d| d.join("macros.json"))
+}
+
+fn bytes_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn file_sig(path: &Path) -> Option<FileSig> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md.modified().ok()?;
+    let len = md.len();
+    let bytes = std::fs::read(path).ok()?;
+    Some((mtime, len, bytes_hash(&bytes)))
+}
+
+fn saved_cmd_desc(cmd: &SavedCmd) -> String {
+    match cmd {
+        SavedCmd::Direct { program, args } => {
+            if args.is_empty() { program.clone() } else { format!("{program} {}", args.join(" ")) }
+        }
+        SavedCmd::Shell { command, shell } => {
+            if shell == "auto" { command.clone() } else { format!("[{shell}] {command}") }
+        }
+    }
+}
+
+fn read_macros_file(path: &Path) -> Option<(Vec<MacroEntry>, FileSig)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md.modified().ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let sig = (mtime, md.len(), bytes_hash(&bytes));
+    let arr: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+    let mut out = Vec::with_capacity(arr.len().min(MAX_MACROS));
+    for item in arr {
+        let Some(name) = item.get("name").and_then(Value::as_str).filter(|n| valid_macro_name(n)) else {
+            continue;
+        };
+        let cmd = match item.get("kind").and_then(Value::as_str) {
+            Some("direct") => {
+                let Some(program) = item.get("program").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) else {
+                    continue;
+                };
+                // Reject entries with non-array or non-string args instead of silently mutating argv.
+                let args: Vec<String> = match item.get("args") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(a)) => {
+                        let mut parsed = Vec::with_capacity(a.len());
+                        let mut ok = true;
+                        for x in a {
+                            match x.as_str() {
+                                Some(s) => parsed.push(s.to_string()),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        parsed
+                    }
+                    Some(_) => continue,
+                };
+                SavedCmd::Direct { program: program.to_string(), args }
+            }
+            Some("shell") => {
+                let Some(command) = item.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) else {
+                    continue;
+                };
+                let shell = item.get("shell").and_then(Value::as_str).unwrap_or("auto").to_string();
+                SavedCmd::Shell { command: command.to_string(), shell }
+            }
+            _ => continue,
+        };
+        out.retain(|e: &MacroEntry| e.name != name);
+        if out.len() >= MAX_MACROS {
+            out.remove(0);
+        }
+        out.push(MacroEntry { name: name.to_string(), cmd, persisted: true });
+    }
+    Some((out, sig))
+}
+
+fn write_macros_file(path: &Path, entries: &[MacroEntry]) -> std::io::Result<Option<FileSig>> {
+    use std::io::Write;
+    use std::sync::atomic::AtomicU32;
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let arr: Vec<Value> = entries
+        .iter()
+        .filter(|e| e.persisted)
+        .map(|e| match &e.cmd {
+            SavedCmd::Direct { program, args } => json!({
+                "name": e.name, "kind": "direct", "program": program, "args": args
+            }),
+            SavedCmd::Shell { command, shell } => json!({
+                "name": e.name, "kind": "shell", "command": command, "shell": shell
+            }),
+        })
+        .collect();
+    let body = serde_json::to_vec(&arr).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("macros.json"),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    let write_res = f.write_all(&body).and_then(|()| f.flush());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                let retryable = cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(5 | 32))
+                    || e.kind() == std::io::ErrorKind::PermissionDenied;
+                last_err = Some(e);
+                if !retryable || attempt == 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(std::fs::metadata(path).ok().and_then(|m| m.modified().ok().map(|t| (t, m.len(), bytes_hash(&body)))))
+}
+
+fn sync_macros(g: &mut MacroStore, path: Option<&Path>) {
+    let Some(p) = path else {
+        g.loaded = None;
+        return;
+    };
+    let switched = g.loaded.as_ref().is_some_and(|(lp, _)| lp != p);
+    let sig = file_sig(p);
+    if !switched && g.loaded.as_ref().is_some_and(|(_, ls)| *ls == sig) {
+        return;
+    }
+    if sig.is_none() {
+        g.entries.retain(|e| !e.persisted);
+        g.loaded = Some((p.to_path_buf(), None));
+        return;
+    }
+    if let Some((disk_entries, disk_sig)) = read_macros_file(p) {
+        // Keep session-only entries (e.g. secret-bearing or failed-persist) while refreshing persisted entries.
+        let session_only: Vec<MacroEntry> = g.entries.iter().filter(|e| !e.persisted).cloned().collect();
+        let mut merged = disk_entries;
+        for se in session_only {
+            merged.retain(|e| e.name != se.name);
+            merged.push(se);
+        }
+        g.entries = merged;
+        g.loaded = Some((p.to_path_buf(), Some(disk_sig)));
+    } else if switched {
+        // Path changed and failed to read: drop stale persisted entries from the old path and retry next call.
+        g.entries.retain(|e| !e.persisted);
+        g.loaded = None;
+    }
+}
+
+fn drop_prefix_rest(name: &str) -> Option<&str> {
+    name.get(..5).filter(|p| p.eq_ignore_ascii_case("drop:")).map(|_| &name[5..])
 }
 
 fn valid_macro_name(name: &str) -> bool {
@@ -1121,6 +1344,16 @@ fn valid_macro_name(name: &str) -> bool {
         && name.len() <= 32
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
         && !RESERVED_VERBS.iter().any(|v| v.eq_ignore_ascii_case(name))
+        && drop_prefix_rest(name).is_none()
+}
+
+fn builtin_git_verb(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match name.to_ascii_lowercase().as_str() {
+        "status" => Some(("git", &["status", "-sb"])),
+        "diff" => Some(("git", &["diff"])),
+        "log" => Some(("git", &["log", "-n", "10", "--oneline", "--decorate=short"])),
+        _ => None,
+    }
 }
 
 fn is_cmd_at_builtin(name: &str) -> bool {
@@ -1131,29 +1364,110 @@ fn is_cmd_at_builtin(name: &str) -> bool {
 fn macro_ref(cmd: &str) -> Option<&str> {
     let t = cmd.trim();
     let name = t.strip_prefix('@')?;
+    let max_len = if drop_prefix_rest(name).is_some() { 37 } else { 32 };
     (!name.is_empty()
-        && name.len() <= 32
+        && name.len() <= max_len
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')))
     .then_some(name)
 }
 
-fn save_macro(name: &str, cmd: SavedCmd) {
+fn save_macro(name: &str, cmd: SavedCmd) -> SaveStatus {
+    let path = macros_path();
+    let has_secret = redact::redact(&saved_cmd_desc(&cmd)).1 > 0;
     let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
-    g.retain(|(k, _)| k != name);
-    if g.len() >= MAX_MACROS {
-        g.remove(0);
+    sync_macros(&mut g, path.as_deref());
+    let Some(p) = &path else {
+        g.entries.retain(|e| e.name != name);
+        if g.entries.len() >= MAX_MACROS {
+            g.entries.remove(0);
+        }
+        g.entries.push(MacroEntry { name: name.to_string(), cmd, persisted: false });
+        return SaveStatus::SessionOnly(String::new());
+    };
+    if has_secret {
+        g.entries.retain(|e| e.name != name);
+        if g.entries.len() >= MAX_MACROS {
+            g.entries.remove(0);
+        }
+        g.entries.push(MacroEntry { name: name.to_string(), cmd, persisted: false });
+        return SaveStatus::SessionSecret;
     }
-    g.push((name.to_string(), cmd));
+    let mut next = g.entries.clone();
+    next.retain(|e| e.name != name);
+    if next.iter().filter(|e| e.persisted).count() >= MAX_MACROS {
+        if let Some(pos) = next.iter().position(|e| e.persisted) {
+            next.remove(pos);
+        }
+    }
+    next.push(MacroEntry { name: name.to_string(), cmd: cmd.clone(), persisted: true });
+    match write_macros_file(p, &next) {
+        Ok(sig) => {
+            g.entries = next;
+            g.loaded = Some((p.clone(), sig));
+            SaveStatus::Persisted
+        }
+        Err(e) => {
+            g.entries.retain(|x| x.name != name);
+            if g.entries.len() >= MAX_MACROS {
+                g.entries.remove(0);
+            }
+            g.entries.push(MacroEntry { name: name.to_string(), cmd, persisted: false });
+            SaveStatus::SessionOnly(e.to_string())
+        }
+    }
+}
+
+fn drop_macro(name: &str) -> Result<bool, String> {
+    let path = macros_path();
+    let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_macros(&mut g, path.as_deref());
+    let Some(pos) = g.entries.iter().position(|e| e.name == name) else {
+        return Ok(false);
+    };
+    let was_persisted = g.entries[pos].persisted;
+    let mut next = g.entries.clone();
+    next.remove(pos);
+    if was_persisted {
+        if let Some(p) = &path {
+            let sig = write_macros_file(p, &next).map_err(|e| format!("failed to remove @{name} from disk: {e}"))?;
+            g.loaded = Some((p.clone(), sig));
+        }
+    }
+    g.entries = next;
+    Ok(true)
 }
 
 fn load_macro(name: &str) -> Option<SavedCmd> {
-    let g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
-    g.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    let path = macros_path();
+    let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_macros(&mut g, path.as_deref());
+    g.entries.iter().find(|e| e.name == name).map(|e| e.cmd.clone())
 }
 
 fn list_macro_names() -> Vec<String> {
-    let g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
-    g.iter().map(|(k, _)| format!("@{k}")).collect()
+    let path = macros_path();
+    let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_macros(&mut g, path.as_deref());
+    g.entries.iter().map(|e| format!("@{}", e.name)).collect()
+}
+
+fn note_repeat_hint(key_text: &str, display_cmd: &str) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let chars = display_cmd.chars().count();
+    if chars < REPEAT_HINT_MIN_CHARS || redact::redact(display_cmd).1 > 0 {
+        return None;
+    }
+    static SEEN: OnceLock<Mutex<std::collections::HashMap<u64, u8>>> = OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key_text.hash(&mut h);
+    let key = h.finish();
+    let mut g = SEEN.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= MAX_REPEAT_TRACK && !g.contains_key(&key) {
+        g.clear();
+    }
+    let count = g.entry(key).or_insert(0);
+    *count = count.saturating_add(1);
+    (*count == 2).then(|| format!("[qx] repeated {chars}c cmd; pass save:\"name\" to reuse as @name\n"))
 }
 
 fn filter_verify_steps(verb: &str, plan: &crate::fsops::VerifyPlan) -> Option<Vec<crate::fsops::VerifyStep>> {
@@ -1169,9 +1483,9 @@ fn filter_verify_steps(verb: &str, plan: &crate::fsops::VerifyPlan) -> Option<Ve
 
 fn list_macros_reply(id: Option<Value>, dir: &Path) -> Value {
     let plan = crate::fsops::detect_verify_plan(dir, false);
-    let mut out = String::new();
+    let mut out = String::from("built-in git verbs: @status, @diff, @log\n");
     if plan.steps.is_empty() {
-        out.push_str("built-in verbs: (no supported manifest in cwd)\n");
+        out.push_str("built-in verify verbs: (no supported manifest in cwd)\n");
     } else {
         out.push_str(&format!("built-in verbs ({}):\n", plan.ecosystems.join(", ")));
         for verb in ["verify", "verify:fast", "test", "lint"] {
@@ -1182,23 +1496,22 @@ fn list_macros_reply(id: Option<Value>, dir: &Path) -> Value {
             }
         }
     }
-    let saved = macro_store().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let path = macros_path();
+    let saved = {
+        let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
+        sync_macros(&mut g, path.as_deref());
+        g.entries.clone()
+    };
     if saved.is_empty() {
         out.push_str("saved macros: (none; pass `save: \"name\"` on any `run` call)\n");
     } else {
         let do_redact = std::env::var("QX_REDACT").ok().as_deref() != Some("off");
         out.push_str("saved macros:\n");
-        for (k, v) in saved {
-            let raw_desc = match v {
-                SavedCmd::Direct { program, args } => {
-                    if args.is_empty() { program } else { format!("{program} {}", args.join(" ")) }
-                }
-                SavedCmd::Shell { command, shell } => {
-                    if shell == "auto" { command } else { format!("[{shell}] {command}") }
-                }
-            };
+        for e in saved {
+            let raw_desc = saved_cmd_desc(&e.cmd);
             let desc = if do_redact { redact::redact(&raw_desc).0 } else { raw_desc };
-            out.push_str(&format!("  @{k}: {desc}\n"));
+            let tag = if e.persisted { "" } else { " (session)" };
+            out.push_str(&format!("  @{}{tag}: {desc}\n", e.name));
         }
     }
     tool_result(id, &out, false, json!({"source": "macros", "exit_code": 0}))
@@ -1248,6 +1561,9 @@ fn saved_to_obj(saved: SavedCmd, mut obj: serde_json::Map<String, Value>) -> ser
 fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Value>, String> {
     let mut obj = match item {
         Value::String(s) => {
+            if s.trim().strip_prefix('@').and_then(drop_prefix_rest).is_some() {
+                return Err("@drop:<name> is not allowed inside `cmds`".into());
+            }
             if let Some(name) = macro_ref(s) {
                 if let Some(steps) = filter_verify_steps(name, &crate::fsops::detect_verify_plan(dir, false)) {
                     if steps.is_empty() {
@@ -1263,6 +1579,13 @@ fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Va
                             Value::Object(m)
                         })
                         .collect());
+                }
+                if let Some((prog, args)) = builtin_git_verb(name) {
+                    let mut m = serde_json::Map::new();
+                    m.insert("program".into(), Value::String(prog.to_string()));
+                    m.insert("args".into(), json!(args));
+                    inherit_outer_keys(&mut m, outer);
+                    return Ok(vec![Value::Object(m)]);
                 }
                 if let Some(saved) = load_macro(name) {
                     let mut m = saved_to_obj(saved, serde_json::Map::new());
@@ -1283,8 +1606,11 @@ fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Va
             let mut m = map.clone();
             if m.get("program").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()) {
                 if let Some(s) = m.get("command").and_then(Value::as_str) {
+                    if s.trim().strip_prefix('@').and_then(drop_prefix_rest).is_some() {
+                        return Err("@drop:<name> is not allowed inside `cmds`".into());
+                    }
                     if let Some(name) = macro_ref(s) {
-                        if matches!(name, "verify" | "verify:fast" | "test" | "lint") {
+                        if matches!(name.to_ascii_lowercase().as_str(), "verify" | "verify:fast" | "test" | "lint" | "status" | "diff" | "log") {
                             return Err(format!("pass \"@{name}\" as a string item in `cmds` to expand it"));
                         }
                         if let Some(saved) = load_macro(name) {
@@ -1806,10 +2132,24 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
         None => crate::fsops::last_cwd().filter(|d| d.is_dir()),
     };
 
-    // Expand `@verb` / saved `@name` shortcuts BEFORE guard so guard always checks the real command.
+    // Expand `@verb` / `@drop:name` / saved `@name` shortcuts BEFORE guard so guard always checks the real command.
     let mut expanded_direct: Option<(String, Vec<String>)> = None;
     let mut expanded_shell: Option<(String, String)> = None;
+    let mut was_shortcut = false;
     if program.is_none() {
+        if let Some(target) = cmdline.map(str::trim).and_then(|t| t.strip_prefix('@')).and_then(drop_prefix_rest) {
+            if save_name.is_some() || background || inside_batch {
+                return err(id, "@drop:<name> cannot be used with `save`, `background`, or inside `cmds`");
+            }
+            if !valid_macro_name(target) {
+                return err(id, &format!("invalid macro name {target:?} for @drop"));
+            }
+            return match drop_macro(target) {
+                Ok(true) => (tool_result(id, &format!("[qx] removed @{target}\n"), false, json!({"source": "macros", "exit_code": 0})), StepMeta::exit(0)),
+                Ok(false) => err(id, &format!("unknown saved macro @{target}")),
+                Err(msg) => err(id, &msg),
+            };
+        }
         if let Some(name) = cmdline.and_then(macro_ref) {
             let dir = cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."));
             if matches!(name, "list" | "macros") {
@@ -1818,7 +2158,13 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                 }
                 return (list_macros_reply(id, &dir), StepMeta::exit(0));
             }
-            if let Some(steps) = filter_verify_steps(name, &crate::fsops::detect_verify_plan(&dir, false)) {
+            if let Some((prog, gargs)) = builtin_git_verb(name) {
+                if save_name.is_some() || background {
+                    return err(id, "cannot use `save` or `background` with a built-in @verb");
+                }
+                expanded_direct = Some((prog.to_string(), gargs.iter().map(|s| (*s).to_string()).collect()));
+                was_shortcut = true;
+            } else if let Some(steps) = filter_verify_steps(name, &crate::fsops::detect_verify_plan(&dir, false)) {
                 if save_name.is_some() || background {
                     return err(id, "cannot use `save` or `background` with a built-in @verb");
                 }
@@ -1833,18 +2179,25 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                     .map(|s| json!({"program": s.program, "args": s.args}))
                     .collect();
                 return run_cmds_batch(id, &step_vals, args, &dir, cwd_text.is_none());
-            }
-            match load_macro(name) {
-                Some(SavedCmd::Direct { program: p, args: a }) => expanded_direct = Some((p, a)),
-                Some(SavedCmd::Shell { command: c, shell: sh }) => expanded_shell = Some((c, sh)),
-                None if is_cmd_at_builtin(name) => {}
-                None => {
-                    let saved = list_macro_names();
-                    let extra = if saved.is_empty() { String::new() } else { format!("; saved: {}", saved.join(", ")) };
-                    return err(
-                        id,
-                        &format!("unknown shortcut @{name} (built-in: @verify, @verify:fast, @test, @lint, @list{extra})"),
-                    );
+            } else {
+                match load_macro(name) {
+                    Some(SavedCmd::Direct { program: p, args: a }) => {
+                        expanded_direct = Some((p, a));
+                        was_shortcut = true;
+                    }
+                    Some(SavedCmd::Shell { command: c, shell: sh }) => {
+                        expanded_shell = Some((c, sh));
+                        was_shortcut = true;
+                    }
+                    None if is_cmd_at_builtin(name) => {}
+                    None => {
+                        let saved = list_macro_names();
+                        let extra = if saved.is_empty() { String::new() } else { format!("; saved: {}", saved.join(", ")) };
+                        return err(
+                            id,
+                            &format!("unknown shortcut @{name} (built-in: @verify, @verify:fast, @test, @lint, @status, @diff, @log, @list, @drop:<name>{extra})"),
+                        );
+                    }
                 }
             }
         }
@@ -1895,10 +2248,27 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
             Some(p) => SavedCmd::Direct { program: p.to_string(), args: list.clone() },
             None => SavedCmd::Shell { command: cmdline.unwrap_or("").to_string(), shell: shell.to_string() },
         };
-        save_macro(s, saved);
-        format!("[qx] saved @{s}\n")
+        match save_macro(s, saved) {
+            SaveStatus::Persisted => format!("[qx] saved @{s} (persisted)\n"),
+            SaveStatus::SessionSecret => format!("[qx] saved @{s} (session only: secret detected, not persisted)\n"),
+            SaveStatus::SessionOnly(e) if e.is_empty() => format!("[qx] saved @{s}\n"),
+            SaveStatus::SessionOnly(e) => format!("[qx] saved @{s} (session only: could not persist: {e})\n"),
+        }
     } else {
         String::new()
+    };
+    let repeat_hint = if !inside_batch && save_name.is_none() && !was_shortcut && !background {
+        let key_text = serde_json::json!([
+            cwd.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
+            shell,
+            program,
+            list,
+            cmdline,
+        ])
+        .to_string();
+        note_repeat_hint(&key_text, guard_cmd)
+    } else {
+        None
     };
     // A repeat of a passing test/lint run in an unchanged tree is answered from memory. `mode: full` and a
     // custom `env` change what comes back, and a background call wants a job: none of them replay or record.
@@ -1913,7 +2283,10 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
         Some((dir, cmd)) => match crate::history::before(&dir, &cmd, flag_arg(args, &["fresh"])) {
             crate::history::Before::Replay(code, text) => {
                 let fault = code != 0 && client::current().exit_is_error();
-                let full_text = if saved_prefix.is_empty() { text } else { format!("{saved_prefix}{text}") };
+                let mut full_text = if saved_prefix.is_empty() { text } else { format!("{saved_prefix}{text}") };
+                if let Some(hint) = &repeat_hint {
+                    full_text.push_str(hint);
+                }
                 return (
                     tool_result(id, &full_text, fault, json!({"source": "replay", "exit_code": code})),
                     StepMeta::exit(code),
@@ -1947,6 +2320,7 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
             None
         },
         history,
+        repeat_hint,
     };
     let (program, cmdline) = (program.map(str::to_string), cmdline.map(str::to_string));
     let shell = shell.to_string();
@@ -2049,7 +2423,13 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
             } else {
                 format!("still running after {}; moved to background job {}", human(rec.started.elapsed()), rec.id())
             };
-            (running_reply(id, &rec, &headline), StepMeta::default())
+            let mut reply = running_reply(id, &rec, &headline);
+            if let Some(hint) = &ctx.repeat_hint {
+                if let Some(Value::String(t)) = reply.pointer_mut("/result/content/0/text") {
+                    t.push_str(hint);
+                }
+            }
+            (reply, StepMeta::default())
         }
     }
 }
@@ -2177,6 +2557,9 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
         text.push_str(&format!("[qx] redacted {redactions} secret(s)\n"));
     }
     text.push_str(&near);
+    if let Some(hint) = &ctx.repeat_hint {
+        text.push_str(hint);
+    }
     let mut meta = json!({
         "source": source,
         "exit_code": outcome.code,
@@ -2530,7 +2913,7 @@ mod tests {
     }
 
     fn render_text(label: &str, cwd: &std::path::Path, code: i32, so: &str, se: &str) -> String {
-        let ctx = RunCtx { label: label.into(), cwd: Some(cwd.to_path_buf()), full: false, guard_warning: None, cwd_note: None, history: None };
+        let ctx = RunCtx { label: label.into(), cwd: Some(cwd.to_path_buf()), full: false, guard_warning: None, cwd_note: None, history: None, repeat_hint: None };
         let out = exec::Outcome { code, stdout: so.into(), stderr: se.into(), elapsed: Duration::ZERO, timed_out: false, cut: false };
         let r = render(Some(json!(1)), out, "", &ctx, "");
         r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().to_string()
@@ -2947,7 +3330,7 @@ mod tests {
     #[test]
     fn cancelled_status_poll_stops_waiting_but_leaves_the_job_running() {
         let _server = server_lock();
-        let ctx = RunCtx { label: "t".into(), cwd: None, full: false, guard_warning: None, cwd_note: None, history: None };
+        let ctx = RunCtx { label: "t".into(), cwd: None, full: false, guard_warning: None, cwd_note: None, history: None, repeat_hint: None };
         let rec = spawn_runner(ctx, || {
             std::thread::sleep(Duration::from_millis(600));
             Err("finished".to_string())
@@ -2968,7 +3351,7 @@ mod tests {
     #[test]
     fn two_polls_of_one_job_both_get_the_result() {
         let _server = server_lock();
-        let ctx = RunCtx { label: "t".into(), cwd: None, full: false, guard_warning: None, cwd_note: None, history: None };
+        let ctx = RunCtx { label: "t".into(), cwd: None, full: false, guard_warning: None, cwd_note: None, history: None, repeat_hint: None };
         let rec = spawn_runner(ctx, || {
             std::thread::sleep(Duration::from_millis(300));
             Err("done".to_string())
@@ -3566,6 +3949,95 @@ mod tests {
         let req = json!({"method": "tools/call", "id": 9522, "params": {"name": "run", "arguments": {"cmds": ["echo ok"], "cwd": cwd}}});
         let logged = call_logged(&req, Some(json!(9522)));
         assert!(logged.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("ok"));
+
+        // `drop:` prefix is reserved so users cannot shadow `@drop:<name>`.
+        let bad_drop_save = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "echo hi", "save": "drop:x", "cwd": cwd}}}),
+            Some(json!(9523)),
+        );
+        assert_eq!(bad_drop_save.pointer("/result/isError"), Some(&json!(true)), "{bad_drop_save}");
+        assert!(!valid_macro_name("status") && !valid_macro_name("diff") && !valid_macro_name("log"));
+        assert!(!valid_macro_name("drop:foo") && !valid_macro_name("DROP:foo"));
+        assert_eq!(macro_ref(&format!("@drop:{}", "a".repeat(32))), Some(format!("drop:{}", "a".repeat(32)).as_str()));
+
+        // Persistent macro file write + reload + external delete + @drop:<name>.
+        let mf = d.join("macros.json");
+        let saved_ok = write_macros_file(
+            &mf,
+            &[MacroEntry {
+                name: "hello".into(),
+                cmd: SavedCmd::Shell { command: "echo persist".into(), shell: "auto".into() },
+                persisted: true,
+            }],
+        );
+        assert!(saved_ok.is_ok());
+        let mut st = MacroStore::default();
+        sync_macros(&mut st, Some(&mf));
+        assert_eq!(st.entries.len(), 1);
+        assert_eq!(st.entries[0].name, "hello");
+        // Non-string args in macros.json must skip the entry, not silently drop argv.
+        std::fs::write(&mf, r#"[{"name":"bad","kind":"direct","program":"rm","args":["-f",123]},{"name":"ok","kind":"direct","program":"echo","args":["hi"]}]"#).unwrap();
+        let (parsed, _) = read_macros_file(&mf).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "ok");
+        // Non-ASCII `@` shortcut must never panic.
+        assert_eq!(macro_ref("@aaa\u{1f980}"), None);
+        assert_eq!(macro_ref("@aa\u{00e9}\u{00e9}"), None);
+        // Oversized `@drop:...` fails cleanly instead of falling through to shell.
+        let big_drop = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": format!("@drop:{}", "a".repeat(40)), "cwd": cwd}}}),
+            Some(json!(9527)),
+        );
+        assert_eq!(big_drop.pointer("/result/isError"), Some(&json!(true)), "{big_drop}");
+        // `@drop:` inside `cmds` is rejected before running prior steps.
+        let marker = d.join("drop_side_effect.txt");
+        let drop_batch = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"cmds": [format!("echo x > \"{}\"", marker.display()), "@drop:nope"], "cwd": cwd}}}),
+            Some(json!(9528)),
+        );
+        assert_eq!(drop_batch.pointer("/result/isError"), Some(&json!(true)), "{drop_batch}");
+        assert!(!marker.exists(), "prior step ran before @drop rejection");
+        // External delete clears stale persisted entries.
+        std::fs::remove_file(&mf).unwrap();
+        sync_macros(&mut st, Some(&mf));
+        assert!(st.entries.is_empty(), "deleting macros file must clear cached entries");
+
+        // Repeat hint fires strictly once on 2nd run of >=60-char cmd, skips secrets.
+        let long_cmd = "echo this-is-a-long-command-line-that-exceeds-sixty-characters-easily";
+        assert!(note_repeat_hint("k-short", "echo short").is_none());
+        assert!(note_repeat_hint("k-long", long_cmd).is_none());
+        let h2 = note_repeat_hint("k-long", long_cmd).expect("second call triggers hint");
+        assert!(h2.contains("save:\"name\"") && h2.contains("@name"), "{h2}");
+        assert!(note_repeat_hint("k-long", long_cmd).is_none(), "third call must not spam hint");
+        let sec_cmd = format!("echo sk-proj-1234567890abcdefghijklmnopqrstuvwxyz {}", "x".repeat(40));
+        assert!(note_repeat_hint("k-sec", &sec_cmd).is_none());
+        assert!(note_repeat_hint("k-sec", &sec_cmd).is_none(), "must not nudge saving secret cmd");
+
+        // Case-insensitive built-in git verb lookup matches RESERVED_VERBS.
+        assert_eq!(builtin_git_verb("STATUS"), Some(("git", ["status", "-sb"].as_slice())));
+
+        // Built-in git verbs list in `@list`, reject `save`/`background`, and expand in `cmds`.
+        let lst_git = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@list", "cwd": cwd}}}),
+            Some(json!(9524)),
+        );
+        let lgtxt = lst_git.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(lgtxt.contains("@status") && lgtxt.contains("@diff") && lgtxt.contains("@log"), "{lgtxt}");
+        let bad_git_save = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@status", "save": "st", "cwd": cwd}}}),
+            Some(json!(9525)),
+        );
+        assert_eq!(bad_git_save.pointer("/result/isError"), Some(&json!(true)), "{bad_git_save}");
+        let exp = expand_item_to_args(&json!("@status"), &json!({"cwd": cwd}), &d).unwrap();
+        assert_eq!(exp.len(), 1);
+        assert_eq!(exp[0]["program"], "git");
+        assert_eq!(exp[0]["args"], json!(["status", "-sb"]));
+        // `@drop` on unknown saved macro returns error.
+        let drop_miss = call_tool(
+            &json!({"params": {"name": "run", "arguments": {"command": "@drop:nope", "cwd": cwd}}}),
+            Some(json!(9526)),
+        );
+        assert_eq!(drop_miss.pointer("/result/isError"), Some(&json!(true)), "{drop_miss}");
 
         let _ = std::fs::remove_dir_all(&d);
     }

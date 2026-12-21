@@ -60,8 +60,26 @@ pub fn enabled() -> bool {
         && !std::env::var("QX_STATS").is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0")
 }
 
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(base).join("qx"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_absolute())
+        {
+            return Some(PathBuf::from(xdg).join("qx"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(home).join(".local").join("share").join("qx"));
+        }
+    }
+    None
+}
+
 pub fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
+    let base = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty())?;
     Some(PathBuf::from(base).join("qx").join("stats.jsonl"))
 }
 

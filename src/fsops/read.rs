@@ -642,19 +642,21 @@ pub(super) fn push_clipped(out: &mut String, line: &str, max: usize) {
 }
 
 /// A grep hit shown within `max` characters: a long line is cut around the first match, not at its head,
-/// so the text that matched is in what the model sees.
-pub(super) fn clip_match(line: &str, max: usize, matcher: &Matcher) -> String {
+/// so the text that matched is in what the model sees. Returns `(text, clipped)`.
+pub(super) fn clip_match(line: &str, max: usize, matcher: &Matcher) -> (String, bool) {
     let mut out = String::with_capacity(line.len().min(max + 64));
     let before = matcher.find(line).map_or(0, |m| line[..m.start()].chars().count());
     let start = before.saturating_sub(max / 2);
     if start == 0 {
+        let len_before = out.len();
         push_clipped(&mut out, line, max);
-        return out;
+        let clipped = out.len() != len_before + line.len();
+        return (out, clipped);
     }
     let from = line.char_indices().nth(start).map_or(line.len(), |(i, _)| i);
     out.push_str("...");
     push_clipped(&mut out, &line[from..], max);
-    out
+    (out, true)
 }
 
 // --------------------------------------------------------------------- list
