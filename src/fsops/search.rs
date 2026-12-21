@@ -440,40 +440,95 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
             out.push_str(&format!(" ({cap} of {})", sf.total));
         }
         let kept = &sf.matches[..cap];
-        let lines = if before + after > 0 { context_lines(&sf.path, kept, before, after, max_line_chars) } else { HashMap::new() };
-        let mut next = 1usize; // the first line of this file not yet printed
-        for (i, m) in kept.iter().enumerate() {
-            let from = m.line.saturating_sub(before).max(next);
-            if !lines.is_empty() && from > next && next > 1 {
-                out.push_str("\n--");
+        if before + after == 0 {
+            // Without context lines, trim ASCII indentation (when the match does not touch it and the
+            // line has content left) and fold identical unclipped match lines within the file.
+            enum Row<'a> {
+                Folded(&'a str, Vec<usize>),
+                Single(&'a str, usize),
             }
-            for n in from..m.line {
-                if let Some(l) = lines.get(&n) {
+            let mut rows: Vec<Row<'_>> = Vec::new();
+            let mut idx: HashMap<&str, usize> = HashMap::new();
+            for m in kept {
+                let trimmed = m.text.trim_start_matches([' ', '\t']);
+                let t = if !m.hits_indent && !trimmed.is_empty() { trimmed } else { m.text.as_str() };
+                if m.clipped {
+                    rows.push(Row::Single(t, m.line));
+                    continue;
+                }
+                match idx.get(t) {
+                    Some(&g) => {
+                        if let Row::Folded(_, ref mut nums) = rows[g] {
+                            nums.push(m.line);
+                        }
+                    }
+                    None => {
+                        idx.insert(t, rows.len());
+                        rows.push(Row::Folded(t, vec![m.line]));
+                    }
+                }
+            }
+            for row in rows {
+                out.push('\n');
+                match row {
+                    Row::Single(text, n) => {
+                        push_usize(&mut out, n);
+                        out.push_str(": ");
+                        out.push_str(text);
+                        shown += 1;
+                    }
+                    Row::Folded(text, nums) => {
+                        for (k, &n) in nums.iter().enumerate() {
+                            if k > 0 {
+                                out.push(',');
+                            }
+                            push_usize(&mut out, n);
+                        }
+                        out.push_str(": ");
+                        out.push_str(text);
+                        if nums.len() > 1 {
+                            out.push_str(&format!(" (x{})", nums.len()));
+                        }
+                        shown += nums.len();
+                    }
+                }
+            }
+        } else {
+            let lines = context_lines(&sf.path, kept, before, after, max_line_chars);
+            let mut next = 1usize; // the first line of this file not yet printed
+            for (i, m) in kept.iter().enumerate() {
+                let from = m.line.saturating_sub(before).max(next);
+                if !lines.is_empty() && from > next && next > 1 {
+                    out.push_str("\n--");
+                }
+                for n in from..m.line {
+                    if let Some(l) = lines.get(&n) {
+                        out.push('\n');
+                        push_usize(&mut out, n);
+                        out.push_str("- ");
+                        push_clipped(&mut out, l, max_line_chars);
+                    }
+                }
+                out.push('\n');
+                push_usize(&mut out, m.line);
+                out.push_str(": ");
+                out.push_str(&m.text);
+                shown += 1;
+                next = m.line + 1;
+                let stop = kept.get(i + 1).map_or(usize::MAX, |n| n.line);
+                let last = (m.line + after).min(stop.saturating_sub(1));
+                let mut printed_to = next;
+                for n in next..=last {
+                    // Past the end of the file there is no line: the window simply has none.
+                    let Some(l) = lines.get(&n) else { break };
                     out.push('\n');
                     push_usize(&mut out, n);
                     out.push_str("- ");
                     push_clipped(&mut out, l, max_line_chars);
+                    printed_to = n + 1;
                 }
+                next = printed_to;
             }
-            out.push('\n');
-            push_usize(&mut out, m.line);
-            out.push_str(": ");
-            out.push_str(&m.text);
-            shown += 1;
-            next = m.line + 1;
-            let stop = kept.get(i + 1).map_or(usize::MAX, |n| n.line);
-            let last = (m.line + after).min(stop.saturating_sub(1));
-            let mut printed_to = next;
-            for n in next..=last {
-                // Past the end of the file there is no line: the window simply has none.
-                let Some(l) = lines.get(&n) else { break };
-                out.push('\n');
-                push_usize(&mut out, n);
-                out.push_str("- ");
-                push_clipped(&mut out, l, max_line_chars);
-                printed_to = n + 1;
-            }
-            next = printed_to;
         }
     }
     if total == 0 {
@@ -535,6 +590,15 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
 struct Match {
     line: usize,
     text: String,
+    clipped: bool,
+    hits_indent: bool,
+}
+
+fn make_match(line_no: usize, line: &str, max_line_chars: usize, matcher: &Matcher) -> Match {
+    let lead = line.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    let hits_indent = matcher.find(line).is_some_and(|m| m.start() < lead);
+    let (text, clipped) = clip_match(line, max_line_chars, matcher);
+    Match { line: line_no, text, clipped, hits_indent }
 }
 
 struct ScanFile {
@@ -746,7 +810,7 @@ fn scan_text(text: &str, matcher: &Matcher, fast: Option<&regex::Regex>, max_lin
                 }
                 sf.total += 1;
                 if sf.matches.len() < max_store {
-                    sf.matches.push(Match { line: idx + 1, text: clip_match(line, max_line_chars, matcher) });
+                    sf.matches.push(make_match(idx + 1, line, max_line_chars, matcher));
                 }
             }
         }
@@ -778,7 +842,7 @@ fn scan_buffer(text: &str, first_line: usize, re: &regex::Regex, matcher: &Match
         counted_to = ls;
         sf.total += 1;
         if sf.matches.len() < max_store {
-            sf.matches.push(Match { line: line_no, text: clip_match(line, max_line_chars, matcher) });
+            sf.matches.push(make_match(line_no, line, max_line_chars, matcher));
         }
     }
 }
@@ -925,7 +989,7 @@ fn scan_stream(path: &Path, matcher: &Matcher, fast: Option<&regex::Regex>, max_
         }
         sf.total += 1;
         if sf.matches.len() < max_store {
-            sf.matches.push(Match { line: idx, text: clip_match(line, max_line_chars, matcher) });
+            sf.matches.push(make_match(idx, line, max_line_chars, matcher));
         }
     }
 }
@@ -3504,6 +3568,41 @@ mod tests {
 
         // Only b.rs has 2 shown hunks, so there must be exactly 1 `--` separator (no stray `--` in capped files).
         assert_eq!(r.text.matches("\n--\n").count(), 1, "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_without_context_trims_indent_and_folds_duplicate_lines() {
+        let dir = tmp("grep-fold");
+        fs::write(
+            dir.join("dup.rs"),
+            "fn a() {\n        let x = needle();\n    let y = other();\n    let x = needle();\n}\n",
+        )
+        .unwrap();
+        let r = invoke(&dir, "grep", json!({"pattern": "needle"}));
+        assert!(!r.is_error, "{}", r.text);
+        assert_eq!(r.structured["count"], 2);
+        assert_eq!(r.structured["shown"], 2);
+        assert!(r.text.contains("2,4: let x = needle(); (x2)"), "{}", r.text);
+        assert!(!r.text.contains("        let x"), "{}", r.text);
+
+        // With context requested, original indentation and separate line rows are preserved.
+        let rc = invoke(&dir, "grep", json!({"pattern": "needle", "context": 1}));
+        assert!(rc.text.contains("2:         let x = needle();"), "{}", rc.text);
+        assert!(rc.text.contains("4:     let x = needle();"), "{}", rc.text);
+
+        // Clipped lines with identical windows must never falsely fold together.
+        let big1 = format!("A{}needle{}1\n", "x".repeat(2500), "y".repeat(2500));
+        let big2 = format!("B{}needle{}2\n", "x".repeat(2500), "y".repeat(2500));
+        fs::write(dir.join("long.txt"), format!("{big1}{big2}")).unwrap();
+        let rl = invoke(&dir, "grep", json!({"pattern": "needle", "path": "long.txt"}));
+        assert!(!rl.text.contains("(x2)"), "clipped lines falsely folded:\n{}", rl.text);
+        assert_eq!(rl.structured["shown"], 2);
+
+        // Matches touching leading whitespace preserve indentation.
+        fs::write(dir.join("ws.txt"), "    foo\n  foo\n").unwrap();
+        let rw = invoke(&dir, "grep", json!({"pattern": "^\\s+", "path": "ws.txt"}));
+        assert!(rw.text.contains("1:     foo") && rw.text.contains("2:   foo"), "{}", rw.text);
         let _ = fs::remove_dir_all(&dir);
     }
 }

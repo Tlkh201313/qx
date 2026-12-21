@@ -77,12 +77,18 @@ pub fn digest(label: &str, stdout: &str, stderr: &str, code: i32) -> Option<Dige
     let ((so, sd), (se, ed)) = (compact::settle_frames(stdout), compact::settle_frames(stderr));
     let (stdout, stderr) = (&*so, &*se);
     // `None` stderr: the digest leaves it alone, so it is shown compacted. Tests and builds merge it.
-    let (profile, out, err, omitted, clipped) = if is_git_status(&l) {
+    let (profile, out, err, omitted, clipped) = if is_git_status_short(&l) {
+        let (o, n) = git_status_short(stdout)?;
+        ("git-status", o, None, n, false)
+    } else if is_git_status(&l) {
         let (o, n) = git_status(stdout)?;
         ("git-status", o, None, n, false)
     } else if is_git_log(&l) {
         let (o, n) = git_log(stdout)?;
         ("git-log", o, None, n, false)
+    } else if is_git_stat(&l) {
+        let (o, n) = git_stat(stdout)?;
+        ("git-stat", o, None, n, false)
     } else if is_diff(&l) {
         // A diff that fits is shown with every hunk header, context, `+` and `-` line: without them the
         // hunk offsets no longer match what is shown. Only its file headers fold, which loses nothing,
@@ -304,12 +310,194 @@ fn git_sub(l: &str) -> Option<&str> {
     None
 }
 
+/// Words following git subcommand `sub` (skipping `-c`/`-C <value>`), stopping before `--`.
+fn git_args_after_sub<'a>(l: &'a str, sub: &str) -> Option<impl Iterator<Item = &'a str>> {
+    let mut w = words(l);
+    if w.next() != Some("git") {
+        return None;
+    }
+    while let Some(x) = w.next() {
+        if matches!(x, "-c" | "-C") {
+            w.next();
+        } else if !x.starts_with('-') {
+            return (x == sub).then(|| w.take_while(|a| *a != "--"));
+        }
+    }
+    None
+}
+
+/// Short-form status (`-s`, `--short`, `-sb`), excluding machine-readable `--porcelain` / `-z` / `--verbose`.
+fn is_git_status_short(l: &str) -> bool {
+    let Some(args) = git_args_after_sub(l, "status") else { return false };
+    let mut has_short = false;
+    for w in args {
+        if w.starts_with("--porcelain") || matches!(w, "-z" | "--null" | "-v" | "--verbose" | "--long") {
+            return false;
+        }
+        if w == "-s"
+            || w == "--short"
+            || (w.starts_with('-')
+                && !w.starts_with("--")
+                && w.len() > 2
+                && w[1..].bytes().all(|b| matches!(b, b's' | b'b'))
+                && w[1..].contains('s'))
+        {
+            has_short = true;
+        }
+    }
+    has_short
+}
+
 /// Long-form status only: `-s`, `--short` and `--porcelain` print ` M file` lines the digest has no section for.
 fn is_git_status(l: &str) -> bool {
     git_sub(l) == Some("status")
         && !words(l).any(|w| {
             w.starts_with("--short") || w.starts_with("--porcelain") || (!w.starts_with("--") && w.starts_with('-') && w.contains('s'))
         })
+}
+
+fn is_git_stat(l: &str) -> bool {
+    let Some(args) = git_args_after_sub(l, "diff").or_else(|| git_args_after_sub(l, "show")) else {
+        return false;
+    };
+    let mut has_stat = false;
+    for w in args {
+        if matches!(
+            w,
+            "--numstat" | "--shortstat" | "--name-only" | "--name-status" | "-p" | "--patch" | "-u" | "--raw" | "--summary" | "--compact-summary"
+        ) || w.starts_with("--format")
+            || w.starts_with("--pretty")
+            || w.starts_with("--unified")
+            || w.starts_with("-u") && w.len() > 2 && w[2..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        if w == "--stat" || w.starts_with("--stat=") {
+            has_stat = true;
+        }
+    }
+    has_stat
+}
+
+/// Lossless XY-code grouping for `git status -s` / `--short` / `-sb`. Returns `None` on any unexpected line.
+fn git_status_short(text: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut saw_header = false;
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if raw.starts_with("## ") {
+            if !entries.is_empty() || saw_header {
+                return None;
+            }
+            out.push_str(raw.trim_end());
+            out.push('\n');
+            saw_header = true;
+            continue;
+        }
+        let b = raw.as_bytes();
+        if b.len() < 4 || b[2] != b' ' {
+            return None;
+        }
+        let xy_ok = |c: u8| matches!(c, b' ' | b'M' | b'A' | b'D' | b'R' | b'C' | b'U' | b'T' | b'?' | b'!');
+        if !xy_ok(b[0]) || !xy_ok(b[1]) || (b[0] == b' ' && b[1] == b' ') {
+            return None;
+        }
+        entries.push((raw[..2].to_string(), raw[3..].to_string()));
+    }
+    if entries.is_empty() && !saw_header {
+        return None;
+    }
+    format_status_groups(entries, &mut out);
+    if out.is_empty() {
+        return None;
+    }
+    Some((out, 0))
+}
+
+/// Trims alignment padding around `|` in `git diff --stat` / `git show --stat` and condenses
+/// `git show --stat` commit headers using the same one-line format as `git_log`.
+fn git_stat(text: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut omitted = 0usize;
+    let mut stat_rows = 0usize;
+    let mut in_header = false;
+    let mut header_lines: Vec<&str> = Vec::new();
+    let flush_header = |hdr: &mut Vec<&str>, out: &mut String, omitted: &mut usize| -> Option<()> {
+        if hdr.is_empty() {
+            return Some(());
+        }
+        let joined = hdr.join("\n");
+        let (folded, n) = git_log(&joined)?;
+        out.push_str(&folded);
+        *omitted += n;
+        hdr.clear();
+        Some(())
+    };
+    for raw in text.lines() {
+        let t = raw.trim();
+        if t.is_empty() {
+            if in_header {
+                header_lines.push(raw);
+            }
+            continue;
+        }
+        if raw.starts_with("commit ") && stat_rows == 0 {
+            in_header = true;
+            header_lines.push(raw);
+            continue;
+        }
+        // Git indents commit body lines by 4 spaces and stat rows by 1 space; never parse body text as a stat row.
+        if !in_header || !raw.starts_with("    ") {
+            if let Some((left, right)) = raw.split_once(" | ") {
+                let path = left.strip_prefix(' ').unwrap_or(left).trim_end();
+                let rhs = right.trim();
+                let rhs_ok = rhs.starts_with("Bin ")
+                    || match rhs.split_once(' ') {
+                        Some((n, bars)) => {
+                            !n.is_empty()
+                                && n.bytes().all(|b| b.is_ascii_digit())
+                                && !bars.is_empty()
+                                && bars.bytes().all(|b| matches!(b, b'+' | b'-'))
+                        }
+                        None => !rhs.is_empty() && rhs.bytes().all(|b| b.is_ascii_digit()),
+                    };
+                if path.is_empty() || !rhs_ok {
+                    return None;
+                }
+                if in_header {
+                    flush_header(&mut header_lines, &mut out, &mut omitted)?;
+                    in_header = false;
+                }
+                out.push_str(path);
+                out.push_str(" | ");
+                out.push_str(rhs);
+                out.push('\n');
+                stat_rows += 1;
+                continue;
+            }
+        }
+        if stat_rows > 0
+            && t.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && t.contains(" file")
+            && t.contains(" changed")
+        {
+            out.push_str(t);
+            out.push('\n');
+            continue;
+        }
+        if in_header {
+            header_lines.push(raw);
+            continue;
+        }
+        return None;
+    }
+    if in_header || stat_rows == 0 {
+        return None;
+    }
+    Some((out, omitted))
 }
 
 /// Default `git log` only: any custom format or patch flag is left alone.
@@ -944,6 +1132,15 @@ fn git_status(text: &str) -> Option<(String, usize)> {
         out.push_str(&s);
         out.push('\n');
     }
+    format_status_groups(entries, &mut out);
+    if out.is_empty() {
+        return None;
+    }
+    Some((out, omitted))
+}
+
+/// Group `(XY, path)` entries by code onto ~200-char lines; renames and paths with spaces stay one per line.
+fn format_status_groups(entries: Vec<(String, String)>, out: &mut String) {
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for (code, path) in entries {
         match groups.iter().position(|(c, _)| *c == code) {
@@ -979,10 +1176,6 @@ fn git_status(text: &str) -> Option<(String, usize)> {
         out.push_str(&cur);
         out.push('\n');
     }
-    if out.is_empty() {
-        return None;
-    }
-    Some((out, omitted))
 }
 
 /// The name `diff --git a/X b/X` shows when both sides are the same path. `None` for quoted, prefixed
@@ -4093,5 +4286,104 @@ mod tests {
         assert!(d.stdout.contains(&format!("[qx] +{} more files with matches (cap reached)\n", 300 - named)), "{}", d.stdout);
         assert!(d.stdout.contains(&format!("[qx] match cap reached: {} matches not shown\n", 900 - shown)), "{}", d.stdout);
         assert!(d.stdout.lines().count() < 400, "{}", d.stdout.lines().count());
+    }
+
+    #[test]
+    fn git_status_short_groups_codes_and_skips_porcelain() {
+        let raw = "\
+## main...origin/main [ahead 1]
+ M src/a.rs
+ M src/b.rs
+ M src/c.rs
+ M src/d.rs
+?? docs/x.md
+?? docs/y.md
+?? docs/z.md
+M  src/staged.rs
+";
+        let d = digest("git status -sb", raw, "", 0).unwrap();
+        assert_eq!(d.profile, "git-status");
+        assert!(!d.lossy(), "grouping short status is lossless");
+        assert_eq!(
+            d.stdout,
+            "## main...origin/main [ahead 1]\n M src/a.rs src/b.rs src/c.rs src/d.rs\n?? docs/x.md docs/y.md docs/z.md\nM  src/staged.rs\n"
+        );
+        assert!(d.stdout.len() < raw.len());
+        // Machine-readable formats and unexpected lines are left untouched.
+        assert!(digest("git status --porcelain", raw, "", 0).is_none());
+        assert!(digest("git status -s -z", raw, "", 0).is_none());
+        assert!(digest("git status -s", "unexpected banner line\n", "", 0).is_none());
+        // Spaces and renames stay one per line.
+        let spaced = " M a.rs\n M b.rs\n M c.rs\n M d.rs\nR  old name.rs -> new name.rs\n";
+        let d2 = digest("git status --short", spaced, "", 0).unwrap();
+        assert!(d2.stdout.contains("R  old name.rs -> new name.rs\n"), "{}", d2.stdout);
+    }
+
+    #[test]
+    fn git_stat_trims_padding_and_folds_show_header() {
+        let raw = "\
+ crates/api/src/very_long_filename_one.rs       | 12 +++++++-----
+ crates/api/src/two.rs                          |  4 ++--
+ crates/api/src/three.rs                        |  2 +-
+ 3 files changed, 10 insertions(+), 8 deletions(-)
+";
+        let d = digest("git diff --stat", raw, "", 0).unwrap();
+        assert_eq!(d.profile, "git-stat");
+        assert!(!d.lossy(), "padding trim loses no content");
+        assert_eq!(
+            d.stdout,
+            "crates/api/src/very_long_filename_one.rs | 12 +++++++-----\ncrates/api/src/two.rs | 4 ++--\ncrates/api/src/three.rs | 2 +-\n3 files changed, 10 insertions(+), 8 deletions(-)\n"
+        );
+        let show = "\
+commit abcdef1234567890abcdef1234567890abcdef12 (HEAD -> main)
+Author: Alice <alice@example.com>
+Date:   Tue Oct 14 12:00:00 2026 +0000
+
+    fix: tighten parser
+
+    Extra body line one.
+    Extra body line two.
+
+ src/long_module_name_here.rs   | 8 ++++----
+ src/other.rs                   | 2 +-
+ 2 files changed, 5 insertions(+), 5 deletions(-)
+";
+        let ds = digest("git show HEAD --stat", show, "", 0).unwrap();
+        assert_eq!(ds.profile, "git-stat");
+        assert!(ds.lossy(), "condensed commit header/body must spool");
+        assert!(ds.stdout.starts_with("abcdef1 fix: tighten parser (Alice, Oct 14 2026) (HEAD -> main) [+2 body lines]\n"), "{}", ds.stdout);
+        assert!(ds.stdout.contains("src/long_module_name_here.rs | 8 ++++----\n"), "{}", ds.stdout);
+        // Combined --stat -p or unexpected lines are left alone.
+        assert!(digest("git diff --stat -p", raw, "", 0).is_none());
+        assert!(digest("git diff --stat", "not a stat output\n", "", 0).is_none());
+        // Commit body lines containing ` | ` must not be misparsed as file stat rows.
+        let body_pipe = "\
+commit abcdef1234567890abcdef1234567890abcdef12
+Author: Alice <alice@example.com>
+Date:   Tue Oct 14 12:00:00 2026 +0000
+
+    feat: notes
+
+    endpoint | 12 ms
+    Notes: | 0 errors
+
+ src/long_module_name_here.rs   | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+";
+        let db = digest("git show HEAD --stat", body_pipe, "", 0).unwrap();
+        assert!(db.stdout.starts_with("abcdef1 feat: notes (Alice, Oct 14 2026) [+2 body lines]\n"), "{}", db.stdout);
+        assert!(!db.stdout.contains("endpoint | 12 ms"), "{}", db.stdout);
+        // `-C status` must not confuse subcommand scanning; duplicate `## ` rejected.
+        assert!(is_git_status_short("git -c color.ui=false -C status status -sb"));
+        assert!(!is_git_status_short("git status -- -s"));
+        assert!(digest("git status -sb", "## a\n## b\n", "", 0).is_none());
+        // Trailing filename spaces in short status and leading filename spaces in stat stay intact.
+        let trailing = " M a.rs \n M b.rs \n M c.rs \n M d.rs \n";
+        let (ts, _) = git_status_short(trailing).unwrap();
+        assert!(ts.contains("a.rs \n"), "{ts:?}");
+        assert!(digest("git status -s", trailing, "", 0).is_none(), "no saving when unjoinable");
+        let leading = "  lead.rs                     | 4 ++--\n  other.rs                    | 2 +-\n 2 files changed, 3 insertions(+), 3 deletions(-)\n";
+        let dl = digest("git diff --stat", leading, "", 0).unwrap();
+        assert!(dl.stdout.starts_with(" lead.rs | 4 ++--\n"), "{:?}", dl.stdout);
     }
 }
