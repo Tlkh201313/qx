@@ -1152,11 +1152,6 @@ pub(crate) fn is_powershell_line(s: &str) -> bool {
 pub(crate) fn pick_shell(s: &str) -> &'static str {
     let v = Scan::of(s);
     let code = v.code.as_str();
-    // A line carried on with `\`, and the `//c` that Git Bash hands to a Windows program as `/c`.
-    let msys_switch = |w: &str| w.strip_prefix("//").is_some_and(|f| f.starts_with(|c: char| c.is_ascii_alphabetic()) && !f.contains('/'));
-    if code.contains(" \\\n") || code.split_whitespace().any(msys_switch) {
-        return "bash";
-    }
     let chained = code.contains("&&") || code.contains("||");
     if powershell_syntax(&v) {
         return "powershell";
@@ -1164,6 +1159,15 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
     // `ls -Force | select -first 3`: PowerShell parameters, whatever the first word looks like.
     if ps_style_flags(code) && !chained {
         return "powershell";
+    }
+    // `cmd //c` is how Git Bash is told to hand `/c` to cmd. Not any `//word`: `cscript //nologo` is Windows' own.
+    let msys_cmd = segments(code).iter().any(|seg| {
+        let mut words = seg.split_whitespace();
+        words.next().is_some_and(|w| ["cmd", "cmd.exe"].iter().any(|c| w.eq_ignore_ascii_case(c))) && words.next().is_some_and(|w| w.starts_with("//"))
+    });
+    // A line carried on with `\`.
+    if msys_cmd || code.contains(" \\\n") {
+        return "bash";
     }
     if posix_syntax(s, &v) || missing_posix_tool(code) || posix_tool_backslash_glob(code) || bash_invocation(s) {
         return "bash";
@@ -1456,18 +1460,25 @@ struct Buf {
 }
 
 /// `capture_from_cap` for a stream that may have gone elsewhere: that one is empty and already done.
-fn capture(pipe: Option<PipeEnd>, cap: usize) -> (std::sync::Arc<Capture>, mpsc::Receiver<PipeEnd>) {
+fn capture(pipe: Option<PipeEnd>, cap: usize, lines: Option<usize>) -> (std::sync::Arc<Capture>, mpsc::Receiver<PipeEnd>) {
     match pipe {
-        Some(p) => capture_from_cap(p, cap),
+        Some(p) => capture_lines(p, cap, lines.unwrap_or(usize::MAX)),
         None => (std::sync::Arc::new(Capture::new()), mpsc::channel().1),
     }
 }
 
 /// Read `r` on a thread of its own. The receiver gets `r` back when the reading ends, so the pipe
 /// stays open until the caller drops it (or hands it on, see `release_reader`).
-fn capture_from_cap<R: Read + Send + 'static>(
+#[cfg(test)]
+fn capture_from_cap<R: Read + Send + 'static>(r: R, cap: usize) -> (std::sync::Arc<Capture>, mpsc::Receiver<R>) {
+    capture_lines(r, cap, usize::MAX)
+}
+
+/// `capture_from_cap` that keeps the first `lines` only and then closes `r`, which nobody gets back.
+fn capture_lines<R: Read + Send + 'static>(
     mut r: R,
     cap: usize,
+    mut lines: usize,
 ) -> (std::sync::Arc<Capture>, mpsc::Receiver<R>) {
     let sink = std::sync::Arc::new(Capture::new());
     let shared = sink.clone();
@@ -1482,7 +1493,16 @@ fn capture_from_cap<R: Read + Send + 'static>(
             }
             match r.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => {
+                Ok(mut n) => {
+                    if lines < usize::MAX {
+                        for (i, _) in chunk[..n].iter().enumerate().filter(|(_, c)| **c == b'\n') {
+                            lines -= 1;
+                            if lines == 0 {
+                                n = i + 1;
+                                break;
+                            }
+                        }
+                    }
                     let Ok(mut b) = shared.data.lock() else {
                         break;
                     };
@@ -1499,6 +1519,9 @@ fn capture_from_cap<R: Read + Send + 'static>(
                         }
                         b.tail.drain(..excess);
                         b.dropped += excess;
+                    }
+                    if lines == 0 {
+                        return;
                     }
                 }
                 Err(_) => break,
@@ -2130,153 +2153,19 @@ pub fn run_io(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Resul
 
 /// `run_io` for a stage another one reads: its stdout comes back apart from the `Outcome`, as the
 /// bytes the program wrote. `None` when they passed `PIPE_CAP`: half a stream must not pass for all of it.
-pub fn run_piped(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Result<(Outcome, Option<Vec<u8>>)> {
+/// With `lines` it is `cmd | head -n <lines>`: the pipe closes after that many. As in a shell, the program
+/// then ends at its next write, and one that has other work left finishes it.
+pub fn run_piped(cmd: Command, io: Io, lines: Option<usize>, timeout: Option<Duration>) -> std::io::Result<(Outcome, Option<Vec<u8>>)> {
     let begun = Instant::now();
     let started = start(cmd, io)?;
-    let (o, bytes, cut) = collect_bytes(started, PIPE_CAP, timeout.map(|t| t.saturating_sub(begun.elapsed())), begun)?;
+    let (o, bytes, cut) = collect_bytes(started, PIPE_CAP, lines, timeout.map(|t| t.saturating_sub(begun.elapsed())), begun)?;
     Ok((o, (!cut).then_some(bytes)))
-}
-
-/// `<cmd> | head -n <max_lines>` without a shell or `head.exe`: read stdout until `max_lines` newlines
-/// arrive, then close the pipe. As in a shell, the producer ends at its next write, and one that has
-/// other work left finishes it. The lines come back apart from the `Outcome`, at most `cap` bytes.
-pub fn run_captured_head(
-    cmd: Command,
-    max_lines: usize,
-    cap: usize,
-    stdin: Option<Vec<u8>>,
-    err: ErrTo,
-    timeout: Option<Duration>,
-) -> std::io::Result<(Outcome, Vec<u8>)> {
-    use std::io::{BufRead, Read};
-    let begun = Instant::now();
-    let Started { mut child, job, out, err } = start(cmd, Io { stdin, out: OutTo::Capture, err })?;
-    let out = out.expect("stdout captured");
-    #[cfg(windows)]
-    let out_raw = (*out).as_raw_handle();
-    let err_cap = err.map(|err| {
-        #[cfg(windows)]
-        let raw = (*err).as_raw_handle();
-        let (sink, done) = capture_from_cap(err, CAPTURE_CAP);
-        #[cfg(windows)]
-        {
-            (sink, done, raw)
-        }
-        #[cfg(not(windows))]
-        {
-            (sink, done)
-        }
-    });
-    let out_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let out_stop_r = out_stop.clone();
-    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool, PipeEnd)>();
-    std::thread::spawn(move || {
-        let mut reader = std::io::BufReader::new(out.take(cap as u64 + 1));
-        let mut buf = Vec::new();
-        let mut line = Vec::new();
-        let mut lines = 0usize;
-        let mut cut = false;
-        while lines < max_lines && !out_stop_r.load(std::sync::atomic::Ordering::Relaxed) {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let room = cap.saturating_sub(buf.len());
-                    if line.len() > room {
-                        buf.extend_from_slice(&line[..room]);
-                        cut = true;
-                        break;
-                    }
-                    buf.extend_from_slice(&line);
-                    lines += 1;
-                }
-            }
-        }
-        let raw_out = reader.into_inner().into_inner();
-        let _ = out_tx.send((buf, cut, raw_out));
-    });
-
-    let deadline = timeout.map(|t| begun + t);
-    let mut timed_out = false;
-    let mut so = Vec::new();
-    let mut so_cut = false;
-    loop {
-        if let Ok((bytes, cut, raw_out)) = out_rx.try_recv() {
-            drop(raw_out); // the producer's next write fails
-            so = bytes;
-            so_cut = cut;
-            let (_, to) = wait_or_kill(&mut child, job, deadline.map(|d| d.saturating_duration_since(Instant::now())))?;
-            timed_out |= to;
-            break;
-        }
-        if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
-            timed_out = true;
-            out_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = wait_or_kill(&mut child, job, Some(Duration::ZERO));
-            match out_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((bytes, cut, raw_out)) => {
-                    drop(raw_out);
-                    so = bytes;
-                    so_cut = cut;
-                }
-                Err(_) => {
-                    #[cfg(windows)]
-                    {
-                        #[link(name = "kernel32")]
-                        extern "system" {
-                            fn CancelIoEx(file: *mut std::ffi::c_void, overlapped: *mut std::ffi::c_void) -> i32;
-                        }
-                        for _ in 0..20 {
-                            // SAFETY: reader owns `out_raw` until sent on `out_tx`.
-                            unsafe { CancelIoEx(out_raw, std::ptr::null_mut()) };
-                            if let Ok((bytes, cut, raw_out)) = out_rx.recv_timeout(Duration::from_millis(5)) {
-                                so = bytes;
-                                so_cut = cut;
-                                orphans::adopt(raw_out);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(4));
-    }
-
-    let mut stderr = String::new();
-    let mut se_cut = false;
-    if let Some(ec) = err_cap {
-        let drain = Instant::now() + Duration::from_millis(150);
-        #[cfg(windows)]
-        let (sink, done, raw) = ec;
-        #[cfg(not(windows))]
-        let (sink, done) = ec;
-        let end = done.recv_timeout(drain.saturating_duration_since(Instant::now()));
-        #[cfg(windows)]
-        if matches!(end, Err(mpsc::RecvTimeoutError::Timeout)) {
-            release_reader(&sink, &done, raw);
-        }
-        drop(end);
-        let (se, cut) = snapshot(&sink);
-        stderr = decode_output(se);
-        se_cut = cut;
-    }
-    let out = Outcome {
-        code: if timed_out { 124 } else { 0 },
-        stdout: String::new(),
-        stderr,
-        elapsed: begun.elapsed(),
-        timed_out,
-        cut: so_cut || se_cut,
-    };
-    Ok((out, so))
 }
 
 /// Capture a started child's output until it exits, the timeout passes or the call is cancelled.
 /// A stream that went elsewhere reads as empty.
 fn collect(started: Started, timeout: Option<Duration>, start: Instant) -> std::io::Result<Outcome> {
-    let (mut o, bytes, cut) = collect_bytes(started, CAPTURE_CAP, timeout, start)?;
+    let (mut o, bytes, cut) = collect_bytes(started, CAPTURE_CAP, None, timeout, start)?;
     o.stdout = decode_output(bytes);
     if cut {
         o.stdout.push_str(&cut_note("stdout"));
@@ -2285,10 +2174,12 @@ fn collect(started: Started, timeout: Option<Duration>, start: Instant) -> std::
     Ok(o)
 }
 
-/// `collect` with up to `cap` bytes of stdout left as they came, and whether that dropped any.
+/// `collect` with up to `cap` bytes of stdout, or its first `lines`, left as they came, and whether the cap
+/// dropped any.
 fn collect_bytes(
     started: Started,
     cap: usize,
+    lines: Option<usize>,
     timeout: Option<Duration>,
     start: Instant,
 ) -> std::io::Result<(Outcome, Vec<u8>, bool)> {
@@ -2298,8 +2189,8 @@ fn collect_bytes(
         let raw = |p: &Option<PipeEnd>| p.as_ref().map(|p| (**p).as_raw_handle());
         (raw(&out), raw(&err))
     };
-    let (out_sink, out_done) = capture(out, cap);
-    let (err_sink, err_done) = capture(err, CAPTURE_CAP);
+    let (out_sink, out_done) = capture(out, cap, lines);
+    let (err_sink, err_done) = capture(err, CAPTURE_CAP, None);
     PROGRESS_SLOT.with(|p| {
         if let Some(slot) = p.borrow().as_ref() {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -2633,7 +2524,7 @@ pub fn run_chain(cmds: Vec<Command>, err: ErrTo, timeout: Option<Duration>) -> s
 pub fn run_chain_piped(cmds: Vec<Command>, err: ErrTo, timeout: Option<Duration>) -> std::io::Result<(Outcome, Option<Vec<u8>>)> {
     let mut all = Some(Vec::new());
     let out = chain(cmds, timeout, |cmd, left| {
-        let (o, bytes) = run_piped(cmd, Io { err, ..Io::default() }, left)?;
+        let (o, bytes) = run_piped(cmd, Io { err, ..Io::default() }, None, left)?;
         all = all.take().zip(bytes).map(|(mut all, bytes)| {
             all.extend(bytes);
             all
@@ -3061,7 +2952,8 @@ mod tests {
         assert_eq!((o.code, o.stderr.as_str()), (5, ""));
         let o = run_io(python(), io(ErrTo::Null), Some(Duration::from_secs(60))).unwrap();
         assert_eq!((o.stdout.lines().count(), o.stderr.as_str()), (3, ""));
-        let (_, lines) = run_captured_head(python(), 2, CAPTURE_CAP, Some(script.as_bytes().to_vec()), ErrTo::Merged, Some(Duration::from_secs(60))).unwrap();
+        let io = Io { stdin: Some(script.as_bytes().to_vec()), err: ErrTo::Merged, ..Io::default() };
+        let lines = run_piped(python(), io, Some(2), Some(Duration::from_secs(60))).unwrap().1.unwrap();
         assert_eq!(decode_output(lines).replace("\r\n", "\n"), "out 0\nerr 0\n");
     }
 
@@ -3375,8 +3267,17 @@ mod tests {
 
     #[test]
     fn what_only_bash_can_read_goes_to_bash() {
-        for line in ["python a.py x \\\n  y", "cmd //c \"echo hi\"", "tasklist //FI \"PID eq 4\""] {
+        for line in ["python a.py x \\\n  y", "cmd //c \"echo hi\""] {
             assert_eq!(pick_shell(line), "bash", "{line}");
+        }
+        for (line, shell) in [
+            ("set Q=5&& cscript //nologo n.vbs", "cmd"),
+            ("cscript //nologo %TEMP%\\n.vbs", "cmd"),
+            ("$x = 1; cscript //nologo n.vbs", "powershell"),
+            ("& cscript //nologo n.vbs", "powershell"),
+            ("Write-Output C:\\ \\\nWrite-Output b", "powershell"),
+        ] {
+            assert_eq!(pick_shell(line), shell, "{line}");
         }
         assert_eq!(pick_shell("dir \\\\server\\share"), "cmd");
         if resolve::git_bash().is_some() {
@@ -3389,9 +3290,9 @@ mod tests {
     #[test]
     fn a_piped_stream_over_the_limit_is_refused_not_cut() {
         let print = |n: usize| build_command("python", &["-c".into(), format!("print('x' * {n})")]).unwrap();
-        let (o, bytes) = run_piped(print(17 << 20), Io::default(), None).unwrap();
+        let (o, bytes) = run_piped(print(17 << 20), Io::default(), None, None).unwrap();
         assert_eq!((o.code, bytes.map(|b| b.iter().filter(|&&c| c == b'x').count())), (0, Some(17 << 20)));
-        let (o, bytes, cut) = collect_bytes(start(print(4096), Io::default()).unwrap(), 1024, None, Instant::now()).unwrap();
+        let (o, bytes, cut) = collect_bytes(start(print(4096), Io::default()).unwrap(), 1024, None, None, Instant::now()).unwrap();
         assert!(cut && o.stdout.is_empty() && bytes.len() < 4096);
     }
 

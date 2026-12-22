@@ -1058,7 +1058,6 @@ impl Piped {
 fn reads_bytes(program: &str, args: &[String]) -> bool {
     let short = |of: &[char]| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(of));
     match program.to_ascii_lowercase().as_str() {
-        "cat" => true,
         "wc" => short(&['c', 'm']) || args.iter().any(|a| a == "--bytes" || a == "--chars") || !args.iter().any(|a| a.starts_with('-')),
         "head" | "tail" | "cut" => short(&['c', 'b']) || args.iter().any(|a| a.starts_with("--bytes")),
         _ => false,
@@ -1268,8 +1267,8 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
         // `<external> | head -N` (`git log | head -20`) reads no more than that.
         let reader = match &step.stages[1..] {
             [] => Reader::Reply,
-            [st, rest @ ..] => match builtin::head_line_limit(&st.program, &st.plain_args()) {
-                Some(n) if n > 0 => Reader::Head { lines: n, last: rest.is_empty() },
+            [st, ..] => match builtin::head_line_limit(&st.program, &st.plain_args()) {
+                Some(n) if n > 0 => Reader::Head(n),
                 _ => Reader::Stage,
             },
         };
@@ -1347,13 +1346,19 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                 let writer = &step.stages[i - 1];
                 drop_cr(&writer.program, &writer.plain_args(), &mut pipe);
                 let st_args = st.plain_args();
+                if st.program.eq_ignore_ascii_case("cat") && (st_args.is_empty() || st_args == ["-"]) {
+                    stage_code = 0;
+                    continue; // hands on what it was given
+                }
                 let mut st_envs = Vec::with_capacity(ctx.base_envs.len() + st.envs.len());
                 st_envs.extend(ctx.base_envs.iter().cloned());
                 st_envs.extend(st.envs.iter().cloned());
 
                 let filter = || builtin::is_filter_name(&st.program).then(|| builtin::try_filter(&st.program, &st_args, &pipe.text(), &st_envs)).flatten();
                 let start_real = || stage_command(&st.program, &st_args, cur_cwd.as_deref(), &st_envs, plan.dialect);
-                let real = (pipe.is_binary() && reads_bytes(&st.program, &st_args)).then(|| start_real().ok()).flatten();
+                // `cat latin.txt | sort | wc -c`: `sort` too has to hand on what it was given.
+                let counted = || step.stages[i..].iter().any(|s| reads_bytes(&s.program, &s.plain_args()));
+                let real = (pipe.is_binary() && counted()).then(|| start_real().ok()).flatten();
                 let in_process = if real.is_none() { filter() } else { None };
                 let (f_out, passed) = if let Some(b) = in_process {
                     let mut o = exec::Outcome::from(b);
@@ -1379,7 +1384,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                             (o, Some(Piped::Text(text)))
                         })
                     } else {
-                        exec::run_piped(cmd, io, rem).map(|(o, bytes)| (o, bytes.map(Piped::Bytes)))
+                        exec::run_piped(cmd, io, None, rem).map(|(o, bytes)| (o, bytes.map(Piped::Bytes)))
                     };
                     match ran {
                         Ok(r) => r,
@@ -1436,8 +1441,8 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
 #[derive(Clone, Copy, PartialEq)]
 enum Reader {
     Reply,
-    /// `| head -N`, which the stage's own reader does; `last` when the reply gets the lines.
-    Head { lines: usize, last: bool },
+    /// `| head -N`, which the stage's own reader does.
+    Head(usize),
     Stage,
 }
 
@@ -1532,11 +1537,13 @@ fn run_stage0(
         None => None,
     };
     let stdin = stage.stdin.clone().map(String::into_bytes);
-    if let Reader::Head { lines, last } = reader {
-        let cap = if last { exec::CAPTURE_CAP } else { exec::PIPE_CAP };
-        return exec::run_captured_head(cmd, lines, cap, stdin, stage.stderr, remaining).map_or_else(started, |(out, bytes)| {
-            let pipe = (last || !out.cut).then_some(Piped::Bytes(bytes));
-            Stage0Result::Done { out, external: true, pipe, next: 2 }
+    if let Reader::Head(lines) = reader {
+        let io = exec::Io { stdin, err: stage.stderr, ..exec::Io::default() };
+        return exec::run_piped(cmd, io, Some(lines), remaining).map_or_else(started, |(mut out, bytes)| {
+            if !out.timed_out {
+                out.code = 0; // `head`'s
+            }
+            Stage0Result::Done { out, external: true, pipe: bytes.map(Piped::Bytes), next: 2 }
         });
     }
     let out = match &stage.stdout {
@@ -1549,7 +1556,7 @@ fn run_stage0(
     };
     let io = exec::Io { stdin, out, err: stage.stderr };
     if reader == Reader::Stage {
-        return exec::run_piped(cmd, io, remaining).map_or_else(started, piped);
+        return exec::run_piped(cmd, io, None, remaining).map_or_else(started, piped);
     }
     match exec::run_io(cmd, io, remaining) {
         Ok(out) => done(out, true),
@@ -1907,6 +1914,8 @@ mod tests {
         for (line, want) in [
             ("cat latin.txt | wc -c", "16"),
             ("python raw.py latin.txt | wc -c", "16"),
+            ("cat latin.txt | sort | cat | wc -c", "16"),
+            ("cat latin.txt | grep caf | wc -c", "14"),
             ("python raw.py latin.txt | wc -l", "3"),
             ("cat nul.txt | wc -c", "5"),
             // Git's sed and grep drop the CR; `cat` keeps it.
@@ -1941,9 +1950,20 @@ mod tests {
         assert_eq!((o.code, o.stdout.replace("\r\n", "\n").as_str()), (0, "1\n2\nlate.out\n"), "{}", o.stderr);
         let (o, _) = run_in("python yes.py | head -3 | wc -l", &d).unwrap();
         assert_eq!((o.code, o.stdout.trim()), (0, "3"));
+        // Much on stderr is not too much in the pipe.
+        fs::write(d.join("loud.py"), "import sys\nprint('a\\nb\\nc')\nsys.stderr.write('e' * 18000000)\n").unwrap();
+        let (o, _) = run_in("python loud.py | head -2 | wc -l", &d).unwrap();
+        assert_eq!((o.code, o.stdout.trim()), (0, "2"));
         // Stopped in the first stage: its lines are not the pipeline's result, and the reply says so.
         let ctx = RunContext { shell: "auto", base_envs: &[], base_cwd: Some(&d), hard: Some(Duration::from_secs(1)), acquire_slot: None };
         fs::write(d.join("hang.py"), "import time\nprint('raw', flush=True); time.sleep(30)\n").unwrap();
+        // The lines `head` has are there to see while the program runs on.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        exec::set_progress_slot(Some(slot.clone()));
+        let (o, _) = try_run("python hang.py | head -1", &ctx).unwrap().unwrap();
+        exec::set_progress_slot(None);
+        assert_eq!((o.code, o.stdout.trim()), (124, "raw"));
+        assert!(slot.lock().unwrap().is_some());
         let (o, _) = try_run("python hang.py | wc -l", &ctx).unwrap().unwrap();
         assert_eq!((o.code, o.stdout.trim()), (124, "raw"));
         assert!(o.stderr.contains("this is what python wrote, not the result"), "{}", o.stderr);
