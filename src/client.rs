@@ -277,7 +277,9 @@ impl Client {
         // 7 s on a permission prompt and wanted a prior Read.
         let replaced = self.natives(&[Native::Shell, Native::Read, Native::Write, Native::Edit, Native::Glob, Native::Grep]);
         let cwd = match project {
-            None => "Pass `cwd`, or set a default once with `@cd <dir>` (relative fs writes still need `cwd`). ".to_string(),
+            None => "Pass `cwd` (qx is not told your workspace) and write paths relative to it; `@cd <dir>` sets a \
+                     default once (relative fs writes still need `cwd`). "
+                .to_string(),
             Some(p) => {
                 // A long path would push the text past the clients' cap.
                 let path = p.display().to_string();
@@ -288,13 +290,14 @@ impl Client {
                 )
             }
         };
+        // Calling `program` + `args` the fastest made models wrap every line in `pwsh -NoProfile -Command`.
         format!(
-            "qx replaces {replaced} for this session. Call {} for every command \
-             (shell lines and pipes work; `program` + `args` is fastest; a script that counts or filters \
-             big data is `python -c`/`node -e` printing only the answer; default `mode: \"compact\"`) \
-             and {} for files (`op=read|write|edit|glob|grep|list|stat|image`; batch with \
-             `ops`/`paths`/`edits`). Images via `op=image` (or `read` on PNG/JPEG/WebP) save vision \
-             tokens (auto-stub unchanged, 1024px default, `paths` contact sheet, `crop`/`detail=\"full\"`). \
+            "qx replaces {replaced} for this session. Call {} for every command: the plain line in \
+             `command`, like `python tools/x.py in.txt` (pipes, chains work). qx picks the shell, compacts output and \
+             shows a failing exit code, so add no `pwsh -Command`, path variables, `Out-String` or exit echo \
+             (`program` + `args` is for inline code: `python` `-c`). Call {} for files \
+             (`op=read|write|edit|glob|grep|list|stat|image`; batch with `ops`/`paths`/`edits`). \
+             `op=image` saves vision tokens (`paths` contact sheet, `crop`/`detail=\"full\"`). \
              {cwd}Long commands become a background job (`job`, `wait_ms`, `kill`). \
              A non-zero exit is a result. For PDFs or sandbox escalation only, fall back to {shell}/{read}.",
             self.tool_id("run"),
@@ -475,7 +478,7 @@ mod tests {
         let long = std::path::PathBuf::from(format!("/{}", "x".repeat(299)));
         let t = Client::ClaudeCode.instructions(Some(&long));
         assert!(t.contains("work in the project folder;") && !t.contains("xxxx") && t.len() < 1024, "{t}");
-        assert!(Client::ClaudeCode.instructions(None).contains("Pass `cwd`, or set a default once with `@cd <dir>` (relative fs writes still need `cwd`). "));
+        assert!(Client::ClaudeCode.instructions(None).contains("Pass `cwd` (qx is not told your workspace) and write paths relative to it; `@cd <dir>` sets a default once (relative fs writes still need `cwd`). "));
     }
 
     #[test]

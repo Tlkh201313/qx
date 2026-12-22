@@ -447,7 +447,9 @@ Flags: `--max-lines`, `--head`, `--tail`, `--timeout SECS`, `--cwd DIR`,
 the line, judged on the text outside quotes: PowerShell for `$x = 1`, `[T]::Method()`, `try { }`, `& $exe`, `@'…'@`
 and `Verb-Noun` cmdlets (no profile, UTF-8 output, exit code preserved); Git Bash
 when a pipeline or redirect runs a POSIX utility (`ls cat head tail wc grep sed awk
-uniq xargs …`; not `find` or `sort`, which Windows has too); otherwise cmd. A cmd
+uniq xargs …`), or when `find` or `sort` has options only the POSIX tool knows (`find . -name x`, `sort -k2`)
+and Bash can start every program on the line; otherwise cmd. `find /c`, `sort /r` and `timeout /t` get the Windows
+tool even when Git's come first on PATH. A PowerShell line also finds Git's tools (`| tail -3`), last on PATH. A cmd
 line over 8,000 characters fails with a message naming the limit. PowerShell 5.1 has no
 `&&`/`||`, so those stay on cmd.
 
@@ -675,8 +677,8 @@ right away returns the text too. Each agent, subagents included, keeps its own m
 
 | field | meaning |
 |---|---|
-| `program` + `args` | direct exec, fastest |
-| `command` | full shell line for pipes / redirects / `&&` |
+| `command` | the plain line, as typed in a terminal; pipes, redirects and `&&` work |
+| `program` + `args` | direct exec, for inline code (`python`, `-c`, code). A shell as `program` beside a `command` means `shell` |
 | `shell` | `auto` (default), `cmd`, `bash`, `powershell` |
 | `cwd` | working directory; leave out for the default folder (above) |
 | `timeout_ms` | default 120000, 1000 to 3600000; the call answers after 270000 at most (100000 under Claude Code, which would otherwise move the call into a task of its own at 120 s): then a running command becomes a background job |
@@ -698,8 +700,8 @@ Any other key is an error that lists the valid ones (a typo such as `cwdd` would
 | `grep` | `pattern`, `path?`, `include?`, `ignore_case?` | regex (`literal?` for text), grouped by file as `N: text`; `all?` also searches node_modules/target/build/dist/vendor and, in a git repo, the folders git ignores (the reply names what it skipped); an option no `fs` operation reads is named in an `ignored (not fs options)` line; scans files in parallel |
 | `list` / `stat` | `path?` | directory entries / one path's type, size, mtime |
 
-Agents should prefer `program` + `args` for commands. It removes one process
-creation per call. Structured results also carry `stdout` and `stderr`, so Code
+Agents should send the plain line in `command`, with no `pwsh -Command` or `bash -c` around it: qx runs most lines
+without a shell and picks the right one for the rest. Structured results also carry `stdout` and `stderr`, so Code
 Mode clients that only surface `structuredContent` still receive command output.
 For `fs`, structured results carry counts, truncation flags, skips, and
 `duration_ms`; errors carry a stable `FS_*` code and a `fallback` hint naming

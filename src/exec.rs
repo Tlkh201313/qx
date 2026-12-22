@@ -430,6 +430,18 @@ pub fn add_git_tools(cmd: &mut Command) {
     }
 }
 
+/// PowerShell has no `head`, `tail`, `grep` or `sed`: `cargo build 2>&1 | tail -3; $x = …` finds Git's.
+/// Last on PATH, so its aliases and every program found before keep their meaning.
+fn add_git_tools_last(cmd: &mut Command) {
+    let Some(tools) = resolve::git_root_dir().map(|git| git.join("usr").join("bin")) else { return };
+    let dirs = resolve::path_dirs();
+    if !dirs.contains(&tools) {
+        if let Ok(path) = std::env::join_paths(dirs.iter().chain([&tools])) {
+            cmd.env("PATH", path);
+        }
+    }
+}
+
 pub fn build_command(program: &str, args: &[String]) -> Result<Command, String> {
     build_command_at(program, args, None)
 }
@@ -530,8 +542,29 @@ pub fn build_command_in(
         if let Some(exe) = resolve::git_coreutil(program) {
             target = Target::Direct { exe, prefix: Vec::new() };
         }
+    } else if !git_first && windows_switches(program, args) {
+        if let Some(exe) = system32().map(|d| d.join(program).with_extension("exe")).filter(|e| e.is_file()) {
+            target = Target::Direct { exe, prefix: Vec::new() };
+        }
     }
     command_for(program, target, args, envs)
+}
+
+fn system32() -> Option<PathBuf> {
+    std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32"))
+}
+
+/// `find /c /v "" a.txt`, `sort /r`, `timeout /t 5`: only the Windows tool has these. An agent started from
+/// Git Bash has Git's tools ahead of System32 on PATH, and Git's `find` reads `/c` as the whole C: drive.
+fn windows_switches(program: &str, args: &[String]) -> bool {
+    let name = program.to_ascii_lowercase();
+    let known: &[&str] = match name.strip_suffix(".exe").unwrap_or(&name) {
+        "find" => &["/v", "/c", "/n", "/i", "/off", "/offline"],
+        "sort" => &["/r", "/reverse", "/o", "/t", "/m", "/l", "/rec"],
+        "timeout" => &["/t", "/nobreak"],
+        _ => return false,
+    };
+    args.iter().any(|a| known.iter().any(|k| a.eq_ignore_ascii_case(k)))
 }
 
 /// A name Windows also ships, where the arguments show the caller wanted the POSIX tool.
@@ -925,6 +958,14 @@ pub fn build_shell_in(command: &str, shell: &str, cwd: Option<&Path>) -> Result<
             }
             let mut c = cmd_exe(command)?;
             prepare(&mut c);
+            let windows_twin = segments(&Scan::of(command).code).iter().flat_map(|seg| seg.split('&')).any(|seg| {
+                let words: Vec<String> = seg.split_whitespace().map(str::to_string).collect();
+                // Any word: `if exist a.txt sort /r a.txt`.
+                (0..words.len()).any(|i| windows_switches(&words[i], &words[i + 1..]) && !posix_flags(&words[i], &words[i + 1..], cwd))
+            });
+            if let Some(dir) = system32().filter(|_| windows_twin) {
+                prepend_paths(&mut c, &[dir]);
+            }
             apply_python_fast(&mut c);
             apply_node_cache(&mut c);
             apply_child_defaults(&mut c, false);
@@ -937,7 +978,7 @@ pub fn build_shell_in(command: &str, shell: &str, cwd: Option<&Path>) -> Result<
             // the last statement failed: `git diff --quiet; echo done` succeeds, as cold. And only
             // when no PowerShell error came after it: `cmd /c exit 7; Get-Item missing` is the cmdlet's 1.
             Ok(powershell(format!(
-                "$ProgressPreference='SilentlyContinue';try{{[Console]::OutputEncoding=[Text.Encoding]::UTF8}}catch{{}};$qxe=$Error.Count\n{command}\n$qxok=$?;if(!$qxok){{if($LASTEXITCODE -and $Error.Count -eq $qxe){{exit $LASTEXITCODE}};exit 1}}"
+                "$ProgressPreference='SilentlyContinue';try{{[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.UTF8Encoding]::new($false)}}catch{{}};$qxe=$Error.Count\n{command}\n$qxok=$?;if(!$qxok){{if($LASTEXITCODE -and $Error.Count -eq $qxe){{exit $LASTEXITCODE}};exit 1}}"
             )))
         }
         // `shell_for` names nothing else.
@@ -954,6 +995,7 @@ fn powershell(script: String) -> Command {
     let mut c = Command::new("powershell.exe");
     c.args(PS_FLAGS).arg(script);
     prepare(&mut c);
+    add_git_tools_last(&mut c);
     apply_python_fast(&mut c);
     apply_node_cache(&mut c);
     apply_child_defaults(&mut c, false);
@@ -1016,6 +1058,9 @@ struct Scan {
     live: String,
     /// A `\$` or `` \` `` inside double quotes, which only a POSIX shell reads as an escape.
     posix_escape: bool,
+    /// `"… \"x\" …"`: PowerShell ends the string at the first inner quote. A pair, since one `\"` can be
+    /// the end of a folder (`cd "a\"; ls "b\"`).
+    quoted_pair: bool,
 }
 
 impl Scan {
@@ -1024,12 +1069,12 @@ impl Scan {
         // read the line again without escapes. An apostrophe (`echo it's`) closes neither way.
         Self::read(s, true)
             .or_else(|| Self::read(s, false))
-            .unwrap_or_else(|| Scan { code: s.to_string(), live: s.to_string(), posix_escape: false })
+            .unwrap_or_else(|| Scan { code: s.to_string(), live: s.to_string(), posix_escape: false, quoted_pair: false })
     }
 
     /// `None` when a quote does not close.
     fn read(s: &str, escapes: bool) -> Option<Scan> {
-        let mut out = Scan { code: String::with_capacity(s.len()), live: String::with_capacity(s.len()), posix_escape: false };
+        let mut out = Scan { code: String::with_capacity(s.len()), live: String::with_capacity(s.len()), posix_escape: false, quoted_pair: false };
         let mut heredocs: Vec<String> = Vec::new();
         let mut rest = s;
         while let Some(c) = rest.chars().next() {
@@ -1050,6 +1095,7 @@ impl Scan {
                     let segment = out.code.rsplit(['|', ';', '&', '\n', '{', '}', '(', ')']).next().unwrap_or("");
                     let nested = is_powershell(first_word(segment)) && !segment.split_whitespace().any(is_file_switch);
                     out.both("\"");
+                    let mut inner_quotes = 0;
                     loop {
                         let q = rest.chars().next()?;
                         rest = &rest[q.len_utf8()..];
@@ -1058,6 +1104,8 @@ impl Scan {
                             '"' => break,
                             '\\' if escapes && matches!(next, Some('"' | '\\' | '$' | '`')) => {
                                 out.posix_escape |= matches!(next, Some('$' | '`'));
+                                inner_quotes += usize::from(next == Some('"'));
+                                out.quoted_pair |= inner_quotes == 2;
                                 out.both("__");
                                 rest = &rest[1..];
                             }
@@ -1178,8 +1226,9 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
     let ps_like =
         (code.contains(';') && !percent_var(&v.live)) || code.contains('\'') || dollar_name(&v.live) || ps_style_flags(code);
     if ps_like {
-        // PowerShell 5.1 has no `&&` and no `<`; bash has both.
-        if (chained || code.contains('<')) && resolve::git_bash().is_some() {
+        // PowerShell 5.1 has no `&&`, no `<` and no `\"`; bash has them. A bare `"--- part"` is PowerShell's echo.
+        let echoes = segments(code).iter().any(|seg| first_word(seg).starts_with(['"', '\'']));
+        if (chained || code.contains('<') || (v.quoted_pair && !echoes)) && resolve::git_bash().is_some() {
             "bash"
         } else {
             "powershell"
@@ -1380,7 +1429,46 @@ fn posix_syntax(s: &str, v: &Scan) -> bool {
         return true;
     }
     let chained = v.code.contains(['|', '>', ';']);
-    chained && segments(&v.code).into_iter().any(|seg| BASH_ONLY.contains(&first_word(seg)))
+    let segs = segments(&v.code);
+    segs.iter().any(|seg| chained && BASH_ONLY.contains(&first_word(seg)))
+        || (segs.iter().any(|seg| posix_find_or_sort(seg)) && bash_can_run(&segs, v))
+}
+
+/// Whether Bash finds every program on the line and nothing on it is cmd's: `cd /d sub; find . -delete`
+/// in Bash fails the `cd` and deletes in the wrong folder, and `'b','a' | sort -r` is PowerShell's.
+fn bash_can_run(segs: &[&str], v: &Scan) -> bool {
+    let cmds_own = |w: &str| matches!(w.as_bytes(), [b'/', c] if c.is_ascii_alphabetic()) || w.to_ascii_lowercase().ends_with(">nul") || w.eq_ignore_ascii_case("nul");
+    let grouped = v.code.contains("\\(");
+    !percent_var(&v.live)
+        && !v.code.split_whitespace().any(cmds_own)
+        && segs.iter().all(|seg| match first_word(seg) {
+            // What `find`'s own `\(`, `{} +` and `{} \;` leave behind.
+            "" | "\\" | "+" | "cd" | "echo" => true,
+            w if w.starts_with('-') => grouped,
+            w => w.starts_with("./") || resolve::msys_tool(w) || resolve::find_on_path(w).is_some(),
+        })
+}
+
+/// `find . -type f`, `sort -k2 -nr`: options neither Windows' own `find` and `sort` nor PowerShell's
+/// `sort` has (it takes `-u` and `-d`). A model that sees PowerShell answer such a line writes PowerShell for the rest of the session.
+fn posix_find_or_sort(seg: &str) -> bool {
+    const FIND: &[&str] = &[
+        "-name", "-iname", "-path", "-ipath", "-regex", "-type", "-maxdepth", "-mindepth", "-printf", "-print", "-print0",
+        "-exec", "-execdir", "-delete", "-prune", "-not", "-size", "-empty", "-newer", "-mtime", "-mmin",
+        // `find . \( -name a …`: `segments` cuts at the bracket.
+        "\\",
+    ];
+    let mut words = seg.split_whitespace();
+    match words.next() {
+        Some("find") => words.any(|w| FIND.contains(&w)),
+        Some("sort") => words.any(|w| {
+            w.strip_prefix('-').is_some_and(|f| {
+                f.starts_with(['k', 't']) && f.len() <= 2 || f.starts_with('k') && f[1..].starts_with(|c: char| c.is_ascii_digit())
+                    || !matches!(f, "" | "u" | "d") && f.len() <= 4 && f.chars().all(|c| "bdfghinrRuVz".contains(c))
+            })
+        }),
+        _ => false,
+    }
 }
 
 /// Run a cmdlet given as `program`. Arguments become single-quoted literals, so `$var`,
@@ -3267,12 +3355,42 @@ mod tests {
         assert_eq!(o.stdout.trim(), "['/c/Windows/x', '/c']");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_powershell_line_finds_gits_tools_and_hands_them_utf8() {
+        if resolve::git_root_dir().is_none() {
+            return;
+        }
+        let line = "$x = 'é1','b2','é3'; $x | grep -n 'é' | tail -n 1; (Get-Command sort).CommandType";
+        let o = run_captured(build_shell(line, "auto").unwrap(), Some(Duration::from_secs(60))).unwrap();
+        assert_eq!((o.code, o.stdout.replace("\r\n", "\n").as_str()), (0, "3:é3\nAlias\n"), "{}", o.stderr);
+    }
+
     #[test]
     fn what_only_bash_can_read_goes_to_bash() {
         for line in ["python a.py x \\\n  y", "cmd //c \"echo hi\""] {
             assert_eq!(pick_shell(line), "bash", "{line}");
         }
         for (line, shell) in [
+            // Windows' own `find` and `sort`, and PowerShell's.
+            ("tasklist | find /i \"explorer\"", "cmd"),
+            ("sort /r a.txt", "cmd"),
+            ("Get-ChildItem | sort -Descending", "powershell"),
+            ("gci; 1..3 | sort -desc", "powershell"),
+            ("gc a.txt | sort -u; 'x'", "powershell"),
+            ("'b','a','b' | sort -u", "powershell"),
+            ("@('b','a','b') | sort -nr", "powershell"),
+            ("(gc a.txt) -replace 'b','c' | sort -n", "powershell"),
+            ("gci *.txt | % Name | sort -r; 'end'", "powershell"),
+            // cmd's own words: Bash would fail them and still run the rest.
+            ("cd /d sub; find . -name '*.txt'", "powershell"),
+            ("cd /d sub && dir /b a.txt | sort -r", "cmd"),
+            ("type a.txt | sort -r", "cmd"),
+            ("echo %OS% | sort -r", "cmd"),
+            ("find . -name a.txt 2>nul", "cmd"),
+            ("sort -r a.txt | find /c \"b\"", "cmd"),
+            // A bare string is PowerShell's echo.
+            (r#""--- a"; python -c "print(\"x\")""#, "powershell"),
             ("set Q=5&& cscript //nologo n.vbs", "cmd"),
             ("cscript //nologo %TEMP%\\n.vbs", "cmd"),
             ("$x = 1; cscript //nologo n.vbs", "powershell"),
@@ -3282,9 +3400,22 @@ mod tests {
             assert_eq!(pick_shell(line), shell, "{line}");
         }
         assert_eq!(pick_shell("dir \\\\server\\share"), "cmd");
+        // One `\"` ends a folder.
+        assert_ne!(pick_shell(r#"cd "a\"; ls "b\""#), "bash");
         if resolve::git_bash().is_some() {
             assert!(bash_places_paths("x /tmp/a", "bash") && !bash_places_paths("x a", "bash") && !bash_places_paths("x /tmp/a", "cmd"));
             assert_eq!(pick_shell("sed 's/^b$/B/' < t.txt"), "bash");
+            for line in [
+                "find . -maxdepth 4 -printf '%y %s %p\\n' | sort -k3",
+                "find . -type f -printf '%s\\t%p\\n' | sort -k2; echo ---; find . -type d | sort",
+                "find src -name '*.rs'",
+                "cd src && find . \\( -name a -o -name b \\) -print",
+                "find . -name '*.rs' -exec wc -l {} + | sort -nr | head -5",
+                "git ls-files 'x' | sort -nr",
+                r#"python -c "import json; print(' '.join(f\"{x['w']}\" for x in [{'w':'a'}]))"; echo"#,
+            ] {
+                assert_eq!(pick_shell(line), "bash", "{line}");
+            }
         }
         assert_eq!(pick_shell("sort < t.txt"), "cmd");
     }
@@ -3453,6 +3584,38 @@ mod tests {
         assert!(!posix_flags("timeout", &["1".to_string()], None));
         assert!(!posix_flags("timeout", &["/t".to_string(), "1".to_string()], None));
         assert!(!posix_flags("timeout", &["5".to_string(), "/nobreak".to_string()], None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_switches_pick_the_windows_tool_even_when_gits_come_first_on_path() {
+        let d = scratch("wintwin");
+        std::fs::write(d.join("s.txt"), "a\r\nb\r\n").unwrap();
+        let out = |mut c: Command| {
+            let o = c.current_dir(&d).output().unwrap();
+            (o.status.code(), String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" "))
+        };
+        // The PATH is checked too: the output alone is right wherever System32 already comes first.
+        let front = |line: &str| {
+            let c = build_shell_in(line, "cmd", Some(&d)).unwrap();
+            let path = c.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).unwrap().to_owned();
+            std::env::split_paths(&path).next().unwrap()
+        };
+        for line in ["find /c /v \"\" s.txt", "type s.txt | find.exe /C \"a\"", "if exist s.txt sort /r s.txt", "echo a & timeout /t 1"] {
+            assert_eq!(Some(front(line)), system32(), "{line}");
+        }
+        assert_eq!(front("find . -name /c"), resolve::path_dirs()[0]);
+        let args = ["/r".to_string(), "s.txt".to_string()];
+        let c = build_command_env("sort", &args, Some(&d), &[]).unwrap();
+        assert_eq!(Some(PathBuf::from(c.get_program())), system32().map(|s| s.join("sort.exe")));
+        assert_eq!(out(build_command_env("sort", &args, Some(&d), &[]).unwrap()), (Some(0), "b a".to_string()));
+        for line in ["sort /r s.txt", "type s.txt | sort /R", "echo b& sort /r s.txt >o.txt& find /v \"b\" o.txt >nul& type s.txt|find \"a\""] {
+            let (code, text) = out(build_shell_in(line, "cmd", Some(&d)).unwrap());
+            assert_eq!((code, text.starts_with('b')), (Some(0), true), "{line}: {text}");
+        }
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!windows_switches("find", &a(&["/c/tmp", "x"])) && !windows_switches("grep", &a(&["/c"])));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
