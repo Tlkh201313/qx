@@ -283,7 +283,7 @@ impl Client {
              and {} for files (`op=read|write|edit|glob|grep|list|stat|image`; batch with \
              `ops`/`paths`/`edits`). Images via `op=image` (or `read` on PNG/JPEG/WebP) save vision \
              tokens (auto-stub unchanged, 1024px default, `paths` contact sheet, `crop`/`detail=\"full\"`). \
-             Always pass `cwd`. Long commands become a background job (`job`, `wait_ms`, `kill`). \
+             Pass `cwd`, or set a default once with `@cd <dir>` (relative fs writes still need `cwd`). Long commands become a background job (`job`, `wait_ms`, `kill`). \
              A non-zero exit is a result. For PDFs or sandbox escalation only, fall back to {shell}/{read}.",
             self.tool_id("run"),
             self.tool_id("fs"),

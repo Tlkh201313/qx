@@ -2590,15 +2590,96 @@ fn parse_sed_range(args: &[String]) -> Option<(usize, usize, &[String])> {
     Some((from, to, &args[i..]))
 }
 
-struct SedSubst<'a> {
+struct SedExpr {
     re: regex::Regex,
     replacement: String,
     global: bool,
+}
+
+struct SedSubst<'a> {
+    exprs: Vec<SedExpr>,
     in_place: bool,
     files: &'a [String],
 }
 
-/// Parse a single GNU `sed` substitution command: `[-E|-r] [-i] 's<d><pat><d><rep><d>[g]' [files...]`.
+/// Split a sed script on unquoted `;` separators outside `s<d>pat<d>rep<d>[g]` bodies.
+fn split_sed_script(script: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut rest = script;
+    loop {
+        // ASCII only: GNU sed reads NBSP and other Unicode spaces as an unknown command.
+        let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(after_s) = trimmed.strip_prefix('s') {
+            let delim = after_s.chars().next()?;
+            if !delim.is_ascii_punctuation() || matches!(delim, '\\' | '[' | ']') {
+                return None;
+            }
+            let body = &after_s[1..];
+            let (_, after_pat) = split_sed_delim(body, delim, true)?;
+            let (_, after_rep) = split_sed_delim(after_pat, delim, false)?;
+            let end = after_rep
+                .find(|c: char| c == ';' || c.is_ascii_whitespace())
+                .unwrap_or(after_rep.len());
+            let expr_len = trimmed.len() - after_rep.len() + end;
+            out.push(&trimmed[..expr_len]);
+            let tail = &trimmed[expr_len..];
+            let tail_trim = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if tail_trim.is_empty() {
+                break;
+            }
+            rest = tail_trim.strip_prefix(';')?;
+        } else {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_one_sed_expr(script: &str, extended: bool) -> Option<SedExpr> {
+    let rest = script.strip_prefix('s')?;
+    let delim = rest.chars().next()?;
+    if !delim.is_ascii_punctuation() || matches!(delim, '\\' | '[' | ']') {
+        return None;
+    }
+    let body = &rest[1..];
+    let (raw_pat, after_pat) = split_sed_delim(body, delim, true)?;
+    let (raw_rep, flags) = split_sed_delim(after_pat, delim, false)?;
+    if raw_pat.is_empty() || raw_pat.contains('\n') || raw_rep.contains('\n') {
+        return None;
+    }
+    // In BRE, an escaped delimiter that is also a BRE operator (`\|`, `\(`, `\+`, etc.) means the
+    // literal character, not the operator; decline so `bre_to_regex` never misinterprets it.
+    if !extended && "|()+?{}".contains(delim) && has_escaped_char(raw_pat, delim) {
+        return None;
+    }
+    let global = match flags {
+        "" => false,
+        "g" => true,
+        _ => return None,
+    };
+    let pat = unescape_sed_delim(raw_pat, delim);
+    let expr = if extended {
+        if !ere_safe(&pat) {
+            return None;
+        }
+        pat
+    } else {
+        bre_to_regex(&pat)?
+    };
+    // An earlier expression can put `\n` into the line, and GNU `.` matches it.
+    let re = regex::RegexBuilder::new(&expr)
+        .size_limit(8 * 1024 * 1024)
+        .dot_matches_new_line(true)
+        .build()
+        .ok()?;
+    let replacement = translate_sed_replacement(raw_rep, delim, re.captures_len())?;
+    Some(SedExpr { re, replacement, global })
+}
+
+/// Parse a GNU `sed` substitution command: `[-E|-r] [-i] 's<d><pat><d><rep><d>[g][; ...]' [files...]`.
 /// Declines backup suffixes (`-i.bak`), addresses, extra flags (`p`/`i`/`I`/`w`/`e`), non-ASCII
 /// delimiters, Perl escapes, backreferences in the pattern, and unsupported replacement escapes.
 fn parse_sed_subst(args: &[String]) -> Option<SedSubst<'_>> {
@@ -2632,45 +2713,13 @@ fn parse_sed_subst(args: &[String]) -> Option<SedSubst<'_>> {
     }
     let script = args.get(i)?.as_str();
     i += 1;
-    let rest = script.strip_prefix('s')?;
-    let delim = rest.chars().next()?;
-    if !delim.is_ascii_punctuation() || matches!(delim, '\\' | '[' | ']') {
-        return None;
+    let parts = split_sed_script(script)?;
+    let mut exprs = Vec::with_capacity(parts.len());
+    for part in parts {
+        exprs.push(parse_one_sed_expr(part, extended)?);
     }
-    let body = &rest[1..];
-    let (raw_pat, after_pat) = split_sed_delim(body, delim, true)?;
-    let (raw_rep, flags) = split_sed_delim(after_pat, delim, false)?;
-    if raw_pat.is_empty() || raw_pat.contains('\n') || raw_rep.contains('\n') {
-        return None;
-    }
-    // In BRE, an escaped delimiter that is also a BRE operator (`\|`, `\(`, `\+`, etc.) means the
-    // literal character, not the operator; decline so `bre_to_regex` never misinterprets it.
-    if !extended && "|()+?{}".contains(delim) && has_escaped_char(raw_pat, delim) {
-        return None;
-    }
-    let global = match flags {
-        "" => false,
-        "g" => true,
-        _ => return None,
-    };
-    let pat = unescape_sed_delim(raw_pat, delim);
-    let expr = if extended {
-        if !ere_safe(&pat) {
-            return None;
-        }
-        pat
-    } else {
-        bre_to_regex(&pat)?
-    };
-    let re = regex::RegexBuilder::new(&expr)
-        .size_limit(8 * 1024 * 1024)
-        .build()
-        .ok()?;
-    let replacement = translate_sed_replacement(raw_rep, delim, re.captures_len())?;
     Some(SedSubst {
-        re,
-        replacement,
-        global,
+        exprs,
         in_place,
         files: &args[i..],
     })
@@ -2787,16 +2836,21 @@ fn translate_sed_replacement(raw: &str, delim: char, captures_len: usize) -> Opt
 fn apply_sed_subst(subst: &SedSubst<'_>, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for raw in text.split_inclusive('\n') {
-        let (line, has_nl) = match raw.strip_suffix('\n') {
-            Some(l) => (l, true),
-            None => (raw, false),
+        let (mut line, has_nl) = match raw.strip_suffix('\n') {
+            Some(l) => (std::borrow::Cow::Borrowed(l), true),
+            None => (std::borrow::Cow::Borrowed(raw), false),
         };
-        let replaced = if subst.global {
-            subst.re.replace_all(line, subst.replacement.as_str())
-        } else {
-            subst.re.replace(line, subst.replacement.as_str())
-        };
-        out.push_str(&replaced);
+        for expr in &subst.exprs {
+            let replaced = if expr.global {
+                expr.re.replace_all(&line, expr.replacement.as_str())
+            } else {
+                expr.re.replace(&line, expr.replacement.as_str())
+            };
+            if let std::borrow::Cow::Owned(s) = replaced {
+                line = std::borrow::Cow::Owned(s);
+            }
+        }
+        out.push_str(&line);
         if has_nl {
             out.push('\n');
         }
@@ -2841,21 +2895,13 @@ fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         if subst.files.is_empty() {
             return None;
         }
-        let mut paths: Vec<PathBuf> = Vec::with_capacity(subst.files.len());
+        // Read & validate every file before mutating any of them in `-i` mode.
+        let mut loaded: Vec<(PathBuf, String)> = Vec::with_capacity(subst.files.len());
         for raw in subst.files {
             if raw == "-" || raw.starts_with('-') || wildcard(raw) {
                 return None;
             }
             let path = path_of(cwd, raw);
-            let md = fs::symlink_metadata(&path).ok()?;
-            if !md.is_file() || md.file_type().is_symlink() || md.len() > READ_CAP {
-                return None;
-            }
-            paths.push(path);
-        }
-        // Read & validate every file before mutating any of them in `-i` mode.
-        let mut loaded: Vec<(PathBuf, String)> = Vec::with_capacity(paths.len());
-        for path in paths {
             let md = fs::symlink_metadata(&path).ok()?;
             if !md.is_file() || md.file_type().is_symlink() || md.len() > READ_CAP {
                 return None;
@@ -6028,6 +6074,33 @@ mod tests {
         assert_eq!(f("grep", &["-C2", "-C0", "3"], "1\n2\n3\n4\n5\n").stdout, "3\n");
         assert_eq!(f("sort", &["-nu"], "0\n-0\n").stdout, "0\n");
         assert_eq!(f("sort", &["-n"], "+5\n2\n").stdout, "+5\n2\n");
+        // Multi-expression sed substitution (`;`-separated, `;` delimiter, literal `;` inside body, and `-i`).
+        assert_eq!(
+            f("sed", &["s/foo/bar/g; s/baz/qux/"], "foo foo baz baz\n").stdout,
+            "bar bar qux baz\n"
+        );
+        assert_eq!(
+            f("sed", &["s/a;b/c;d/g"], "a;b x\n").stdout,
+            "c;d x\n"
+        );
+        assert_eq!(
+            f("sed", &["s;a;b;g;s;c;d;"], "a c c\n").stdout,
+            "b d c\n"
+        );
+        assert!(try_filter("sed", &["s/a/b/;; s/c/d/".into()], "a\n", &[]).is_none());
+        assert!(try_filter("sed", &["s/a/b/;\u{a0}s/c/d/".into()], "a\n", &[]).is_none());
+        // GNU `.` matches a newline an earlier expression inserted.
+        assert_eq!(f("sed", &[r"s/,/\n/; s/a.b/Q/"], "a,b\n").stdout, "Q\n");
+        let sed_f = d.join("multi.txt");
+        fs::write(&sed_f, "top_y=0.5)\ntop_y=0.5, punch\n").unwrap();
+        let ms = run(
+            "sed",
+            &["-i", "s/top_y=0.5)/top_y=0.44)/g; s/top_y=0.5, punch/top_y=0.44, punch/", "multi.txt"],
+            &d,
+        )
+        .unwrap();
+        assert_eq!(ms.code, 0);
+        assert_eq!(fs::read_to_string(&sed_f).unwrap(), "top_y=0.44)\ntop_y=0.44, punch\n");
         let _ = fs::remove_dir_all(&d);
     }
 }

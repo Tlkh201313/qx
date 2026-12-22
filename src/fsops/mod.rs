@@ -28,7 +28,7 @@ mod search;
 use mutate::*;
 pub use mutate::patch_cli;
 use orient::*;
-pub use orient::{detect_verify_plan, VerifyKind, VerifyPlan, VerifyStep};
+pub use orient::{detect_verb_step, detect_verify_plan, VerifyKind, VerifyPlan, VerifyStep};
 use outline::*;
 pub use outline::{outline_cli, slice_cli};
 use path::*;
@@ -169,18 +169,72 @@ impl FsError {
     }
 }
 
-/// The last `cwd` a call named. dsh gives the server no workspace of its own, so a call that omits
-/// `cwd` most likely means the one the session has been using; the reply says which it used.
-static LAST_CWD: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The directory a call that omits `cwd` runs in, for `run` and `fs` alike. dsh gives the server no
+/// workspace of its own, so it is the last `cwd` a call named, and the reply says which it used.
+/// `@cd` pins it: a call's own `cwd` then applies to that call only. The reply still names the
+/// folder: subagents share this server, so one's `@cd` moves the others' default too.
+struct DefaultCwd {
+    dir: Option<PathBuf>,
+    pinned: bool,
+}
 
+static DEFAULT_CWD: Mutex<DefaultCwd> = Mutex::new(DefaultCwd { dir: None, pinned: false });
+
+#[cfg(test)]
 pub(crate) fn last_cwd() -> Option<PathBuf> {
-    LAST_CWD.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner()).dir.clone()
 }
 
 pub(crate) fn note_cwd(dir: &Path) {
-    *LAST_CWD.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+    {
+        let mut d = DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.pinned {
+            d.dir = Some(dir.to_path_buf());
+        }
+    }
     #[cfg(not(test))]
     prime(dir);
+}
+
+/// `@cd`: pin the default `cwd`.
+pub(crate) fn pin_cwd(dir: &Path) {
+    *DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner()) = DefaultCwd { dir: Some(dir.to_path_buf()), pinned: true };
+    #[cfg(not(test))]
+    prime(dir);
+}
+
+/// The folder a call that omits `cwd` runs in, if any. A pinned folder that is gone is an error:
+/// running anywhere else would move the call without a word.
+pub(crate) fn default_cwd() -> Result<Option<PathBuf>, String> {
+    let d = DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner());
+    match &d.dir {
+        Some(p) if p.is_dir() => Ok(Some(p.clone())),
+        Some(p) if d.pinned => Err(format!("the folder `@cd` pinned is gone: {}; `@cd` to another", p.display())),
+        _ => Ok(None),
+    }
+}
+
+/// A call's own `cwd`, made absolute. A relative one resolves against the folder `@cd` pinned, as a
+/// shell resolves it after `cd`, else against qx's own directory.
+pub(crate) fn call_cwd(text: &str) -> PathBuf {
+    let p = Path::new(text);
+    let base = {
+        let d = DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner());
+        d.dir.clone().filter(|_| d.pinned)
+    };
+    let p = match base {
+        Some(b) if p.is_relative() => b.join(p),
+        _ => p.to_path_buf(),
+    };
+    std::path::absolute(&p).unwrap_or(p)
+}
+
+/// Tests share one server process: put the default back the way a test found it.
+#[cfg(test)]
+pub(crate) fn swap_default_cwd(dir: Option<PathBuf>, pinned: bool) -> (Option<PathBuf>, bool) {
+    let mut d = DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner());
+    let old = std::mem::replace(&mut *d, DefaultCwd { dir, pinned });
+    (old.dir, old.pinned)
 }
 
 /// The `op` named, or the only one the arguments can mean. Models drop `op` from `{paths}`,
@@ -217,7 +271,10 @@ pub(crate) fn op_of(args: &Value) -> String {
 
 pub fn call(args: &Value) -> Reply {
     let started = Instant::now();
-    let defaulted = matches!(args.get("cwd"), None | Some(Value::Null));
+    // Read before the work, so the note names the folder the call started from.
+    let defaulted = matches!(args.get("cwd"), None | Some(Value::Null))
+        .then(|| default_cwd().ok().flatten().or_else(|| std::env::current_dir().ok()))
+        .flatten();
     let op = op_of(args);
     let mut reply = match batch_items(args, &op) {
         Some(Ok(items)) => run_batch(&items),
@@ -243,11 +300,8 @@ pub fn call(args: &Value) -> Reply {
     if !unknown.is_empty() {
         reply.text.push_str(&format!("\n[qx] ignored (not fs options): {}", unknown.join(", ")));
     }
-    if defaulted && !reply.is_error {
-        let used = last_cwd().or_else(|| std::env::current_dir().ok());
-        if let Some(d) = used {
-            reply.text.push_str(&format!("\n[qx] no cwd given: used {}", d.display()));
-        }
+    if let Some(d) = defaulted.filter(|_| !reply.is_error) {
+        reply.text.push_str(&format!("\n[qx] no cwd given: used {}", d.display()));
     }
     if let Value::Object(map) = &mut reply.structured {
         map.insert(
@@ -1680,6 +1734,43 @@ fn test_compute() {
         assert_eq!(r.structured["references"], 3, "{}", r.text);
         assert!(r.text.contains("in one") && r.text.contains("in three") && r.text.contains("in four"), "{}", r.text);
         assert!(!r.text.contains("in two"), "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_verb_step_infers_build_check_and_fmt() {
+        let dir = tmp("verb-steps");
+        let rs = dir.join("rs");
+        let nd = dir.join("nd");
+        let py = dir.join("py");
+        let go = dir.join("go");
+        for d in [&rs, &nd, &py, &go] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(rs.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        assert_eq!(detect_verb_step(&rs, "build").unwrap().label, "cargo build");
+        assert_eq!(detect_verb_step(&rs, "check").unwrap().label, "cargo check --all-targets");
+        assert_eq!(detect_verb_step(&rs, "fmt").unwrap().label, "cargo fmt --check");
+
+        fs::write(nd.join("package.json"), r#"{"scripts":{"build":"vite build","format:check":"prettier --check ."}}"#).unwrap();
+        fs::write(nd.join("tsconfig.json"), "{}").unwrap();
+        assert_eq!(detect_verb_step(&nd, "build").unwrap().label, "npm run build");
+        assert!(detect_verb_step(&nd, "check").is_none(), "no local tsc: npx would download one");
+        fs::create_dir_all(nd.join("node_modules/.bin")).unwrap();
+        fs::write(nd.join("node_modules/.bin/tsc"), "").unwrap();
+        assert_eq!(detect_verb_step(&nd, "check").unwrap().label, "npx tsc --noEmit");
+        assert_eq!(detect_verb_step(&nd, "fmt").unwrap().label, "npm run format:check");
+
+        fs::write(py.join("pyproject.toml"), "[project]\nname=\"p\"\n[tool.ruff]\nline-length=100\n").unwrap();
+        assert_eq!(detect_verb_step(&py, "check").unwrap().label, "ruff check --no-fix");
+        assert_eq!(detect_verb_step(&py, "fmt").unwrap().label, "ruff format --check");
+        assert!(detect_verb_step(&py, "build").is_none());
+
+        fs::write(go.join("go.mod"), "module ex/g\n").unwrap();
+        assert_eq!(detect_verb_step(&go, "build").unwrap().label, "go build ./...");
+        assert_eq!(detect_verb_step(&go, "check").unwrap().label, "go vet ./...");
+        assert!(detect_verb_step(&go, "fmt").is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
