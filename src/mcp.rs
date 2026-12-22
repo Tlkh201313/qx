@@ -4807,13 +4807,15 @@ mod tests {
 
         // An absolute write elsewhere is refused and the reply says which folder was used.
         let far = w.join("x.txt");
+        // The refusal prints the resolved folder: a temp folder may have a short name (`RUNNER~1`).
+        let inside = format!("workspace: {})", std::fs::canonicalize(&p).unwrap().display()).replace(r"\\?\", "");
         let (bad, t) = tool("fs", json!({"path": far.to_string_lossy(), "content": "x"}));
-        assert!(bad && t.contains(&format!("workspace: {}", p.display())) && !t.contains("no cwd given") && !far.exists(), "{t}");
+        assert!(bad && t.contains(&inside) && !t.contains("no cwd given") && !far.exists(), "{t}");
         let (bad, t) = tool("fs", json!({"ops": [{"path": far.to_string_lossy(), "content": "x"}]}));
-        assert!(bad && t.contains(&format!("workspace: {}", p.display())), "{t}");
+        assert!(bad && t.contains(&inside), "{t}");
         std::fs::write(&far, "a\n").unwrap();
         let (bad, t) = tool("fs", json!({"cwd": p.to_string_lossy(), "path": far.to_string_lossy(), "old_string": "a", "new_string": "b"}));
-        assert!(bad && t.contains(&format!("workspace: {}", p.display())), "{t}");
+        assert!(bad && t.contains(&inside), "{t}");
 
         // Another call names W: later calls stay in the project and say so.
         let _ = tool("run", json!({"program": "pwd", "args": [], "cwd": w.to_string_lossy()}));
