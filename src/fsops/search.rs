@@ -92,7 +92,7 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
     let patterns = expand_braces(&relative_pattern(pattern, &root_path));
     let max_results = usize_arg(
         args,
-        "max_results",
+        if args.get("max_results").is_none_or(Value::is_null) { "limit" } else { "max_results" },
         DEFAULT_GLOB_RESULTS,
         1,
         MAX_GLOB_RESULTS,
@@ -264,8 +264,7 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
         )
         .fb("grep"));
     }
-    // `glob` and `limit` are other grep tools' names for the same two options.
-    let include = opt_str(args, "include").or_else(|| opt_str(args, "glob"));
+    let include = opt_str(args, "include");
     if let Some(inc) = include {
         // A comma inside braces (`*.{ts,tsx}`) is one glob; only a top-level comma is a list.
         if split_top_level(inc).len() > 1 {
@@ -2427,6 +2426,18 @@ mod tests {
         assert!(r.text.contains("a.md") && r.text.contains("b.md") && !r.text.contains("c.rs"), "{}", r.text);
         let r = invoke(&dir, "grep", json!({"pattern": "needle", "glob": "*.md"}));
         assert!(r.text.contains("b.md") && !r.text.contains("c.rs") && !r.text.contains("ignored"), "{}", r.text);
+        // One path, or several globs, in the other shape.
+        let r = invoke(&dir, "grep", json!({"pattern": "needle", "paths": "a.md"}));
+        assert!(r.text.contains("a.md") && !r.text.contains("b.md"), "{}", r.text);
+        for globs in [json!(["*.md"]), json!(["a.*", "b.*"])] {
+            let r = invoke(&dir, "grep", json!({"pattern": "needle", "glob": globs}));
+            assert!(r.text.contains("b.md") && !r.text.contains("c.rs"), "{}", r.text);
+        }
+        let r = invoke(&dir, "glob", json!({"pattern": "*.md", "limit": 1}));
+        assert!(r.text.contains("a.md") != r.text.contains("b.md"), "{}", r.text);
+        // What an operation has no use for is named.
+        let r = invoke(&dir, "list", json!({"glob": "*.md"}));
+        assert!(r.text.contains("[qx] `list` does not read: include"), "{}", r.text);
         let r = invoke(&dir, "grep", json!({"pattern": "needle", "path": "a.md", "limit": 1}));
         assert!(r.text.contains("needle one") && !r.text.contains("needle two"), "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
