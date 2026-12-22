@@ -66,7 +66,7 @@ const DEFAULT_GREP_MATCHES: usize = 250;
 const MAX_GREP_MATCHES: usize = 1_000;
 const DEFAULT_GREP_LINE_CHARS: usize = 2_000;
 const MAX_LIST_ENTRIES: usize = 500;
-const MAX_GREP_CONTEXT: usize = 5;
+const MAX_GREP_CONTEXT: usize = 60;
 
 #[derive(Clone, Debug)]
 pub struct ImageBlock {
@@ -316,7 +316,7 @@ pub fn call(args: &Value) -> Reply {
 /// guess, and a silently ignored `ignorecase` returns the wrong answer without a sign of it.
 const KNOWN_KEYS: &[&str] = &[
     "op", "cwd", "path", "file_path", "content", "old_string", "new_string", "replace_all", "ops", "paths", "edits",
-    "pattern", "include", "offset", "limit", "max_results", "max_matches", "max_line_chars", "ignore_case", "literal",
+    "pattern", "include", "glob", "offset", "limit", "max_results", "max_matches", "max_line_chars", "ignore_case", "literal",
     "all", "context", "-C", "-A", "-B", "fresh", "symbol", "n", "grep", "searches", "show",
     "detail", "max_edge", "crop", "diff_crop", "changed_only",
 ];
@@ -339,8 +339,8 @@ const MAX_BATCH: usize = 32;
 /// Past this much combined text a batch stops running further operations: the model asks again for the rest.
 const MAX_BATCH_BYTES: usize = CLIENT_REPLY_BYTES - 9_000;
 
-/// `ops: [{op, ...}]` runs several operations in one round trip; `paths: [..]` is the same for
-/// many `read`s or `stat`s. Each item inherits the call's other arguments (cwd above all).
+/// `ops: [{op, ...}]` runs several operations in one round trip; `paths: [..]` is the same for one
+/// operation on many paths. Each item inherits the call's other arguments (cwd above all).
 fn batch_items(args: &Value, op: &str) -> Option<Result<Vec<Value>, FsError>> {
     let inherit = |item: &Value| -> Value {
         let mut m = item.as_object().cloned().unwrap_or_default();
@@ -365,7 +365,12 @@ fn batch_items(args: &Value, op: &str) -> Option<Result<Vec<Value>, FsError>> {
         }
         return Some(Ok(list.iter().map(inherit).collect()));
     }
-    if matches!(op, "read" | "stat" | "outline") {
+    // Several images make one contact sheet, unless each is to be cropped.
+    let crops = op == "image"
+        && (args.get("crop").is_some_and(|v| !v.is_null())
+            || bool_arg(args, "diff_crop", false)
+            || opt_str(args, "detail").is_some_and(|d| d.eq_ignore_ascii_case("diff")));
+    if crops || matches!(op, "read" | "stat" | "outline" | "grep" | "glob") {
         if let Some(paths) = args.get("paths").and_then(Value::as_array).filter(|a| !a.is_empty()) {
             if paths.len() > MAX_BATCH {
                 return Some(Err(FsError::arg(format!("paths is capped at {MAX_BATCH} per call"))));
@@ -425,6 +430,8 @@ fn run_batch(items: &[Value]) -> Reply {
         crate::stats::take_raw();
         crate::stats::take_reply();
         let _img_guard = image::BatchImageCapGuard::set(images.len() >= MAX_BATCH_IMAGES);
+        // The tail keeps space for the headers and notes that follow the text.
+        let _room = read::ReadRoom::set(CLIENT_REPLY_BYTES.saturating_sub(text.len() + 1_000));
         let r = match dispatch(&op, item) {
             Ok(r) => r,
             Err(e) => e.reply(&op),

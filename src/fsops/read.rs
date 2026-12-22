@@ -101,7 +101,7 @@ pub(super) fn check_result_mem(op: &str, root: &Root, args: &Value, reply: &mut 
     if !matches!(
         op,
         "glob" | "grep" | "list" | "stat" | "outline" | "orient" | "symbols" | "refs" | "diff_symbols" | "context" | "impact"
-    ) || !read_memory_on()
+    ) || !text_stubs_on()
         || reply.is_error
         || !reply.images.is_empty()
     {
@@ -165,6 +165,33 @@ fn served() -> &'static Mutex<HashMap<PathBuf, Served>> {
 /// `QX_READ_MEMORY=off` turns the stubs off for the whole server.
 pub(super) fn read_memory_on() -> bool {
     std::env::var("QX_READ_MEMORY").map(|v| !v.eq_ignore_ascii_case("off")).unwrap_or(true)
+}
+
+/// Whether a repeat may be answered with "unchanged since your last read". Claude Code's subagents share
+/// one server, and a compacted session has lost what it read, so there qx cannot tell who holds the
+/// text: 73 of 92 stubs in two weeks of transcripts went to an agent that had never seen it.
+fn text_stubs_on() -> bool {
+    read_memory_on() && crate::client::current() != crate::client::Client::ClaudeCode
+}
+
+thread_local! {
+    /// Bytes of text the next read may return; a batch lowers it to what is left of its reply.
+    static ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(DEFAULT_READ_BYTES) };
+}
+
+/// Holds reads to `bytes` while it lives, so the lines a read says it sent are the lines that arrive.
+pub(super) struct ReadRoom(usize);
+
+impl ReadRoom {
+    pub(super) fn set(bytes: usize) -> Self {
+        Self(ROOM.replace(bytes.min(DEFAULT_READ_BYTES)))
+    }
+}
+
+impl Drop for ReadRoom {
+    fn drop(&mut self) {
+        ROOM.set(self.0);
+    }
 }
 
 /// True when sorted `(a, b, width)` ranges with `width >= need_width` cover every line in `lo..=hi`.
@@ -328,7 +355,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
         );
     }
     let want_hi = offset.saturating_add(limit - 1).min(total);
-    if read_memory_on() && !bool_arg(args, "fresh", false) && total > 0 && offset <= total
+    if text_stubs_on() && !bool_arg(args, "fresh", false) && total > 0 && offset <= total
         && already_served(&path, version, offset, want_hi, max_line_chars)
     {
         remember(&path, version);
@@ -357,7 +384,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
         offset,
         limit,
         max_line_chars,
-        DEFAULT_READ_BYTES,
+        ROOM.get(),
     );
     remember(&path, version);
     if out.lines > 0 {
@@ -420,7 +447,7 @@ fn read_symbol(
         let hi = (sym.end + context).min(total);
         let span_limit = (hi.saturating_sub(lo) + 1).min(limit);
         let want_hi = lo.saturating_add(span_limit.saturating_sub(1)).min(total);
-        if read_memory_on()
+        if text_stubs_on()
             && !bool_arg(args, "fresh", false)
             && total > 0
             && lo <= total
@@ -448,7 +475,7 @@ fn read_symbol(
                 images: Vec::new(),
             });
         }
-        let out = render_read(display, text, lo, span_limit, max_line_chars, DEFAULT_READ_BYTES);
+        let out = render_read(display, text, lo, span_limit, max_line_chars, ROOM.get());
         remember(path, version);
         if out.lines > 0 {
             note_served(path, version, lo, out.end_line, max_line_chars);
@@ -1083,6 +1110,39 @@ mod tests {
         assert!(ranges.len() <= SERVED_MAX_RANGES);
         assert!(ranges_cover(&ranges, 3, 3, 400), "newest low-line range must survive eviction: {ranges:?}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_code_always_gets_the_text_it_asks_for() {
+        let dir = tmp("no-stub-cc");
+        fs::write(dir.join("s.txt"), "one line of text\n".repeat(40)).unwrap();
+        crate::client::scoped(crate::client::Client::ClaudeCode, || {
+            for (op, args) in [
+                ("read", json!({"path": "s.txt"})),
+                ("grep", json!({"path": "s.txt", "pattern": "text"})),
+            ] {
+                let (first, second) = (invoke(&dir, op, args.clone()), invoke(&dir, op, args));
+                assert_eq!(first.text, second.text, "{op}");
+                assert!(second.text.contains("one line of text"), "{op}");
+            }
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_read_says_where_it_stopped_and_sends_the_rest_when_asked() {
+        let dir = tmp("batch-room");
+        let line = |n: usize| format!("line {n} {}\n", "x".repeat(90));
+        for f in ["a.txt", "b.txt"] {
+            fs::write(dir.join(f), (1..=380).map(line).collect::<String>()).unwrap();
+        }
+        let r = call(&json!({"op": "read", "cwd": dir.to_string_lossy(), "paths": ["a.txt", "b.txt"]}));
+        assert!(!r.text.contains("reply cut at"), "{}", &r.text[r.text.len() - 300..]);
+        let last = (1..=380).rev().find(|n| r.text.matches(&line(*n)).count() == 2).unwrap();
+        assert!(last < 380 && r.text.contains(&format!("offset={}", last + 1)), "{last}: {}", &r.text[r.text.len() - 300..]);
+        let rest = invoke(&dir, "read", json!({"path": "b.txt", "offset": last + 1}));
+        assert!(rest.text.contains(&line(last + 1)), "{}", rest.text);
         let _ = fs::remove_dir_all(&dir);
     }
 
