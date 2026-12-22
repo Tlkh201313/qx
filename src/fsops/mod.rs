@@ -9,6 +9,7 @@
 
 use crate::client::{current, Native};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::{self, OpenOptions};
@@ -269,8 +270,41 @@ pub(crate) fn op_of(args: &Value) -> String {
     }
 }
 
+/// The call under the names the operations read: `glob` is other grep tools' name for `include`, a list
+/// of globs is one with braces, and `paths` may come as a single string.
+fn one_spelling(args: &Value) -> Cow<'_, Value> {
+    let given = |k: &str| args.get(k).filter(|v| !v.is_null());
+    let include = given("include").or_else(|| given("glob"));
+    let globs = include.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    let ops = given("ops").and_then(Value::as_array).map(|a| a.iter().map(one_spelling).collect::<Vec<_>>());
+    let respelled = ops.as_ref().is_some_and(|o| o.iter().any(|i| matches!(i, Cow::Owned(_))));
+    if given("glob").is_none() && globs.is_none() && !given("paths").is_some_and(Value::is_string) && !respelled {
+        return Cow::Borrowed(args);
+    }
+    let mut out = args.clone();
+    if let Some(include) = include {
+        out["include"] = match globs.as_deref() {
+            Some([]) => Value::Null,
+            Some([one]) => json!(one),
+            Some(many) => json!(format!("{{{}}}", many.join(","))),
+            None => include.clone(),
+        };
+        if let Some(o) = out.as_object_mut() {
+            o.remove("glob");
+        }
+    }
+    if let Some(p) = given("paths").filter(|p| p.is_string()) {
+        out["paths"] = json!([p]);
+    }
+    if let Some(ops) = ops {
+        out["ops"] = ops.into_iter().map(Cow::into_owned).collect();
+    }
+    Cow::Owned(out)
+}
+
 pub fn call(args: &Value) -> Reply {
     let started = Instant::now();
+    let args = &*one_spelling(args);
     // Read before the work, so the note names the folder the call started from.
     let defaulted = matches!(args.get("cwd"), None | Some(Value::Null))
         .then(|| default_cwd().ok().flatten().or_else(|| std::env::current_dir().ok()))
@@ -299,6 +333,10 @@ pub fn call(args: &Value) -> Reply {
     let unknown = unknown_keys(args);
     if !unknown.is_empty() {
         reply.text.push_str(&format!("\n[qx] ignored (not fs options): {}", unknown.join(", ")));
+    }
+    let filters = matches!(op.as_str(), "grep" | "symbols" | "refs" | "context" | "impact") || args.get("ops").is_some_and(|o| !o.is_null());
+    if !filters && args.get("include").is_some_and(|v| !v.is_null()) {
+        reply.text.push_str(&format!("\n[qx] `{op}` does not read: include"));
     }
     if let Some(d) = defaulted.filter(|_| !reply.is_error) {
         reply.text.push_str(&format!("\n[qx] no cwd given: used {}", d.display()));
@@ -370,7 +408,7 @@ fn batch_items(args: &Value, op: &str) -> Option<Result<Vec<Value>, FsError>> {
         && (args.get("crop").is_some_and(|v| !v.is_null())
             || bool_arg(args, "diff_crop", false)
             || opt_str(args, "detail").is_some_and(|d| d.eq_ignore_ascii_case("diff")));
-    if crops || matches!(op, "read" | "stat" | "outline" | "grep" | "glob") {
+    if crops || matches!(op, "read" | "stat" | "outline" | "grep" | "glob" | "list" | "symbols" | "refs" | "context" | "impact") {
         if let Some(paths) = args.get("paths").and_then(Value::as_array).filter(|a| !a.is_empty()) {
             if paths.len() > MAX_BATCH {
                 return Some(Err(FsError::arg(format!("paths is capped at {MAX_BATCH} per call"))));
