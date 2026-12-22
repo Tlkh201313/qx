@@ -816,8 +816,9 @@ fn runtime_digest(
         let (o, cut) = compact::compact(stdout, 20, 0, 20);
         return Some((o, e, n, c || cut));
     }
-    let (e, n, c) = traceback(stdout)?;
-    Some((String::new(), e, n, c))
+    let (o, n, c) = traceback(stdout)?;
+    let (e, cut) = keep_stderr(stderr);
+    Some((o, e, n, c || cut))
 }
 
 /// Commands whose whole output is one path per line.
@@ -1360,6 +1361,9 @@ fn git_diff(text: &str) -> Option<(String, usize, bool)> {
     let mut omitted = 0usize;
     let mut clipped = false;
     let mut in_hunk = false;
+    // Up to the first file of each commit: what `git show` and `git log -p` print about the commit,
+    // in whatever `--format` was asked for.
+    let mut in_message = true;
     let mut changed = 0usize;
     let mut kept = 0usize;
     let lines: Vec<&str> = text.lines().collect();
@@ -1370,6 +1374,7 @@ fn git_diff(text: &str) -> Option<(String, usize, bool)> {
         let line = lines[i];
         i += 1;
         if line.starts_with("diff --git ") {
+            in_message = false;
             let (folded, next) = fold_diff_header(&lines, i - 1);
             let (shown, end) = match fold_whole_file(&folded, &lines, next) {
                 Some((rep, end)) => {
@@ -1407,6 +1412,12 @@ fn git_diff(text: &str) -> Option<(String, usize, bool)> {
         }
         if in_hunk && !matches!(line.as_bytes().first(), None | Some(b' ' | b'+' | b'-' | b'\\')) {
             in_hunk = false; // `commit ...` of the next `git show` entry
+            in_message = true;
+        }
+        if in_message && !clipped {
+            out.push_str(line);
+            out.push('\n');
+            continue;
         }
         if !in_hunk
             && (line.starts_with("index ") || line.starts_with("--- ") || line.starts_with("+++ "))
@@ -1435,12 +1446,7 @@ fn git_diff(text: &str) -> Option<(String, usize, bool)> {
             omitted += 1; // unchanged context
             continue;
         }
-        let header = line.starts_with("commit ")
-            || line.starts_with("Author:")
-            || line.starts_with("Date:")
-            || line.starts_with("Merge:")
-            || line.starts_with("    ")
-            || line.starts_with("new file mode")
+        let header = line.starts_with("new file mode")
             || line.starts_with("deleted file mode")
             || line.starts_with("old mode")
             || line.starts_with("new mode")
@@ -1682,15 +1688,20 @@ fn source_line(u: &str) -> bool {
     n > 0 && u[n..].starts_with(" |")
 }
 
-/// `5 +     v[0]` line of a rustc suggestion diff.
+/// `5 +     v[0]` or `5 ~     v[0]` line of a rustc suggestion: added or changed.
 fn plus_line(t: &str) -> bool {
     let n = t.bytes().take_while(u8::is_ascii_digit).count();
-    n > 0 && t[n..].starts_with(" + ")
+    n > 0 && (t[n..].starts_with(" + ") || t[n..].starts_with(" ~ "))
+}
+
+/// `|     ^^^^^` row: it marks the source line above without a word about it.
+fn bare_carets(u: &str) -> bool {
+    u.strip_prefix('|').is_some_and(|r| !r.trim().is_empty() && r.trim().bytes().all(|b| b == b'^'))
 }
 
 /// rustc/clippy blocks: the lint name moves onto the header line; the `= note`/`= help: ...visit` lines it
 /// came from, the source snippet and the suggestion diff are noise. A warning keeps its header, `-->`, and one
-/// fix (the inline `help:` label, else the suggestion's `help:` + `+` lines). Errors keep their whole block.
+/// fix (the inline `help:` label, else the suggestion's `help:` + `+`/`~` lines), and every line it marks. Errors keep their whole block.
 fn fold_rustc(lines: &[&str], keep: &mut [bool], noise: &mut [bool], over: &mut [Option<String>]) {
     let mut i = 0;
     while i < lines.len() {
@@ -1706,6 +1717,7 @@ fn fold_rustc(lines: &[&str], keep: &mut [bool], noise: &mut [bool], over: &mut 
         let mut inline = false;
         let mut fix: Vec<usize> = Vec::new();
         let mut last_src: Option<usize> = None;
+        let mut marked: Vec<usize> = Vec::new();
         let pin = |j: usize, keep: &mut [bool], noise: &mut [bool]| {
             noise[j] = false;
             keep[j] = true;
@@ -1723,7 +1735,9 @@ fn fold_rustc(lines: &[&str], keep: &mut [bool], noise: &mut [bool], over: &mut 
             } else if warn {
                 if source_line(u) {
                     last_src = Some(j);
-                } else if u.starts_with("--> ") || u.starts_with("= note:") || u.starts_with("= help:") {
+                } else if bare_carets(u) {
+                    marked.extend(last_src);
+                } else if u.starts_with("--> ") || u.starts_with("= note:") || u.starts_with("= help:") || lines[j].starts_with("note: ") {
                     pin(j, keep, noise);
                 } else if let Some(h) = inline_help(u) {
                     over[j] = Some(format!("help: {h}"));
@@ -1737,6 +1751,12 @@ fn fold_rustc(lines: &[&str], keep: &mut [bool], noise: &mut [bool], over: &mut 
                 } else if lines[j].starts_with("help: ") || (!fix.is_empty() && plus_line(u)) {
                     fix.push(j);
                 }
+            }
+        }
+        // One marked line is where `-->` points; of several, `-->` names only the first.
+        if marked.len() > 1 {
+            for j in marked {
+                pin(j, keep, noise);
             }
         }
         if !inline {
@@ -3083,6 +3103,32 @@ mod tests {
             "no value can reach this",
         ]);
         assert!(!out.lines().any(|l| l.trim() == "|"), "{out}");
+    }
+
+    #[test]
+    fn rustc_warnings_keep_every_marked_line_and_a_changed_line_suggestion() {
+        let raw = "warning: fields `a` and `b` are never read\n --> src/main.rs:2:5\n  |\n1 | struct S {\n  |        - fields in this struct\n2 |     a: i32,\n  |     ^\n3 |     b: i32,\n  |     ^\n  |\n  = note: `#[warn(dead_code)]` on by default\n";
+        let (out, _, _) = diagnostic(raw, 0, true).unwrap();
+        assert_has(&out, &["2 |     a: i32,", "3 |     b: i32,"]);
+        let raw = "warning: this `if` statement can be collapsed\n --> src/main.rs:4:5\n  |\n4 | /     if a {\n5 | |         if b {}\n6 | |     }\n  | |_____^\n  |\n  = help: for further information visit https://rust-lang.github.io/x#collapsible_if\n  = note: `#[warn(clippy::collapsible_if)]` on by default\nhelp: collapse nested if block\n  |\n4 ~     if a\n5 ~         && b {}\n  |\n";
+        let (out, _, _) = diagnostic(raw, 0, true).unwrap();
+        assert_has(&out, &["help: collapse nested if block", "4 ~     if a", "5 ~         && b {}"]);
+    }
+
+    #[test]
+    fn a_traceback_on_stdout_does_not_hide_stderr() {
+        let tb = "Traceback (most recent call last):\n  File \"a.py\", line 3, in <module>\n    boom()\nValueError: bad\n";
+        let (o, e, _, _) = runtime_digest(tb, "fatal: DB_URL missing in .env\n", 1).unwrap();
+        assert!(o.contains("ValueError: bad"), "{o}");
+        assert!(e.contains("fatal: DB_URL missing"), "{e}");
+    }
+
+    #[test]
+    fn git_show_keeps_the_message_whatever_its_format() {
+        let hunk = |f: &str| format!("diff --git a/{f} b/{f}\nindex 1..2 100644\n--- a/{f}\n+++ b/{f}\n@@ -1 +1 @@\n-a\n+b\n");
+        let raw = format!("abc123 first subject\n{}def456 second subject\nwith a body\n\n{}", hunk("x"), hunk("y"));
+        let (out, _, _) = git_diff(&raw).unwrap();
+        assert_has(&out, &["abc123 first subject", "def456 second subject", "with a body", "+b"]);
     }
 
     #[test]
