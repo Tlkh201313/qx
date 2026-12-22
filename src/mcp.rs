@@ -573,19 +573,20 @@ fn fit_schema(schema: &mut Value, c: Client) {
     }
 }
 
+const NO_PROJECT_CWD_TEXT: &str = "Your workspace or a folder in it; paths are relative to it.";
 const PROJECT_CWD_TEXT: &str = "Working dir. Leave out for the project folder; pass it on every call for any other.";
 
 fn run_schema() -> Value {
     let c = client::current();
     let (cwd_text, cd) = match crate::fsops::project() {
         Some(_) => (PROJECT_CWD_TEXT, ""),
-        None => ("Working dir.", "`@cd <dir>` (default `cwd`; relative fs writes still need one), "),
+        None => (NO_PROJECT_CWD_TEXT, "`@cd <dir>` (default `cwd`; relative fs writes still need one), "),
     };
     let mut schema = json!({
         "name": "run",
         "title": "qx run",
         "description": format!(
-            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains run in-process. Scripts: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]. Shortcuts: {}`@verify`/`@verify:fast`/`@test`/`@lint`/`@build`/`@check`/`@fmt`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists, with its `cwd`), `cmds:[..]` (`parallel:true`). Output compacted/redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
+            "Fast local command runner (replaces {}). `command` is the plain line, e.g. `python tools/x.py in.txt`: ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which and pipes/chains run in-process, anything else in the shell it is written for, so add no `pwsh -Command`/`bash -c`. Inline code: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]. Shortcuts: {}`@verify`/`@verify:fast`/`@test`/`@lint`/`@build`/`@check`/`@fmt`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists, with its `cwd`), `cmds:[..]` (`parallel:true`). Output compacted/redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
             c.native(Native::Shell),
             cd,
             human(Duration::from_millis(soft_ms()))
@@ -593,9 +594,9 @@ fn run_schema() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "program": { "type": "string", "description": "Executable name or path." },
+                "program": { "type": "string", "description": "Executable for `args`, not a shell." },
                 "args": { "type": "array", "items": { "type": "string" }, "description": "Arg array (strings)." },
-                "command": { "type": "string", "description": "Shell line (pipes/chains)." },
+                "command": { "type": "string", "description": "Plain shell line (pipes/chains)." },
                 "shell": { "type": "string", "enum": ["auto", "cmd", "bash", "powershell"], "default": "auto" },
                 "cwd": { "type": "string", "description": cwd_text },
                 "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra env vars." },
@@ -1796,7 +1797,33 @@ fn saved_to_obj(
     obj
 }
 
+/// `{"program":"pwsh","command":"<line>"}` names the shell the line is for: the same call as
+/// `{"shell":"powershell","command":"<line>"}`. Any other program beside a `command` stays an error,
+/// since nothing says which of the two should run.
+fn fold_shell_program(call: &Value) -> Option<Value> {
+    let text = |k: &str| call.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+    let shell = match text("program")?.to_ascii_lowercase().trim_end_matches(".exe") {
+        "pwsh" | "powershell" => "powershell",
+        "bash" | "sh" => "bash",
+        "cmd" => "cmd",
+        _ => return None,
+    };
+    text("command")?;
+    if args_list(call).map_or(true, |l| !l.is_empty()) {
+        return None;
+    }
+    if text("shell").is_some_and(|s| s != "auto" && exec::shell_for("", s) != shell) {
+        return None;
+    }
+    let mut call = call.as_object()?.clone();
+    call.remove("program");
+    call.insert("shell".into(), json!(shell));
+    Some(Value::Object(call))
+}
+
 fn expand_item_to_args(item: &Value, outer: &Value, dir: &Path) -> Result<Vec<Value>, String> {
+    let folded = fold_shell_program(item);
+    let item = folded.as_ref().unwrap_or(item);
     let mut obj = match item {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -2389,6 +2416,8 @@ fn no_cwd_note(dir: Option<PathBuf>) -> Option<String> {
 fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, note: &mut Option<String>) -> (Value, StepMeta) {
     let inside_batch = batch.is_some();
     let err = |id, msg: &str| (tool_text(id, msg, true), StepMeta::exit(1));
+    let folded = fold_shell_program(args);
+    let args = folded.as_ref().unwrap_or(args);
     // A misspelt key (`cwdd`, `timeout`) would run the command in the wrong place or for the wrong time.
     if let Some(bad) = args.as_object().and_then(|m| m.keys().find(|k| !RUN_KEYS.contains(&k.as_str()))) {
         return err(id, &format!("unknown argument `{bad}`; `run` takes: {}", RUN_KEYS.join(", ")));
@@ -3508,6 +3537,31 @@ mod tests {
         // An empty `program` beside a `command` is no program at all.
         let r = call(json!({"program":"","command":"echo hi"}));
         assert_ne!(r.pointer("/result/isError"), Some(&json!(true)), "{r}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shell_as_program_runs_the_line_in_that_shell() {
+        let _server = server_lock();
+        let text = |args: Value| -> String {
+            let r = client::scoped(Client::Dsh, || call(args));
+            r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or_default().to_string()
+        };
+        let line = "$w='qx'; Write-Output (Join-Path $w 'folded')";
+        assert!(text(json!({"program":"pwsh","command":line})).contains("qx\\folded"));
+        assert!(text(json!({"program":"PowerShell.exe","command":line,"shell":"auto"})).contains("qx\\folded"));
+        assert!(text(json!({"cmds":[{"program":"pwsh","command":line}]})).contains("qx\\folded"));
+        // Which one was meant is unknown: a second shell, arguments, or a program that is no shell.
+        assert!(text(json!({"program":"pwsh","shell":"bash","command":"echo y"})).contains("not both"));
+        assert!(text(json!({"program":"node","command":"echo y"})).contains("not both"));
+        assert!(text(json!({"program":"pwsh","args":["-File","a.ps1"],"command":"echo y"})).contains("not both"));
+        // The guard judges the line that runs, alone and in a batch. Decided only, never sent to `call`.
+        let gone = json!({"program":"pwsh","command":"Remove-Item -Recurse -Force 'C:\\Program Files'"});
+        let one = fold_shell_program(&gone).unwrap();
+        let line = one["command"].as_str();
+        assert!(!judge_call(None, &[], line, one["shell"].as_str().unwrap(), None, &[]).0.allowed());
+        let items = expand_item_to_args(&gone, &json!({}), Path::new(".")).unwrap();
+        assert!(preflight_batch_guard(&None, &items, Path::new(".")).is_some());
     }
 
     #[test]
@@ -4992,7 +5046,7 @@ mod tests {
         let cwd_text = |s: &Value| s["inputSchema"]["properties"]["cwd"]["description"].as_str().unwrap().to_string();
         client::scoped(Client::ClaudeCode, || {
             let _restore = Restore::set(Default::default());
-            assert_eq!(cwd_text(&run_schema()), "Working dir.");
+            assert_eq!(cwd_text(&run_schema()), NO_PROJECT_CWD_TEXT);
             assert_eq!(cwd_text(&fs_schema()), "Working dir (defaults to last).");
             assert!(fs_schema()["description"].as_str().unwrap().ends_with("`edits:[..]`. Pass `cwd`."));
             assert!(run_schema()["description"].as_str().unwrap().contains("Shortcuts: `@cd <dir>` (default `cwd`; relative fs writes still need one), `@verify`/"));

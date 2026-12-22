@@ -36,6 +36,8 @@ jobs:
           node-version: 22
       - name: pi bridge and omp extension
         run: |
+          # Without this, pwsh reports only the last command, so a failing test before it passes.
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --locked
           node integrations/pi/bridge.test.mjs
           node integrations/omp/qx.test.mjs

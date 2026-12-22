@@ -11,13 +11,13 @@ const bridge = new QxBridge(EXE);
 
 const RUN_PARAMETERS = Type.Object({
   program: Type.Optional(
-    Type.String({ description: "Executable name or path, e.g. git, cargo, python, node." }),
+    Type.String({ description: "Executable for `args`, e.g. python, node; not a shell." }),
   ),
   args: Type.Optional(
     Type.Array(Type.String(), { description: "Arguments for program." }),
   ),
   command: Type.Optional(
-    Type.String({ description: "Full shell command line for pipes/redirects/chaining." }),
+    Type.String({ description: "Plain shell line; pipes, redirects and chaining work." }),
   ),
   shell: Type.Optional(
     Type.Union([
@@ -104,6 +104,7 @@ const FS_PARAMETERS = Type.Object({
   ),
   literal: Type.Optional(Type.Boolean({ description: "grep: plain text, not regex." })),
   include: Type.Optional(Type.String({ description: "grep: one glob to limit files." })),
+  glob: Type.Optional(Type.String({ description: "Same as `include`." })),
   ignore_case: Type.Optional(Type.Boolean({ description: "grep: ignore case." })),
   all: Type.Optional(
     Type.Boolean({ description: "glob/grep: include node_modules, target, build, dist, vendor." }),
@@ -142,7 +143,7 @@ const FS_PARAMETERS = Type.Object({
 });
 
 const RUN_DESCRIPTION =
-  "Run a local command fast through qx. Prefer `program` + `args` (direct exec, no shell); use `command` only for pipes/redirects. In-process built-ins (pipes and chains of them too): pwd, echo, ls, cat, head, tail, wc, grep, sed, sort, cut, mkdir, rm, cp, mv, touch, which, basename, dirname, realpath, whoami, hostname, seq, sleep. Shortcuts: `@cd <dir>` (default `cwd` for run), `@verify`/`@verify:fast`/`@test`/`@lint`/`@build`/`@check`/`@fmt`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists, with its `cwd`), or `cmds:[..]` (`parallel:true`). Output is compacted and secrets are redacted. A command still running after `timeout_ms` keeps running as a background job: follow it with `job` and `wait_ms`, stop it with `kill`. On failure fall back to the native `bash` tool.";
+  "Run a local command fast through qx. Send the plain line in `command`, e.g. `python tools/x.py in.txt`: qx runs it without a shell where it can and picks the right shell otherwise, so add no `pwsh -Command`/`bash -c`. Inline code: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]. In-process built-ins (pipes and chains of them too): pwd, echo, ls, cat, head, tail, wc, grep, sed, sort, cut, mkdir, rm, cp, mv, touch, which, basename, dirname, realpath, whoami, hostname, seq, sleep. Shortcuts: `@cd <dir>` (default `cwd` for run), `@verify`/`@verify:fast`/`@test`/`@lint`/`@build`/`@check`/`@fmt`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists, with its `cwd`), or `cmds:[..]` (`parallel:true`). Output is compacted and secrets are redacted. A command still running after `timeout_ms` keeps running as a background job: follow it with `job` and `wait_ms`, stop it with `kill`. On failure fall back to the native `bash` tool.";
 
 const FS_DESCRIPTION =
   "Fast in-process filesystem operations: op=read (line-numbered; pass `symbol` to slice one function/type), write, edit (exact unique replace or `symbol` replace), glob, grep (regex; literal:true for plain text), list, stat, outline (code skeleton with line spans), orient (one-shot repo summary: stack, git, commands, entries, hotspots), symbols (jump-to-definition ranked across workspace), refs (find references/callers with enclosing symbol, skipping comments/strings), diff_symbols (semantic git diff mapping hunks to touched symbols), context (one-shot token-budgeted context bundle: definitions, slices, callers, outline/orient within `limit` bytes), impact (transitive caller blast-radius and affected tests across hops). Batch with `ops`, read/stat/outline many with `paths`, apply several edits to one file with `edits`. Always pass `cwd`; writes outside it are refused, reads can go anywhere. Replacing an existing file with write needs a prior qx read; edit does not. On any error fall back to the native `read`/`write`/`edit` tools.";
