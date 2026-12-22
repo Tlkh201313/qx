@@ -2433,6 +2433,18 @@ mod tests {
             let r = invoke(&dir, "grep", json!({"pattern": "needle", "glob": globs}));
             assert!(r.text.contains("b.md") && !r.text.contains("c.rs"), "{}", r.text);
         }
+        // An empty option is one left out, and `path` wins over a single `paths`.
+        for args in [json!({"path": "a.md", "paths": ""}), json!({"path": "a.md", "paths": "c.rs"}), json!({"path": "a.md", "glob": ""})] {
+            let mut args = args;
+            args["pattern"] = json!("needle");
+            let r = invoke(&dir, "grep", args);
+            assert!(r.text.contains("needle one a.md") && !r.text.contains("c.rs"), "{}", r.text);
+        }
+        for f in ["e{f.txt", "c,d.txt"] {
+            fs::write(dir.join(f), "needle\n").unwrap();
+            let r = invoke(&dir, "grep", json!({"pattern": "needle", "include": [f, "*.md"]}));
+            assert!(r.text.contains(f) && r.text.contains("b.md") && !r.text.contains("c.rs"), "{f}: {}", r.text);
+        }
         let r = invoke(&dir, "glob", json!({"pattern": "*.md", "limit": 1}));
         assert!(r.text.contains("a.md") != r.text.contains("b.md"), "{}", r.text);
         // What an operation has no use for is named.

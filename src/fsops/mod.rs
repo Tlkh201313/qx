@@ -270,31 +270,59 @@ pub(crate) fn op_of(args: &Value) -> String {
     }
 }
 
-/// The call under the names the operations read: `glob` is other grep tools' name for `include`, a list
-/// of globs is one with braces, and `paths` may come as a single string.
+/// `globs` as one glob with braces. A comma or a brace without its partner, which would split it wrongly,
+/// becomes `?`: that matches it.
+fn joined(globs: &[&str]) -> String {
+    let one = |g: &str| {
+        let paired = g.matches('{').count() == g.matches('}').count();
+        let mut depth = 0i32;
+        g.chars()
+            .map(|c| match c {
+                '{' | '}' if !paired => '?',
+                '{' => {
+                    depth += 1;
+                    c
+                }
+                '}' => {
+                    depth -= 1;
+                    c
+                }
+                ',' if depth == 0 => '?',
+                _ => c,
+            })
+            .collect::<String>()
+    };
+    match globs {
+        [g] => g.to_string(),
+        many => format!("{{{}}}", many.iter().map(|g| one(g)).collect::<Vec<_>>().join(",")),
+    }
+}
+
+/// The call under the names the operations read: `glob` is other grep tools' name for `include`, which may
+/// be a list, and `paths` may come as a single string. An empty string is an option left out.
 fn one_spelling(args: &Value) -> Cow<'_, Value> {
     let given = |k: &str| args.get(k).filter(|v| !v.is_null());
     let include = given("include").or_else(|| given("glob"));
-    let globs = include.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    let globs = include.map(|v| match v.as_array() {
+        Some(a) => a.iter().filter_map(Value::as_str).filter(|g| !g.trim().is_empty()).collect::<Vec<_>>(),
+        None => v.as_str().into_iter().filter(|g| !g.trim().is_empty()).collect(),
+    });
+    let respell_include = given("glob").is_some() || include.is_some_and(Value::is_array) || globs.as_ref().is_some_and(Vec::is_empty);
     let ops = given("ops").and_then(Value::as_array).map(|a| a.iter().map(one_spelling).collect::<Vec<_>>());
     let respelled = ops.as_ref().is_some_and(|o| o.iter().any(|i| matches!(i, Cow::Owned(_))));
-    if given("glob").is_none() && globs.is_none() && !given("paths").is_some_and(Value::is_string) && !respelled {
+    if !respell_include && !given("paths").is_some_and(Value::is_string) && !respelled {
         return Cow::Borrowed(args);
     }
     let mut out = args.clone();
-    if let Some(include) = include {
-        out["include"] = match globs.as_deref() {
-            Some([]) => Value::Null,
-            Some([one]) => json!(one),
-            Some(many) => json!(format!("{{{}}}", many.join(","))),
-            None => include.clone(),
-        };
+    if let Some(globs) = globs.filter(|_| respell_include) {
+        out["include"] = if globs.is_empty() { Value::Null } else { json!(joined(&globs)) };
         if let Some(o) = out.as_object_mut() {
             o.remove("glob");
         }
     }
     if let Some(p) = given("paths").filter(|p| p.is_string()) {
-        out["paths"] = json!([p]);
+        let other = path_arg(args).is_some() || p.as_str().is_none_or(|p| p.trim().is_empty());
+        out["paths"] = if other { Value::Null } else { json!([p]) };
     }
     if let Some(ops) = ops {
         out["ops"] = ops.into_iter().map(Cow::into_owned).collect();
