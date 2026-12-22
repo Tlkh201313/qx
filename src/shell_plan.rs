@@ -1605,7 +1605,7 @@ mod tests {
             r#"FOO=bar echo ok"#,
             "echo a\necho b",
             "echo a; git status # and a note",
-            "cat a.txt | rg x",
+            "cat a.txt | findstr x",
             "git diff > out.txt",
             "python x.py > /dev/null 2>&1",
         ] {
