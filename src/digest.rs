@@ -1422,7 +1422,10 @@ fn git_diff(text: &str) -> Option<(String, usize, bool)> {
         ]
         .iter()
         .any(|h| line.starts_with(h));
-        in_binary = !in_hunk && (line == "GIT binary patch" || (in_binary && !line.starts_with("commit ")));
+        // Below `GIT binary patch` come blocks of `literal N` or `delta N`, encoded lines and a blank one.
+        let block_over = i >= 2 && lines[i - 2].is_empty();
+        let more = line.is_empty() || !block_over || line.starts_with("literal ") || line.starts_with("delta ");
+        in_binary = !in_hunk && (line == "GIT binary patch" || (in_binary && more));
         // A file without hunks (binary, empty, renamed) ends where its header does.
         in_message |= !in_hunk && !header && !in_binary;
         if in_message && !clipped {
@@ -3147,6 +3150,9 @@ mod tests {
             let (out, _, _) = git_diff(&raw).unwrap();
             assert_has(&out, &["subject one", "commit 222", "Author: a", "subject two", "+b"]);
             assert!(!out.contains("cmZQz"), "{out}");
+            // `--format=%s`: a subject is all there is.
+            let (out, _, _) = git_diff(&format!("one\n\n{file}two\n\n{hunk}")).unwrap();
+            assert_has(&out, &["one", "two", "+b"]);
         }
     }
 

@@ -904,7 +904,7 @@ struct LsWalk {
 /// stay as typed. `key` gives an operand's name, time and size.
 fn sort_operands<T>(rows: &mut [T], opts: &LsOpts, key: impl Fn(&T) -> (&str, Option<SystemTime>, u64)) {
     if opts.reverse || !matches!(opts.sort, LsSort::Name) {
-        rows.sort_by_cached_key(|r| key(r).0.to_lowercase());
+        rows.sort_by(|a, b| key(a).0.cmp(key(b).0));
     }
     match opts.sort {
         LsSort::Name => {}
@@ -4269,6 +4269,9 @@ mod tests {
         assert_eq!(ls(&["-t", "a_old", "b_new"]), "b_new:\nf\n\na_old:\nf\n");
         assert_eq!(ls(&["-r", "a_old", "b_new"]), "b_new:\nf\n\na_old:\nf\n");
         assert_eq!(ls(&["-d", "b_new", "a_old"]), "b_new\na_old\n");
+        // Names compare as bytes, as in Git Bash.
+        fs::create_dir(d.join("Zed")).unwrap();
+        assert_eq!(ls(&["-dr", "Zed", "a_old", "b_new"]), "b_new\na_old\nZed\n");
         let _ = fs::remove_dir_all(&d);
     }
 

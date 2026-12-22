@@ -332,14 +332,6 @@ fn mask_cookies(line: &str) -> (Cow<'_, str>, usize) {
             continue;
         }
         let k = skip(colon + 1);
-        // `"cookie": dict(size=(1, 2))` is code: a quoted key, and a call that is not. Any other value is
-        // a cookie, whatever its name holds (`user[id]=…`, Go's `Cookie:[sid=…]`).
-        let word = b[k..].iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.')).count();
-        let quoted = |from: usize, to: usize| b[from..to].iter().any(quote);
-        if word > 0 && b.get(k + word) == Some(&b'(') && quoted(p + 6, colon) && !quoted(colon + 1, k) {
-            p = k;
-            continue;
-        }
         // The header runs to the end of the line, or to the quote that closes it in JSON or a curl command.
         let end = b[k..].iter().position(|c| matches!(c, b'"' | b'\'' | b'\\')).map_or(b.len(), |i| k + i);
         let mut s = k;
@@ -1179,12 +1171,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_call_beside_the_word_cookie_is_code() {
-        let line = r#"    "cookie": dict(size=(0.6, 0.6, 0.15), hand=True),"#;
-        assert_eq!(redact(line).0, line);
-    }
-
+    /// No exemption for what looks like code (`"cookie": dict(size=(1, 2))`): a cookie jar prints the same way.
     #[test]
     fn a_cookie_is_masked_whatever_its_name_holds() {
         for line in [
@@ -1196,6 +1183,10 @@ mod tests {
             r#""cookie": "user[id]=q7Zk2mXw9; b=2""#,
             r#""cookie": "f(x)=q7Zk2mXw9""#,
             "Cookie: f(x)=q7Zk2mXw9",
+            "{'cookie': RequestsCookieJar(sid=q7Zk2mXw9)}",
+            r#""Cookie": Some(sid=q7Zk2mXw9)"#,
+            r#""set-cookie": HeaderValue(sid=q7Zk2mXw9; Path=/)"#,
+            r#""Cookie": dict(sid=q7Zk2mXw9)"#,
         ] {
             assert!(!redact(line).0.contains("q7Zk2mXw9"), "{line}");
         }
