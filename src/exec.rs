@@ -1152,6 +1152,11 @@ pub(crate) fn is_powershell_line(s: &str) -> bool {
 pub(crate) fn pick_shell(s: &str) -> &'static str {
     let v = Scan::of(s);
     let code = v.code.as_str();
+    // A line carried on with `\`, and the `//c` that Git Bash hands to a Windows program as `/c`.
+    let msys_switch = |w: &str| w.strip_prefix("//").is_some_and(|f| f.starts_with(|c: char| c.is_ascii_alphabetic()) && !f.contains('/'));
+    if code.contains(" \\\n") || code.split_whitespace().any(msys_switch) {
+        return "bash";
+    }
     let chained = code.contains("&&") || code.contains("||");
     if powershell_syntax(&v) {
         return "powershell";
@@ -1418,7 +1423,7 @@ fn cmd_quote(s: &str) -> String {
 
 pub(crate) const CAPTURE_CAP: usize = 16 * 1024 * 1024;
 /// The most `run_piped` holds of the text one stage hands to the next.
-pub(crate) const PIPE_CAP: usize = 256 * 1024 * 1024;
+pub(crate) const PIPE_CAP: usize = if cfg!(test) { 20 } else { 256 } * 1024 * 1024;
 
 pub(crate) struct Capture {
     data: std::sync::Mutex<Buf>,
@@ -2132,15 +2137,17 @@ pub fn run_piped(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Re
     Ok((o, (!cut).then_some(bytes)))
 }
 
-/// Stream a child's stdout until `max_lines` newlines arrive, then close the pipe and stop the
-/// producer (equivalent to `<cmd> | head -n <max_lines>` without spawning a shell or `head.exe`).
+/// `<cmd> | head -n <max_lines>` without a shell or `head.exe`: read stdout until `max_lines` newlines
+/// arrive, then close the pipe. As in a shell, the producer ends at its next write, and one that has
+/// other work left finishes it. The lines come back apart from the `Outcome`, at most `cap` bytes.
 pub fn run_captured_head(
     cmd: Command,
     max_lines: usize,
+    cap: usize,
     stdin: Option<Vec<u8>>,
     err: ErrTo,
     timeout: Option<Duration>,
-) -> std::io::Result<Outcome> {
+) -> std::io::Result<(Outcome, Vec<u8>)> {
     use std::io::{BufRead, Read};
     let begun = Instant::now();
     let Started { mut child, job, out, err } = start(cmd, Io { stdin, out: OutTo::Capture, err })?;
@@ -2162,20 +2169,19 @@ pub fn run_captured_head(
     });
     let out_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let out_stop_r = out_stop.clone();
-    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool, bool, PipeEnd)>();
+    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool, PipeEnd)>();
     std::thread::spawn(move || {
-        let mut reader = std::io::BufReader::new(out.take(CAPTURE_CAP as u64 + 1));
+        let mut reader = std::io::BufReader::new(out.take(cap as u64 + 1));
         let mut buf = Vec::new();
         let mut line = Vec::new();
         let mut lines = 0usize;
-        let mut hit_limit = false;
         let mut cut = false;
-        while lines < max_lines && buf.len() < CAPTURE_CAP && !out_stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+        while lines < max_lines && !out_stop_r.load(std::sync::atomic::Ordering::Relaxed) {
             line.clear();
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let room = CAPTURE_CAP.saturating_sub(buf.len());
+                    let room = cap.saturating_sub(buf.len());
                     if line.len() > room {
                         buf.extend_from_slice(&line[..room]);
                         cut = true;
@@ -2183,15 +2189,11 @@ pub fn run_captured_head(
                     }
                     buf.extend_from_slice(&line);
                     lines += 1;
-                    if lines >= max_lines {
-                        hit_limit = true;
-                        break;
-                    }
                 }
             }
         }
         let raw_out = reader.into_inner().into_inner();
-        let _ = out_tx.send((buf, hit_limit, cut, raw_out));
+        let _ = out_tx.send((buf, cut, raw_out));
     });
 
     let deadline = timeout.map(|t| begun + t);
@@ -2199,19 +2201,12 @@ pub fn run_captured_head(
     let mut so = Vec::new();
     let mut so_cut = false;
     loop {
-        if let Ok((bytes, hit_limit, cut, raw_out)) = out_rx.try_recv() {
-            drop(raw_out); // close stdout pipe immediately so producer gets broken pipe
+        if let Ok((bytes, cut, raw_out)) = out_rx.try_recv() {
+            drop(raw_out); // the producer's next write fails
             so = bytes;
             so_cut = cut;
-            if hit_limit {
-                // Give the producer a moment to exit on broken pipe, then tear down its tree.
-                if !reap(&mut child, Duration::from_millis(20)) {
-                    let _ = wait_or_kill(&mut child, job, Some(Duration::ZERO));
-                }
-            } else {
-                let (_, to) = wait_or_kill(&mut child, job, deadline.map(|d| d.saturating_duration_since(Instant::now())))?;
-                timed_out |= to;
-            }
+            let (_, to) = wait_or_kill(&mut child, job, deadline.map(|d| d.saturating_duration_since(Instant::now())))?;
+            timed_out |= to;
             break;
         }
         if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
@@ -2219,7 +2214,7 @@ pub fn run_captured_head(
             out_stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = wait_or_kill(&mut child, job, Some(Duration::ZERO));
             match out_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((bytes, _, cut, raw_out)) => {
+                Ok((bytes, cut, raw_out)) => {
                     drop(raw_out);
                     so = bytes;
                     so_cut = cut;
@@ -2234,7 +2229,7 @@ pub fn run_captured_head(
                         for _ in 0..20 {
                             // SAFETY: reader owns `out_raw` until sent on `out_tx`.
                             unsafe { CancelIoEx(out_raw, std::ptr::null_mut()) };
-                            if let Ok((bytes, _, cut, raw_out)) = out_rx.recv_timeout(Duration::from_millis(5)) {
+                            if let Ok((bytes, cut, raw_out)) = out_rx.recv_timeout(Duration::from_millis(5)) {
                                 so = bytes;
                                 so_cut = cut;
                                 orphans::adopt(raw_out);
@@ -2267,14 +2262,15 @@ pub fn run_captured_head(
         stderr = decode_output(se);
         se_cut = cut;
     }
-    Ok(Outcome {
+    let out = Outcome {
         code: if timed_out { 124 } else { 0 },
-        stdout: decode_output(so),
+        stdout: String::new(),
         stderr,
         elapsed: begun.elapsed(),
         timed_out,
         cut: so_cut || se_cut,
-    })
+    };
+    Ok((out, so))
 }
 
 /// Capture a started child's output until it exits, the timeout passes or the call is cancelled.
@@ -2630,6 +2626,28 @@ fn msys_startup_flake(o: &Outcome) -> bool {
 /// Run commands in order and stop at the first failure, like npm's
 /// pre/main/post scripts. Output is concatenated; the code is the last one run.
 pub fn run_chain(cmds: Vec<Command>, err: ErrTo, timeout: Option<Duration>) -> std::io::Result<Outcome> {
+    chain(cmds, timeout, |cmd, left| run_io(cmd, Io { err, ..Io::default() }, left))
+}
+
+/// `run_chain` for a pipe, as `run_piped` is `run_io` for one.
+pub fn run_chain_piped(cmds: Vec<Command>, err: ErrTo, timeout: Option<Duration>) -> std::io::Result<(Outcome, Option<Vec<u8>>)> {
+    let mut all = Some(Vec::new());
+    let out = chain(cmds, timeout, |cmd, left| {
+        let (o, bytes) = run_piped(cmd, Io { err, ..Io::default() }, left)?;
+        all = all.take().zip(bytes).map(|(mut all, bytes)| {
+            all.extend(bytes);
+            all
+        });
+        Ok(o)
+    })?;
+    Ok((out, all.filter(|a| a.len() <= PIPE_CAP)))
+}
+
+fn chain(
+    cmds: Vec<Command>,
+    timeout: Option<Duration>,
+    mut run: impl FnMut(Command, Option<Duration>) -> std::io::Result<Outcome>,
+) -> std::io::Result<Outcome> {
     let start = Instant::now();
     let mut all = Outcome {
         code: 0,
@@ -2640,7 +2658,7 @@ pub fn run_chain(cmds: Vec<Command>, err: ErrTo, timeout: Option<Duration>) -> s
         cut: false,
     };
     for (i, cmd) in cmds.into_iter().enumerate() {
-        let o = match run_io(cmd, Io { err, ..Io::default() }, timeout.map(|t| t.saturating_sub(start.elapsed()))) {
+        let o = match run(cmd, timeout.map(|t| t.saturating_sub(start.elapsed()))) {
             Ok(o) => o,
             // Earlier steps already ran: report this one as failed, so no caller falls back to
             // running the whole chain again.
@@ -3043,8 +3061,8 @@ mod tests {
         assert_eq!((o.code, o.stderr.as_str()), (5, ""));
         let o = run_io(python(), io(ErrTo::Null), Some(Duration::from_secs(60))).unwrap();
         assert_eq!((o.stdout.lines().count(), o.stderr.as_str()), (3, ""));
-        let o = run_captured_head(python(), 2, Some(script.as_bytes().to_vec()), ErrTo::Merged, Some(Duration::from_secs(60))).unwrap();
-        assert_eq!(o.stdout.replace("\r\n", "\n"), "out 0\nerr 0\n");
+        let (_, lines) = run_captured_head(python(), 2, CAPTURE_CAP, Some(script.as_bytes().to_vec()), ErrTo::Merged, Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(decode_output(lines).replace("\r\n", "\n"), "out 0\nerr 0\n");
     }
 
     /// A background descendant keeps the write end open: the call still returns, and frees its reader.
@@ -3357,6 +3375,10 @@ mod tests {
 
     #[test]
     fn what_only_bash_can_read_goes_to_bash() {
+        for line in ["python a.py x \\\n  y", "cmd //c \"echo hi\"", "tasklist //FI \"PID eq 4\""] {
+            assert_eq!(pick_shell(line), "bash", "{line}");
+        }
+        assert_eq!(pick_shell("dir \\\\server\\share"), "cmd");
         if resolve::git_bash().is_some() {
             assert!(bash_places_paths("x /tmp/a", "bash") && !bash_places_paths("x a", "bash") && !bash_places_paths("x /tmp/a", "cmd"));
             assert_eq!(pick_shell("sed 's/^b$/B/' < t.txt"), "bash");

@@ -583,6 +583,7 @@ fn windows_arg(program: &str, arg: String) -> Option<String> {
     const MOUNTS: [&str; 10] = ["tmp", "dev", "usr", "bin", "etc", "home", "var", "opt", "proc", "mingw64"];
     let at = match arg.as_bytes() {
         [b'/', ..] => 0,
+        [b'@', b'/', ..] => 1, // `curl -d @/c/x`
         [b'-', f, b'/', ..] if f.is_ascii_alphabetic() => 2,
         _ => match arg.find("=/") {
             Some(i) => i + 1,
@@ -590,7 +591,8 @@ fn windows_arg(program: &str, arg: String) -> Option<String> {
         },
     };
     let (option, path) = arg.split_at(at);
-    if option.contains(['?', ' ', '\n']) || option.contains("://") {
+    // Bash takes `/c/Users/.*` for a pattern.
+    if option.contains(['?', ' ', '\n']) || option.contains("://") || path.contains(['*', '?', '[', '\'']) {
         return Some(arg);
     }
     if path.starts_with("//") || MOUNTS.contains(&path[1..].split('/').next().unwrap_or("")) {
@@ -633,6 +635,11 @@ fn convert_paths(stage: &mut Stage, base_envs: &[(String, String)], dialect: Dia
         a.text = windows_arg(program, std::mem::take(&mut a.text))?;
     }
     Some(())
+}
+
+/// The bytes as text, unless they are another encoding or hold NULs.
+fn plain_text(b: &[u8]) -> Option<&str> {
+    std::str::from_utf8(b).ok().filter(|t| !t.contains('\0'))
 }
 
 fn is_grep_pattern_flag(program: &str, word: &str) -> bool {
@@ -1015,11 +1022,13 @@ impl Piped {
     fn text(&self) -> Cow<'_, str> {
         match self {
             Piped::Text(t) => t.into(),
-            Piped::Bytes(b) => match std::str::from_utf8(b) {
-                Ok(t) if !t.contains('\0') => t.into(),
-                _ => exec::decode_output(b.clone()).into(),
-            },
+            Piped::Bytes(b) => plain_text(b).map_or_else(|| exec::decode_output(b.clone()).into(), Cow::from),
         }
+    }
+
+    /// Bytes an in-process filter would not see as they are.
+    fn is_binary(&self) -> bool {
+        matches!(self, Piped::Bytes(b) if plain_text(b).is_none())
     }
 
     fn into_text(self) -> String {
@@ -1044,22 +1053,54 @@ impl Piped {
     }
 }
 
-/// Run a program another stage reads: its `Outcome`, the bytes to pass on, and whether they were too
-/// many, which ends the step.
-fn run_into_pipe(program: &str, cmd: Command, io: exec::Io, timeout: Option<Duration>) -> std::io::Result<(exec::Outcome, Option<Vec<u8>>, bool)> {
-    let (out, bytes) = exec::run_piped(cmd, io, timeout)?;
-    Ok(if bytes.is_some() { (out, bytes, false) } else { (over_pipe_limit(program, out), None, true) })
+/// Whether a filter works on the bytes themselves, so output that is not text (NULs, another encoding)
+/// has to reach the real tool: decoding it for the in-process one changes what is counted or kept.
+fn reads_bytes(program: &str, args: &[String]) -> bool {
+    let short = |of: &[char]| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(of));
+    match program.to_ascii_lowercase().as_str() {
+        "cat" => true,
+        "wc" => short(&['c', 'm']) || args.iter().any(|a| a == "--bytes" || a == "--chars") || !args.iter().any(|a| a.starts_with('-')),
+        "head" | "tail" | "cut" => short(&['c', 'b']) || args.iter().any(|a| a.starts_with("--bytes")),
+        _ => false,
+    }
 }
 
-/// A stage that wrote more than qx passes on fails: the next one would work on part of it.
-fn over_pipe_limit(program: &str, mut out: exec::Outcome) -> exec::Outcome {
+/// Git's `sed` and `grep` drop the CR of every line they read. The in-process ones keep it, which a reply
+/// does not show but `| rg 'x$'` and `| wc -c` do.
+fn drop_cr(program: &str, args: &[String], pipe: &mut Piped) {
+    let strips = ["sed", "grep"].iter().any(|p| program.eq_ignore_ascii_case(p)) && !args.iter().any(|a| a.contains("\\r"));
+    if let Piped::Text(t) = pipe {
+        if strips && t.contains("\r\n") {
+            *t = t.replace("\r\n", "\n");
+        }
+    }
+}
+
+/// What `cat FILE…` writes into a pipe: the files' bytes, whole. `None` for options, a file that cannot
+/// be read, or too much to hold.
+fn cat_bytes(program: &str, args: &[String], cwd: Option<&Path>) -> Option<Vec<u8>> {
+    if !program.eq_ignore_ascii_case("cat") || args.is_empty() || args.iter().any(|a| a.starts_with('-')) {
+        return None;
+    }
+    let paths: Vec<PathBuf> = args.iter().map(|a| builtin::path_of(cwd, a)).collect();
+    let mut total = 0;
+    for p in &paths {
+        total += std::fs::metadata(p).ok().filter(|m| m.is_file())?.len();
+    }
+    if total > exec::PIPE_CAP as u64 {
+        return None;
+    }
+    let mut all = Vec::with_capacity(total as usize);
+    for p in &paths {
+        all.extend(std::fs::read(p).ok()?);
+    }
+    Some(all)
+}
+
+/// Why a pipeline ended early: the next stage would have worked on part of the text.
+fn over_note(program: &str) -> String {
     let limit = exec::PIPE_CAP >> 20;
-    out.stderr.push_str(&format!(
-        "[qx] {program} wrote over {limit} MiB into a pipe, more than qx holds; the rest of the pipeline did not run. Write it to a file first.\n"
-    ));
-    out.stdout.clear();
-    out.code = 1;
-    out
+    format!("[qx] {program} wrote over {limit} MiB into a pipe, more than qx holds; the rest of the pipeline did not run. Write it to a file first.\n")
 }
 
 fn resolve_cd_target(cur_cwd: Option<&Path>, raw: &str, dialect: Dialect) -> PathBuf {
@@ -1224,17 +1265,16 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             envs.push(("QX_LS_FULL".into(), "1".into()));
         }
 
-        // Streaming early-exit fast path for `<external> | head -N` (e.g. `git log | head -20`).
+        // `<external> | head -N` (`git log | head -20`) reads no more than that.
         let reader = match &step.stages[1..] {
             [] => Reader::Reply,
-            [st] => match builtin::head_line_limit(&st.program, &st.plain_args()) {
-                Some(n) if n > 0 => Reader::Head(n),
+            [st, rest @ ..] => match builtin::head_line_limit(&st.program, &st.plain_args()) {
+                Some(n) if n > 0 => Reader::Head { lines: n, last: rest.is_empty() },
                 _ => Reader::Stage,
             },
-            _ => Reader::Stage,
         };
 
-        let (mut stage_out, mut pipe, ends_step) = match run_stage0(
+        let (mut stage_out, pipe, next) = match run_stage0(
             stage0,
             &s0_args,
             &envs,
@@ -1245,11 +1285,10 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             ctx.acquire_slot,
             !any_ran && step_idx == 0,
         ) {
-            Stage0Result::Done { mut out, external, bytes, ends_step } => {
+            Stage0Result::Done { out, external, pipe, next } => {
                 any_external |= external;
                 any_ran = true;
-                let pipe = bytes.map_or_else(|| Piped::Text(std::mem::take(&mut out.stdout)), Piped::Bytes);
-                (out, pipe, ends_step)
+                (out, pipe, next)
             }
             Stage0Result::NotFound(msg) => {
                 // Earlier steps already executed: report exit 127 like a shell so prior stdout and
@@ -1264,8 +1303,8 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                         timed_out: false,
                         cut: false,
                     },
-                    Piped::Text(String::new()),
-                    false,
+                    Some(Piped::Text(String::new())),
+                    1,
                 )
             }
             Stage0Result::Busy(out) => return Some(Ok((out, "busy"))),
@@ -1274,11 +1313,17 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
         };
 
         cut |= stage_out.cut;
+        let mut over = pipe.is_none().then(|| over_note(&stage0.program));
+        let mut pipe = pipe.unwrap_or_else(|| Piped::Text(String::new()));
         // A timed-out or cancelled producer must never feed partial output into a downstream
         // filter (which would overwrite exit 124 with 0 and fabricate e.g. `wc -l` -> `0`).
         if stage_out.timed_out || exec::should_stop() {
             timed_out = true;
-            total_stdout.push_str(&pipe.text());
+            let text = pipe.text();
+            if next < step.stages.len() && !text.is_empty() {
+                total_stderr.push_str(&format!("[qx] stopped before the pipeline finished: this is what {} wrote, not the result\n", stage0.program));
+            }
+            total_stdout.push_str(&text);
             if stage0.stderr != ErrTo::Null {
                 total_stderr.push_str(&stage_out.stderr);
             }
@@ -1295,25 +1340,30 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             }
         }
 
-        let mut stage_code = stage_out.code;
+        let mut stage_code = if over.is_some() { 1 } else { stage_out.code };
 
-        if !ends_step {
-            for (i, st) in step.stages.iter().enumerate().skip(1) {
+        if over.is_none() {
+            for (i, st) in step.stages.iter().enumerate().skip(next) {
+                let writer = &step.stages[i - 1];
+                drop_cr(&writer.program, &writer.plain_args(), &mut pipe);
                 let st_args = st.plain_args();
                 let mut st_envs = Vec::with_capacity(ctx.base_envs.len() + st.envs.len());
                 st_envs.extend(ctx.base_envs.iter().cloned());
                 st_envs.extend(st.envs.iter().cloned());
 
-                let in_process = builtin::is_filter_name(&st.program)
-                    .then(|| builtin::try_filter(&st.program, &st_args, &pipe.text(), &st_envs))
-                    .flatten();
-                let (mut f_out, bytes, over) = if let Some(b) = in_process {
-                    (exec::Outcome::from(b), None, false)
+                let filter = || builtin::is_filter_name(&st.program).then(|| builtin::try_filter(&st.program, &st_args, &pipe.text(), &st_envs)).flatten();
+                let start_real = || stage_command(&st.program, &st_args, cur_cwd.as_deref(), &st_envs, plan.dialect);
+                let real = (pipe.is_binary() && reads_bytes(&st.program, &st_args)).then(|| start_real().ok()).flatten();
+                let in_process = if real.is_none() { filter() } else { None };
+                let (f_out, passed) = if let Some(b) = in_process {
+                    let mut o = exec::Outcome::from(b);
+                    let text = std::mem::take(&mut o.stdout);
+                    (o, Some(Piped::Text(text)))
                 } else {
                     // A filter that is a program (`rg`), or a rare data-dependent fallback (e.g. non-ASCII `tr`/`wc`): spawn it
                     // with piped stdin so an already-started chain never aborts or re-runs.
                     let rem = ctx.hard.map(|h| h.saturating_sub(start.elapsed()));
-                    let Ok(cmd) = stage_command(&st.program, &st_args, cur_cwd.as_deref(), &st_envs, plan.dialect) else {
+                    let Some(cmd) = real.or_else(|| start_real().ok()) else {
                         return Some(Err(format!("failed to start filter `{}`", st.program)));
                     };
                     let _slot = match ctx.acquire_slot.map(|f| f(rem)) {
@@ -1324,9 +1374,12 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     any_external = true;
                     let io = exec::Io { stdin: Some(pipe.into_bytes()), ..exec::Io::default() };
                     let ran = if i + 1 == step.stages.len() {
-                        exec::run_io(cmd, io, rem).map(|o| (o, None, false))
+                        exec::run_io(cmd, io, rem).map(|mut o| {
+                            let text = std::mem::take(&mut o.stdout);
+                            (o, Some(Piped::Text(text)))
+                        })
                     } else {
-                        run_into_pipe(&st.program, cmd, io, rem)
+                        exec::run_piped(cmd, io, rem).map(|(o, bytes)| (o, bytes.map(Piped::Bytes)))
                     };
                     match ran {
                         Ok(r) => r,
@@ -1337,14 +1390,18 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     timed_out = true;
                 }
                 cut |= f_out.cut;
-                pipe = bytes.map_or_else(|| Piped::Text(std::mem::take(&mut f_out.stdout)), Piped::Bytes);
+                stage_code = f_out.code;
+                pipe = passed.unwrap_or_else(|| {
+                    over = Some(over_note(&st.program));
+                    stage_code = 1;
+                    Piped::Text(String::new())
+                });
                 match st.stderr {
                     ErrTo::Null => {}
                     ErrTo::Merged => pipe.push_str(&f_out.stderr),
                     ErrTo::Capture => pipe_stderr.push_str(&f_out.stderr),
                 }
-                stage_code = f_out.code;
-                if timed_out || over {
+                if timed_out || over.is_some() {
                     break;
                 }
             }
@@ -1354,6 +1411,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             total_stdout.push_str(&pipe.into_text());
         }
         total_stderr.push_str(&pipe_stderr);
+        total_stderr.push_str(over.as_deref().unwrap_or(""));
         last_code = stage_code;
         if timed_out {
             break;
@@ -1378,14 +1436,15 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
 #[derive(Clone, Copy, PartialEq)]
 enum Reader {
     Reply,
-    /// `| head -N`, which the stage's own reader does.
-    Head(usize),
+    /// `| head -N`, which the stage's own reader does; `last` when the reply gets the lines.
+    Head { lines: usize, last: bool },
     Stage,
 }
 
 enum Stage0Result {
-    /// `bytes`: stdout as the program wrote it, for the next stage. `ends_step`: no later stage runs.
-    Done { out: exec::Outcome, external: bool, bytes: Option<Vec<u8>>, ends_step: bool },
+    /// `pipe`: what it wrote to stdout, `None` when that was more than qx passes on. `next`: the stage
+    /// that reads it.
+    Done { out: exec::Outcome, external: bool, pipe: Option<Piped>, next: usize },
     NotFound(String),
     Busy(exec::Outcome),
     FallbackToShell,
@@ -1406,7 +1465,11 @@ fn run_stage0(
 ) -> Stage0Result {
     let program = stage.program.as_str();
     let started = |e| Stage0Result::Error(format!("failed to start: {e}"));
-    let done = |out, external| Stage0Result::Done { out, external, bytes: None, ends_step: false };
+    let done = |mut out: exec::Outcome, external| {
+        let pipe = Some(Piped::Text(std::mem::take(&mut out.stdout)));
+        Stage0Result::Done { out, external, pipe, next: 1 }
+    };
+    let piped = |(out, bytes): (exec::Outcome, Option<Vec<u8>>)| Stage0Result::Done { out, external: true, pipe: bytes.map(Piped::Bytes), next: 1 };
     // Keep deadline active across both built-in execution and `acquire_slot` wait.
     let _deadline = DeadlineGuard;
     exec::set_deadline(remaining.map(|r| Instant::now() + r));
@@ -1422,16 +1485,18 @@ fn run_stage0(
                 Some(Err(msg)) => return Stage0Result::Busy(busy_outcome(msg)),
                 None => None,
             };
-            return match exec::run_chain(cmds, stage.stderr, remaining) {
-                Ok(out) if out.cut && reader == Reader::Stage => {
-                    Stage0Result::Done { out: over_pipe_limit(program, out), external: true, bytes: None, ends_step: true }
-                }
-                Ok(out) => done(out, true),
-                Err(e) => started(e),
+            return if reader == Reader::Reply {
+                exec::run_chain(cmds, stage.stderr, remaining).map_or_else(started, |out| done(out, true))
+            } else {
+                exec::run_chain_piped(cmds, stage.stderr, remaining).map_or_else(started, piped)
             };
         }
     }
 
+    if let Some(bytes) = (reader == Reader::Stage).then(|| cat_bytes(program, args, cwd)).flatten() {
+        let none = builtin::BuiltinOut { code: 0, stdout: String::new(), stderr: String::new(), elapsed: Duration::ZERO };
+        return Stage0Result::Done { out: none.into(), external: false, pipe: Some(Piped::Bytes(bytes)), next: 1 };
+    }
     // Try in-process built-in first (microseconds, zero process spawn).
     let built_in = match &stage.stdin {
         Some(body) => builtin::try_filter(program, args, body, envs),
@@ -1467,11 +1532,12 @@ fn run_stage0(
         None => None,
     };
     let stdin = stage.stdin.clone().map(String::into_bytes);
-    if let Reader::Head(limit) = reader {
-        return match exec::run_captured_head(cmd, limit, stdin, stage.stderr, remaining) {
-            Ok(out) => Stage0Result::Done { out, external: true, bytes: None, ends_step: true },
-            Err(e) => started(e),
-        };
+    if let Reader::Head { lines, last } = reader {
+        let cap = if last { exec::CAPTURE_CAP } else { exec::PIPE_CAP };
+        return exec::run_captured_head(cmd, lines, cap, stdin, stage.stderr, remaining).map_or_else(started, |(out, bytes)| {
+            let pipe = (last || !out.cut).then_some(Piped::Bytes(bytes));
+            Stage0Result::Done { out, external: true, pipe, next: 2 }
+        });
     }
     let out = match &stage.stdout {
         Target::Reply => exec::OutTo::Capture,
@@ -1483,10 +1549,7 @@ fn run_stage0(
     };
     let io = exec::Io { stdin, out, err: stage.stderr };
     if reader == Reader::Stage {
-        return match run_into_pipe(program, cmd, io, remaining) {
-            Ok((out, bytes, over)) => Stage0Result::Done { out, external: true, bytes, ends_step: over },
-            Err(e) => started(e),
-        };
+        return exec::run_piped(cmd, io, remaining).map_or_else(started, piped);
     }
     match exec::run_io(cmd, io, remaining) {
         Ok(out) => done(out, true),
@@ -1830,6 +1893,60 @@ mod tests {
         let (out, src) = run_in("ls g/*/x.txt; cat g/*/*.txt | wc -l", &d).unwrap();
         assert_eq!((src, out.stdout.as_str()), ("builtin", "g/a/x.txt\ng/b/x.txt\n3\n"));
 
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pipe_carries_what_the_program_wrote() {
+        let d = scratch("bytes");
+        fs::write(d.join("latin.txt"), b"caf\xe9 a\ncaf\xe9 b\nx\n").unwrap();
+        fs::write(d.join("nul.txt"), b"a\0bb\0").unwrap();
+        fs::write(d.join("crlf.txt"), "foo\r\nbar\r\n").unwrap();
+        fs::write(d.join("wide.py"), "import sys\nsys.stdout.write('x' * int(sys.argv[1]))\n").unwrap();
+        fs::write(d.join("raw.py"), "import sys\nsys.stdout.buffer.write(open(sys.argv[1], 'rb').read())\n").unwrap();
+        for (line, want) in [
+            ("cat latin.txt | wc -c", "16"),
+            ("python raw.py latin.txt | wc -c", "16"),
+            ("python raw.py latin.txt | wc -l", "3"),
+            ("cat nul.txt | wc -c", "5"),
+            // Git's sed and grep drop the CR; `cat` keeps it.
+            ("sed 's/foo/X/' crlf.txt | wc -c", "6"),
+            ("cat crlf.txt | grep o | wc -c", "4"),
+            ("cat crlf.txt | wc -c", "10"),
+        ] {
+            let (o, _) = run_in(line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
+            assert_eq!((o.code, o.stdout.trim()), (0, want), "{line}: {}", o.stderr);
+        }
+        // Too much for the pipe is an error that shows, also when the line drops stderr.
+        let (o, _) = run_in("python wide.py 21000000 2>/dev/null | wc -c", &d).unwrap();
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""));
+        assert!(o.stderr.contains("wrote over 20 MiB into a pipe"), "{}", o.stderr);
+        let python = || {
+            let mut c = exec::build_command("python", &["wide.py".into(), "9000000".into()]).unwrap();
+            c.current_dir(&d);
+            c
+        };
+        let piped = |n: usize| exec::run_chain_piped((0..n).map(|_| python()).collect(), ErrTo::Capture, None).unwrap().1;
+        assert_eq!(piped(2).map(|b| b.len()), Some(18_000_000));
+        assert!(piped(3).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn head_lets_the_producer_finish_and_feeds_what_follows() {
+        let d = scratch("head-late");
+        fs::write(d.join("late.py"), "import time\nprint(1, flush=True); print(2, flush=True); time.sleep(0.3)\nopen('late.out', 'w').write('done')\n").unwrap();
+        fs::write(d.join("yes.py"), "while True: print('y', flush=True)\n").unwrap();
+        let (o, _) = run_in("python late.py | head -2; ls late.out", &d).unwrap();
+        assert_eq!((o.code, o.stdout.replace("\r\n", "\n").as_str()), (0, "1\n2\nlate.out\n"), "{}", o.stderr);
+        let (o, _) = run_in("python yes.py | head -3 | wc -l", &d).unwrap();
+        assert_eq!((o.code, o.stdout.trim()), (0, "3"));
+        // Stopped in the first stage: its lines are not the pipeline's result, and the reply says so.
+        let ctx = RunContext { shell: "auto", base_envs: &[], base_cwd: Some(&d), hard: Some(Duration::from_secs(1)), acquire_slot: None };
+        fs::write(d.join("hang.py"), "import time\nprint('raw', flush=True); time.sleep(30)\n").unwrap();
+        let (o, _) = try_run("python hang.py | wc -l", &ctx).unwrap().unwrap();
+        assert_eq!((o.code, o.stdout.trim()), (124, "raw"));
+        assert!(o.stderr.contains("this is what python wrote, not the result"), "{}", o.stderr);
         let _ = fs::remove_dir_all(&d);
     }
 
