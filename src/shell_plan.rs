@@ -11,7 +11,9 @@
 
 use crate::exec::ErrTo;
 use crate::{builtin, exec, npm, resolve};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,7 +240,7 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
     let mut toks = Vec::new();
     // Heredocs opened on this line, whose bodies start after its newline: their token and delimiter.
     let mut heredocs: Vec<(usize, &str)> = Vec::new();
-    // `powershell` once it is the running stage's program: its script is quoted for it, not for the shell.
+    // Once `powershell` is the running stage's program, its script is quoted for it and not for the shell.
     let mut in_powershell = false;
     let mut at_program = true;
     while i < n {
@@ -339,6 +341,10 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                     } else {
                         double_quoted(line, i + 1, dialect, base_envs)?
                     };
+                    // `"a""b"`: one word in Bash, a quote inside the quotes elsewhere.
+                    if dialect != Dialect::Bash && bytes.get(end) == Some(&b'"') {
+                        return None;
+                    }
                     quoted_glob |= span.contains(['*', '?', '[']);
                     used_msys_env |= msys;
                     text.push_str(&span);
@@ -428,6 +434,7 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
             if at_program && (had_quote || !exec::assignment_word(&text)) {
                 (in_powershell, at_program) = (exec::is_powershell(&text), false);
             }
+            in_powershell &= !exec::is_file_switch(&text);
             toks.push(Tok::Word(Word { text, has_unquoted_glob, was_quoted: had_quote, used_msys_env }));
         }
     }
@@ -519,7 +526,7 @@ fn powershell_argument(line: &str, from: usize) -> Option<(String, usize, bool)>
 /// A `$` that starts no expansion in any dialect: the end of a word or quote, or a character no
 /// variable name begins with (`"^mod x;$"`, `'…'"$|"`). `next` is what follows it in the same word.
 fn dollar_is_literal(next: Option<&u8>) -> bool {
-    !next.is_some_and(|c| c.is_ascii_alphanumeric() || b"_{(*@#?$!^:-'\"".contains(c))
+    !next.is_some_and(|c| c.is_ascii_alphanumeric() || b"_{([*@#?$!^:-'\"".contains(c))
 }
 
 /// Whether cmd.exe would replace a `%NAME%` in the line; it leaves an unset name as typed.
@@ -567,12 +574,58 @@ fn redirects(rest: &str, dialect: Dialect) -> Option<(&'static [Redirect], usize
     rest.starts_with('>').then_some((&[StdoutFile { append: false }], 1))
 }
 
-/// Whether an argument, or the value of an option in it (`--out=/tmp/x`), is a path in a folder Git
-/// Bash mounts for itself.
-fn names_msys_folder(arg: &str) -> bool {
-    const FOLDERS: [&str; 10] = ["tmp", "dev", "usr", "bin", "etc", "home", "var", "opt", "proc", "mingw64"];
-    let path = if arg.starts_with('/') { arg } else { arg.find("=/").map_or("", |i| &arg[i + 1..]) };
-    path.strip_prefix('/').is_some_and(|p| FOLDERS.contains(&p.split('/').next().unwrap_or("")))
+/// What a Windows program gets for an argument of a Bash line: Git Bash turns `/c/Users/x`, alone or as an
+/// option's value (`--out=/c/x`, `-I/c/x`), into `C:/Users/x`. `None` when only Bash can say: a folder it
+/// mounts (`/tmp`), a list of paths, a `//` it unescapes, a drive path that leads nowhere. A switch
+/// (`/c`), a route (`/api/v1`), a URL and prose stay as typed; Bash would turn the first two into folders
+/// of its own.
+fn windows_arg(program: &str, arg: String) -> Option<String> {
+    const MOUNTS: [&str; 10] = ["tmp", "dev", "usr", "bin", "etc", "home", "var", "opt", "proc", "mingw64"];
+    let at = match arg.as_bytes() {
+        [b'/', ..] => 0,
+        [b'-', f, b'/', ..] if f.is_ascii_alphabetic() => 2,
+        _ => match arg.find("=/") {
+            Some(i) => i + 1,
+            None => return Some(arg),
+        },
+    };
+    let (option, path) = arg.split_at(at);
+    if option.contains(['?', ' ', '\n']) || option.contains("://") {
+        return Some(arg);
+    }
+    if path.starts_with("//") || MOUNTS.contains(&path[1..].split('/').next().unwrap_or("")) {
+        return None;
+    }
+    let Some(windows) = msys_drive_path(path).filter(|_| path.len() > 2) else { return Some(arg) };
+    // `rg /c/Users` may look for that text; an existing path is one.
+    if ["rg", "findstr"].iter().any(|p| program.eq_ignore_ascii_case(p)) && !Path::new(&windows).exists() {
+        return Some(arg);
+    }
+    let top = windows[3..].find('/').map_or(windows.len(), |i| i + 3);
+    (!path.contains(':') && Path::new(&windows[..top]).exists()).then(|| format!("{option}{windows}"))
+}
+
+/// `stage`'s arguments as Bash would hand them to its program, `None` when only Bash can say.
+fn convert_paths(stage: &mut Stage, base_envs: &[(String, String)]) -> Option<()> {
+    let program = &stage.program;
+    if builtin::is_builtin(program) || resolve::git_tool(program).is_some_and(|exe| exec::msys_runtime(&exe)) {
+        return Some(());
+    }
+    // `NAME=/x` and `NAME=a:/x` are converted too; `http://h` is not a path.
+    if stage.envs.iter().any(|(_, v)| v.starts_with('/') || (v.contains(":/") && !v.contains("://"))) {
+        return None;
+    }
+    let is_set = |name| env_is_set(name, base_envs) || env_is_set(name, &stage.envs);
+    if is_set("MSYS_NO_PATHCONV") {
+        return Some(());
+    }
+    if is_set("MSYS2_ARG_CONV_EXCL") {
+        return None;
+    }
+    for a in &mut stage.args {
+        a.text = windows_arg(program, std::mem::take(&mut a.text))?;
+    }
+    Some(())
 }
 
 fn is_grep_pattern_flag(program: &str, word: &str) -> bool {
@@ -862,15 +915,10 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
                     return None;
                 }
             }
-            // `/tmp`, `/dev/null` and the like exist only inside Git Bash, which rewrites them for a Windows program.
-            if bash_semantics
-                && !builtin::is_builtin(&program)
-                && args.iter().any(|a| names_msys_folder(&a.text))
-                && !resolve::msys_tool(&program)
-            {
-                return None;
-            }
             (stage.program, stage.args) = (program, args);
+            if bash_semantics {
+                convert_paths(&mut stage, base_envs)?;
+            }
             if !stage.io_supported(stage_idx + 1 == stage_count, stage_count, dialect) {
                 return None;
             }
@@ -935,6 +983,78 @@ impl Stage {
             }
         }
     }
+}
+
+/// The command that starts a stage's program.
+fn stage_command(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(String, String)], dialect: Dialect) -> Result<Command, String> {
+    let bash = dialect == Dialect::Bash;
+    let mut cmd = exec::build_command_in(program, args, cwd, envs, bash)?;
+    if bash {
+        exec::add_git_tools(&mut cmd);
+    }
+    exec::apply_envs(&mut cmd, envs);
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    Ok(cmd)
+}
+
+/// What one stage hands to the next. A program's bytes stay bytes: only an in-process filter reads
+/// them as text, and another program must get exactly what was written.
+enum Piped {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl Piped {
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Piped::Text(t) => t.into(),
+            Piped::Bytes(b) => match std::str::from_utf8(b) {
+                Ok(t) if !t.contains('\0') => t.into(),
+                _ => exec::decode_output(b.clone()).into(),
+            },
+        }
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Piped::Text(t) => t,
+            Piped::Bytes(b) => exec::decode_output(b),
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Piped::Text(t) => t.into_bytes(),
+            Piped::Bytes(b) => b,
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        match self {
+            Piped::Text(t) => t.push_str(s),
+            Piped::Bytes(b) => b.extend_from_slice(s.as_bytes()),
+        }
+    }
+}
+
+/// Run a program another stage reads: its `Outcome`, the bytes to pass on, and whether they were too
+/// many, which ends the step.
+fn run_into_pipe(program: &str, cmd: Command, io: exec::Io, timeout: Option<Duration>) -> std::io::Result<(exec::Outcome, Option<Vec<u8>>, bool)> {
+    let (out, bytes) = exec::run_piped(cmd, io, timeout)?;
+    Ok(if bytes.is_some() { (out, bytes, false) } else { (over_pipe_limit(program, out), None, true) })
+}
+
+/// A stage that wrote more than qx passes on fails: the next one would work on part of it.
+fn over_pipe_limit(program: &str, mut out: exec::Outcome) -> exec::Outcome {
+    let limit = exec::PIPE_CAP >> 20;
+    out.stderr.push_str(&format!(
+        "[qx] {program} wrote over {limit} MiB into a pipe, more than qx holds; the rest of the pipeline did not run. Write it to a file first.\n"
+    ));
+    out.stdout.clear();
+    out.code = 1;
+    out
 }
 
 fn resolve_cd_target(cur_cwd: Option<&Path>, raw: &str, dialect: Dialect) -> PathBuf {
@@ -1009,7 +1129,7 @@ fn preflight_chain(plan: &Plan, base_envs: &[(String, String)], base_cwd: Option
         if !exec::needs_real_npm(&envs) && npm::direct(&s0.program, &plain, sim_cwd.as_deref()).is_some() {
             continue;
         }
-        if exec::build_command_env(&s0.program, &plain, sim_cwd.as_deref(), &envs).is_err() {
+        if stage_command(&s0.program, &plain, sim_cwd.as_deref(), &envs, plan.dialect).is_err() {
             return false;
         }
     }
@@ -1100,27 +1220,31 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
         }
 
         // Streaming early-exit fast path for `<external> | head -N` (e.g. `git log | head -20`).
-        let streaming_head = if step.stages.len() == 2 {
-            builtin::head_line_limit(&step.stages[1].program, &step.stages[1].plain_args()).filter(|&n| n > 0)
-        } else {
-            None
+        let reader = match &step.stages[1..] {
+            [] => Reader::Reply,
+            [st] => match builtin::head_line_limit(&st.program, &st.plain_args()) {
+                Some(n) if n > 0 => Reader::Head(n),
+                _ => Reader::Stage,
+            },
+            _ => Reader::Stage,
         };
 
-        let (mut stage_out, consumed_pipe) = match run_stage0(
+        let (mut stage_out, mut pipe, ends_step) = match run_stage0(
             stage0,
             &s0_args,
             &envs,
             cur_cwd.as_deref(),
             remaining,
-            streaming_head,
+            reader,
             plan.dialect,
             ctx.acquire_slot,
             !any_ran && step_idx == 0,
         ) {
-            Stage0Result::Done { out, external, consumed_head } => {
+            Stage0Result::Done { mut out, external, bytes, ends_step } => {
                 any_external |= external;
                 any_ran = true;
-                (out, consumed_head)
+                let pipe = bytes.map_or_else(|| Piped::Text(std::mem::take(&mut out.stdout)), Piped::Bytes);
+                (out, pipe, ends_step)
             }
             Stage0Result::NotFound(msg) => {
                 // Earlier steps already executed: report exit 127 like a shell so prior stdout and
@@ -1135,6 +1259,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                         timed_out: false,
                         cut: false,
                     },
+                    Piped::Text(String::new()),
                     false,
                 )
             }
@@ -1148,7 +1273,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
         // filter (which would overwrite exit 124 with 0 and fabricate e.g. `wc -l` -> `0`).
         if stage_out.timed_out || exec::should_stop() {
             timed_out = true;
-            total_stdout.push_str(&stage_out.stdout);
+            total_stdout.push_str(&pipe.text());
             if stage0.stderr != ErrTo::Null {
                 total_stderr.push_str(&stage_out.stderr);
             }
@@ -1159,46 +1284,47 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
         let mut pipe_stderr = String::new();
         match stage0.stderr {
             ErrTo::Null => stage_out.stderr.clear(),
-            ErrTo::Merged => {
-                stage_out.stdout.push_str(&stage_out.stderr);
-                stage_out.stderr.clear();
-            }
+            ErrTo::Merged => pipe.push_str(&stage_out.stderr),
             ErrTo::Capture => {
                 pipe_stderr.push_str(&stage_out.stderr);
             }
         }
 
-        let mut pipe_text = stage_out.stdout;
         let mut stage_code = stage_out.code;
 
-        if !consumed_pipe {
-            for st in &step.stages[1..] {
+        if !ends_step {
+            for (i, st) in step.stages.iter().enumerate().skip(1) {
                 let st_args = st.plain_args();
                 let mut st_envs = Vec::with_capacity(ctx.base_envs.len() + st.envs.len());
                 st_envs.extend(ctx.base_envs.iter().cloned());
                 st_envs.extend(st.envs.iter().cloned());
 
-                let mut f_out = if let Some(b) = builtin::try_filter(&st.program, &st_args, &pipe_text, &st_envs) {
-                    exec::Outcome::from(b)
+                let in_process = builtin::is_filter_name(&st.program)
+                    .then(|| builtin::try_filter(&st.program, &st_args, &pipe.text(), &st_envs))
+                    .flatten();
+                let (mut f_out, bytes, over) = if let Some(b) = in_process {
+                    (exec::Outcome::from(b), None, false)
                 } else {
                     // A filter that is a program (`rg`), or a rare data-dependent fallback (e.g. non-ASCII `tr`/`wc`): spawn it
                     // with piped stdin so an already-started chain never aborts or re-runs.
                     let rem = ctx.hard.map(|h| h.saturating_sub(start.elapsed()));
-                    let Ok(mut cmd) = exec::build_command_env(&st.program, &st_args, cur_cwd.as_deref(), &st_envs) else {
+                    let Ok(cmd) = stage_command(&st.program, &st_args, cur_cwd.as_deref(), &st_envs, plan.dialect) else {
                         return Some(Err(format!("failed to start filter `{}`", st.program)));
                     };
-                    exec::apply_envs(&mut cmd, &st_envs);
-                    if let Some(d) = cur_cwd.as_deref() {
-                        cmd.current_dir(d);
-                    }
                     let _slot = match ctx.acquire_slot.map(|f| f(rem)) {
                         Some(Ok(g)) => Some(g),
                         Some(Err(msg)) => return Some(Ok((busy_outcome(msg), "busy"))),
                         None => None,
                     };
                     any_external = true;
-                    match exec::run_io(cmd, exec::Io { stdin: Some(pipe_text.into_bytes()), ..exec::Io::default() }, rem) {
-                        Ok(o) => o,
+                    let io = exec::Io { stdin: Some(pipe.into_bytes()), ..exec::Io::default() };
+                    let ran = if i + 1 == step.stages.len() {
+                        exec::run_io(cmd, io, rem).map(|o| (o, None, false))
+                    } else {
+                        run_into_pipe(&st.program, cmd, io, rem)
+                    };
+                    match ran {
+                        Ok(r) => r,
                         Err(e) => return Some(Err(format!("failed to start: {e}"))),
                     }
                 };
@@ -1206,24 +1332,21 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     timed_out = true;
                 }
                 cut |= f_out.cut;
+                pipe = bytes.map_or_else(|| Piped::Text(std::mem::take(&mut f_out.stdout)), Piped::Bytes);
                 match st.stderr {
-                    ErrTo::Null => f_out.stderr.clear(),
-                    ErrTo::Merged => {
-                        f_out.stdout.push_str(&f_out.stderr);
-                        f_out.stderr.clear();
-                    }
+                    ErrTo::Null => {}
+                    ErrTo::Merged => pipe.push_str(&f_out.stderr),
                     ErrTo::Capture => pipe_stderr.push_str(&f_out.stderr),
                 }
-                pipe_text = f_out.stdout;
                 stage_code = f_out.code;
-                if timed_out {
+                if timed_out || over {
                     break;
                 }
             }
         }
 
         if matches!(step.stages[step.stages.len() - 1].stdout, Target::Reply) {
-            total_stdout.push_str(&pipe_text);
+            total_stdout.push_str(&pipe.into_text());
         }
         total_stderr.push_str(&pipe_stderr);
         last_code = stage_code;
@@ -1246,8 +1369,18 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
     )))
 }
 
+/// Who reads the first stage's output.
+#[derive(Clone, Copy, PartialEq)]
+enum Reader {
+    Reply,
+    /// `| head -N`, which the stage's own reader does.
+    Head(usize),
+    Stage,
+}
+
 enum Stage0Result {
-    Done { out: exec::Outcome, external: bool, consumed_head: bool },
+    /// `bytes`: stdout as the program wrote it, for the next stage. `ends_step`: no later stage runs.
+    Done { out: exec::Outcome, external: bool, bytes: Option<Vec<u8>>, ends_step: bool },
     NotFound(String),
     Busy(exec::Outcome),
     FallbackToShell,
@@ -1261,14 +1394,14 @@ fn run_stage0(
     envs: &[(String, String)],
     cwd: Option<&Path>,
     remaining: Option<Duration>,
-    streaming_head: Option<usize>,
+    reader: Reader,
     dialect: Dialect,
     acquire_slot: Option<SlotAcquire<'_>>,
     allow_fallback: bool,
 ) -> Stage0Result {
     let program = stage.program.as_str();
     let started = |e| Stage0Result::Error(format!("failed to start: {e}"));
-    let done = |out, external| Stage0Result::Done { out, external, consumed_head: false };
+    let done = |out, external| Stage0Result::Done { out, external, bytes: None, ends_step: false };
     // Keep deadline active across both built-in execution and `acquire_slot` wait.
     let _deadline = DeadlineGuard;
     exec::set_deadline(remaining.map(|r| Instant::now() + r));
@@ -1285,6 +1418,9 @@ fn run_stage0(
                 None => None,
             };
             return match exec::run_chain(cmds, stage.stderr, remaining) {
+                Ok(out) if out.cut && reader == Reader::Stage => {
+                    Stage0Result::Done { out: over_pipe_limit(program, out), external: true, bytes: None, ends_step: true }
+                }
                 Ok(out) => done(out, true),
                 Err(e) => started(e),
             };
@@ -1315,27 +1451,20 @@ fn run_stage0(
         return done(stopped_outcome(none.into()), false);
     }
 
-    let mut cmd = match exec::build_command_env(program, args, cwd, envs) {
+    let cmd = match stage_command(program, args, cwd, envs, dialect) {
         Ok(c) => c,
         Err(_) if allow_fallback => return Stage0Result::FallbackToShell,
         Err(e) => return Stage0Result::NotFound(e),
     };
-    if dialect == Dialect::Bash {
-        exec::add_git_tools(&mut cmd);
-    }
-    exec::apply_envs(&mut cmd, envs);
-    if let Some(d) = cwd {
-        cmd.current_dir(d);
-    }
     let _slot = match acquire_slot.map(|f| f(remaining)) {
         Some(Ok(g)) => Some(g),
         Some(Err(msg)) => return Stage0Result::Busy(busy_outcome(msg)),
         None => None,
     };
     let stdin = stage.stdin.clone().map(String::into_bytes);
-    if let Some(limit) = streaming_head {
+    if let Reader::Head(limit) = reader {
         return match exec::run_captured_head(cmd, limit, stdin, stage.stderr, remaining) {
-            Ok(out) => Stage0Result::Done { out, external: true, consumed_head: true },
+            Ok(out) => Stage0Result::Done { out, external: true, bytes: None, ends_step: true },
             Err(e) => started(e),
         };
     }
@@ -1347,7 +1476,14 @@ fn run_stage0(
             Err(e) => return done(not_written(path, &e), true),
         },
     };
-    match exec::run_io(cmd, exec::Io { stdin, out, err: stage.stderr }, remaining) {
+    let io = exec::Io { stdin, out, err: stage.stderr };
+    if reader == Reader::Stage {
+        return match run_into_pipe(program, cmd, io, remaining) {
+            Ok((out, bytes, over)) => Stage0Result::Done { out, external: true, bytes, ends_step: over },
+            Err(e) => started(e),
+        };
+    }
+    match exec::run_io(cmd, io, remaining) {
         Ok(out) => done(out, true),
         Err(e) => started(e),
     }
@@ -1565,6 +1701,8 @@ mod tests {
             ("bash", "x -o /dev/null"),
             ("bash", "x --out=/tmp/a"),
             ("bash", "x [ab].txt"),
+            ("bash", r#"x "$[1+1]""#),
+            ("auto", r#"x "a""b""#),
             ("bash", r#"x "`date`""#),
             ("auto", "x %PATH%"),
             ("auto", r#"x "%PATH:~0,3%""#),
@@ -1574,6 +1712,73 @@ mod tests {
         }
         let p = parse_plan(r#"sleep 1; powershell -c "\$_""#, "auto").unwrap();
         assert_eq!(p.steps[1].stages[0].plain_args(), ["-c", "$_"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_bash_line_hands_a_windows_program_windows_paths() {
+        if resolve::git_bash().is_none() {
+            return;
+        }
+        let gone = "/c/no-such-folder-qx/x";
+        for (line, want) in [
+            ("x /c/Windows/a.txt '/C/Program Files/x' /c/Windows /c/", &["C:/Windows/a.txt", "C:/Program Files/x", "C:/Windows", "C:/"][..]),
+            ("x --out=/c/Windows/x -I/c/Windows", &["--out=C:/Windows/x", "-IC:/Windows"]),
+            // Switches, routes, URLs and prose are not paths.
+            ("x /c /api/v1 --route=/api/v1", &["/c", "/api/v1", "--route=/api/v1"]),
+            ("x 'http://h/?p=/c/Windows/x' 'a b=/c/Windows/x'", &["http://h/?p=/c/Windows/x", "a b=/c/Windows/x"]),
+            // Git's own tools read `/c/` themselves; `rg` may be asked for that text.
+            ("tar -tf /c/Windows/x.tar", &["-tf", "/c/Windows/x.tar"]),
+            ("rg /c/Windows/no-such-qx /c/Windows", &["/c/Windows/no-such-qx", "C:/Windows"]),
+            ("MSYS_NO_PATHCONV=1 x /c/Windows /tmp/x", &["/c/Windows", "/tmp/x"]),
+        ] {
+            assert_eq!(args_of(line, "bash").as_deref(), Some(&want.iter().map(|w| w.to_string()).collect::<Vec<_>>()[..]), "{line}");
+        }
+        for line in [
+            &format!("x {gone}"),
+            "x /tmp/a",
+            "x -o/tmp/a",
+            "x --out=/tmp/a",
+            "x //c",
+            "x /c/Windows:/c/Users",
+            "P=/c/Windows x a",
+            "P=a:/c/Windows x a",
+            "echo a | jq /tmp/x",
+        ] {
+            assert_eq!(args_of(line, "bash"), None, "{line}");
+        }
+        assert!(args_of("U=http://h x a", "bash").is_some());
+        // The first words of a PowerShell call are the shell's to expand; its script is not.
+        let home = std::env::var("USERPROFILE").unwrap();
+        assert_eq!(args_of(r#"powershell -File s.ps1 "$USERPROFILE" | tail -1"#, "auto").unwrap()[2], home);
+    }
+
+    #[test]
+    fn bytes_and_long_streams_cross_a_pipe_whole() {
+        let d = scratch("pipe");
+        // A byte that is not UTF-8 reaches the next program as that byte, not as the console page's letter.
+        let line = r#"python -c "import sys; sys.stdout.buffer.write(bytes([233, 10]))" | jq -R ."#;
+        if resolve::find_on_path("jq").is_some() {
+            let (out, _) = run_in(line, &d).unwrap();
+            assert_eq!(out.stdout.trim(), "\"\u{fffd}\"", "{}", out.stderr);
+        }
+        // 23 MB, past what a reply holds.
+        let (out, _) = run_in(r#"python -c "for i in range(1500000): print('line', i)" | wc -l"#, &d).unwrap();
+        assert_eq!((out.stdout.trim(), out.cut), ("1500000", false));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_bash_line_starts_gits_tools_before_those_of_windows() {
+        let Some(tar) = resolve::git_tool("tar") else { return };
+        assert!(tar.ends_with(r"usr\bin\tar.exe"), "{}", tar.display());
+        assert!(resolve::git_tool("no-such-qx").is_none());
+        let d = scratch("git-first");
+        let (out, src) = run_in("tar --version | head -1", &d).unwrap();
+        assert_eq!(src, "direct");
+        assert!(out.stdout.contains("GNU tar"), "{}", out.stdout);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

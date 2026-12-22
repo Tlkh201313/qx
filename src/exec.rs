@@ -450,6 +450,18 @@ pub fn build_command_env(
     cwd: Option<&std::path::Path>,
     envs: &[(String, String)],
 ) -> Result<Command, String> {
+    build_command_in(program, args, cwd, envs, false)
+}
+
+/// `build_command_env`, looking in Git's own folders first when `git_first`: Bash's PATH starts with
+/// them, so its `tar` and `curl` are Git's and not those of System32.
+pub fn build_command_in(
+    program: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+    envs: &[(String, String)],
+    git_first: bool,
+) -> Result<Command, String> {
     // `bash` on this PATH is usually the WSL launcher, which fails without a distro; Git Bash is the one meant.
     if matches!(program.to_ascii_lowercase().as_str(), "bash" | "bash.exe" | "sh" | "sh.exe") {
         if let Some(b) = resolve::git_bash() {
@@ -479,7 +491,7 @@ pub fn build_command_env(
     let npmish = npmish(program);
     if let Some(r) = resolve::rustup_direct(program, args, cwd, envs) {
         let mut c = Command::new(r.exe);
-        c.args(windows_args(args).iter());
+        c.args(args);
         prepare(&mut c);
         prepend_paths(&mut c, std::slice::from_ref(&r.bin));
         c.env("RUSTUP_TOOLCHAIN", &r.toolchain);
@@ -507,7 +519,10 @@ pub fn build_command_env(
     // `PATH=<dir> tool`: the child gets that PATH instead of qx's, so it is the only place the program is looked up.
     let mut target = match envs.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
         Some((_, p)) => resolve::resolve_only(program, &std::env::split_paths(p).collect::<Vec<_>>(), cwd),
-        None => resolve::resolve(program, cwd),
+        None => match git_first.then(|| resolve::git_tool(program)).flatten() {
+            Some(exe) => Target::Direct { exe, prefix: Vec::new() },
+            None => resolve::resolve(program, cwd),
+        },
     };
     // `find src -name x` and `sort -n`: System32 ships unrelated tools under those names
     // with different switches, so a POSIX `-flag` picks Git's binary instead.
@@ -546,8 +561,6 @@ fn npmish(program: &str) -> bool {
 /// call's `NAME=value` prefixes, applied by the caller afterwards.
 pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(String, String)]) -> Result<Command, String> {
     let npmish = npmish(program);
-    let msys = matches!(&target, Target::Direct { exe, .. } if msys_runtime(exe));
-    let args = &*if msys { std::borrow::Cow::Borrowed(args) } else { windows_args(args) };
     match target {
         Target::Direct { exe, prefix } => {
             let node = exe
@@ -733,38 +746,10 @@ fn add_args<S: AsRef<str>>(c: &mut Command, args: &[S]) {
     c.args(args.iter().map(AsRef::as_ref));
 }
 
-/// `args` for a Windows program, which cannot open the `/c/Users/x` a caller writes for Git Bash:
-/// Bash itself rewrites those on the way to such a program.
-fn windows_args(args: &[String]) -> std::borrow::Cow<'_, [String]> {
-    if !args.iter().any(|a| drive_path_arg(a).is_some()) {
-        return args.into();
-    }
-    args.iter().map(|a| drive_path_arg(a).unwrap_or_else(|| a.clone())).collect()
-}
-
-/// `C:/Users/x` for `/c/Users/x`, alone or as an option's value (`--out=/c/..`, `-I/c/..`). Only when
-/// its first folder exists: `/c/` can also be a pattern.
-fn drive_path_arg(a: &str) -> Option<String> {
-    let at = match a.as_bytes() {
-        [b'/', ..] => 0,
-        [b'-', f, b'/', ..] if f.is_ascii_alphabetic() => 2,
-        _ => a.find("=/")? + 1,
-    };
-    let (option, path) = a.split_at(at);
-    let [b'/', drive, b'/', first, ..] = path.as_bytes() else { return None };
-    // `/c/a:/c/b` is a list of paths.
-    if !cfg!(windows) || !drive.is_ascii_alphabetic() || *first == b'/' || path.contains(':') {
-        return None;
-    }
-    let path = format!("{}:{}", drive.to_ascii_uppercase() as char, &path[2..]);
-    let top = path[3..].find('/').map_or(path.len(), |i| i + 3);
-    Path::new(&path[..top]).exists().then(|| format!("{option}{path}"))
-}
-
 /// Git's `usr\bin` tools link `msys-2.0.dll`; its `bin\bash.exe` and `bin\sh.exe` are launchers
 /// that pass their command line on to `usr\bin`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn msys_runtime(exe: &Path) -> bool {
+pub(crate) fn msys_runtime(exe: &Path) -> bool {
     let Some(dir) = exe.parent() else { return false };
     let shell = exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("bash") || s.eq_ignore_ascii_case("sh"));
     dir.join("msys-2.0.dll").is_file()
@@ -1063,7 +1048,7 @@ impl Scan {
                 }
                 '"' => {
                     let segment = out.code.rsplit(['|', ';', '&', '\n', '{', '}', '(', ')']).next().unwrap_or("");
-                    let nested = is_powershell(first_word(segment));
+                    let nested = is_powershell(first_word(segment)) && !segment.split_whitespace().any(is_file_switch);
                     out.both("\"");
                     loop {
                         let q = rest.chars().next()?;
@@ -1149,6 +1134,11 @@ pub(crate) fn is_powershell(word: &str) -> bool {
     ["powershell", "powershell.exe", "pwsh", "pwsh.exe"].iter().any(|n| word.eq_ignore_ascii_case(n))
 }
 
+/// `powershell -File x.ps1 "$HOME"`: what follows is arguments for the outer shell to expand, not a script.
+pub(crate) fn is_file_switch(word: &str) -> bool {
+    ["-File", "-f"].iter().any(|n| word.eq_ignore_ascii_case(n))
+}
+
 /// True when `s` carries PowerShell-only syntax or parameter names so shell-free POSIX planning
 /// leaves it for PowerShell.
 pub(crate) fn is_powershell_line(s: &str) -> bool {
@@ -1179,8 +1169,8 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
     let ps_like =
         (code.contains(';') && !percent_var(&v.live)) || code.contains('\'') || dollar_name(&v.live) || ps_style_flags(code);
     if ps_like {
-        // PowerShell 5.1 has no `&&`; bash has both.
-        if chained && resolve::git_bash().is_some() {
+        // PowerShell 5.1 has no `&&` and no `<`; bash has both.
+        if (chained || code.contains('<')) && resolve::git_bash().is_some() {
             "bash"
         } else {
             "powershell"
@@ -1427,6 +1417,8 @@ fn cmd_quote(s: &str) -> String {
 }
 
 pub(crate) const CAPTURE_CAP: usize = 16 * 1024 * 1024;
+/// The most `run_piped` holds of the text one stage hands to the next.
+pub(crate) const PIPE_CAP: usize = 256 * 1024 * 1024;
 
 pub(crate) struct Capture {
     data: std::sync::Mutex<Buf>,
@@ -1459,9 +1451,9 @@ struct Buf {
 }
 
 /// `capture_from_cap` for a stream that may have gone elsewhere: that one is empty and already done.
-fn capture(pipe: Option<PipeEnd>) -> (std::sync::Arc<Capture>, mpsc::Receiver<PipeEnd>) {
+fn capture(pipe: Option<PipeEnd>, cap: usize) -> (std::sync::Arc<Capture>, mpsc::Receiver<PipeEnd>) {
     match pipe {
-        Some(p) => capture_from_cap(p, CAPTURE_CAP),
+        Some(p) => capture_from_cap(p, cap),
         None => (std::sync::Arc::new(Capture::new()), mpsc::channel().1),
     }
 }
@@ -2131,6 +2123,15 @@ pub fn run_io(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Resul
     collect(started, timeout.map(|t| t.saturating_sub(begun.elapsed())), begun)
 }
 
+/// `run_io` for a stage another one reads: its stdout comes back apart from the `Outcome`, as the
+/// bytes the program wrote. `None` when they passed `PIPE_CAP`: half a stream must not pass for all of it.
+pub fn run_piped(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Result<(Outcome, Option<Vec<u8>>)> {
+    let begun = Instant::now();
+    let started = start(cmd, io)?;
+    let (o, bytes, cut) = collect_bytes(started, PIPE_CAP, timeout.map(|t| t.saturating_sub(begun.elapsed())), begun)?;
+    Ok((o, (!cut).then_some(bytes)))
+}
+
 /// Stream a child's stdout until `max_lines` newlines arrive, then close the pipe and stop the
 /// producer (equivalent to `<cmd> | head -n <max_lines>` without spawning a shell or `head.exe`).
 pub fn run_captured_head(
@@ -2279,14 +2280,30 @@ pub fn run_captured_head(
 /// Capture a started child's output until it exits, the timeout passes or the call is cancelled.
 /// A stream that went elsewhere reads as empty.
 fn collect(started: Started, timeout: Option<Duration>, start: Instant) -> std::io::Result<Outcome> {
+    let (mut o, bytes, cut) = collect_bytes(started, CAPTURE_CAP, timeout, start)?;
+    o.stdout = decode_output(bytes);
+    if cut {
+        o.stdout.push_str(&cut_note("stdout"));
+        o.cut = true;
+    }
+    Ok(o)
+}
+
+/// `collect` with up to `cap` bytes of stdout left as they came, and whether that dropped any.
+fn collect_bytes(
+    started: Started,
+    cap: usize,
+    timeout: Option<Duration>,
+    start: Instant,
+) -> std::io::Result<(Outcome, Vec<u8>, bool)> {
     let Started { mut child, job, out, err } = started;
     #[cfg(windows)]
     let pipes = {
         let raw = |p: &Option<PipeEnd>| p.as_ref().map(|p| (**p).as_raw_handle());
         (raw(&out), raw(&err))
     };
-    let (out_sink, out_done) = capture(out);
-    let (err_sink, err_done) = capture(err);
+    let (out_sink, out_done) = capture(out, cap);
+    let (err_sink, err_done) = capture(err, CAPTURE_CAP);
     PROGRESS_SLOT.with(|p| {
         if let Some(slot) = p.borrow().as_ref() {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -2316,23 +2333,13 @@ fn collect(started: Started, timeout: Option<Duration>, start: Instant) -> std::
     let (so, so_cut) = snapshot(&out_sink);
     let (se, se_cut) = snapshot(&err_sink);
 
-    let mut stdout = decode_output(so);
     let mut stderr = decode_output(se);
-    if so_cut {
-        stdout.push_str(&cut_note("stdout"));
-    }
     if se_cut {
         stderr.push_str(&cut_note("stderr"));
     }
 
-    Ok(Outcome {
-        code,
-        stdout,
-        stderr,
-        elapsed: start.elapsed(),
-        timed_out,
-        cut: so_cut || se_cut,
-    })
+    let o = Outcome { code, stdout: String::new(), stderr, elapsed: start.elapsed(), timed_out, cut: se_cut };
+    Ok((o, so, so_cut))
 }
 
 /// Free a reader that a background descendant (`start /b server`) keeps waiting on a pipe it
@@ -2900,6 +2907,12 @@ pub fn split_simple(s: &str) -> Option<(String, Vec<String>)> {
     Some((prog, args))
 }
 
+/// Whether a line the planner declined must go to Bash even if `split_simple` can read it: it holds a
+/// path, and only Bash knows its `/tmp`.
+pub fn bash_places_paths(line: &str, shell: &str) -> bool {
+    line.contains('/') && shell_for(line, shell) == "bash" && resolve::git_bash().is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3336,28 +3349,28 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn a_git_bash_drive_path_reaches_a_windows_program_as_its_windows_path() {
-        for (arg, want) in [
-            ("/c/Windows/x.txt", Some("C:/Windows/x.txt")),
-            ("/C/Program Files/x", Some("C:/Program Files/x")),
-            ("/c/Windows", Some("C:/Windows")),
-            ("--out=/c/Windows/x", Some("--out=C:/Windows/x")),
-            ("-I/c/Windows", Some("-IC:/Windows")),
-            // Switches, patterns, URLs, prose and lists are not one path.
-            ("/c", None),
-            ("/c/", None),
-            ("/c/no-such-folder-qx/x", None),
-            ("/api/v1", None),
-            ("//c/Windows", None),
-            ("http://h/c/Windows", None),
-            ("see /c/Windows", None),
-            ("/c/Windows:/c/Users", None),
-        ] {
-            assert_eq!(drive_path_arg(arg).as_deref(), want, "{arg}");
-        }
+    fn a_program_called_with_an_argument_list_gets_it_as_typed() {
         let args = ["-c", "print(__import__('sys').argv[1:])", "/c/Windows/x", "/c"].map(String::from);
         let o = run_captured(build_command("python", &args).unwrap(), None).unwrap();
-        assert_eq!(o.stdout.trim(), "['C:/Windows/x', '/c']");
+        assert_eq!(o.stdout.trim(), "['/c/Windows/x', '/c']");
+    }
+
+    #[test]
+    fn what_only_bash_can_read_goes_to_bash() {
+        if resolve::git_bash().is_some() {
+            assert!(bash_places_paths("x /tmp/a", "bash") && !bash_places_paths("x a", "bash") && !bash_places_paths("x /tmp/a", "cmd"));
+            assert_eq!(pick_shell("sed 's/^b$/B/' < t.txt"), "bash");
+        }
+        assert_eq!(pick_shell("sort < t.txt"), "cmd");
+    }
+
+    #[test]
+    fn a_piped_stream_over_the_limit_is_refused_not_cut() {
+        let print = |n: usize| build_command("python", &["-c".into(), format!("print('x' * {n})")]).unwrap();
+        let (o, bytes) = run_piped(print(17 << 20), Io::default(), None).unwrap();
+        assert_eq!((o.code, bytes.map(|b| b.iter().filter(|&&c| c == b'x').count())), (0, Some(17 << 20)));
+        let (o, bytes, cut) = collect_bytes(start(print(4096), Io::default()).unwrap(), 1024, None, Instant::now()).unwrap();
+        assert!(cut && o.stdout.is_empty() && bytes.len() < 4096);
     }
 
     #[test]

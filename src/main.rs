@@ -515,7 +515,8 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
         }
         let run = run.to_string();
         // A quoted command with no shell syntax does not need a shell at all.
-        if let Some((prog, sargs)) = exec::split_simple(&run) {
+        let bash_paths = !o.stream && exec::bash_places_paths(&sh, &o.shell);
+        if let Some((prog, sargs)) = exec::split_simple(&run).filter(|_| !bash_paths) {
             if std::env::var_os("QX_TRACE").is_some() {
                 eprintln!("[trace] split: {prog:?} {sargs:?}");
             }

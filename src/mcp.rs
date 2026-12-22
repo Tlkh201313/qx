@@ -2773,10 +2773,12 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                 } else {
                     // The guard judged the whole line; env prefixes only change what runs.
                     // The call's own `env` first: a prefix written in the line is the more specific one.
+                    let bash_paths = exec::bash_places_paths(&c, &shell);
                     let (peeled, c) = exec::peel_env(&c);
                     let mut envs = full_env;
                     envs.extend(peeled);
                     let direct = exec::split_simple(c)
+                        .filter(|_| !bash_paths)
                         .and_then(|(prog, sargs)| run_direct(&prog, &sargs, &envs, cwd.as_deref(), window, hard, "direct").ok());
                     match direct {
                         Some(x) => Ok(x),

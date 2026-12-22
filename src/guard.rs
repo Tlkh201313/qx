@@ -14,7 +14,7 @@ pub enum Mode {
     Off,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {
     Allow,
     Warn,
@@ -209,7 +209,11 @@ fn check_payload(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool) -> D
 fn check_nested(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool, try_cmd_sq: bool) -> Decision {
     let mut d = check_payload_kind(m, line, cwd, powershell, try_cmd_sq);
     if line.contains("\\$") {
-        merge(&mut d, check_payload_kind(m, &line.replace("\\$", "$"), cwd, powershell, try_cmd_sq));
+        let unescaped = check_payload_kind(m, &line.replace("\\$", "$"), cwd, powershell, try_cmd_sq);
+        // Its reasons only when they decide: the same finding worded for two readings is noise.
+        if unescaped.level > d.level {
+            merge(&mut d, unescaped);
+        }
     }
     d
 }

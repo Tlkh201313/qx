@@ -207,6 +207,17 @@ fn msys_exe(name: &str) -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
+/// The program Git Bash starts for a bare `name` it ships itself: its PATH begins with `mingw64\bin`
+/// (Windows programs: `git`, `curl`) and `usr\bin` (MSYS programs: `tar`, `find`).
+pub fn git_tool(name: &str) -> Option<PathBuf> {
+    if !cfg!(windows) || name.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let root = git_root_dir()?;
+    let exts = pathext();
+    ["mingw64", "usr"].iter().find_map(|d| find_in_dir(&root.join(d).join("bin"), name, &exts))
+}
+
 /// The Git for Windows root: the nearest ancestor (up to three levels) of the `git`
 /// on PATH that holds `usr\bin`, else the root implied by `git_bash()`.
 pub(crate) fn git_root_dir() -> Option<PathBuf> {

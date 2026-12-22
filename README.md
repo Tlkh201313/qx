@@ -230,9 +230,12 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    would have run the line. Loops, `$(…)`, most variables and anything qx is not
    sure about go to the real shell, unchanged and before any step has run.
    `powershell -Command "… $_ …"` runs that script once, as written, on a warm
-   PowerShell: no outer shell gets to expand its `$_` first. A Git Bash path
-   (`/c/Users/x`, `--out=/c/x`) reaches a Windows program as `C:/Users/x`.
-   Leading `NAME=value` words (`CI=1 npm test`,
+   PowerShell: no outer shell gets to expand its `$_` first, and a program
+   it runs reports its own exit code (`powershell.exe` makes any failure 1). In a
+   line for Bash, a Git Bash path (`/c/Users/x`, `--out=/c/x`) reaches a Windows
+   program as `C:/Users/x`, and Git's own `tar`, `curl` and `find` come before
+   those of Windows, both as in Bash. A stage may hand up to 256 MiB to the next;
+   past that the step fails instead of passing on a part. Leading `NAME=value` words (`CI=1 npm test`,
    `RUST_BACKTRACE=1 cargo test`, `A="x y" make`) become the child's environment
    instead of failing in `cmd.exe`; the guard still judges the whole line. The prefix goes to
    that child (and to built-ins) only: qx's own environment, including its `QX_*`
