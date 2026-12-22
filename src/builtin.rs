@@ -900,6 +900,22 @@ struct LsWalk {
     err: String,
 }
 
+/// Put the files or folders named on the line in the order `-t`, `-S` and `-r` ask for; without one they
+/// stay as typed. `key` gives an operand's name, time and size.
+fn sort_operands<T>(rows: &mut [T], opts: &LsOpts, key: impl Fn(&T) -> (&str, Option<SystemTime>, u64)) {
+    if opts.reverse || !matches!(opts.sort, LsSort::Name) {
+        rows.sort_by_cached_key(|r| key(r).0.to_lowercase());
+    }
+    match opts.sort {
+        LsSort::Name => {}
+        LsSort::Time => rows.sort_by_key(|r| std::cmp::Reverse(key(r).1)),
+        LsSort::Size => rows.sort_by_key(|r| std::cmp::Reverse(key(r).2)),
+    }
+    if opts.reverse {
+        rows.reverse();
+    }
+}
+
 fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut> {
     let mut opts = LsOpts {
         full,
@@ -964,6 +980,7 @@ fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut>
                 Err(e) => return Some(fail(format!("ls: {}: {e}", path.display()))),
             }
         }
+        sort_operands(&mut rows, &opts, |r| (r.0, r.3, r.2));
         let style = LongStyle::new(opts.full, rows.iter().map(|r| (r.2, r.3, r.1)));
         if opts.long && !rows.is_empty() {
             out.push_str(&style.header());
@@ -1005,29 +1022,19 @@ fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut>
     let multiple = paths.len() > 1;
     let mut err = String::new();
     let mut files: Vec<(&str, fs::Metadata)> = Vec::new();
-    let mut dirs: Vec<(&str, PathBuf)> = Vec::new();
+    let mut dirs: Vec<(&str, PathBuf, fs::Metadata)> = Vec::new();
     for p in paths {
         let path = path_of(cwd, p);
         match fs::metadata(&path) {
-            Ok(md) if md.is_dir() => dirs.push((p, path)),
+            Ok(md) if md.is_dir() => dirs.push((p, path, md)),
             Ok(md) => files.push((p, md)),
             Err(e) => {
                 let _ = writeln!(err, "ls: {}: {e}", path.display());
             }
         }
     }
-    // Named files stay in the order they were typed unless a sort was asked for.
-    if opts.reverse || !matches!(opts.sort, LsSort::Name) {
-        files.sort_by_cached_key(|(p, _)| p.to_lowercase());
-    }
-    match opts.sort {
-        LsSort::Name => {}
-        LsSort::Time => files.sort_by_key(|(_, md)| std::cmp::Reverse(md.modified().ok())),
-        LsSort::Size => files.sort_by_key(|(_, md)| std::cmp::Reverse(md.len())),
-    }
-    if opts.reverse {
-        files.reverse();
-    }
+    sort_operands(&mut files, &opts, |(p, md)| (p, md.modified().ok(), md.len()));
+    sort_operands(&mut dirs, &opts, |(p, _, md)| (p, md.modified().ok(), md.len()));
     if opts.long && !files.is_empty() {
         let style = LongStyle::new(opts.full, files.iter().map(|(_, md)| (md.len(), md.modified().ok(), false)));
         out.push_str(&style.header());
@@ -1040,7 +1047,7 @@ fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut>
             out.push('\n');
         }
     }
-    for (p, path) in dirs {
+    for (p, path, _) in dirs {
         if multiple {
             if !out.is_empty() {
                 out.push('\n');
@@ -4236,6 +4243,34 @@ fn cmd_seq(args: &[String]) -> Option<BuiltinOut> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ls_sorts_the_folders_named_on_the_line() {
+        let d = scratch("ls-operands");
+        let t0 = SystemTime::now() - Duration::from_secs(9_000);
+        for (i, n) in ["b_new", "a_old"].iter().enumerate() {
+            fs::create_dir_all(d.join(n)).unwrap();
+            let f = fs::File::create(d.join(n).join("f")).unwrap();
+            drop(f);
+            let dir = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(d.join(n)).unwrap()
+                }
+                #[cfg(not(windows))]
+                fs::File::open(d.join(n)).unwrap()
+            };
+            dir.set_modified(t0 - Duration::from_secs(1_000 * i as u64)).unwrap();
+        }
+        let ls = |args: &[&str]| run("ls", args, &d).unwrap().stdout;
+        assert_eq!(ls(&["-dt", "a_old", "b_new"]), "b_new\na_old\n");
+        assert_eq!(ls(&["-dtr", "a_old", "b_new"]), "a_old\nb_new\n");
+        assert_eq!(ls(&["-t", "a_old", "b_new"]), "b_new:\nf\n\na_old:\nf\n");
+        assert_eq!(ls(&["-r", "a_old", "b_new"]), "b_new:\nf\n\na_old:\nf\n");
+        assert_eq!(ls(&["-d", "b_new", "a_old"]), "b_new\na_old\n");
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn seq_keeps_its_last_value_and_realpath_accepts_a_new_file() {
