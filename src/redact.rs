@@ -319,17 +319,26 @@ fn mask_cookies(line: &str) -> (Cow<'_, str>, usize) {
             continue;
         }
         let set = p >= 4 && b[p - 4..p].eq_ignore_ascii_case(b"set-");
-        let mut k = p + 6;
-        while k < b.len() && matches!(b[k], b'"' | b'\'' | b'\\' | b' ' | b'\t') {
-            k += 1;
-        }
-        if b.get(k) != Some(&b':') {
+        let quote = |c: &u8| matches!(c, b'"' | b'\'' | b'\\');
+        let skip = |mut k: usize| {
+            while b.get(k).is_some_and(|c| quote(c) || matches!(c, b' ' | b'\t')) {
+                k += 1;
+            }
+            k
+        };
+        let colon = skip(p + 6);
+        if b.get(colon) != Some(&b':') {
             p += 6;
             continue;
         }
-        k += 1;
-        while k < b.len() && matches!(b[k], b'"' | b'\'' | b'\\' | b' ' | b'\t') {
-            k += 1;
+        let k = skip(colon + 1);
+        // `"cookie": dict(size=(1, 2))` is code: a quoted key, and a call that is not. Any other value is
+        // a cookie, whatever its name holds (`user[id]=…`, Go's `Cookie:[sid=…]`).
+        let word = b[k..].iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.')).count();
+        let quoted = |from: usize, to: usize| b[from..to].iter().any(quote);
+        if word > 0 && b.get(k + word) == Some(&b'(') && quoted(p + 6, colon) && !quoted(colon + 1, k) {
+            p = k;
+            continue;
         }
         // The header runs to the end of the line, or to the quote that closes it in JSON or a curl command.
         let end = b[k..].iter().position(|c| matches!(c, b'"' | b'\'' | b'\\')).map_or(b.len(), |i| k + i);
@@ -337,9 +346,7 @@ fn mask_cookies(line: &str) -> (Cow<'_, str>, usize) {
         while s < end {
             let e = b[s..end].iter().position(|&c| c == b';').map_or(end, |i| s + i);
             if let Some(eq) = b[s..e].iter().position(|&c| c == b'=') {
-                // A cookie's name is a token (RFC 6265): `"cookie": dict(size=(1, 2))` is code.
-                let token = |c: &u8| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~ ".contains(c);
-                if e > s + eq + 1 && b[s..s + eq].iter().all(token) {
+                if e > s + eq + 1 {
                     ranges.push((s + eq + 1, e));
                 }
             }
@@ -1176,6 +1183,22 @@ mod tests {
     fn a_call_beside_the_word_cookie_is_code() {
         let line = r#"    "cookie": dict(size=(0.6, 0.6, 0.15), hand=True),"#;
         assert_eq!(redact(line).0, line);
+    }
+
+    #[test]
+    fn a_cookie_is_masked_whatever_its_name_holds() {
+        for line in [
+            "Cookie: session[token]=q7Zk2mXw9",
+            "map[Accept:[*/*] Cookie:[sid=q7Zk2mXw9] Host:[x]]",
+            "Cookie: [JSESSIONID=q7Zk2mXw9; Path=/]",
+            "Set-Cookie:[sid=q7Zk2mXw9; Path=/]",
+            "cookie: {sid=q7Zk2mXw9}",
+            r#""cookie": "user[id]=q7Zk2mXw9; b=2""#,
+            r#""cookie": "f(x)=q7Zk2mXw9""#,
+            "Cookie: f(x)=q7Zk2mXw9",
+        ] {
+            assert!(!redact(line).0.contains("q7Zk2mXw9"), "{line}");
+        }
     }
 
     #[test]

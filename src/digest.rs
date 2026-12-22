@@ -1364,6 +1364,8 @@ fn git_diff(text: &str) -> Option<(String, usize, bool)> {
     // Up to the first file of each commit: what `git show` and `git log -p` print about the commit,
     // in whatever `--format` was asked for.
     let mut in_message = true;
+    // The encoded text below `GIT binary patch`.
+    let mut in_binary = false;
     let mut changed = 0usize;
     let mut kept = 0usize;
     let lines: Vec<&str> = text.lines().collect();
@@ -1414,6 +1416,15 @@ fn git_diff(text: &str) -> Option<(String, usize, bool)> {
             in_hunk = false; // `commit ...` of the next `git show` entry
             in_message = true;
         }
+        let header = [
+            "index ", "--- ", "+++ ", "new file mode", "deleted file mode", "old mode", "new mode", "similarity index",
+            "dissimilarity index", "rename from", "rename to", "copy from", "copy to", "Binary files ", "GIT binary patch",
+        ]
+        .iter()
+        .any(|h| line.starts_with(h));
+        in_binary = !in_hunk && (line == "GIT binary patch" || (in_binary && !line.starts_with("commit ")));
+        // A file without hunks (binary, empty, renamed) ends where its header does.
+        in_message |= !in_hunk && !header && !in_binary;
         if in_message && !clipped {
             out.push_str(line);
             out.push('\n');
@@ -1446,15 +1457,6 @@ fn git_diff(text: &str) -> Option<(String, usize, bool)> {
             omitted += 1; // unchanged context
             continue;
         }
-        let header = line.starts_with("new file mode")
-            || line.starts_with("deleted file mode")
-            || line.starts_with("old mode")
-            || line.starts_with("new mode")
-            || line.starts_with("similarity index")
-            || line.starts_with("rename from")
-            || line.starts_with("rename to")
-            || line.starts_with("Binary files ")
-            || line.starts_with("GIT binary patch");
         if header && !clipped {
             out.push_str(line);
             out.push('\n');
@@ -3129,6 +3131,23 @@ mod tests {
         let raw = format!("abc123 first subject\n{}def456 second subject\nwith a body\n\n{}", hunk("x"), hunk("y"));
         let (out, _, _) = git_diff(&raw).unwrap();
         assert_has(&out, &["abc123 first subject", "def456 second subject", "with a body", "+b"]);
+    }
+
+    #[test]
+    fn git_show_keeps_the_commit_after_a_file_without_hunks() {
+        let hunk = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        for file in [
+            "diff --git a/p b/p\nindex 1..2 100644\nBinary files a/p and b/p differ\n",
+            "diff --git a/p b/p\nnew file mode 100644\nindex 0..e\n",
+            "diff --git a/p b/q\nsimilarity index 100%\nrename from p\nrename to q\n",
+            "diff --git a/p b/p\nindex 1..2 100644\nGIT binary patch\nliteral 3\nKcmZQzXz\n\nliteral 2\nJcmZQz0R\n\n",
+        ] {
+            let commit = |n: u8, s: &str| format!("commit {n}{n}{n}\nAuthor: a <a@b>\nDate:   now\n\n    subject {s}\n\n");
+            let raw = format!("{}{file}\n{}{hunk}", commit(1, "one"), commit(2, "two"));
+            let (out, _, _) = git_diff(&raw).unwrap();
+            assert_has(&out, &["subject one", "commit 222", "Author: a", "subject two", "+b"]);
+            assert!(!out.contains("cmZQz"), "{out}");
+        }
     }
 
     #[test]
