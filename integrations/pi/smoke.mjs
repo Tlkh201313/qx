@@ -83,7 +83,7 @@ try {
   assert.match(fs.parameters.properties.pattern.description, /literal/);
   assert.doesNotMatch(fs.description, /edit need/, "edit needs no prior read");
   const served = tools.find((tool) => tool.name === "run").description;
-  const builtins = served.match(/(?:Common tools|Built-ins) \(([^)]+)\)/)?.[1]?.split(/[\s/]+/);
+  const builtins = served.match(/ (\w+(?:\/\w+)+) and pipes\/chains run in-process/)?.[1]?.split("/");
   assert.ok(builtins?.length, "qx run text no longer lists its in-process tools; update this check");
   const unnamed = builtins.filter((name) => !new RegExp(`\\b${name}\\b`).test(extension.run.description));
   assert.deepEqual(unnamed, [], "in-process tools the run text leaves out");
