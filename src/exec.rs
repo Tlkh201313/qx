@@ -418,6 +418,18 @@ fn prepend_paths(cmd: &mut Command, front: &[std::path::PathBuf]) {
     }
 }
 
+/// Give the child of a line Bash would have run the PATH Bash gives it: Git's tools first, so a script
+/// that starts `grep` or `find` still gets those. A PATH already chosen for the child stays.
+pub fn add_git_tools(cmd: &mut Command) {
+    if cmd.get_envs().any(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
+        return;
+    }
+    let root = resolve::git_bash().and_then(|b| b.ancestors().find(|d| d.join(r"usr\bin").is_dir()).map(Path::to_path_buf));
+    if let Some(git) = root {
+        prepend_paths(cmd, &[git.join("mingw64").join("bin"), git.join("usr").join("bin")]);
+    }
+}
+
 pub fn build_command(program: &str, args: &[String]) -> Result<Command, String> {
     build_command_at(program, args, None)
 }
@@ -457,6 +469,9 @@ pub fn build_command_env(
     {
         return build_command_env("powershell", args, cwd, envs);
     }
+    if let Some(script) = powershell_script(program, args) {
+        return build_shell_in(&script, "powershell", cwd);
+    }
     // A cmdlet is not a CreateProcess target; a `.ps1` is handled by `Target::Ps1`.
     if verb_noun(program) {
         return powershell_call(program, args);
@@ -464,7 +479,7 @@ pub fn build_command_env(
     let npmish = npmish(program);
     if let Some(r) = resolve::rustup_direct(program, args, cwd, envs) {
         let mut c = Command::new(r.exe);
-        c.args(args);
+        c.args(windows_args(args).iter());
         prepare(&mut c);
         prepend_paths(&mut c, std::slice::from_ref(&r.bin));
         c.env("RUSTUP_TOOLCHAIN", &r.toolchain);
@@ -531,6 +546,8 @@ fn npmish(program: &str) -> bool {
 /// call's `NAME=value` prefixes, applied by the caller afterwards.
 pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(String, String)]) -> Result<Command, String> {
     let npmish = npmish(program);
+    let msys = matches!(&target, Target::Direct { exe, .. } if msys_runtime(exe));
+    let args = &*if msys { std::borrow::Cow::Borrowed(args) } else { windows_args(args) };
     match target {
         Target::Direct { exe, prefix } => {
             let node = exe
@@ -714,6 +731,34 @@ fn add_args<S: AsRef<str>>(c: &mut Command, args: &[S]) {
         return;
     }
     c.args(args.iter().map(AsRef::as_ref));
+}
+
+/// `args` for a Windows program, which cannot open the `/c/Users/x` a caller writes for Git Bash:
+/// Bash itself rewrites those on the way to such a program.
+fn windows_args(args: &[String]) -> std::borrow::Cow<'_, [String]> {
+    if !args.iter().any(|a| drive_path_arg(a).is_some()) {
+        return args.into();
+    }
+    args.iter().map(|a| drive_path_arg(a).unwrap_or_else(|| a.clone())).collect()
+}
+
+/// `C:/Users/x` for `/c/Users/x`, alone or as an option's value (`--out=/c/..`, `-I/c/..`). Only when
+/// its first folder exists: `/c/` can also be a pattern.
+fn drive_path_arg(a: &str) -> Option<String> {
+    let at = match a.as_bytes() {
+        [b'/', ..] => 0,
+        [b'-', f, b'/', ..] if f.is_ascii_alphabetic() => 2,
+        _ => a.find("=/")? + 1,
+    };
+    let (option, path) = a.split_at(at);
+    let [b'/', drive, b'/', first, ..] = path.as_bytes() else { return None };
+    // `/c/a:/c/b` is a list of paths.
+    if !cfg!(windows) || !drive.is_ascii_alphabetic() || *first == b'/' || path.contains(':') {
+        return None;
+    }
+    let path = format!("{}:{}", drive.to_ascii_uppercase() as char, &path[2..]);
+    let top = path[3..].find('/').map_or(path.len(), |i| i + 3);
+    Path::new(&path[..top]).exists().then(|| format!("{option}{path}"))
 }
 
 /// Git's `usr\bin` tools link `msys-2.0.dll`; its `bin\bash.exe` and `bin\sh.exe` are launchers
@@ -930,6 +975,21 @@ fn powershell(script: String) -> Command {
     c
 }
 
+/// The script of `powershell [-NoProfile …] -Command <script>`, when nothing else is asked of that
+/// PowerShell: qx then runs it as it runs any PowerShell line, on the parked host. Another switch
+/// (`-ExecutionPolicy`, `-File`, `-Version`) or a script on stdin (`-`) needs a process of its own.
+fn powershell_script(program: &str, args: &[String]) -> Option<String> {
+    if !["powershell", "powershell.exe"].iter().any(|n| program.eq_ignore_ascii_case(n))
+        || std::env::var("QX_PS_PROFILE").ok().as_deref() == Some("1")
+    {
+        return None;
+    }
+    let is = |a: &str, names: &[&str]| names.iter().any(|n| a.eq_ignore_ascii_case(n));
+    let at = args.iter().position(|a| !is(a, &["-NoProfile", "-nop", "-NoLogo", "-NonInteractive", "-noni"]))?;
+    let script = args[at + 1..].join(" ");
+    (is(&args[at], &["-Command", "-c"]) && !script.trim().is_empty() && script != "-").then_some(script)
+}
+
 /// The one way qx starts cmd.exe. The line goes in as raw command-line text: `Command`'s own
 /// quoting turns inner quotes into `\"`, which cmd hands to node/python as literal backslashes.
 /// `/s` plus the outer quotes make cmd strip exactly that outer pair, so a quoted
@@ -960,58 +1020,188 @@ pub(crate) fn shell_for(command: &str, shell: &str) -> &'static str {
     }
 }
 
+/// A command line with its data blanked, so a search for shell syntax finds only syntax: quoted text
+/// becomes `_` and heredoc bodies are dropped. A sed script or a grep pattern is full of `|`, `;`,
+/// `(` and `$` that say nothing about the shell the line was written for.
+struct Scan {
+    /// Every quoted word blanked.
+    code: String,
+    /// `code` with the text of double quotes kept, where `$name` and `$(…)` still expand. Not when
+    /// PowerShell is the program about to read it (`powershell -Command "… $_ …"`): those are its own.
+    live: String,
+    /// A `\$` or `` \` `` inside double quotes, which only a POSIX shell reads as an escape.
+    posix_escape: bool,
+}
+
+impl Scan {
+    fn of(s: &str) -> Scan {
+        // `"C:\dir\"` ends in a separator, not in an escaped quote: when the quotes do not close,
+        // read the line again without escapes. An apostrophe (`echo it's`) closes neither way.
+        Self::read(s, true)
+            .or_else(|| Self::read(s, false))
+            .unwrap_or_else(|| Scan { code: s.to_string(), live: s.to_string(), posix_escape: false })
+    }
+
+    /// `None` when a quote does not close.
+    fn read(s: &str, escapes: bool) -> Option<Scan> {
+        let mut out = Scan { code: String::with_capacity(s.len()), live: String::with_capacity(s.len()), posix_escape: false };
+        let mut heredocs: Vec<String> = Vec::new();
+        let mut rest = s;
+        while let Some(c) = rest.chars().next() {
+            rest = &rest[c.len_utf8()..];
+            match c {
+                '\\' if escapes && rest.starts_with(['\'', '"']) => {
+                    out.both("__");
+                    rest = &rest[1..];
+                }
+                '\'' => {
+                    let end = rest.find('\'')?;
+                    out.both("'");
+                    out.both(&"_".repeat(rest[..end].chars().count()));
+                    out.both("'");
+                    rest = &rest[end + 1..];
+                }
+                '"' => {
+                    let segment = out.code.rsplit(['|', ';', '&', '\n', '{', '}', '(', ')']).next().unwrap_or("");
+                    let nested = is_powershell(first_word(segment));
+                    out.both("\"");
+                    loop {
+                        let q = rest.chars().next()?;
+                        rest = &rest[q.len_utf8()..];
+                        let next = rest.chars().next();
+                        match q {
+                            '"' => break,
+                            '\\' if escapes && matches!(next, Some('"' | '\\' | '$' | '`')) => {
+                                out.posix_escape |= matches!(next, Some('$' | '`'));
+                                out.both("__");
+                                rest = &rest[1..];
+                            }
+                            '`' if escapes && next == Some('"') => {
+                                out.both("__");
+                                rest = &rest[1..];
+                            }
+                            _ => {
+                                out.code.push('_');
+                                out.live.push(if nested { '_' } else { q });
+                            }
+                        }
+                    }
+                    out.both("\"");
+                }
+                '<' if rest.starts_with('<') && !rest.starts_with("<<") && !out.code.ends_with('<') => {
+                    out.both("<<");
+                    rest = &rest[1..];
+                    heredocs.extend(heredoc_word(rest).map(|(word, _, _)| word.to_string()));
+                }
+                '\n' => {
+                    out.both("\n");
+                    for end in heredocs.drain(..) {
+                        rest = heredoc_body(rest, &end).map_or("", |(_, after)| after);
+                    }
+                }
+                _ => {
+                    out.code.push(c);
+                    out.live.push(c);
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn both(&mut self, t: &str) {
+        self.code.push_str(t);
+        self.live.push_str(t);
+    }
+}
+
+/// The delimiter after `<<`: the word, whether it was quoted (then the body is literal text), and how
+/// many bytes it took. `None` for `<<-` and anything else that is not one plain word.
+pub(crate) fn heredoc_word(rest: &str) -> Option<(&str, bool, usize)> {
+    let t = rest.trim_start_matches([' ', '\t']);
+    let skipped = rest.len() - t.len();
+    let (quote, t) = match t.chars().next()? {
+        q @ ('\'' | '"') => (Some(q), &t[1..]),
+        _ => (None, t),
+    };
+    let len = t.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(t.len());
+    let closed = match quote {
+        Some(q) => t[len..].starts_with(q),
+        None => true,
+    };
+    let quotes = if quote.is_some() { 2 } else { 0 };
+    (len > 0 && closed).then_some((&t[..len], quote.is_some(), skipped + len + quotes))
+}
+
+/// `text` split at the line that is exactly `end`: the body before it, and what follows its newline.
+pub(crate) fn heredoc_body<'a>(text: &'a str, end: &str) -> Option<(&'a str, &'a str)> {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.strip_suffix('\n').unwrap_or(line) == end {
+            return Some((&text[..at], &text[at + line.len()..]));
+        }
+        at += line.len();
+    }
+    None
+}
+
+/// `powershell` or `pwsh`, as a bare program name.
+pub(crate) fn is_powershell(word: &str) -> bool {
+    ["powershell", "powershell.exe", "pwsh", "pwsh.exe"].iter().any(|n| word.eq_ignore_ascii_case(n))
+}
+
 /// True when `s` carries PowerShell-only syntax or parameter names so shell-free POSIX planning
 /// leaves it for PowerShell.
 pub(crate) fn is_powershell_line(s: &str) -> bool {
-    powershell_syntax(s) || ps_style_flags(s)
+    let v = Scan::of(s);
+    powershell_syntax(&v) || ps_style_flags(&v.code)
 }
 
 /// `auto` picks the shell that can parse the line: PowerShell syntax, else a POSIX
 /// utility cmd.exe cannot run, else cmd. Getting this wrong is the usual cause of a
 /// wasted "'$x' is not recognized" round trip.
 pub(crate) fn pick_shell(s: &str) -> &'static str {
-    if powershell_syntax(s) {
+    let v = Scan::of(s);
+    let code = v.code.as_str();
+    let chained = code.contains("&&") || code.contains("||");
+    if powershell_syntax(&v) {
         return "powershell";
     }
     // `ls -Force | select -first 3`: PowerShell parameters, whatever the first word looks like.
-    if ps_style_flags(s) && !s.contains("&&") && !s.contains("||") {
+    if ps_style_flags(code) && !chained {
         return "powershell";
     }
-    if posix_syntax(s) || missing_posix_tool(s) || posix_tool_backslash_glob(s) || bash_invocation(s) {
+    if posix_syntax(s, &v) || missing_posix_tool(code) || posix_tool_backslash_glob(code) || bash_invocation(s) {
         return "bash";
     }
     // Lines cmd.exe would misread: it has no `;`, treats single quotes as ordinary characters
     // (`python -c 'print(1)'` runs with nothing and exits 0) and never expands `$name`. The dsh
     // shell tool is PowerShell, so these are the lines models write for it.
-    let ps_like = (has_unquoted(s, ';') && !s.contains('%'))
-        || single_quoted(s)
-        || dollar_name(s)
-        || ps_style_flags(s);
+    let ps_like =
+        (code.contains(';') && !percent_var(&v.live)) || code.contains('\'') || dollar_name(&v.live) || ps_style_flags(code);
     if ps_like {
         // PowerShell 5.1 has no `&&`; bash has both.
-        if (s.contains("&&") || s.contains("||")) && resolve::git_bash().is_some() {
+        if chained && resolve::git_bash().is_some() {
             "bash"
         } else {
             "powershell"
         }
-    } else if s.trim_end().contains('\n') {
+    } else if code.trim_end().contains('\n') {
         "powershell" // cmd.exe would run only the first line and exit 0
+    } else if s.trim_end().contains('\n') {
+        // A newline inside quotes (`python -c "⏎…"`): PowerShell 5.1 drops the inner `\"` of such an argument.
+        if resolve::git_bash().is_some() { "bash" } else { "powershell" }
     } else {
         "cmd"
     }
 }
 
-/// A single quote outside double quotes: a PowerShell/POSIX string, plain text to cmd.exe.
-fn single_quoted(s: &str) -> bool {
-    let mut in_double = false;
-    for ch in s.chars() {
-        match ch {
-            '"' => in_double = !in_double,
-            '\'' if !in_double => return true,
-            _ => {}
-        }
-    }
-    false
+/// `%NAME%`: a variable to cmd.exe. `'%d of %d' % x` and `%H:%M` are not.
+fn percent_var(s: &str) -> bool {
+    let at: Vec<usize> = s.match_indices('%').map(|(i, _)| i).collect();
+    at.windows(2).any(|w| {
+        let name = &s[w[0] + 1..w[1]];
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')'))
+    })
 }
 
 /// `$name`: a variable to PowerShell and bash, literal text to cmd.exe.
@@ -1020,14 +1210,18 @@ fn dollar_name(s: &str) -> bool {
 }
 
 /// `ls -Force`, `rm -Recurse`, `cat -Raw`: PowerShell parameters, which a coreutils twin rejects.
-fn ps_style_flags(s: &str) -> bool {
+/// Its own `powershell -File x.ps1` is a program with an argument, which any shell can start.
+fn ps_style_flags(code: &str) -> bool {
     const FLAGS: &[&str] = &[
         "Force", "Recurse", "Raw", "Path", "LiteralPath", "Filter", "Include", "Exclude", "Name",
         "Depth", "File", "Directory", "ErrorAction", "First", "Last", "Skip", "Property",
         "ExpandProperty", "Wait", "PassThru", "Encoding", "Tail", "TotalCount", "Head", "Unique",
         "Descending", "Verbose", "WhatIf", "Confirm", "Value", "Stream", "Delimiter",
     ];
-    s.split_whitespace().any(|w| w.strip_prefix('-').is_some_and(|f| FLAGS.contains(&f)))
+    segments(code).into_iter().any(|seg| {
+        !is_powershell(first_word(seg))
+            && seg.split_whitespace().any(|w| w.strip_prefix('-').is_some_and(|f| FLAGS.contains(&f)))
+    })
 }
 
 /// `bash`/`sh` in command position must go to Git Bash, not cmd.exe (where `bash` resolves to
@@ -1082,35 +1276,20 @@ fn bash_invocation(s: &str) -> bool {
 }
 
 /// A POSIX utility named in the line that is not on PATH (cmd cannot run it), with Git Bash at hand.
-fn missing_posix_tool(s: &str) -> bool {
-    segments(s).into_iter().any(|seg| {
+fn missing_posix_tool(code: &str) -> bool {
+    segments(code).into_iter().any(|seg| {
         let w = first_word(seg);
         BASH_ONLY.contains(&w) && resolve::find_on_path(w).is_none() && resolve::git_coreutil(w).is_some()
     }) && resolve::git_bash().is_some()
 }
 /// `ls logs\*.tmp` or `rm -f C:\x\*.tmp` on cmd: Git's tool globs the word itself and reads
 /// `\*` as an escaped `*`, so nothing matches. Bash gets the line with `/` (`slash_windows_paths`).
-fn posix_tool_backslash_glob(s: &str) -> bool {
-    segments(s).into_iter().any(|seg| {
+fn posix_tool_backslash_glob(code: &str) -> bool {
+    segments(code).into_iter().any(|seg| {
         BASH_ONLY.contains(&first_word(seg))
-            && seg.split_whitespace().skip(1).any(|w| !w.starts_with('"') && w.contains('\\') && w.contains(['*', '?']))
+            && seg.split_whitespace().skip(1).any(|w| w.contains('\\') && w.contains(['*', '?']))
     }) && resolve::git_bash().is_some()
 }
-/// Whether `c` appears outside single and double quotes.
-fn has_unquoted(s: &str, c: char) -> bool {
-    let mut quote: Option<char> = None;
-    for ch in s.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => {}
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch == c => return true,
-            None => {}
-        }
-    }
-    false
-}
-
 /// Command positions: `;`, `&&`, `||`, a newline, a pipe, or the brace/paren that opens a
 /// script block. A lone `&` is not a separator — it is the PowerShell call operator.
 fn segments(s: &str) -> Vec<&str> {
@@ -1126,13 +1305,10 @@ fn first_word(seg: &str) -> &str {
 
 /// PowerShell-only syntax. Quoted text never starts a command segment, so
 /// `git commit -m "Add Get-Thing support"` stays on cmd.
-fn powershell_syntax(s: &str) -> bool {
+fn powershell_syntax(v: &Scan) -> bool {
+    /// Variables only PowerShell has: they expand inside double quotes too.
+    const VARS: &[&str] = &["$env:", "$LASTEXITCODE", "$null", "$true", "$false"];
     const ANYWHERE: &[&str] = &[
-        "$env:",
-        "$LASTEXITCODE",
-        "$null",
-        "$true",
-        "$false",
         "$_",
         "]::",
         "@'",
@@ -1143,10 +1319,12 @@ fn powershell_syntax(s: &str) -> bool {
         " -match ",
         " -contains ",
     ];
-    if ANYWHERE.iter().any(|m| s.contains(m)) {
+    if VARS.iter().any(|m| v.live.contains(m)) || ANYWHERE.iter().any(|m| v.code.contains(m)) {
         return true;
     }
-    segments(s).into_iter().any(|seg| {
+    // `D=out; $D/run.sh`: only a POSIX shell sets a variable that way, so its `$D` is not PowerShell's.
+    let assigns = chain_starts(&v.code).iter().any(|seg| assignment_word(first_word(seg)));
+    segments(&v.code).into_iter().any(|seg| {
         let w = first_word(seg);
         // A bare `$` is what the split leaves of bash's `$(…)` and `${…}`.
         if w.is_empty() || w == "$" {
@@ -1155,7 +1333,7 @@ fn powershell_syntax(s: &str) -> bool {
         // A cmdlet, a `$variable` in command position (`$x = 1`, `$p.Foo()`), the call
         // operator (`& $exe`), or a block keyword.
         verb_noun(w)
-            || w.starts_with('$')
+            || (w.starts_with('$') && !assigns)
             || w == "&"
             || matches!(w, "try" | "catch" | "finally" | "foreach" | "trap")
     })
@@ -1183,22 +1361,27 @@ const BASH_ONLY: &[&str] = &[
     "tail", "tee", "test", "touch", "tr", "uniq", "uname", "wc", "which", "xargs",
 ];
 
-fn posix_syntax(s: &str) -> bool {
+fn posix_syntax(s: &str, v: &Scan) -> bool {
     // Only markers cmd.exe cannot handle; plain `&&`, `|` and `2>&1` stay on cmd.
-    const MARKERS: &[&str] = &[
-        "$(", "${", "2>/dev/null", "|&", "<<", "/c/", "/mnt/", "`", "source ", "export ",
-        "~/",
-    ];
+    const LIVE: &[&str] = &["$(", "${", "`"];
+    const CODE: &[&str] = &["2>/dev/null", "|&", "<<", "source ", "export ", "~/"];
+    // A drive path stays one inside quotes: `cd '/c/work'`.
+    const PATHS: &[&str] = &["/c/", "/mnt/"];
     // A Windows path in the line means the caller is not writing POSIX.
-    if !s.contains('\\') && MARKERS.iter().any(|m| s.contains(m)) {
+    if !v.code.contains('\\')
+        && (LIVE.iter().any(|m| v.live.contains(m))
+            || CODE.iter().any(|m| v.code.contains(m))
+            || PATHS.iter().any(|m| s.contains(m))
+            || (v.posix_escape && !dollar_name(&v.live)))
+    {
         return true;
     }
     // `A=1 cmd1 && cmd2`: only bash knows an assignment prefix.
-    if chain_starts(s).iter().any(|seg| assignment_word(first_word(seg))) {
+    if chain_starts(&v.code).iter().any(|seg| assignment_word(first_word(seg))) {
         return true;
     }
-    let chained = s.contains('|') || s.contains('>') || s.contains(';');
-    chained && segments(s).into_iter().any(|seg| BASH_ONLY.contains(&first_word(seg)))
+    let chained = v.code.contains(['|', '>', ';']);
+    chained && segments(&v.code).into_iter().any(|seg| BASH_ONLY.contains(&first_word(seg)))
 }
 
 /// Run a cmdlet given as `program`. Arguments become single-quoted literals, so `$var`,
@@ -1255,6 +1438,17 @@ pub(crate) struct Capture {
     stop: std::sync::atomic::AtomicBool,
 }
 
+impl Capture {
+    fn new() -> Capture {
+        Capture {
+            data: std::sync::Mutex::new(Buf::default()),
+            truncated: std::sync::atomic::AtomicBool::new(false),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            stop: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
 /// The first bytes up to the head budget, then a ring of the newest ones: a huge log's final error
 /// or summary is at its end, so a cut keeps both ends and drops the middle.
 #[derive(Default)]
@@ -1264,18 +1458,21 @@ struct Buf {
     dropped: usize,
 }
 
+/// `capture_from_cap` for a stream that may have gone elsewhere: that one is empty and already done.
+fn capture(pipe: Option<PipeEnd>) -> (std::sync::Arc<Capture>, mpsc::Receiver<PipeEnd>) {
+    match pipe {
+        Some(p) => capture_from_cap(p, CAPTURE_CAP),
+        None => (std::sync::Arc::new(Capture::new()), mpsc::channel().1),
+    }
+}
+
 /// Read `r` on a thread of its own. The receiver gets `r` back when the reading ends, so the pipe
 /// stays open until the caller drops it (or hands it on, see `release_reader`).
 fn capture_from_cap<R: Read + Send + 'static>(
     mut r: R,
     cap: usize,
 ) -> (std::sync::Arc<Capture>, mpsc::Receiver<R>) {
-    let sink = std::sync::Arc::new(Capture {
-        data: std::sync::Mutex::new(Buf::default()),
-        truncated: std::sync::atomic::AtomicBool::new(false),
-        closed: std::sync::atomic::AtomicBool::new(false),
-        stop: std::sync::atomic::AtomicBool::new(false),
-    });
+    let sink = std::sync::Arc::new(Capture::new());
     let shared = sink.clone();
     let (tx, rx) = mpsc::channel();
     let tail_cap = cap / 16;
@@ -1795,70 +1992,163 @@ fn wait_or_kill(
     }
 }
 
-/// Run with captured stdout/stderr. Necessary for compaction and MCP replies.
-pub fn run_captured(mut cmd: Command, timeout: Option<Duration>) -> std::io::Result<Outcome> {
-    let start = Instant::now();
-    #[cfg(windows)]
-    if let Some((child, job)) = warm::take(&cmd) {
-        let mut o = collect(child, job, timeout, start)?;
-        if !warm::refused(&o) {
-            warm::tidy(&mut o.stderr);
-            return Ok(o);
-        }
-        trace(start, "parked PowerShell refused the script; running it cold");
-    }
-    // The CLI forwards piped input (`echo x | qx grep x`); an MCP server has none to give.
-    cmd.stdin(if INHERIT_STDIN.load(std::sync::atomic::Ordering::Relaxed) { Stdio::inherit() } else { Stdio::null() });
-    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let job = job::Job::assign(&child);
-    collect(child, job, timeout.map(|t| t.saturating_sub(start.elapsed())), start)
+/// Where a child's stdout goes.
+#[derive(Default)]
+pub enum OutTo {
+    #[default]
+    Capture,
+    Null,
+    File(std::fs::File),
 }
 
-/// Run `cmd` feeding `stdin_bytes` on a helper thread so large piped inputs cannot deadlock stdout.
-pub fn run_with_stdin(mut cmd: Command, stdin_bytes: Vec<u8>, timeout: Option<Duration>) -> std::io::Result<Outcome> {
-    let start = Instant::now();
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+/// Where a child's stderr goes. `Merged` is `2>&1`: the same pipe or file as stdout, so the two
+/// arrive in the order they were written.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrTo {
+    #[default]
+    Capture,
+    Null,
+    Merged,
+}
+
+/// The streams of one child. No `stdin` means none: an MCP server has none to give, and the CLI
+/// forwards its own (`echo x | qx grep x`).
+#[derive(Default)]
+pub struct Io {
+    pub stdin: Option<Vec<u8>>,
+    pub out: OutTo,
+    pub err: ErrTo,
+}
+
+#[cfg(windows)]
+type PipeEnd = Box<dyn orphans::Pipe>;
+#[cfg(not(windows))]
+type PipeEnd = Box<dyn Read + Send>;
+
+/// A started child and the read ends of the streams it writes to qx.
+struct Started {
+    child: std::process::Child,
+    job: Option<job::Job>,
+    out: Option<PipeEnd>,
+    err: Option<PipeEnd>,
+}
+
+impl Started {
+    fn of(mut child: std::process::Child, job: Option<job::Job>) -> Started {
+        let out = child.stdout.take().map(|p| Box::new(p) as PipeEnd);
+        let err = child.stderr.take().map(|p| Box::new(p) as PipeEnd);
+        Started { child, job, out, err }
+    }
+}
+
+/// One anonymous pipe: its read end, and a write end to hand to a child.
+#[cfg(windows)]
+fn pipe() -> std::io::Result<(std::fs::File, std::os::windows::io::OwnedHandle)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(read: *mut *mut c_void, write: *mut *mut c_void, attrs: *const c_void, size: u32) -> i32;
+    }
+    let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: both out-pointers are valid; null attributes make handles no child inherits.
+    if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 64 * 1024) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: CreatePipe succeeded, so both are open handles nothing else owns.
+    Ok(unsafe { (std::fs::File::from(OwnedHandle::from_raw_handle(read)), OwnedHandle::from_raw_handle(write)) })
+}
+
+/// Start `cmd` with `io`. Takes `cmd` by value: it holds qx's copies of the write ends, and a reader
+/// sees the end of a pipe only once they are closed.
+fn start(mut cmd: Command, io: Io) -> std::io::Result<Started> {
+    let mut merged: Option<PipeEnd> = None;
+    match (io.out, io.err) {
+        (OutTo::File(f), err) => {
+            cmd.stderr(match err {
+                ErrTo::Capture => Stdio::piped(),
+                ErrTo::Null => Stdio::null(),
+                ErrTo::Merged => f.try_clone()?.into(),
+            });
+            cmd.stdout(f);
+        }
+        (OutTo::Null, err) => {
+            cmd.stdout(Stdio::null()).stderr(if err == ErrTo::Capture { Stdio::piped() } else { Stdio::null() });
+        }
+        #[cfg(windows)]
+        (OutTo::Capture, ErrTo::Merged) => {
+            let (read, write) = pipe()?;
+            cmd.stdout(write.try_clone()?).stderr(write);
+            merged = Some(Box::new(read));
+        }
+        (OutTo::Capture, err) => {
+            cmd.stdout(Stdio::piped()).stderr(if err == ErrTo::Null { Stdio::null() } else { Stdio::piped() });
+        }
+    }
+    let feed = io.stdin.is_some();
+    cmd.stdin(if feed {
+        Stdio::piped()
+    } else if INHERIT_STDIN.load(std::sync::atomic::Ordering::Relaxed) {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    });
+    let mut child = cmd.spawn()?;
+    drop(cmd);
     let job = job::Job::assign(&child);
-    if let Some(mut stdin) = child.stdin.take() {
+    if let (Some(mut stdin), Some(bytes)) = (child.stdin.take(), io.stdin) {
+        // On its own thread: a child that prints before it has read everything must not deadlock.
         std::thread::spawn(move || {
             use std::io::Write;
-            let _ = stdin.write_all(&stdin_bytes);
+            let _ = stdin.write_all(&bytes);
         });
     }
-    collect(child, job, timeout.map(|t| t.saturating_sub(start.elapsed())), start)
+    let mut started = Started::of(child, job);
+    started.out = merged.or(started.out);
+    Ok(started)
+}
+
+/// Run with captured stdout/stderr. Necessary for compaction and MCP replies.
+pub fn run_captured(cmd: Command, timeout: Option<Duration>) -> std::io::Result<Outcome> {
+    run_io(cmd, Io::default(), timeout)
+}
+
+/// Run `cmd` with its streams where `io` says; what is captured comes back in the `Outcome`.
+pub fn run_io(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Result<Outcome> {
+    let begun = Instant::now();
+    #[cfg(windows)]
+    if io.stdin.is_none() && matches!(io.out, OutTo::Capture) && io.err == ErrTo::Capture {
+        if let Some((child, job)) = warm::take(&cmd) {
+            let mut o = collect(Started::of(child, job), timeout, begun)?;
+            if !warm::refused(&o) {
+                warm::tidy(&mut o.stderr);
+                return Ok(o);
+            }
+            trace(begun, "parked PowerShell refused the script; running it cold");
+        }
+    }
+    let started = start(cmd, io)?;
+    collect(started, timeout.map(|t| t.saturating_sub(begun.elapsed())), begun)
 }
 
 /// Stream a child's stdout until `max_lines` newlines arrive, then close the pipe and stop the
 /// producer (equivalent to `<cmd> | head -n <max_lines>` without spawning a shell or `head.exe`).
 pub fn run_captured_head(
-    mut cmd: Command,
+    cmd: Command,
     max_lines: usize,
-    drop_stderr: bool,
+    stdin: Option<Vec<u8>>,
+    err: ErrTo,
     timeout: Option<Duration>,
 ) -> std::io::Result<Outcome> {
     use std::io::{BufRead, Read};
-    let start = Instant::now();
-    cmd.stdin(if INHERIT_STDIN.load(std::sync::atomic::Ordering::Relaxed) {
-        Stdio::inherit()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(if drop_stderr { Stdio::null() } else { Stdio::piped() });
-    let mut child = cmd.spawn()?;
-    let job = job::Job::assign(&child);
-    let out = child.stdout.take().expect("stdout piped");
+    let begun = Instant::now();
+    let Started { mut child, job, out, err } = start(cmd, Io { stdin, out: OutTo::Capture, err })?;
+    let out = out.expect("stdout captured");
     #[cfg(windows)]
-    let out_raw = {
-        use std::os::windows::io::AsRawHandle;
-        out.as_raw_handle()
-    };
-    let err_cap = child.stderr.take().map(|err| {
+    let out_raw = (*out).as_raw_handle();
+    let err_cap = err.map(|err| {
         #[cfg(windows)]
-        let raw = {
-            use std::os::windows::io::AsRawHandle;
-            err.as_raw_handle()
-        };
+        let raw = (*err).as_raw_handle();
         let (sink, done) = capture_from_cap(err, CAPTURE_CAP);
         #[cfg(windows)]
         {
@@ -1871,7 +2161,7 @@ pub fn run_captured_head(
     });
     let out_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let out_stop_r = out_stop.clone();
-    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool, bool, std::process::ChildStdout)>();
+    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool, bool, PipeEnd)>();
     std::thread::spawn(move || {
         let mut reader = std::io::BufReader::new(out.take(CAPTURE_CAP as u64 + 1));
         let mut buf = Vec::new();
@@ -1903,7 +2193,7 @@ pub fn run_captured_head(
         let _ = out_tx.send((buf, hit_limit, cut, raw_out));
     });
 
-    let deadline = timeout.map(|t| start + t);
+    let deadline = timeout.map(|t| begun + t);
     let mut timed_out = false;
     let mut so = Vec::new();
     let mut so_cut = false;
@@ -1946,7 +2236,7 @@ pub fn run_captured_head(
                             if let Ok((bytes, _, cut, raw_out)) = out_rx.recv_timeout(Duration::from_millis(5)) {
                                 so = bytes;
                                 so_cut = cut;
-                                orphans::adopt(Box::new(raw_out));
+                                orphans::adopt(raw_out);
                                 break;
                             }
                         }
@@ -1980,28 +2270,23 @@ pub fn run_captured_head(
         code: if timed_out { 124 } else { 0 },
         stdout: decode_output(so),
         stderr,
-        elapsed: start.elapsed(),
+        elapsed: begun.elapsed(),
         timed_out,
         cut: so_cut || se_cut,
     })
 }
 
-/// Capture a spawned child's output until it exits, the timeout passes or the call is cancelled.
-fn collect(
-    mut child: std::process::Child,
-    job: Option<job::Job>,
-    timeout: Option<Duration>,
-    start: Instant,
-) -> std::io::Result<Outcome> {
-    let out = child.stdout.take().expect("stdout piped");
-    let err = child.stderr.take().expect("stderr piped");
+/// Capture a started child's output until it exits, the timeout passes or the call is cancelled.
+/// A stream that went elsewhere reads as empty.
+fn collect(started: Started, timeout: Option<Duration>, start: Instant) -> std::io::Result<Outcome> {
+    let Started { mut child, job, out, err } = started;
     #[cfg(windows)]
     let pipes = {
-        use std::os::windows::io::AsRawHandle;
-        (out.as_raw_handle(), err.as_raw_handle())
+        let raw = |p: &Option<PipeEnd>| p.as_ref().map(|p| (**p).as_raw_handle());
+        (raw(&out), raw(&err))
     };
-    let (out_sink, out_done) = capture_from_cap(out, CAPTURE_CAP);
-    let (err_sink, err_done) = capture_from_cap(err, CAPTURE_CAP);
+    let (out_sink, out_done) = capture(out);
+    let (err_sink, err_done) = capture(err);
     PROGRESS_SLOT.with(|p| {
         if let Some(slot) = p.borrow().as_ref() {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -2020,11 +2305,11 @@ fn collect(
     // A reader still waiting would hold its thread for as long as the daemon lives.
     #[cfg(windows)]
     {
-        if matches!(out_end, Err(mpsc::RecvTimeoutError::Timeout)) {
-            release_reader(&out_sink, &out_done, pipes.0);
+        if let (Err(mpsc::RecvTimeoutError::Timeout), Some(pipe)) = (&out_end, pipes.0) {
+            release_reader(&out_sink, &out_done, pipe);
         }
-        if matches!(err_end, Err(mpsc::RecvTimeoutError::Timeout)) {
-            release_reader(&err_sink, &err_done, pipes.1);
+        if let (Err(mpsc::RecvTimeoutError::Timeout), Some(pipe)) = (&err_end, pipes.1) {
+            release_reader(&err_sink, &err_done, pipe);
         }
     }
     drop((out_end, err_end)); // the pipes whose readers finished close here
@@ -2054,7 +2339,7 @@ fn collect(
 /// holds open: the thread ends, and the pipe goes to the shared drainer, so the daemon can still
 /// write to it.
 #[cfg(windows)]
-fn release_reader<P: orphans::Pipe + 'static>(c: &Capture, done: &mpsc::Receiver<P>, pipe: std::os::windows::io::RawHandle) {
+fn release_reader(c: &Capture, done: &mpsc::Receiver<PipeEnd>, pipe: std::os::windows::io::RawHandle) {
     #[link(name = "kernel32")]
     extern "system" {
         fn CancelIoEx(file: *mut std::ffi::c_void, overlapped: *mut std::ffi::c_void) -> i32;
@@ -2067,7 +2352,7 @@ fn release_reader<P: orphans::Pipe + 'static>(c: &Capture, done: &mpsc::Receiver
         unsafe { CancelIoEx(pipe, std::ptr::null_mut()) };
         match done.recv_timeout(Duration::from_millis(5)) {
             Ok(p) => {
-                orphans::adopt(Box::new(p));
+                orphans::adopt(p);
                 return;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -2337,7 +2622,7 @@ fn msys_startup_flake(o: &Outcome) -> bool {
 
 /// Run commands in order and stop at the first failure, like npm's
 /// pre/main/post scripts. Output is concatenated; the code is the last one run.
-pub fn run_chain(cmds: Vec<Command>, timeout: Option<Duration>) -> std::io::Result<Outcome> {
+pub fn run_chain(cmds: Vec<Command>, err: ErrTo, timeout: Option<Duration>) -> std::io::Result<Outcome> {
     let start = Instant::now();
     let mut all = Outcome {
         code: 0,
@@ -2348,7 +2633,7 @@ pub fn run_chain(cmds: Vec<Command>, timeout: Option<Duration>) -> std::io::Resu
         cut: false,
     };
     for (i, cmd) in cmds.into_iter().enumerate() {
-        let o = match run_captured(cmd, timeout.map(|t| t.saturating_sub(start.elapsed()))) {
+        let o = match run_io(cmd, Io { err, ..Io::default() }, timeout.map(|t| t.saturating_sub(start.elapsed()))) {
             Ok(o) => o,
             // Earlier steps already ran: report this one as failed, so no caller falls back to
             // running the whole chain again.
@@ -2692,10 +2977,72 @@ mod tests {
             ("python -c \"print(1+1)\"", "cmd"),
             ("cargo build\ncargo test", "powershell"),
             ("cargo build\n", "cmd"),
+            // What is inside quotes or a heredoc says nothing about the shell. Each of these went to
+            // PowerShell, which has no grep and no sed.
+            (r#"sed -n 45,54p a.rs; grep -n "\.0,$\|\.unwrap()$" b.rs | head"#, "bash"),
+            (r"git ls-files | grep -viE '^src/|\.ttf$|^Cargo\.(toml|lock)$'", "bash"),
+            (r"printf 'a\nb\n' | sed '1d;$d'", "bash"),
+            (r#"grep -n "\$env\|\$_" src/guard.rs | head"#, "bash"),
+            (r#"sed -i 's|(&format!("SHOW {name}"))|("SELECT f($1)")|' a.rs && cargo fmt"#, "bash"),
+            ("node - <<'EOF'\ntry { f() } catch (e) { $x }\nEOF", "bash"),
+            ("S=out; $S/run.sh", "bash"),
+            (r#"powershell -NoProfile -Command "Get-PSDrive C | Select-Object Used"; grep -n x a | head"#, "bash"),
+            // An inner `\"` does not end the string, so its `|` and `;` are text too.
+            (r#"python -c "print('a|class=\"x|y\"')""#, "cmd"),
+            (r#"python -c "a=\"x\";print(a)""#, "cmd"),
+            // The script belongs to the PowerShell it names; an outer one would expand `$_` first.
+            (r#"powershell -NoProfile -Command "1..3 | ForEach-Object { $_ + 1 }""#, "cmd"),
+            // Double quotes do expand PowerShell's own variables.
+            (r#"echo "$env:USERPROFILE\x""#, "powershell"),
+            (r#"Get-ChildItem "C:\dir\" | Select-Object Name"#, "powershell"),
         ] {
             assert_eq!(pick_shell(line), want, "{line}");
         }
+        assert_eq!(pick_shell("python -c \"\nprint(1)\n\""), if resolve::git_bash().is_some() { "bash" } else { "powershell" });
         assert!(build_shell("echo a\necho b", "cmd").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_named_powershell_runs_its_script_once_and_as_written() {
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            run_captured(build_command("powershell", &args).unwrap(), Some(Duration::from_secs(60))).unwrap()
+        };
+        let o = run(&["-NoProfile", "-Command", "1..3 | ForEach-Object { $_ + 1 }"]);
+        assert_eq!((o.code, o.stdout.replace("\r\n", "\n").as_str()), (0, "2\n3\n4\n"), "{}", o.stderr);
+        // Its words are joined, and a failing program's exit code comes back.
+        assert_eq!(run(&["-c", "cmd", "/c", "exit 7"]).code, 7);
+        // Anything else asked of that process keeps a process of its own.
+        for own in [&["-NoProfile", "-File", "x.ps1"][..], &["-ExecutionPolicy", "Bypass", "-Command", "1"], &["-Command", "-"], &["-NoProfile"]] {
+            let args: Vec<String> = own.iter().map(|a| a.to_string()).collect();
+            assert_eq!(powershell_script("powershell", &args), None, "{own:?}");
+        }
+    }
+
+    #[test]
+    fn merged_streams_arrive_in_the_order_they_were_written() {
+        let script = "import sys\nfor i in range(3):\n    print('out', i, flush=True)\n    print('err', i, file=sys.stderr, flush=True)\nsys.exit(5)";
+        let python = || build_command("python", &["-".to_string()]).unwrap();
+        let io = |err| Io { stdin: Some(script.as_bytes().to_vec()), err, ..Io::default() };
+        let o = run_io(python(), io(ErrTo::Merged), Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(o.stdout.replace("\r\n", "\n"), "out 0\nerr 0\nout 1\nerr 1\nout 2\nerr 2\n");
+        assert_eq!((o.code, o.stderr.as_str()), (5, ""));
+        let o = run_io(python(), io(ErrTo::Null), Some(Duration::from_secs(60))).unwrap();
+        assert_eq!((o.stdout.lines().count(), o.stderr.as_str()), (3, ""));
+        let o = run_captured_head(python(), 2, Some(script.as_bytes().to_vec()), ErrTo::Merged, Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(o.stdout.replace("\r\n", "\n"), "out 0\nerr 0\n");
+    }
+
+    /// A background descendant keeps the write end open: the call still returns, and frees its reader.
+    #[cfg(windows)]
+    #[test]
+    fn a_daemon_on_a_merged_pipe_does_not_hold_the_call() {
+        let t = Instant::now();
+        let io = Io { err: ErrTo::Merged, ..Io::default() };
+        let o = run_io(build_shell("start /b ping -n 6 127.0.0.1", "cmd").unwrap(), io, Some(Duration::from_secs(30))).unwrap();
+        assert_eq!(o.code, 0);
+        assert!(t.elapsed() < Duration::from_secs(4), "waited for the daemon: {:?}", t.elapsed());
     }
 
     #[test]
@@ -2985,6 +3332,32 @@ mod tests {
         assert_eq!(cmd_quote("%PATH%"), "%^PATH%^");
         assert_eq!(cmd_quote("a b"), "\"a b\"");
         assert_eq!(cmd_quote(""), "\"\"");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_git_bash_drive_path_reaches_a_windows_program_as_its_windows_path() {
+        for (arg, want) in [
+            ("/c/Windows/x.txt", Some("C:/Windows/x.txt")),
+            ("/C/Program Files/x", Some("C:/Program Files/x")),
+            ("/c/Windows", Some("C:/Windows")),
+            ("--out=/c/Windows/x", Some("--out=C:/Windows/x")),
+            ("-I/c/Windows", Some("-IC:/Windows")),
+            // Switches, patterns, URLs, prose and lists are not one path.
+            ("/c", None),
+            ("/c/", None),
+            ("/c/no-such-folder-qx/x", None),
+            ("/api/v1", None),
+            ("//c/Windows", None),
+            ("http://h/c/Windows", None),
+            ("see /c/Windows", None),
+            ("/c/Windows:/c/Users", None),
+        ] {
+            assert_eq!(drive_path_arg(arg).as_deref(), want, "{arg}");
+        }
+        let args = ["-c", "print(__import__('sys').argv[1:])", "/c/Windows/x", "/c"].map(String::from);
+        let o = run_captured(build_command("python", &args).unwrap(), None).unwrap();
+        assert_eq!(o.stdout.trim(), "['C:/Windows/x', '/c']");
     }
 
     #[test]

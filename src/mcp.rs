@@ -3078,7 +3078,7 @@ fn run_direct(
                 Ok(s) => s,
                 Err(msg) => return Ok((busy_outcome(msg), "busy")),
             };
-            return exec::run_chain(cmds, Some(hard)).map(|o| (o, "direct")).map_err(started);
+            return exec::run_chain(cmds, exec::ErrTo::Capture, Some(hard)).map(|o| (o, "direct")).map_err(started);
         }
     }
     // Built-ins run in this thread and stop at the same `hard` limit as a child: past `timeout`

@@ -623,7 +623,7 @@ fn execute(cmds: Vec<Command>, o: &RunOpts, label: &str) -> i32 {
         return code;
     }
 
-    match exec::run_chain(cmds, o.timeout) {
+    match exec::run_chain(cmds, exec::ErrTo::Capture, o.timeout) {
         Ok(out) => emit(out, o, label),
         Err(e) => {
             eprintln!("qx: {e}");
@@ -1302,7 +1302,7 @@ fn verify_cmd(rest: &[String]) -> i32 {
                         vec![c]
                     })
                 };
-                match cmds_res.and_then(|cmds| exec::run_chain(cmds, Some(timeout)).map_err(|e| e.to_string())) {
+                match cmds_res.and_then(|cmds| exec::run_chain(cmds, exec::ErrTo::Capture, Some(timeout)).map_err(|e| e.to_string())) {
                     Ok(out) => {
                         let raw = out.stdout.len() + out.stderr.len();
                         let so = clean_text(out.stdout);
