@@ -295,7 +295,7 @@ A non-zero exit is a result, not a tool error, for every client (Claude Code wou
    `notifications/cancelled` stops the matching running call (it reports as
    timed out), also while the call still waits for a worker slot; ping and
    cancel are answered even when every slot is busy. `args` must be an array of strings (anything else is an error,
-   not a different command) and `timeout_ms` (also as `"5000"`) is clamped to 1 s-1 h. dsh's own names `workdir` and `timeoutMs` are accepted too. A command still running when `timeout_ms` (at most 270 s, below dsh's 300 s tool limit) ends is **not killed**: it becomes a background job and the reply names its id (`run {job:"j1", wait_ms:60000}` waits, `{job:"j1", kill:true}` stops it, `{job:"list"}` lists; `background:true` starts one at once; `kill_on_timeout:true` or `QX_PROMOTE=off` restore kill-on-timeout). A non-zero exit is a result, not a tool error, for every client (`QX_EXIT_ERROR=1` makes it one). Omitting `cwd` uses the last one the session named, and the reply says so.
+   not a different command) and `timeout_ms` (also as `"5000"`) is clamped to 1 s-1 h. dsh's own names `workdir` and `timeoutMs` are accepted too. A command still running when `timeout_ms` (at most 270 s, below dsh's 300 s tool limit) ends is **not killed**: it becomes a background job and the reply names its id (`run {job:"j1", wait_ms:60000}` waits, `{job:"j1", kill:true}` stops it, `{job:"list"}` lists; `background:true` starts one at once; `kill_on_timeout:true` or `QX_PROMOTE=off` restore kill-on-timeout). A non-zero exit is a result, not a tool error, for every client (`QX_EXIT_ERROR=1` makes it one). A call without `cwd` runs in the project folder or the `@cd` folder, else the last `cwd` a call named, else the server's own folder. There is a project folder only under Claude Code, and only when `CLAUDE_PROJECT_DIR` and the folder the server was started in are the same folder once links are resolved. Under it `@cd <dir>` is refused (agents share the server, so it would move their calls too), and the reply to a call without `cwd` names the folder used, also when it is an error or starts a job, unless no call has named another folder and the repository has no linked worktrees. Without a project the reply of a command that ran, or started as a job, and of an `fs` call that succeeded names it. A refusal to write outside the folder names the folder itself. A pinned or project folder that is gone is an error. A relative `cwd` on a `cmds` or `ops` item starts at the folder of the call.
 7. **Diagnostics** - `qx doctor` measures process-creation latency and names the
    antivirus products fighting over every spawn. `QX_TRACE=1` prints the phase
    timings of a run (spawn, wait, kill window, taskkill, reap) to stderr, so
@@ -359,7 +359,7 @@ malformed input (bad JSON, invalid UTF-8, batches) and survives a panicking
 handler.
 
 **qx `fs` mutations are workspace-confined** (reads, globs, greps and listings may go anywhere, like the dsh read tool): every path is resolved against
-the required `cwd`, symlink/junction escapes are refused, `.git`/`.hg`/`.svn`
+the call's folder (`cwd`, required for a relative write or edit), symlink/junction escapes are refused, `.git`/`.hg`/`.svn`
 metadata is read-only, and `write` over an existing file requires a prior qx read of the same
 version. Existing files are replaced through a temporary file in the same
 directory followed by an atomic rename (and an fsync, matching dsh's local
@@ -678,7 +678,7 @@ right away returns the text too. Each agent, subagents included, keeps its own m
 | `program` + `args` | direct exec, fastest |
 | `command` | full shell line for pipes / redirects / `&&` |
 | `shell` | `auto` (default), `cmd`, `bash`, `powershell` |
-| `cwd` | working directory |
+| `cwd` | working directory; leave out for the default folder (above) |
 | `timeout_ms` | default 120000, 1000 to 3600000; the call answers after 270000 at most (100000 under Claude Code, which would otherwise move the call into a task of its own at 120 s): then a running command becomes a background job |
 | `kill_on_timeout` | stop the command at `timeout_ms` instead of moving it to a job |
 | `env` | object of extra environment variables (strings) |
@@ -687,11 +687,11 @@ right away returns the text too. Each agent, subagents included, keeps its own m
 
 Any other key is an error that lists the valid ones (a typo such as `cwdd` would otherwise run in the wrong place).
 
-`fs` (always pass `cwd`):
+`fs` (`cwd` is required only for a relative `write` or `edit`; a lone `pattern` with no `op` is `grep`, or `glob` when shaped like `**/*.rs`):
 
 | `op` | key fields | behavior |
 |---|---|---|
-| `read` | `path` (or `file_path`), `offset?`, `limit?` | line-numbered UTF-8 window; 48,000 bytes / 2000 lines; observes the file for a later qx write/edit |
+| `read` | `path` (or `file_path`), `offset?`, `limit?` | `path` may end in `:10-40`, `#L10-L40` or `:10` (20 lines each side) instead of `offset`/`limit`; line-numbered UTF-8 window; 48,000 bytes / 2000 lines; observes the file for a later qx write/edit |
 | `write` | `path`, `content` | create, or replace after a qx read; parents created; atomic |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | literal replace, no prior read needed; unique unless `replace_all`; UTF-8 only (UTF-16 / legacy code pages get `FS_ENCODING` and are left untouched) |
 | `glob` | `pattern`, `path?` | `*`, `**`, `?`, `[class]`, `{a,b}`; newest first; generated dirs skipped |

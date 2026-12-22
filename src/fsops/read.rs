@@ -296,10 +296,46 @@ fn note_served(path: &Path, version: Version, lo: usize, hi: usize, max_line_cha
 
 // --------------------------------------------------------------------- read
 
+/// Lines read around a lone line number.
+const AROUND: usize = 20;
+
+/// `file:10-40`, `file#L10-L40` or `file:10` as `(file, first, last)`. Only for a path that did not open
+/// as written, so a file or stream with such a name always wins.
+fn line_span(raw: &str) -> Option<(&str, usize, usize)> {
+    let raw = super::path::unquoted(raw);
+    // `#L` may be part of a folder name (`C#Lib/x:3`), so a tail that is no range falls to `:`.
+    raw.rsplit_once("#L")
+        .and_then(|(file, span)| span_of(file, span, true))
+        .or_else(|| raw.rsplit_once(':').and_then(|(file, span)| span_of(file, span, false)))
+}
+
+fn span_of<'a>(file: &'a str, span: &str, hash: bool) -> Option<(&'a str, usize, usize)> {
+    // `parse` alone takes `+10`; the bounds are those of `offset`.
+    let line = |s: &str| {
+        let n = s.parse().ok().filter(|_| s.bytes().all(|b| b.is_ascii_digit()))?;
+        (1..=usize::MAX / 2).contains(&n).then_some(n)
+    };
+    // `C:10` is drive-relative.
+    if file.is_empty() || (file.len() == 1 && file.as_bytes()[0].is_ascii_alphabetic()) {
+        return None;
+    }
+    let (first, last) = match span.split_once('-') {
+        Some((a, b)) => {
+            let b = if hash { b.strip_prefix('L').unwrap_or(b) } else { b };
+            (line(a)?, line(b)?)
+        }
+        None => {
+            let n = line(span)?;
+            (n.saturating_sub(AROUND).max(1), n.saturating_add(AROUND))
+        }
+    };
+    (first <= last).then_some((file, first, last))
+}
+
 pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
-    let raw = req_path(args)?;
-    let offset = usize_arg(args, "offset", 1, 1, usize::MAX / 2)?;
-    let limit = usize_arg(args, "limit", DEFAULT_READ_LINES, 1, MAX_READ_LINES)?;
+    let mut raw = req_path(args)?;
+    let mut offset = usize_arg(args, "offset", 1, 1, usize::MAX / 2)?;
+    let mut limit = usize_arg(args, "limit", DEFAULT_READ_LINES, 1, MAX_READ_LINES)?;
     let max_line_chars = usize_arg(
         args,
         "max_line_chars",
@@ -307,7 +343,23 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
         80,
         MAX_READ_LINE_CHARS,
     )?;
-    let path = root.resolve_read(raw).map_err(|e| e.fb("read"))?;
+    // Any error, not only "not found": a volume without streams calls `a:1` an invalid name.
+    let path = match root.resolve_read(raw) {
+        Ok(path) => path,
+        Err(e) => {
+            let Some((file, first, last)) = line_span(raw) else {
+                return Err(e.fb("read"));
+            };
+            if ["offset", "limit", "symbol"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null() && v != "")) {
+                return Err(FsError::arg(format!(
+                    "\"{raw}\" already names the lines: drop `offset`, `limit` and `symbol`, or the range"
+                ))
+                .fb("read"));
+            }
+            (raw, offset, limit) = (file, first, (last - first).saturating_add(1).min(MAX_READ_LINES));
+            root.resolve_read(raw).map_err(|e| e.fb("read"))?
+        }
+    };
     let md = fs::metadata(&path).ok();
     if md.as_ref().is_some_and(|m| m.is_file() && m.len() > MAX_READ_BYTES) {
         return read_large(root, &path, raw, offset, limit, max_line_chars);
@@ -1035,6 +1087,88 @@ mod tests {
         // Everyone else keeps the tag frame.
         let r = scoped(Client::OpenCode, || invoke(&dir, "read", json!({"path": "a.txt", "fresh": true})));
         assert!(r.text.starts_with("<path>a.txt</path>\n<type>file</type>\n<content>\n1: one"), "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_range_in_the_path_reads_those_lines() {
+        let dir = tmp("range");
+        fs::write(dir.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        fs::write(dir.join("long.txt"), (1..=100).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        crate::client::scoped(crate::client::Client::ClaudeCode, || {
+            let cwd = dir.to_string_lossy().to_string();
+            let want = "2: two\n3: three\n[lines 2-3 of 5; offset=4 for more]";
+            let absolute = format!("{}:2-3", dir.join("a.txt").display());
+            for path in ["a.txt:2-3", "a.txt#L2-L3", "a.txt#L2-3", absolute.as_str()] {
+                assert_eq!(invoke(&dir, "read", json!({"path": path})).text, want, "{path}");
+                assert_eq!(call(&json!({"cwd": cwd, "path": path})).text, want, "no op: {path}");
+            }
+            // An empty `symbol` is an option left out.
+            assert_eq!(invoke(&dir, "read", json!({"path": "a.txt:2-3", "symbol": ""})).text, want);
+            let b = call(&json!({"cwd": cwd, "paths": ["a.txt:2-3", "a.txt#L5"]}));
+            assert!(b.text.contains(want) && b.text.contains("5: five"), "{}", b.text);
+            let b = call(&json!({"cwd": cwd, "ops": [{"path": "a.txt:2-3"}]}));
+            assert!(b.text.contains(want), "{}", b.text);
+            // One line number reads around it.
+            for (path, first, last) in [("long.txt:50", 30, 70), ("long.txt#L50", 30, 70), ("long.txt:3", 1, 23)] {
+                let r = invoke(&dir, "read", json!({"path": path}));
+                assert!(r.text.starts_with(&format!("{first}: line {first}\n")), "{path}: {}", r.text);
+                assert_eq!((&r.structured["end_line"], &r.structured["lines"]), (&json!(last), &json!(last - first + 1)), "{path}");
+            }
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_range_survives_a_hash_in_a_folder_quotes_and_a_trailing_space() {
+        let dir = tmp("range-spelled");
+        fs::create_dir_all(dir.join("C#Lib")).unwrap();
+        fs::write(dir.join("C#Lib/x.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        crate::client::scoped(crate::client::Client::ClaudeCode, || for path in ["C#Lib/x.txt:3-4", "C#Lib/x.txt:3-4 ", "\"C#Lib/x.txt:3-4\"", "'C#Lib/x.txt:3-4'", "\"C#Lib/x.txt\":3-4", "C#Lib/x.txt#L3-L4 "] {
+            let r = invoke(&dir, "read", json!({"path": path}));
+            assert!(!r.is_error && r.text.starts_with("3: three\n4: four"), "{path}: {}", r.text);
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_that_exists_as_written_is_never_taken_for_a_range() {
+        let dir = tmp("range-literal");
+        fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        fs::write(dir.join("a.txt#L2"), "hash file\nsecond\n").unwrap();
+        let r = invoke(&dir, "read", json!({"path": "a.txt#L2"}));
+        assert!(r.text.contains("hash file") && r.text.contains("second"), "{}", r.text);
+        // On Windows this is a stream of `a.txt`, elsewhere a file of its own: either way it opens.
+        fs::write(dir.join("a.txt:2"), "stream\n").unwrap();
+        let r = invoke(&dir, "read", json!({"path": "a.txt:2"}));
+        assert!(r.text.contains("stream") && !r.text.contains("two"), "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_not_a_range_stays_an_error_and_a_range_takes_no_window() {
+        let dir = tmp("range-errors");
+        fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        fs::write(dir.join("read.txt"), "x\n").unwrap();
+        for path in ["C:10", "a.txt:0", "a.txt:9-3", "a.txt:+2", "a.txt:123456789012345678901234567890", "a.txt:18446744073709551610-18446744073709551615", ":2"] {
+            let r = invoke(&dir, "read", json!({"path": path}));
+            assert!(r.is_error, "{path}: {}", r.text);
+        }
+        let r = invoke(&dir, "read", json!({"path": "raed.txt:2"}));
+        assert!(r.is_error && r.text.contains("did you mean: read.txt"), "{}", r.text);
+        for extra in [json!({"offset": 1}), json!({"limit": 1}), json!({"symbol": "one"})] {
+            let mut args = extra.clone();
+            args["path"] = json!("a.txt:2");
+            let r = invoke(&dir, "read", args);
+            assert_eq!(r.structured["code"], "FS_BAD_ARG", "{extra}: {}", r.text);
+            assert!(r.text.contains("\"a.txt:2\" already names the lines: drop `offset`, `limit` and `symbol`, or the range"), "{}", r.text);
+        }
+        let b = invoke(&dir, "read", json!({"paths": ["a.txt:2", "read.txt"], "limit": 1}));
+        assert!(!b.is_error && b.structured["failed"] == 1 && b.text.contains("1: x"), "{}", b.text);
+        let r = invoke(&dir, "write", json!({"path": "a.txt:2", "content": "no"}));
+        assert!(r.is_error, "{}", r.text);
+        assert!(fs::metadata(dir.join("a.txt:2")).is_err());
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
         let _ = fs::remove_dir_all(&dir);
     }
 

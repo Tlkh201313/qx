@@ -14,6 +14,14 @@ fn scratch_root() -> &'static Path {
     })
 }
 
+/// `raw` without outer spaces and one pair of quotes.
+pub(super) fn unquoted(raw: &str) -> &str {
+    let raw = raw.trim();
+    raw.strip_prefix('"').and_then(|r| r.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
+        .unwrap_or(raw)
+}
+
 // --------------------------------------------------------------------- root
 
 /// The client sends the same session cwd on every call. Canonicalizing it each time
@@ -45,8 +53,8 @@ pub(super) struct Root {
 
 impl Root {
     pub(super) fn new(args: &Value) -> Result<Self, FsError> {
-        // Omitting `cwd` means "where the server was started", like the CLI. Every fs call
-        // otherwise fails on a field the model has no reason to know.
+        // Without `cwd`: see `default_cwd`. Every fs call would otherwise fail on a field the
+        // model has no reason to know.
         let p = match args.get("cwd") {
             None | Some(Value::Null) => match default_cwd() {
                 Ok(Some(d)) => d,
@@ -79,12 +87,8 @@ impl Root {
     }
 
     fn candidate(&self, raw: &str) -> PathBuf {
-        let raw = raw.trim();
         // A path pasted with its quotes, or `~/x`: say what was meant instead of failing.
-        let raw = raw
-            .strip_prefix('"').and_then(|r| r.strip_suffix('"'))
-            .or_else(|| raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-            .unwrap_or(raw);
+        let raw = unquoted(raw);
         let home = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") { crate::resolve::home_dir() } else { None };
         let p = match home {
             Some(h) => h.join(raw[1..].trim_start_matches(['/', '\\'])),
@@ -121,11 +125,15 @@ impl Root {
         } else {
             // qx writes skip the client's permission prompt, so they stay inside cwd; the reply's
             // fallback names the native tool, which asks.
-            Err(FsError::new(
-                "FS_OUTSIDE_WORKSPACE",
-                format!("path escapes the workspace: {}", self.display(path)),
-            ))
+            Err(self.outside(format!("path escapes the workspace: {}", self.display(path))))
         }
+    }
+
+    /// Names the folder: without it the refusal does not say which one is the inside.
+    fn outside(&self, what: String) -> FsError {
+        let w = self.cwd.to_string_lossy().replacen(r"\\?\UNC\", r"\\", 1);
+        let w = w.strip_prefix(r"\\?\").unwrap_or(&w);
+        FsError::new("FS_OUTSIDE_WORKSPACE", format!("{what} (workspace: {w})"))
     }
 
     /// A path on another machine would be probed over the network (tens of seconds when it is down) just to be
@@ -181,10 +189,7 @@ impl Root {
             .ok_or_else(|| FsError::arg("path must name a file"))?;
 
         let nearest = nearest_existing(&candidate).ok_or_else(|| {
-            FsError::new(
-                "FS_OUTSIDE_WORKSPACE",
-                format!("no existing ancestor for {}", candidate.display()),
-            )
+            self.outside(format!("no existing ancestor for {}", candidate.display()))
         })?;
         let exact = nearest == candidate;
         let nearest = fs::canonicalize(&nearest)

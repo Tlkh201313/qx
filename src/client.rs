@@ -258,7 +258,7 @@ impl Client {
         if names.is_empty() { last.to_string() } else { format!("{} and {last}", names.join(", ")) }
     }
 
-    pub fn instructions(self) -> String {
+    pub fn instructions(self, project: Option<&std::path::Path>) -> String {
         if self == Client::Omp {
             // `qx setup omp` hooks omp's own `bash` (integrations/omp/qx.js), and omp's file tools
             // are as lean as `fs`, so the model keeps them; omp itself lists the `xd://` routes.
@@ -276,6 +276,18 @@ impl Client {
         // Naming Edit/Glob/Grep too keeps the model off its own tools: native Edit waited a median
         // 7 s on a permission prompt and wanted a prior Read.
         let replaced = self.natives(&[Native::Shell, Native::Read, Native::Write, Native::Edit, Native::Glob, Native::Grep]);
+        let cwd = match project {
+            None => "Pass `cwd`, or set a default once with `@cd <dir>` (relative fs writes still need `cwd`). ".to_string(),
+            Some(p) => {
+                // A long path would push the text past the clients' cap.
+                let path = p.display().to_string();
+                let name = if path.len() > 120 { "the project folder".to_string() } else { format!("`{path}`") };
+                format!(
+                    "Leave `cwd` out to work in {name}; anywhere else (a git worktree, another repo), \
+                     and for fs writes to a relative path, pass it on every call. "
+                )
+            }
+        };
         format!(
             "qx replaces {replaced} for this session. Call {} for every command \
              (shell lines and pipes work; `program` + `args` is fastest; a script that counts or filters \
@@ -283,7 +295,7 @@ impl Client {
              and {} for files (`op=read|write|edit|glob|grep|list|stat|image`; batch with \
              `ops`/`paths`/`edits`). Images via `op=image` (or `read` on PNG/JPEG/WebP) save vision \
              tokens (auto-stub unchanged, 1024px default, `paths` contact sheet, `crop`/`detail=\"full\"`). \
-             Pass `cwd`, or set a default once with `@cd <dir>` (relative fs writes still need `cwd`). Long commands become a background job (`job`, `wait_ms`, `kill`). \
+             {cwd}Long commands become a background job (`job`, `wait_ms`, `kill`). \
              A non-zero exit is a result. For PDFs or sandbox escalation only, fall back to {shell}/{read}.",
             self.tool_id("run"),
             self.tool_id("fs"),
@@ -399,7 +411,7 @@ mod tests {
         }
         assert_eq!(Client::Bench.tool_id("run"), Client::Generic.tool_id("run"));
         assert_eq!(Client::Bench.structured(), Client::Generic.structured());
-        assert_eq!(Client::Bench.instructions(), Client::Generic.instructions());
+        assert_eq!(Client::Bench.instructions(None), Client::Generic.instructions(None));
         assert!(!Client::ALL.contains(&Client::Bench), "`qx setup` must never configure the bench client");
     }
 
@@ -431,7 +443,7 @@ mod tests {
     #[test]
     fn instructions_name_this_clients_tools_and_fit_every_cap() {
         for c in Client::ALL.into_iter().chain([Client::Generic]) {
-            let t = c.instructions();
+            let t = c.instructions(None);
             assert!(t.len() < 1024, "{c:?} instructions are {} bytes", t.len());
             let head = &t[..t.len().min(512)];
             assert!(
@@ -447,11 +459,23 @@ mod tests {
             }
         }
         assert_eq!(Client::OpenCode.tool_id("run"), "qx_run");
-        assert!(Client::Codex.instructions().contains("apply_patch"));
-        assert!(Client::ClaudeCode.instructions().contains("`Write`, `Edit`, `Glob` and `Grep`"));
-        assert!(Client::Codex.instructions().starts_with("qx replaces `exec_command` and `apply_patch`"));
+        assert!(Client::Codex.instructions(None).contains("apply_patch"));
+        assert!(Client::ClaudeCode.instructions(None).contains("`Write`, `Edit`, `Glob` and `Grep`"));
+        assert!(Client::Codex.instructions(None).starts_with("qx replaces `exec_command` and `apply_patch`"));
         // omp's bash is hooked, so its text keeps the model on `bash` instead of replacing it.
-        assert!(!Client::Omp.instructions().contains("replaces"));
+        assert!(!Client::Omp.instructions(None).contains("replaces"));
+    }
+
+    #[test]
+    fn a_project_is_named_in_the_instructions_and_a_long_one_is_not() {
+        let p = std::path::Path::new("/home/me/proj_p");
+        let t = Client::ClaudeCode.instructions(Some(p));
+        assert!(t.contains("Leave `cwd` out to work in `/home/me/proj_p`; anywhere else (a git worktree, another repo), and for fs writes to a relative path, pass it on every call."), "{t}");
+        assert!(!t.contains("@cd") && t.len() < 1024, "{t}");
+        let long = std::path::PathBuf::from(format!("/{}", "x".repeat(299)));
+        let t = Client::ClaudeCode.instructions(Some(&long));
+        assert!(t.contains("work in the project folder;") && !t.contains("xxxx") && t.len() < 1024, "{t}");
+        assert!(Client::ClaudeCode.instructions(None).contains("Pass `cwd`, or set a default once with `@cd <dir>` (relative fs writes still need `cwd`). "));
     }
 
     #[test]
