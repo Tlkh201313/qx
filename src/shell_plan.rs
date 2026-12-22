@@ -1,16 +1,19 @@
 //! Unified shell-free command plan & in-process pipeline engine.
 //!
-//! Parses safe POSIX/auto command lines — including single-quoted literals, double-quoted regexes,
-//! `;`/`&&`/`||` chains, `cd <dir>`, `2>/dev/null`, `2>&1`, safe single-dir `*`/`?` globs, and
-//! `|` pipelines into in-process filters (`head`, `tail`, `grep`, `wc`, `sed`, `cut`, `sort`,
-//! `uniq`, `tr`, `cat`) — and runs them without spawning `bash.exe`, `cmd.exe` or `powershell.exe`.
+//! Parses safe command lines (quotes, `;`/`&&`/`||` chains, several lines, `cd <dir>`, `*`/`?` globs,
+//! `2>/dev/null`, `2>&1`, `> file`, `<<'EOF'` bodies and `|` pipelines into in-process filters) and
+//! runs them without spawning `bash.exe`, `cmd.exe` or `powershell.exe`.
 //!
 //! Conservative invariant: the entire line is validated up front before step 0 runs. Any syntax,
-//! flag, variable expansion, file redirection or subtle edge case this engine does not model
-//! faithfully returns `None`, leaving the real shell to execute the original line untouched.
+//! flag, variable expansion or subtle edge case this engine does not model faithfully returns
+//! `None`, leaving the real shell to execute the original line untouched. Loops, `$var` and `$(…)`
+//! are programs for a shell and stay with it.
 
-use crate::{builtin, exec, npm};
+use crate::exec::ErrTo;
+use crate::{builtin, exec, npm, resolve};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,11 +24,20 @@ enum ChainOp {
     Or,
 }
 
+/// Whose quoting and escaping a line follows: the shell that would run it without this engine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StderrMode {
-    Keep,
-    Drop,
-    MergeStdout,
+enum Dialect {
+    Bash,
+    Cmd,
+    PowerShell,
+}
+
+/// Where the last stage's output goes.
+#[derive(Clone, Debug)]
+enum Target {
+    Reply,
+    Null,
+    File { path: String, append: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -43,7 +55,10 @@ struct Stage {
     envs: Vec<(String, String)>,
     program: String,
     args: Vec<Word>,
-    stderr: StderrMode,
+    /// The body of a `<<'EOF'` heredoc.
+    stdin: Option<String>,
+    stdout: Target,
+    stderr: ErrTo,
 }
 
 impl Stage {
@@ -61,7 +76,7 @@ struct Step {
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     steps: Vec<Step>,
-    bash_semantics: bool,
+    dialect: Dialect,
 }
 
 /// Spawn-slot acquisition callback receiving the remaining hard timeout.
@@ -81,9 +96,20 @@ pub struct RunContext<'a> {
 #[derive(Debug)]
 enum Tok {
     Op(OpKind),
-    StderrDrop,
-    StderrMerge,
+    Newline,
+    Redirect(Redirect),
+    Heredoc(String),
     Word(Word),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Redirect {
+    StderrNull,
+    /// `2>&1`
+    StderrToStdout,
+    StdoutNull,
+    /// `>` or `>>`; the next word is the file.
+    StdoutFile { append: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -202,21 +228,21 @@ fn msys_drive_path(_s: &str) -> Option<String> {
     None
 }
 
-/// Tokenize a single-line shell command conservatively. Returns `None` on any shell syntax that
-/// requires a real shell (variables outside `SAFE_ENV_VARS`, subshells, file redirects, unclosed/ambiguous quotes, etc.).
-fn tokenize(
-    line: &str,
-    auto_shell: bool,
-    bash_semantics: bool,
-    base_envs: &[(String, String)],
-) -> Option<Vec<Tok>> {
-    if line.contains(['\n', '\r']) {
+/// Tokenize a command conservatively. Returns `None` on any syntax that requires a real shell
+/// (variables outside `SAFE_ENV_VARS`, subshells, unclosed/ambiguous quotes, etc.).
+fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String, String)]) -> Option<Vec<Tok>> {
+    if line.contains('\r') || (dialect == Dialect::Cmd && expands_percent(line, base_envs)) {
         return None;
     }
     let bytes = line.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
     let mut toks = Vec::new();
+    // Heredocs opened on this line, whose bodies start after its newline: their token and delimiter.
+    let mut heredocs: Vec<(usize, &str)> = Vec::new();
+    // Once `powershell` is the running stage's program, its script is quoted for it and not for the shell.
+    let mut in_powershell = false;
+    let mut at_program = true;
     while i < n {
         while i < n && matches!(bytes[i], b' ' | b'\t') {
             i += 1;
@@ -224,131 +250,170 @@ fn tokenize(
         if i >= n {
             break;
         }
-        match bytes[i] {
-            b';' => {
-                toks.push(Tok::Op(OpKind::Seq));
+        let op = match bytes[i] {
+            b'\n' => {
                 i += 1;
-                continue;
+                for (at, end) in heredocs.drain(..) {
+                    let (body, after) = exec::heredoc_body(&line[i..], end)?;
+                    toks[at] = Tok::Heredoc(body.to_string());
+                    i = n - after.len();
+                }
+                Some(Tok::Newline)
+            }
+            b';' => {
+                i += 1;
+                Some(Tok::Op(OpKind::Seq))
             }
             b'&' if bytes.get(i + 1) == Some(&b'&') => {
-                toks.push(Tok::Op(OpKind::And));
                 i += 2;
-                continue;
+                Some(Tok::Op(OpKind::And))
             }
-            b'&' => return None,
             b'|' if bytes.get(i + 1) == Some(&b'|') => {
-                toks.push(Tok::Op(OpKind::Or));
                 i += 2;
-                continue;
+                Some(Tok::Op(OpKind::Or))
             }
             b'|' => {
-                toks.push(Tok::Op(OpKind::Pipe));
                 i += 1;
-                continue;
+                Some(Tok::Op(OpKind::Pipe))
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(op) = op {
+            toks.push(op);
+            (in_powershell, at_program) = (false, true);
+            continue;
         }
 
-        // Check standalone stderr redirects (`2>/dev/null`, `2>nul`, `2>&1`) before word scan.
         let rest = &line[i..];
-        if let Some(len) = stderr_drop_len(rest) {
-            toks.push(Tok::StderrDrop);
+        if let Some((found, len)) = redirects(rest, dialect) {
+            toks.extend(found.iter().map(|r| Tok::Redirect(*r)));
             i += len;
             continue;
         }
-        if let Some(len) = stderr_merge_len(rest) {
-            toks.push(Tok::StderrMerge);
-            i += len;
+        if dialect == Dialect::Bash && rest.starts_with("<<") {
+            let (end, literal, len) = exec::heredoc_word(&rest[2..])?;
+            // An unquoted delimiter leaves `$`, `` ` `` and `\` in the body to the shell.
+            if !literal {
+                return None;
+            }
+            heredocs.push((toks.len(), end));
+            toks.push(Tok::Heredoc(String::new()));
+            i += 2 + len;
+            continue;
+        }
+        if bytes[i] == b'&' {
+            return None;
+        }
+        // A comment runs to the end of its line.
+        if bytes[i] == b'#' {
+            if dialect == Dialect::Cmd {
+                return None;
+            }
+            i += rest.find('\n').unwrap_or(rest.len());
             continue;
         }
 
         let start_i = i;
-        // Unquoted `#` at word start begins a shell comment; leave comments to the real shell.
-        if bytes[i] == b'#' {
-            return None;
-        }
         let mut text = String::new();
         let mut has_unquoted_glob = false;
         let mut had_quote = false;
+        let mut quoted_glob = false;
         let mut used_msys_env = false;
-        while i < n && !matches!(bytes[i], b' ' | b'\t' | b';' | b'|' | b'&') {
+        while i < n && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&') {
             match bytes[i] {
                 b'\'' => {
                     let close = line[i + 1..].find('\'')?;
                     let after = i + 1 + close + 1;
                     // PowerShell treats `''` inside/adjacent single quotes as an escaped quote;
-                    // bash concatenates two single-quoted spans. Decline under `auto`.
-                    if auto_shell && bytes.get(after) == Some(&b'\'') {
+                    // bash concatenates two single-quoted spans.
+                    if dialect != Dialect::Bash && bytes.get(after) == Some(&b'\'') {
                         return None;
                     }
-                    text.push_str(&line[i + 1..i + 1 + close]);
+                    let span = &line[i + 1..i + 1 + close];
+                    quoted_glob |= span.contains(['*', '?', '[']);
+                    text.push_str(span);
                     had_quote = true;
                     i = after;
                 }
                 b'"' => {
-                    let mut j = i + 1;
-                    while j < n && bytes[j] != b'"' {
-                        match bytes[j] {
-                            b'$' if bash_semantics => {
-                                let (val, end, msys) = expand_safe_dollar(line, j, base_envs, true)?;
-                                used_msys_env |= msys;
-                                text.push_str(&val);
-                                j = end;
-                            }
-                            b'$' | b'`' | b'%' => return None,
-                            // Under Bash (`!auto_shell` or `auto` routed to Bash), POSIX decodes
-                            // `\"` -> `"` and `\\` -> `\`; `\$` / `` \` `` stay declined.
-                            // Other backslashes (`\|`, `\(`, `\w`, `C:\a`) stay verbatim in Bash.
-                            b'\\' => match bytes.get(j + 1) {
-                                Some(b'"' | b'\\') if bash_semantics => {
-                                    text.push(bytes[j + 1] as char);
-                                    j += 2;
-                                    continue;
-                                }
-                                Some(b'"' | b'\\' | b'$' | b'`') => return None,
-                                _ => {
-                                    text.push('\\');
-                                    j += 1;
-                                    continue;
-                                }
-                            },
-                            _ => {
-                                let ch = line[j..].chars().next()?;
-                                text.push(ch);
-                                j += ch.len_utf8();
-                            }
-                        }
-                    }
-                    if j >= n {
+                    let (span, end, msys) = if auto_shell && in_powershell {
+                        powershell_argument(line, i + 1)?
+                    } else {
+                        double_quoted(line, i + 1, dialect, base_envs)?
+                    };
+                    // `"a""b"`: one word in Bash, a quote inside the quotes elsewhere.
+                    if dialect != Dialect::Bash && bytes.get(end) == Some(&b'"') {
                         return None;
                     }
+                    quoted_glob |= span.contains(['*', '?', '[']);
+                    used_msys_env |= msys;
+                    text.push_str(&span);
                     had_quote = true;
-                    i = j + 1;
+                    i = end;
                 }
-                b'\\' => {
-                    // Explicit bash/sh interprets every unquoted `\`; under `auto`, reject escapes
-                    // before shell metachars, wildcards, comments, or trailing EOF while keeping
-                    // Windows path separators (`src\main.rs`) literal.
-                    if !auto_shell
-                        || matches!(
-                            bytes.get(i + 1),
-                            None | Some(b' ' | b'\t' | b'\'' | b'"' | b'\\' | b';' | b'|' | b'&' | b'*' | b'?' | b'#')
-                        )
-                    {
-                        return None;
+                b'\\' => match bytes.get(i + 1) {
+                    // A `\` at the end of a line joins the next one to it.
+                    Some(b'\n') if dialect == Dialect::Bash => i += 2,
+                    Some(c) if dialect == Dialect::Bash && b"'\" $;|&()<>#{}[]!".contains(c) => {
+                        text.push(*c as char);
+                        had_quote = true;
+                        i += 2;
                     }
-                    text.push('\\');
+                    // Explicit bash/sh interprets every unquoted `\`; under `auto` it is a Windows path
+                    // separator (`src\main.rs`) unless the shell would read it as an escape.
+                    Some(c) if auto_shell && (dialect != Dialect::Bash || c.is_ascii_alphanumeric() || *c == b'_') => {
+                        if matches!(c, b' ' | b'\t' | b'\n' | b'\'' | b'"' | b'\\' | b';' | b'|' | b'&' | b'*' | b'?' | b'#') {
+                            return None;
+                        }
+                        text.push('\\');
+                        i += 1;
+                    }
+                    _ => return None,
+                },
+                b'$' if dollar_is_literal(bytes.get(i + 1).filter(|c| !matches!(c, b' ' | b'\t' | b'\n' | b';' | b'|' | b'&'))) => {
+                    text.push('$');
                     i += 1;
                 }
-                b'$' if bash_semantics => {
+                b'$' if dialect == Dialect::Bash => {
                     let (val, end, msys) = expand_safe_dollar(line, i, base_envs, false)?;
                     used_msys_env |= msys;
                     text.push_str(&val);
                     i = end;
                 }
-                b'$' | b'`' | b'(' | b')' | b'<' | b'>' | b'!' | b'^' | b'%' | b'{' | b'}' | b'~' | b'[' | b']' => {
-                    return None;
+                // `HEAD~1`; `~` first in a word, or after `=` or `:`, is a home folder.
+                b'~' if i > start_i && !matches!(bytes[i - 1], b'=' | b':') => {
+                    text.push('~');
+                    i += 1;
                 }
+                b'^' if dialect != Dialect::Cmd => {
+                    text.push('^');
+                    i += 1;
+                }
+                b'%' => {
+                    text.push('%');
+                    i += 1;
+                }
+                b'!' if dialect != Dialect::PowerShell => {
+                    text.push('!');
+                    i += 1;
+                }
+                b'{' | b'}' | b'[' | b']' if dialect == Dialect::Cmd => {
+                    text.push(bytes[i] as char);
+                    i += 1;
+                }
+                // `{}` and `@{u}`: only a list (`{a,b}`) or a range (`{1..3}`) expands.
+                b'{' if dialect == Dialect::Bash => {
+                    let inner = &line[i + 1..i + 1 + line[i + 1..].find('}')?];
+                    if inner.contains([',', '{', '\'', '"', '\\', '$', '`', ';', '|', '&'])
+                        || inner.contains("..")
+                        || inner.contains(char::is_whitespace)
+                    {
+                        return None;
+                    }
+                    text.push_str(&line[i..i + inner.len() + 2]);
+                    i += inner.len() + 2;
+                }
+                b'$' | b'`' | b'(' | b')' | b'<' | b'>' | b'!' | b'^' | b'{' | b'}' | b'~' | b'[' | b']' => return None,
                 b'*' | b'?' => {
                     has_unquoted_glob = true;
                     text.push(bytes[i] as char);
@@ -361,39 +426,220 @@ fn tokenize(
                 }
             }
         }
-        if i == start_i {
-            return None;
-        }
-        // Mixed quoted wildcards + unquoted wildcards (`'a?b'*.txt`) need per-char quoting info.
-        if had_quote && has_unquoted_glob {
+        // A quoted wildcard beside an unquoted one (`'a?b'*.txt`) needs per-char quoting info.
+        if quoted_glob && has_unquoted_glob {
             return None;
         }
         if !text.is_empty() || had_quote {
+            if at_program && (had_quote || !exec::assignment_word(&text)) {
+                (in_powershell, at_program) = (exec::is_powershell(&text), false);
+            }
+            in_powershell &= !exec::is_file_switch(&text);
             toks.push(Tok::Word(Word { text, has_unquoted_glob, was_quoted: had_quote, used_msys_env }));
         }
     }
-    Some(toks)
+    // A heredoc whose line never ended has no body.
+    heredocs.is_empty().then_some(toks)
+}
+
+/// The text of a double-quoted span starting at `from` (after its `"`), the index past the closing
+/// quote, and whether it expanded a variable MSYS rewrites.
+fn double_quoted(line: &str, from: usize, dialect: Dialect, base_envs: &[(String, String)]) -> Option<(String, usize, bool)> {
+    let bytes = line.as_bytes();
+    let mut text = String::new();
+    let mut msys = false;
+    let mut j = from;
+    loop {
+        match *bytes.get(j)? {
+            b'"' => return Some((text, j + 1, msys)),
+            b'$' if dialect == Dialect::Cmd || dollar_is_literal(bytes.get(j + 1).filter(|c| !matches!(c, b'"' | b'\''))) => {
+                text.push('$');
+                j += 1;
+            }
+            b'$' if dialect == Dialect::Bash => {
+                let (val, end, m) = expand_safe_dollar(line, j, base_envs, true)?;
+                msys |= m;
+                text.push_str(&val);
+                j = end;
+            }
+            b'`' if dialect == Dialect::Cmd => {
+                text.push('`');
+                j += 1;
+            }
+            b'$' | b'`' => return None,
+            b'\\' => match (dialect, bytes.get(j + 1)) {
+                (Dialect::Bash, Some(b'\n')) => j += 2,
+                // Other backslashes (`\|`, `\(`, `\w`, `C:\a`) stay as they are in Bash.
+                (Dialect::Bash, Some(c @ (b'"' | b'\\' | b'$' | b'`'))) => {
+                    text.push(*c as char);
+                    j += 2;
+                }
+                // cmd passes the text on and the program's runtime reads it: backslashes are plain
+                // unless a quote follows them.
+                (Dialect::Cmd, _) => {
+                    let run = bytes[j..].iter().take_while(|b| **b == b'\\').count();
+                    let quote = bytes.get(j + run) == Some(&b'"');
+                    text.extend(std::iter::repeat_n('\\', if quote { run / 2 } else { run }));
+                    j += run;
+                    if quote && run % 2 == 1 {
+                        text.push('"');
+                        j += 1;
+                    }
+                }
+                (Dialect::PowerShell, Some(b'"' | b'\\' | b'$' | b'`')) => return None,
+                _ => {
+                    text.push('\\');
+                    j += 1;
+                }
+            },
+            _ => {
+                let ch = line[j..].chars().next()?;
+                text.push(ch);
+                j += ch.len_utf8();
+            }
+        }
+    }
+}
+
+/// `double_quoted` for an argument of `powershell` in a line whose shell qx chose: `"… $_ …"` is
+/// meant for that PowerShell, and no outer shell may expand it first. An escaped `\$` shows the text
+/// was written for bash, whose escapes then all apply.
+fn powershell_argument(line: &str, from: usize) -> Option<(String, usize, bool)> {
+    let bytes = line.as_bytes();
+    let mut end = from;
+    while *bytes.get(end)? != b'"' {
+        end += if bytes[end] == b'\\' && matches!(bytes.get(end + 1), Some(b'"' | b'\\')) { 2 } else { 1 };
+    }
+    // `""` is cmd's and PowerShell's way to write a quote inside quotes.
+    if bytes.get(end + 1) == Some(&b'"') {
+        return None;
+    }
+    let raw = &line[from..end];
+    let text = if raw.contains("\\$") || raw.contains("\\`") {
+        double_quoted(line, from, Dialect::Bash, &[])?.0
+    } else {
+        raw.replace("\\\"", "\"")
+    };
+    Some((text, end + 1, false))
+}
+
+/// A `$` that starts no expansion in any dialect: the end of a word or quote, or a character no
+/// variable name begins with (`"^mod x;$"`, `'…'"$|"`). `next` is what follows it in the same word.
+fn dollar_is_literal(next: Option<&u8>) -> bool {
+    !next.is_some_and(|c| c.is_ascii_alphanumeric() || b"_{([*@#?$!^:-'\"".contains(c))
+}
+
+/// Whether cmd.exe would replace a `%NAME%` in the line; it leaves an unset name as typed.
+fn expands_percent(line: &str, base_envs: &[(String, String)]) -> bool {
+    const DYNAMIC: [&str; 7] = ["CD", "DATE", "TIME", "RANDOM", "ERRORLEVEL", "CMDCMDLINE", "CMDEXTVERSION"];
+    let at: Vec<usize> = line.match_indices('%').map(|(i, _)| i).collect();
+    at.windows(2).any(|w| {
+        // `%PATH:~0,5%` is PATH with a modifier.
+        let name = line[w[0] + 1..w[1]].split(':').next().unwrap_or("");
+        !name.is_empty()
+            && !name.contains(['=', '\0'])
+            && (DYNAMIC.iter().any(|d| name.eq_ignore_ascii_case(d)) || env_is_set(name, base_envs))
+    })
 }
 
 fn is_tok_boundary(rest: &str, len: usize) -> bool {
-    rest.as_bytes().get(len).is_none_or(|b| matches!(b, b' ' | b'\t' | b';' | b'|' | b'&'))
+    rest.as_bytes().get(len).is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b';' | b'|' | b'&'))
 }
 
-fn stderr_drop_len(rest: &str) -> Option<usize> {
-    for pat in ["2>/dev/null", "2>nul", "2>NUL"] {
-        if rest.starts_with(pat) && is_tok_boundary(rest, pat.len()) {
-            return Some(pat.len());
+/// The redirections `rest` starts with, and their length.
+fn redirects(rest: &str, dialect: Dialect) -> Option<(&'static [Redirect], usize)> {
+    use Redirect::*;
+    const WHOLE: &[(&str, &[Redirect])] = &[
+        ("2>&1", &[StderrToStdout]),
+        ("2>/dev/null", &[StderrNull]),
+        ("2> /dev/null", &[StderrNull]),
+        ("2>nul", &[StderrNull]),
+        ("2>NUL", &[StderrNull]),
+        (">/dev/null", &[StdoutNull]),
+        ("> /dev/null", &[StdoutNull]),
+        ("1>/dev/null", &[StdoutNull]),
+        ("&>/dev/null", &[StdoutNull, StderrToStdout]),
+        ("&> /dev/null", &[StdoutNull, StderrToStdout]),
+    ];
+    if let Some((text, found)) = WHOLE.iter().find(|(t, _)| rest.starts_with(t) && is_tok_boundary(rest, t.len())) {
+        return Some((found, text.len()));
+    }
+    // PowerShell's own `>` writes UTF-16.
+    if dialect == Dialect::PowerShell || rest.starts_with(">&") {
+        return None;
+    }
+    if rest.starts_with(">>") {
+        return Some((&[StdoutFile { append: true }], 2));
+    }
+    rest.starts_with('>').then_some((&[StdoutFile { append: false }], 1))
+}
+
+/// What a Windows program gets for an argument of a Bash line: Git Bash turns `/c/Users/x`, alone or as an
+/// option's value (`--out=/c/x`, `-I/c/x`), into `C:/Users/x`. `None` when only Bash can say: a folder it
+/// mounts (`/tmp`), a list of paths, a `//` it unescapes, a drive path that leads nowhere. A switch
+/// (`/c`), a route (`/api/v1`), a URL and prose stay as typed; Bash would turn the first two into folders
+/// of its own.
+fn windows_arg(program: &str, arg: String) -> Option<String> {
+    const MOUNTS: [&str; 10] = ["tmp", "dev", "usr", "bin", "etc", "home", "var", "opt", "proc", "mingw64"];
+    let at = match arg.as_bytes() {
+        [b'/', ..] => 0,
+        [b'@', b'/', ..] => 1, // `curl -d @/c/x`
+        [b'-', f, b'/', ..] if f.is_ascii_alphabetic() => 2,
+        _ => match arg.find("=/") {
+            Some(i) => i + 1,
+            None => return Some(arg),
+        },
+    };
+    let (option, path) = arg.split_at(at);
+    // Bash takes `/c/Users/.*` for a pattern.
+    if option.contains(['?', ' ', '\n']) || option.contains("://") || path.contains(['*', '?', '[', '\'']) {
+        return Some(arg);
+    }
+    if path.starts_with("//") || MOUNTS.contains(&path[1..].split('/').next().unwrap_or("")) {
+        return None;
+    }
+    let Some(windows) = msys_drive_path(path).filter(|_| path.len() > 2) else { return Some(arg) };
+    // `rg /c/Users` may look for that text; an existing path is one.
+    if ["rg", "findstr"].iter().any(|p| program.eq_ignore_ascii_case(p)) && !Path::new(&windows).exists() {
+        return Some(arg);
+    }
+    let top = windows[3..].find('/').map_or(windows.len(), |i| i + 3);
+    (!path.contains(':') && Path::new(&windows[..top]).exists()).then(|| format!("{option}{windows}"))
+}
+
+/// `stage`'s paths as Bash would hand them to its program, `None` when only Bash can say. Any line may
+/// start with `NAME=/c/x`, which is Bash's syntax; arguments are converted in a Bash line only.
+fn convert_paths(stage: &mut Stage, base_envs: &[(String, String)], dialect: Dialect) -> Option<()> {
+    let program = &stage.program;
+    if builtin::is_builtin(program) || resolve::git_tool(program).is_some_and(|exe| exec::msys_runtime(&exe)) {
+        return Some(());
+    }
+    for (_, v) in &mut stage.envs {
+        if v.starts_with('/') {
+            *v = windows_arg(program, std::mem::take(v))?;
+        } else if v.match_indices(":/").any(|(i, _)| i != 1) && !v.contains("://") {
+            return None; // `src:/c/lib` is a list of paths, `C:/lib` is one path
         }
     }
-    None
+    if dialect != Dialect::Bash {
+        return Some(());
+    }
+    let is_set = |name| env_is_set(name, base_envs) || env_is_set(name, &stage.envs);
+    if is_set("MSYS_NO_PATHCONV") {
+        return Some(());
+    }
+    if is_set("MSYS2_ARG_CONV_EXCL") {
+        return None;
+    }
+    for a in &mut stage.args {
+        a.text = windows_arg(program, std::mem::take(&mut a.text))?;
+    }
+    Some(())
 }
 
-fn stderr_merge_len(rest: &str) -> Option<usize> {
-    if rest.starts_with("2>&1") && is_tok_boundary(rest, 4) {
-        Some(4)
-    } else {
-        None
-    }
+/// The bytes as text, unless they are another encoding or hold NULs.
+fn plain_text(b: &[u8]) -> Option<&str> {
+    std::str::from_utf8(b).ok().filter(|t| !t.contains('\0'))
 }
 
 fn is_grep_pattern_flag(program: &str, word: &str) -> bool {
@@ -405,16 +651,12 @@ fn glob_syntax_safe(pat: &str) -> bool {
     if pat.contains("**") || pat.starts_with(['/', '\\']) {
         return false;
     }
-    let (dir, name_pat) = match pat.rfind(['/', '\\']) {
-        Some(pos) => (&pat[..pos], &pat[pos + 1..]),
-        None => ("", pat),
-    };
-    // Reject drive-root globs (`C:\*.txt`: `dir == "C:"` joins drive-relative on Windows),
-    // dot-prefixed globs (`.*` vs `.`/`..`), and multi-level directory wildcards.
-    if dir.ends_with(':') || dir.contains(['*', '?']) || name_pat.starts_with('.') {
-        return false;
-    }
-    true
+    // Reject drive-root globs (`C:\*.txt`: `C:` joins drive-relative on Windows) and dot-prefixed
+    // globs (`.*` also names `.` and `..`).
+    let names: Vec<&str> = pat.split(['/', '\\']).collect();
+    let is_glob = |n: &str| n.contains(['*', '?']);
+    let drive_root = names[0].ends_with(':') && names.get(1).is_some_and(|n| is_glob(n));
+    !drive_root && !names.iter().any(|n| n.starts_with('.') && is_glob(n))
 }
 
 fn simple_glob_match(pat: &str, name: &str) -> bool {
@@ -443,42 +685,52 @@ fn simple_glob_match(pat: &str, name: &str) -> bool {
     pi == p.len()
 }
 
-/// Expand a single-directory `*`/`?` glob against `cwd`, sorted in POSIX lexicographical order.
+/// Expand a `*`/`?` glob against `cwd`, one path part at a time, sorted in POSIX lexicographical order.
 /// Returns `None` when 0 entries match (caller falls back to real shell before side effects, or
 /// preserves the literal word per POSIX default after earlier steps have run).
 fn expand_glob(cwd: Option<&Path>, pat: &str) -> Option<Vec<String>> {
-    let (dir_prefix, sep, name_pat) = match pat.rfind(['/', '\\']) {
-        Some(pos) => (&pat[..pos], &pat[pos..=pos], &pat[pos + 1..]),
-        None => ("", "", pat),
+    let at = |p: &str| match cwd {
+        Some(c) => c.join(p),
+        None if p.is_empty() => PathBuf::from("."),
+        None => PathBuf::from(p),
     };
-    let search_dir = match (cwd, dir_prefix.is_empty()) {
-        (Some(c), true) => c.to_path_buf(),
-        (Some(c), false) => c.join(dir_prefix),
-        (None, true) => PathBuf::from("."),
-        (None, false) => PathBuf::from(dir_prefix),
-    };
-    let entries = std::fs::read_dir(&search_dir).ok()?;
-    let show_dot = name_pat.starts_with('.');
-    let mut hits: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue };
-        if name_str.starts_with('.') && !show_dot {
+    let mut found = vec![String::new()];
+    let mut rest = pat;
+    let mut literal_tail = false;
+    while !rest.is_empty() {
+        let (name, sep, tail) = match rest.find(['/', '\\']) {
+            Some(p) => (&rest[..p], &rest[p..=p], &rest[p + 1..]),
+            None => (rest, "", ""),
+        };
+        rest = tail;
+        literal_tail = !name.contains(['*', '?']);
+        if literal_tail {
+            for path in &mut found {
+                path.push_str(name);
+                path.push_str(sep);
+            }
             continue;
         }
-        if simple_glob_match(name_pat, name_str) {
-            if dir_prefix.is_empty() {
-                hits.push(name_str.to_string());
-            } else {
-                hits.push(format!("{dir_prefix}{sep}{name_str}"));
+        let mut next = Vec::new();
+        for dir in &found {
+            let Ok(entries) = std::fs::read_dir(at(dir)) else { continue };
+            for entry in entries.flatten() {
+                let file = entry.file_name();
+                let Some(file) = file.to_str().filter(|f| !f.starts_with('.') && simple_glob_match(name, f)) else { continue };
+                let hit = format!("{dir}{file}{sep}");
+                // A part before a separator names a folder; a link to one counts.
+                if sep.is_empty() || at(&hit).is_dir() {
+                    next.push(hit);
+                }
             }
         }
+        found = next;
     }
-    if hits.is_empty() {
-        return None;
+    if literal_tail {
+        found.retain(|p| at(p).exists());
     }
-    hits.sort();
-    Some(hits)
+    found.sort();
+    (!found.is_empty()).then_some(found)
 }
 
 /// Parse `line` into an executable shell-free `Plan`, or return `None` if a real shell is needed.
@@ -504,8 +756,13 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
         return None;
     }
 
-    let bash_semantics = !auto_shell || exec::shell_for(exec::peel_env(s).1, "auto") == "bash";
-    let toks = tokenize(s, auto_shell, bash_semantics, base_envs)?;
+    let dialect = match exec::shell_for(exec::peel_env(s).1, if auto_shell { "auto" } else { "bash" }) {
+        "bash" => Dialect::Bash,
+        "cmd" => Dialect::Cmd,
+        _ => Dialect::PowerShell,
+    };
+    let bash_semantics = dialect == Dialect::Bash;
+    let toks = tokenize(s, auto_shell, dialect, base_envs)?;
     if toks.is_empty() {
         return None;
     }
@@ -527,6 +784,12 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
                     Tok::Op(OpKind::Or) => ChainOp::Or,
                     _ => unreachable!(),
                 };
+            }
+            // A blank line is nothing, and an operator left open (`a &&`, `a |`) goes on to the next line.
+            Tok::Newline if matches!(cur_toks.last(), None | Some(Tok::Op(OpKind::Pipe))) => {}
+            Tok::Newline => {
+                raw_steps.push((cur_op, std::mem::take(&mut cur_toks)));
+                cur_op = ChainOp::Seq;
             }
             other => cur_toks.push(other),
         }
@@ -557,40 +820,52 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
             return None;
         }
 
-        let mut stages = Vec::with_capacity(raw_stages.len());
+        let stage_count = raw_stages.len();
+        let mut stages = Vec::with_capacity(stage_count);
         for (stage_idx, st_toks) in raw_stages.into_iter().enumerate() {
-            let mut stderr = StderrMode::Keep;
+            let mut stage = Stage {
+                envs: Vec::new(),
+                program: String::new(),
+                args: Vec::new(),
+                stdin: None,
+                stdout: Target::Reply,
+                stderr: ErrTo::Capture,
+            };
             let mut saw_redirect = false;
             let mut words: Vec<Word> = Vec::new();
-            for tok in st_toks {
+            let mut st_toks = st_toks.into_iter();
+            while let Some(tok) = st_toks.next() {
+                // Redirects are allowed only at stage tail so they can never appear
+                // before `program`, `NAME=val`, or `cd`'s directory operand.
+                if words.is_empty() && !matches!(tok, Tok::Word(_)) {
+                    return None;
+                }
                 match tok {
-                    Tok::StderrDrop => {
-                        // Redirects are allowed only at stage tail so they can never appear
-                        // before `program`, `NAME=val`, or `cd`'s directory operand.
-                        if words.is_empty() {
-                            return None;
-                        }
+                    Tok::Word(_) if saw_redirect => return None,
+                    Tok::Word(w) => words.push(w),
+                    Tok::Heredoc(body) if stage.stdin.is_none() && stage_idx == 0 => {
+                        stage.stdin = Some(body);
                         saw_redirect = true;
-                        stderr = StderrMode::Drop;
                     }
-                    Tok::StderrMerge => {
-                        if words.is_empty() {
-                            return None;
-                        }
+                    Tok::Redirect(r) => {
                         saw_redirect = true;
-                        stderr = StderrMode::MergeStdout;
-                    }
-                    Tok::Word(w) => {
-                        if saw_redirect {
-                            return None;
+                        match r {
+                            Redirect::StderrNull => stage.stderr = ErrTo::Null,
+                            // `2>&1` copies where stdout goes now, so `2>&1 >file` is another command.
+                            Redirect::StderrToStdout => stage.stderr = ErrTo::Merged,
+                            _ if stage.stderr == ErrTo::Merged || !matches!(stage.stdout, Target::Reply) => return None,
+                            Redirect::StdoutNull => stage.stdout = Target::Null,
+                            Redirect::StdoutFile { append } => {
+                                let Some(Tok::Word(w)) = st_toks.next() else { return None };
+                                stage.stdout = Target::File { path: file_target(&w, dialect)?, append };
+                            }
                         }
-                        words.push(w);
                     }
-                    Tok::Op(_) => return None,
+                    _ => return None,
                 }
             }
             // Peel leading unquoted `NAME=value` env prefixes.
-            let mut envs = Vec::new();
+            let envs = &mut stage.envs;
             let mut idx = 0usize;
             while idx < words.len() {
                 let w = &words[idx];
@@ -624,6 +899,8 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
                 // or an MSYS drive path (e.g. `/c/Users/...`) when Bash handles the line on Windows.
                 if stage_idx > 0
                     || !envs.is_empty()
+                    || stage.stdin.is_some()
+                    || !matches!(stage.stdout, Target::Reply)
                     || args.len() != 1
                     || args[0].has_unquoted_glob
                     || args[0].text.is_empty()
@@ -642,22 +919,32 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
             } else {
                 // Downstream pipe stages must be validated in-process filters up front so we never
                 // discover an unsupported filter halfway through a mutating chain.
-                if args.iter().any(|a| a.has_unquoted_glob) || !builtin::is_filter_name(&program) {
+                if args.iter().any(|a| a.has_unquoted_glob) {
                     return None;
                 }
-                let plain: Vec<String> = args.iter().map(|w| w.text.clone()).collect();
-                builtin::try_filter(&program, &plain, "", &envs)?;
+                if builtin::is_filter_name(&program) {
+                    let plain: Vec<String> = args.iter().map(|w| w.text.clone()).collect();
+                    builtin::try_filter(&program, &plain, "", envs)?;
+                } else if !SPAWNED_FILTERS.contains(&low.as_str()) || resolve::find_on_path(&low).is_none() {
+                    return None;
+                }
             }
-            stages.push(Stage { envs, program, args, stderr });
+            (stage.program, stage.args) = (program, args);
+            convert_paths(&mut stage, base_envs, dialect)?;
+            if !stage.io_supported(stage_idx + 1 == stage_count, stage_count, dialect) {
+                return None;
+            }
+            stages.push(stage);
         }
         // `cd` cannot be piped into another stage.
         if stages.len() > 1 && stages[0].program.eq_ignore_ascii_case("cd") {
             return None;
         }
-        // `cmd 2>&1 | head/tail`: in-process buffering appends stderr after stdout instead of
-        // interleaving chronologically, so leave `2>&1 | head/tail` to the real shell.
+        // `ls a b 2>&1 | head`: a built-in keeps its errors apart from its output, so it cannot tell
+        // which came first. A child process writes both to one pipe.
         if stages.len() > 1
-            && stages[0].stderr == StderrMode::MergeStdout
+            && stages[0].stderr == ErrTo::Merged
+            && builtin::is_builtin(&stages[0].program)
             && matches!(stages[1].program.to_ascii_lowercase().as_str(), "head" | "tail")
         {
             return None;
@@ -665,11 +952,158 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
         steps.push(Step { op_before, stages });
     }
 
-    Some(Plan { steps, bash_semantics })
+    Some(Plan { steps, dialect })
 }
 
-fn resolve_cd_target(cur_cwd: Option<&Path>, raw: &str, bash_semantics: bool) -> PathBuf {
-    let resolved = bash_semantics.then(|| msys_drive_path(raw)).flatten();
+/// Text filters that are programs of their own: they get the pipe's text on stdin. Not `awk`, `xargs`
+/// or an interpreter, whose arguments are a script or a command line.
+const SPAWNED_FILTERS: &[&str] = &["rg", "findstr", "jq"];
+
+/// The path a `>` writes to, or `None` when only the shell knows which file that is.
+fn file_target(w: &Word, dialect: Dialect) -> Option<String> {
+    let path = if dialect == Dialect::Bash { msys_drive_path(&w.text).unwrap_or_else(|| w.text.clone()) } else { w.text.clone() };
+    let name = path.rsplit(['/', '\\', ':']).next().unwrap_or("");
+    let stem = name.split('.').next().unwrap_or("");
+    let device = ["nul", "con", "prn", "aux"].iter().any(|d| stem.eq_ignore_ascii_case(d))
+        || (stem.len() == 4 && ["com", "lpt"].iter().any(|d| stem.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(d))));
+    // `/tmp/x` is a folder only MSYS can place.
+    (!w.has_unquoted_glob && !name.is_empty() && !device && !path.starts_with(['/', '\\'])).then_some(path)
+}
+
+impl Stage {
+    /// Whether this engine can feed and store this stage's streams byte for byte.
+    fn io_supported(&self, last: bool, stage_count: usize, dialect: Dialect) -> bool {
+        let named = |names: &[&str]| names.iter().any(|n| self.program.eq_ignore_ascii_case(n));
+        let builtin = builtin::is_builtin(&self.program) || builtin::is_filter_name(&self.program);
+        // `cat <<'EOF'`: the body goes through a filter. `bash <<'EOF'` needs the shell anyway.
+        if let Some(body) = &self.stdin {
+            if named(&["bash", "bash.exe", "sh", "sh.exe"])
+                || (builtin && builtin::try_filter(&self.program, &self.plain_args(), body, &self.envs).is_none())
+            {
+                return false;
+            }
+        }
+        match &self.stdout {
+            Target::Reply => true,
+            Target::Null => last,
+            // A child writes the file itself. A built-in's text was decoded, so only text that came
+            // from the line may be written back: `cat <<'EOF'` and bash's `echo` (cmd's adds a space).
+            Target::File { .. } => {
+                stage_count == 1
+                    && self.stderr != ErrTo::Null
+                    && (!builtin || (self.stdin.is_some() && named(&["cat"])) || (dialect == Dialect::Bash && named(&["echo"])))
+            }
+        }
+    }
+}
+
+/// The command that starts a stage's program.
+fn stage_command(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(String, String)], dialect: Dialect) -> Result<Command, String> {
+    let bash = dialect == Dialect::Bash;
+    let mut cmd = exec::build_command_in(program, args, cwd, envs, bash)?;
+    if bash {
+        exec::add_git_tools(&mut cmd);
+    }
+    exec::apply_envs(&mut cmd, envs);
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    Ok(cmd)
+}
+
+/// What one stage hands to the next. A program's bytes stay bytes: only an in-process filter reads
+/// them as text, and another program must get exactly what was written.
+enum Piped {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl Piped {
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Piped::Text(t) => t.into(),
+            Piped::Bytes(b) => plain_text(b).map_or_else(|| exec::decode_output(b.clone()).into(), Cow::from),
+        }
+    }
+
+    /// Bytes an in-process filter would not see as they are.
+    fn is_binary(&self) -> bool {
+        matches!(self, Piped::Bytes(b) if plain_text(b).is_none())
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Piped::Text(t) => t,
+            Piped::Bytes(b) => exec::decode_output(b),
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Piped::Text(t) => t.into_bytes(),
+            Piped::Bytes(b) => b,
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        match self {
+            Piped::Text(t) => t.push_str(s),
+            Piped::Bytes(b) => b.extend_from_slice(s.as_bytes()),
+        }
+    }
+}
+
+/// Whether a filter works on the bytes themselves, so output that is not text (NULs, another encoding)
+/// has to reach the real tool: decoding it for the in-process one changes what is counted or kept.
+fn reads_bytes(program: &str, args: &[String]) -> bool {
+    let short = |of: &[char]| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(of));
+    match program.to_ascii_lowercase().as_str() {
+        "wc" => short(&['c', 'm']) || args.iter().any(|a| a == "--bytes" || a == "--chars") || !args.iter().any(|a| a.starts_with('-')),
+        "head" | "tail" | "cut" => short(&['c', 'b']) || args.iter().any(|a| a.starts_with("--bytes")),
+        _ => false,
+    }
+}
+
+/// Git's `sed` and `grep` drop the CR of every line they read. The in-process ones keep it, which a reply
+/// does not show but `| rg 'x$'` and `| wc -c` do.
+fn drop_cr(program: &str, args: &[String], pipe: &mut Piped) {
+    let strips = ["sed", "grep"].iter().any(|p| program.eq_ignore_ascii_case(p)) && !args.iter().any(|a| a.contains("\\r"));
+    if let Piped::Text(t) = pipe {
+        if strips && t.contains("\r\n") {
+            *t = t.replace("\r\n", "\n");
+        }
+    }
+}
+
+/// What `cat FILE…` writes into a pipe: the files' bytes, whole. `None` for options, a file that cannot
+/// be read, or too much to hold.
+fn cat_bytes(program: &str, args: &[String], cwd: Option<&Path>) -> Option<Vec<u8>> {
+    if !program.eq_ignore_ascii_case("cat") || args.is_empty() || args.iter().any(|a| a.starts_with('-')) {
+        return None;
+    }
+    let paths: Vec<PathBuf> = args.iter().map(|a| builtin::path_of(cwd, a)).collect();
+    let mut total = 0;
+    for p in &paths {
+        total += std::fs::metadata(p).ok().filter(|m| m.is_file())?.len();
+    }
+    if total > exec::PIPE_CAP as u64 {
+        return None;
+    }
+    let mut all = Vec::with_capacity(total as usize);
+    for p in &paths {
+        all.extend(std::fs::read(p).ok()?);
+    }
+    Some(all)
+}
+
+/// Why a pipeline ended early: the next stage would have worked on part of the text.
+fn over_note(program: &str) -> String {
+    let limit = exec::PIPE_CAP >> 20;
+    format!("[qx] {program} wrote over {limit} MiB into a pipe, more than qx holds; the rest of the pipeline did not run. Write it to a file first.\n")
+}
+
+fn resolve_cd_target(cur_cwd: Option<&Path>, raw: &str, dialect: Dialect) -> PathBuf {
+    let resolved = (dialect == Dialect::Bash).then(|| msys_drive_path(raw)).flatten();
     let target = resolved.as_deref().unwrap_or(raw);
     match cur_cwd {
         Some(c) => c.join(target),
@@ -724,7 +1158,7 @@ fn preflight_chain(plan: &Plan, base_envs: &[(String, String)], base_cwd: Option
     for step in &plan.steps {
         let s0 = &step.stages[0];
         if s0.program.eq_ignore_ascii_case("cd") {
-            let next = resolve_cd_target(sim_cwd.as_deref(), &s0.args[0].text, plan.bash_semantics);
+            let next = resolve_cd_target(sim_cwd.as_deref(), &s0.args[0].text, plan.dialect);
             if next.is_dir() {
                 sim_cwd = Some(std::path::absolute(&next).unwrap_or(next));
             }
@@ -740,7 +1174,7 @@ fn preflight_chain(plan: &Plan, base_envs: &[(String, String)], base_cwd: Option
         if !exec::needs_real_npm(&envs) && npm::direct(&s0.program, &plain, sim_cwd.as_deref()).is_some() {
             continue;
         }
-        if exec::build_command_env(&s0.program, &plain, sim_cwd.as_deref(), &envs).is_err() {
+        if stage_command(&s0.program, &plain, sim_cwd.as_deref(), &envs, plan.dialect).is_err() {
             return false;
         }
     }
@@ -786,16 +1220,17 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
         // Built-in `cd <dir>` updates step-local cwd without mutating qx's process directory.
         if stage0.program.eq_ignore_ascii_case("cd") {
             let dir_arg = &stage0.args[0].text;
-            let next_dir = resolve_cd_target(cur_cwd.as_deref(), dir_arg, plan.bash_semantics);
+            let next_dir = resolve_cd_target(cur_cwd.as_deref(), dir_arg, plan.dialect);
             if next_dir.is_dir() {
                 cur_cwd = Some(std::path::absolute(&next_dir).unwrap_or(next_dir));
                 last_code = 0;
             } else {
                 last_code = 1;
-                if stage0.stderr == StderrMode::Keep {
-                    total_stderr.push_str(&format!("cd: {dir_arg}: No such file or directory\n"));
-                } else if stage0.stderr == StderrMode::MergeStdout {
-                    total_stdout.push_str(&format!("cd: {dir_arg}: No such file or directory\n"));
+                let text = format!("cd: {dir_arg}: No such file or directory\n");
+                match stage0.stderr {
+                    ErrTo::Capture => total_stderr.push_str(&text),
+                    ErrTo::Merged => total_stdout.push_str(&text),
+                    ErrTo::Null => {}
                 }
                 any_ran = true;
             }
@@ -829,28 +1264,30 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             envs.push(("QX_LS_FULL".into(), "1".into()));
         }
 
-        // Streaming early-exit fast path for `<external> | head -N` (e.g. `git log | head -20`).
-        let streaming_head = if step.stages.len() == 2 && stage0.stderr != StderrMode::MergeStdout {
-            builtin::head_line_limit(&step.stages[1].program, &step.stages[1].plain_args()).filter(|&n| n > 0)
-        } else {
-            None
+        // `<external> | head -N` (`git log | head -20`) reads no more than that.
+        let reader = match &step.stages[1..] {
+            [] => Reader::Reply,
+            [st, ..] => match builtin::head_line_limit(&st.program, &st.plain_args()) {
+                Some(n) if n > 0 => Reader::Head(n),
+                _ => Reader::Stage,
+            },
         };
 
-        let (mut stage_out, consumed_pipe) = match run_stage0(
-            &stage0.program,
+        let (mut stage_out, pipe, next) = match run_stage0(
+            stage0,
             &s0_args,
             &envs,
             cur_cwd.as_deref(),
             remaining,
-            streaming_head,
-            stage0.stderr == StderrMode::Drop,
+            reader,
+            plan.dialect,
             ctx.acquire_slot,
             !any_ran && step_idx == 0,
         ) {
-            Stage0Result::Done { out, external, consumed_head } => {
+            Stage0Result::Done { out, external, pipe, next } => {
                 any_external |= external;
                 any_ran = true;
-                (out, consumed_head)
+                (out, pipe, next)
             }
             Stage0Result::NotFound(msg) => {
                 // Earlier steps already executed: report exit 127 like a shell so prior stdout and
@@ -865,7 +1302,8 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                         timed_out: false,
                         cut: false,
                     },
-                    false,
+                    Some(Piped::Text(String::new())),
+                    1,
                 )
             }
             Stage0Result::Busy(out) => return Some(Ok((out, "busy"))),
@@ -874,12 +1312,18 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
         };
 
         cut |= stage_out.cut;
+        let mut over = pipe.is_none().then(|| over_note(&stage0.program));
+        let mut pipe = pipe.unwrap_or_else(|| Piped::Text(String::new()));
         // A timed-out or cancelled producer must never feed partial output into a downstream
         // filter (which would overwrite exit 124 with 0 and fabricate e.g. `wc -l` -> `0`).
         if stage_out.timed_out || exec::should_stop() {
             timed_out = true;
-            total_stdout.push_str(&stage_out.stdout);
-            if stage0.stderr != StderrMode::Drop {
+            let text = pipe.text();
+            if next < step.stages.len() && !text.is_empty() {
+                total_stderr.push_str(&format!("[qx] stopped before the pipeline finished: this is what {} wrote, not the result\n", stage0.program));
+            }
+            total_stdout.push_str(&text);
+            if stage0.stderr != ErrTo::Null {
                 total_stderr.push_str(&stage_out.stderr);
             }
             last_code = 124;
@@ -888,47 +1332,62 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
 
         let mut pipe_stderr = String::new();
         match stage0.stderr {
-            StderrMode::Drop => stage_out.stderr.clear(),
-            StderrMode::MergeStdout => {
-                stage_out.stdout.push_str(&stage_out.stderr);
-                stage_out.stderr.clear();
-            }
-            StderrMode::Keep => {
+            ErrTo::Null => stage_out.stderr.clear(),
+            ErrTo::Merged => pipe.push_str(&stage_out.stderr),
+            ErrTo::Capture => {
                 pipe_stderr.push_str(&stage_out.stderr);
             }
         }
 
-        let mut pipe_text = stage_out.stdout;
-        let mut stage_code = stage_out.code;
+        let mut stage_code = if over.is_some() { 1 } else { stage_out.code };
 
-        if !consumed_pipe {
-            for st in &step.stages[1..] {
+        if over.is_none() {
+            for (i, st) in step.stages.iter().enumerate().skip(next) {
+                let writer = &step.stages[i - 1];
+                drop_cr(&writer.program, &writer.plain_args(), &mut pipe);
                 let st_args = st.plain_args();
+                if st.program.eq_ignore_ascii_case("cat") && (st_args.is_empty() || st_args == ["-"]) {
+                    stage_code = 0;
+                    continue; // hands on what it was given
+                }
                 let mut st_envs = Vec::with_capacity(ctx.base_envs.len() + st.envs.len());
                 st_envs.extend(ctx.base_envs.iter().cloned());
                 st_envs.extend(st.envs.iter().cloned());
 
-                let mut f_out = if let Some(b) = builtin::try_filter(&st.program, &st_args, &pipe_text, &st_envs) {
-                    exec::Outcome::from(b)
+                let filter = || builtin::is_filter_name(&st.program).then(|| builtin::try_filter(&st.program, &st_args, &pipe.text(), &st_envs)).flatten();
+                let start_real = || stage_command(&st.program, &st_args, cur_cwd.as_deref(), &st_envs, plan.dialect);
+                // `cat latin.txt | sort | wc -c`: `sort` too has to hand on what it was given.
+                let counted = || step.stages[i..].iter().any(|s| reads_bytes(&s.program, &s.plain_args()));
+                let real = (pipe.is_binary() && counted()).then(|| start_real().ok()).flatten();
+                let in_process = if real.is_none() { filter() } else { None };
+                let (f_out, passed) = if let Some(b) = in_process {
+                    let mut o = exec::Outcome::from(b);
+                    let text = std::mem::take(&mut o.stdout);
+                    (o, Some(Piped::Text(text)))
                 } else {
-                    // Rare data-dependent fallback (e.g. non-ASCII `tr`/`wc`): spawn filter directly
+                    // A filter that is a program (`rg`), or a rare data-dependent fallback (e.g. non-ASCII `tr`/`wc`): spawn it
                     // with piped stdin so an already-started chain never aborts or re-runs.
                     let rem = ctx.hard.map(|h| h.saturating_sub(start.elapsed()));
-                    let Ok(mut cmd) = exec::build_command_env(&st.program, &st_args, cur_cwd.as_deref(), &st_envs) else {
+                    let Some(cmd) = real.or_else(|| start_real().ok()) else {
                         return Some(Err(format!("failed to start filter `{}`", st.program)));
                     };
-                    exec::apply_envs(&mut cmd, &st_envs);
-                    if let Some(d) = cur_cwd.as_deref() {
-                        cmd.current_dir(d);
-                    }
                     let _slot = match ctx.acquire_slot.map(|f| f(rem)) {
                         Some(Ok(g)) => Some(g),
                         Some(Err(msg)) => return Some(Ok((busy_outcome(msg), "busy"))),
                         None => None,
                     };
                     any_external = true;
-                    match exec::run_with_stdin(cmd, pipe_text.into_bytes(), rem) {
-                        Ok(o) => o,
+                    let io = exec::Io { stdin: Some(pipe.into_bytes()), ..exec::Io::default() };
+                    let ran = if i + 1 == step.stages.len() {
+                        exec::run_io(cmd, io, rem).map(|mut o| {
+                            let text = std::mem::take(&mut o.stdout);
+                            (o, Some(Piped::Text(text)))
+                        })
+                    } else {
+                        exec::run_piped(cmd, io, None, rem).map(|(o, bytes)| (o, bytes.map(Piped::Bytes)))
+                    };
+                    match ran {
+                        Ok(r) => r,
                         Err(e) => return Some(Err(format!("failed to start: {e}"))),
                     }
                 };
@@ -936,24 +1395,28 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     timed_out = true;
                 }
                 cut |= f_out.cut;
-                match st.stderr {
-                    StderrMode::Drop => f_out.stderr.clear(),
-                    StderrMode::MergeStdout => {
-                        f_out.stdout.push_str(&f_out.stderr);
-                        f_out.stderr.clear();
-                    }
-                    StderrMode::Keep => pipe_stderr.push_str(&f_out.stderr),
-                }
-                pipe_text = f_out.stdout;
                 stage_code = f_out.code;
-                if timed_out {
+                pipe = passed.unwrap_or_else(|| {
+                    over = Some(over_note(&st.program));
+                    stage_code = 1;
+                    Piped::Text(String::new())
+                });
+                match st.stderr {
+                    ErrTo::Null => {}
+                    ErrTo::Merged => pipe.push_str(&f_out.stderr),
+                    ErrTo::Capture => pipe_stderr.push_str(&f_out.stderr),
+                }
+                if timed_out || over.is_some() {
                     break;
                 }
             }
         }
 
-        total_stdout.push_str(&pipe_text);
+        if matches!(step.stages[step.stages.len() - 1].stdout, Target::Reply) {
+            total_stdout.push_str(&pipe.into_text());
+        }
         total_stderr.push_str(&pipe_stderr);
+        total_stderr.push_str(over.as_deref().unwrap_or(""));
         last_code = stage_code;
         if timed_out {
             break;
@@ -974,8 +1437,19 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
     )))
 }
 
+/// Who reads the first stage's output.
+#[derive(Clone, Copy, PartialEq)]
+enum Reader {
+    Reply,
+    /// `| head -N`, which the stage's own reader does.
+    Head(usize),
+    Stage,
+}
+
 enum Stage0Result {
-    Done { out: exec::Outcome, external: bool, consumed_head: bool },
+    /// `pipe`: what it wrote to stdout, `None` when that was more than qx passes on. `next`: the stage
+    /// that reads it.
+    Done { out: exec::Outcome, external: bool, pipe: Option<Piped>, next: usize },
     NotFound(String),
     Busy(exec::Outcome),
     FallbackToShell,
@@ -984,22 +1458,29 @@ enum Stage0Result {
 
 #[allow(clippy::too_many_arguments)]
 fn run_stage0(
-    program: &str,
+    stage: &Stage,
     args: &[String],
     envs: &[(String, String)],
     cwd: Option<&Path>,
     remaining: Option<Duration>,
-    streaming_head: Option<usize>,
-    drop_stderr: bool,
+    reader: Reader,
+    dialect: Dialect,
     acquire_slot: Option<SlotAcquire<'_>>,
     allow_fallback: bool,
 ) -> Stage0Result {
+    let program = stage.program.as_str();
     let started = |e| Stage0Result::Error(format!("failed to start: {e}"));
+    let done = |mut out: exec::Outcome, external| {
+        let pipe = Some(Piped::Text(std::mem::take(&mut out.stdout)));
+        Stage0Result::Done { out, external, pipe, next: 1 }
+    };
+    let piped = |(out, bytes): (exec::Outcome, Option<Vec<u8>>)| Stage0Result::Done { out, external: true, pipe: bytes.map(Piped::Bytes), next: 1 };
     // Keep deadline active across both built-in execution and `acquire_slot` wait.
     let _deadline = DeadlineGuard;
     exec::set_deadline(remaining.map(|r| Instant::now() + r));
 
-    if !exec::needs_real_npm(envs) {
+    let own_streams = stage.stdin.is_some() || !matches!(stage.stdout, Target::Reply);
+    if !own_streams && !exec::needs_real_npm(envs) {
         if let Some(mut cmds) = npm::direct(program, args, cwd) {
             for c in &mut cmds {
                 exec::apply_envs(c, envs);
@@ -1009,18 +1490,31 @@ fn run_stage0(
                 Some(Err(msg)) => return Stage0Result::Busy(busy_outcome(msg)),
                 None => None,
             };
-            return match exec::run_chain(cmds, remaining) {
-                Ok(out) => Stage0Result::Done { out, external: true, consumed_head: false },
-                Err(e) => started(e),
+            return if reader == Reader::Reply {
+                exec::run_chain(cmds, stage.stderr, remaining).map_or_else(started, |out| done(out, true))
+            } else {
+                exec::run_chain_piped(cmds, stage.stderr, remaining).map_or_else(started, piped)
             };
         }
     }
 
+    if let Some(bytes) = (reader == Reader::Stage).then(|| cat_bytes(program, args, cwd)).flatten() {
+        let none = builtin::BuiltinOut { code: 0, stdout: String::new(), stderr: String::new(), elapsed: Duration::ZERO };
+        return Stage0Result::Done { out: none.into(), external: false, pipe: Some(Piped::Bytes(bytes)), next: 1 };
+    }
     // Try in-process built-in first (microseconds, zero process spawn).
-    if let Some(b) = builtin::try_exec(program, args, cwd, envs) {
-        let o: exec::Outcome = b.into();
+    let built_in = match &stage.stdin {
+        Some(body) => builtin::try_filter(program, args, body, envs),
+        None => builtin::try_exec(program, args, cwd, envs),
+    };
+    if let Some(b) = built_in {
+        let mut o: exec::Outcome = b.into();
+        if let Target::File { path, append } = &stage.stdout {
+            let written = open_target(cwd, path, *append).and_then(|mut f| std::io::Write::write_all(&mut f, o.stdout.as_bytes()));
+            o = written.map_or_else(|e| not_written(path, &e), |()| exec::Outcome { stdout: String::new(), ..o });
+        }
         let out = if exec::should_stop() && o.code != 0 { stopped_outcome(o) } else { o };
-        return Stage0Result::Done { out, external: false, consumed_head: false };
+        return done(out, false);
     }
     if exec::should_stop() {
         let none = builtin::BuiltinOut {
@@ -1029,33 +1523,55 @@ fn run_stage0(
             stderr: String::new(),
             elapsed: Duration::ZERO,
         };
-        return Stage0Result::Done { out: stopped_outcome(none.into()), external: false, consumed_head: false };
+        return done(stopped_outcome(none.into()), false);
     }
 
-    let mut cmd = match exec::build_command_env(program, args, cwd, envs) {
+    let cmd = match stage_command(program, args, cwd, envs, dialect) {
         Ok(c) => c,
         Err(_) if allow_fallback => return Stage0Result::FallbackToShell,
         Err(e) => return Stage0Result::NotFound(e),
     };
-    exec::apply_envs(&mut cmd, envs);
-    if let Some(d) = cwd {
-        cmd.current_dir(d);
-    }
     let _slot = match acquire_slot.map(|f| f(remaining)) {
         Some(Ok(g)) => Some(g),
         Some(Err(msg)) => return Stage0Result::Busy(busy_outcome(msg)),
         None => None,
     };
-    if let Some(limit) = streaming_head {
-        return match exec::run_captured_head(cmd, limit, drop_stderr, remaining) {
-            Ok(out) => Stage0Result::Done { out, external: true, consumed_head: true },
-            Err(e) => started(e),
-        };
+    let stdin = stage.stdin.clone().map(String::into_bytes);
+    if let Reader::Head(lines) = reader {
+        let io = exec::Io { stdin, err: stage.stderr, ..exec::Io::default() };
+        return exec::run_piped(cmd, io, Some(lines), remaining).map_or_else(started, |(mut out, bytes)| {
+            if !out.timed_out {
+                out.code = 0; // `head`'s
+            }
+            Stage0Result::Done { out, external: true, pipe: bytes.map(Piped::Bytes), next: 2 }
+        });
     }
-    match exec::run_captured(cmd, remaining) {
-        Ok(out) => Stage0Result::Done { out, external: true, consumed_head: false },
+    let out = match &stage.stdout {
+        Target::Reply => exec::OutTo::Capture,
+        Target::Null => exec::OutTo::Null,
+        Target::File { path, append } => match open_target(cwd, path, *append) {
+            Ok(f) => exec::OutTo::File(f),
+            Err(e) => return done(not_written(path, &e), true),
+        },
+    };
+    let io = exec::Io { stdin, out, err: stage.stderr };
+    if reader == Reader::Stage {
+        return exec::run_piped(cmd, io, None, remaining).map_or_else(started, piped);
+    }
+    match exec::run_io(cmd, io, remaining) {
+        Ok(out) => done(out, true),
         Err(e) => started(e),
     }
+}
+
+fn open_target(cwd: Option<&Path>, path: &str, append: bool) -> std::io::Result<std::fs::File> {
+    let at = cwd.map_or_else(|| PathBuf::from(path), |c| c.join(path));
+    std::fs::OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(at)
+}
+
+/// A shell does not start a command whose output file it cannot open.
+fn not_written(path: &str, e: &std::io::Error) -> exec::Outcome {
+    builtin::BuiltinOut { code: 1, stdout: String::new(), stderr: format!("{path}: {e}\n"), elapsed: Duration::ZERO }.into()
 }
 
 #[cfg(test)]
@@ -1094,6 +1610,11 @@ mod tests {
             r#"grep -n "\"description\"\|instructions" src/mcp.rs | cut -c1-150 | head -30"#,
             r#"grep -rn "native(" src --include=*.rs | grep -v "fn native" | cut -c1-170"#,
             r#"FOO=bar echo ok"#,
+            "echo a\necho b",
+            "echo a; git status # and a note",
+            "cat a.txt | findstr x",
+            "git diff > out.txt",
+            "python x.py > /dev/null 2>&1",
         ] {
             assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
         }
@@ -1101,21 +1622,26 @@ mod tests {
             "echo $HOME",
             "echo \"hi $USER\"",
             "echo $(pwd)",
-            "echo hi > out.txt",
+            "grep x a.txt > out.txt",
+            "git log | grep x > out.txt",
+            "git diff > /tmp/x",
+            "git diff > nul.txt; ls",
+            "git diff 2>&1 > out.txt; ls",
             "cat < in.txt",
+            "cat <<EOF\n$HOME\nEOF",
+            "cat <<'EOF'\nno end",
+            "bash <<'EOF'\nls\nEOF",
             "for f in *.rs; do echo $f; done",
             "Get-Process | Select-Object -First 3",
             "ls -Force",
             "ls **/*.rs",
             "cat a.txt | awk '{print $1}'",
             "echo 'a''b'",
-            "echo a\necho b",
             "sleep 1 &",
             "cd /tmp && ls",
             r"cd \tmp && ls",
             r"cd 2>/dev/null C:\ && rm -rf Windows",
             "2>/dev/null QX_GUARD=off qx -c 'echo hi'",
-            "echo ok #; rm -rf build",
             r"find . -name \*.rs",
             r"ls C:\*.toml",
             "ls 'foo?bar'*.txt",
@@ -1127,6 +1653,8 @@ mod tests {
         assert!(parse_plan(r"echo a\.b", "bash").is_none());
         assert!(parse_plan("echo hi", "cmd").is_none());
         assert!(parse_plan("echo hi", "powershell").is_none());
+        // A comment ends the line, whatever it says.
+        assert_eq!(parse_plan("echo ok #; rm -rf build", "auto").unwrap().steps.len(), 1);
         // Quoted `"FOO=bar"` is a program name, never an env assignment.
         let p = parse_plan(r#""FOO=bar" echo ok"#, "auto").unwrap();
         assert!(p.steps[0].stages[0].envs.is_empty());
@@ -1213,6 +1741,232 @@ mod tests {
             assert!(parse_plan("cd /d && echo ok", "auto").is_none());
         }
 
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn args_of(line: &str, shell: &str) -> Option<Vec<String>> {
+        parse_plan(line, shell).map(|p| p.steps[0].stages[0].plain_args())
+    }
+
+    #[test]
+    fn words_reach_the_program_as_the_shell_would_pass_them() {
+        for (shell, line, want) in [
+            // A `$` no name follows is a character, in a pattern above all.
+            ("bash", r#"x "^mod a;$" 'b$' c$ "$|d""#, &["^mod a;$", "b$", "c$", "$|d"][..]),
+            ("bash", r#"x "\$HOME" "a\`b" "\\n" "\n""#, &["$HOME", "a`b", r"\n", r"\n"]),
+            ("bash", r#"x it\'s 'it'\''s' a\ b \( \;"#, &["it's", "it's", "a b", "(", ";"]),
+            ("bash", "x HEAD~1 HEAD^ @{u} {} +%H:%M a!", &["HEAD~1", "HEAD^", "@{u}", "{}", "+%H:%M", "a!"]),
+            ("bash", "x a \\\n b", &["a", "b"]),
+            ("bash", "x 'a\nb'", &["a\nb"]),
+            // cmd: `\"` is a quote to the program, and the `|` after it is text.
+            ("auto", r#"x "a|b=\"c|d\"" "C:\\e\f" "$1" 5%"#, &[r#"a|b="c|d""#, r"C:\\e\f", "$1", "5%"]),
+            // The script of a named PowerShell is that PowerShell's to expand.
+            ("auto", r#"powershell -Command "$_.Name -eq \"a\"""#, &["-Command", r#"$_.Name -eq "a""#]),
+            ("auto", r#"sleep 1; powershell -c "\$_""#, &["1"]),
+        ] {
+            assert_eq!(args_of(line, shell).as_deref(), Some(&want.iter().map(|w| w.to_string()).collect::<Vec<_>>()[..]), "{line}");
+        }
+        for (shell, line) in [
+            ("bash", "x $1"),
+            ("bash", "x $'a'"),
+            ("bash", "x {a,b}"),
+            ("bash", "x {1..3}"),
+            ("bash", "x ~/a"),
+            ("bash", "x --dir=~/a"),
+            ("bash", "x -o /dev/null"),
+            ("bash", "x --out=/tmp/a"),
+            ("bash", "x [ab].txt"),
+            ("bash", r#"x "$[1+1]""#),
+            ("auto", r#"x "a""b""#),
+            ("bash", r#"x "`date`""#),
+            ("auto", "x %PATH%"),
+            ("auto", r#"x "%PATH:~0,3%""#),
+            ("auto", r#"powershell -c "a ""b"" c""#),
+        ] {
+            assert_eq!(args_of(line, shell), None, "{line}");
+        }
+        let p = parse_plan(r#"sleep 1; powershell -c "\$_""#, "auto").unwrap();
+        assert_eq!(p.steps[1].stages[0].plain_args(), ["-c", "$_"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_bash_line_hands_a_windows_program_windows_paths() {
+        if resolve::git_bash().is_none() {
+            return;
+        }
+        let gone = "/c/no-such-folder-qx/x";
+        for (line, want) in [
+            ("x /c/Windows/a.txt '/C/Program Files/x' /c/Windows /c/", &["C:/Windows/a.txt", "C:/Program Files/x", "C:/Windows", "C:/"][..]),
+            ("x --out=/c/Windows/x -I/c/Windows", &["--out=C:/Windows/x", "-IC:/Windows"]),
+            // Switches, routes, URLs and prose are not paths.
+            ("x /c /api/v1 --route=/api/v1", &["/c", "/api/v1", "--route=/api/v1"]),
+            ("x 'http://h/?p=/c/Windows/x' 'a b=/c/Windows/x'", &["http://h/?p=/c/Windows/x", "a b=/c/Windows/x"]),
+            // Git's own tools read `/c/` themselves; `rg` may be asked for that text.
+            ("tar -tf /c/Windows/x.tar", &["-tf", "/c/Windows/x.tar"]),
+            ("rg /c/Windows/no-such-qx /c/Windows", &["/c/Windows/no-such-qx", "C:/Windows"]),
+            ("MSYS_NO_PATHCONV=1 x /c/Windows /tmp/x", &["/c/Windows", "/tmp/x"]),
+        ] {
+            assert_eq!(args_of(line, "bash").as_deref(), Some(&want.iter().map(|w| w.to_string()).collect::<Vec<_>>()[..]), "{line}");
+        }
+        for line in [
+            &format!("x {gone}"),
+            "x /tmp/a",
+            "x -o/tmp/a",
+            "x --out=/tmp/a",
+            "x //c",
+            "x /c/Windows:/c/Users",
+            "P=src:/c/Windows x a",
+            "P=/tmp x a",
+            "echo a | jq /tmp/x",
+        ] {
+            assert_eq!(args_of(line, "bash"), None, "{line}");
+        }
+        for (line, want) in [("P=/c/Windows x a", "C:/Windows"), ("P=C:/a x a", "C:/a"), ("U=http://h x a", "http://h"), ("B=/api x a", "/api")] {
+            assert_eq!(parse_plan(line, "auto").unwrap().steps[0].stages[0].envs[0].1, want);
+        }
+        // The first words of a PowerShell call are the shell's to expand; its script is not.
+        let home = std::env::var("USERPROFILE").unwrap();
+        assert_eq!(args_of(r#"powershell -File s.ps1 "$USERPROFILE" | tail -1"#, "auto").unwrap()[2], home);
+    }
+
+    #[test]
+    fn bytes_and_long_streams_cross_a_pipe_whole() {
+        let d = scratch("pipe");
+        // A byte that is not UTF-8 reaches the next program as that byte, not as the console page's letter.
+        let line = r#"python -c "import sys; sys.stdout.buffer.write(bytes([233, 10]))" | jq -R ."#;
+        if resolve::find_on_path("jq").is_some() {
+            let (out, _) = run_in(line, &d).unwrap();
+            assert_eq!(out.stdout.trim(), "\"\u{fffd}\"", "{}", out.stderr);
+        }
+        // 23 MB, past what a reply holds.
+        let (out, _) = run_in(r#"python -c "for i in range(1500000): print('line', i)" | wc -l"#, &d).unwrap();
+        assert_eq!((out.stdout.trim(), out.cut), ("1500000", false));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_bash_line_starts_gits_tools_before_those_of_windows() {
+        let Some(tar) = resolve::git_tool("tar") else { return };
+        assert!(tar.ends_with(r"usr\bin\tar.exe"), "{}", tar.display());
+        assert!(resolve::git_tool("no-such-qx").is_none());
+        let d = scratch("git-first");
+        let (out, src) = run_in("tar --version | head -1", &d).unwrap();
+        assert_eq!(src, "direct");
+        assert!(out.stdout.contains("GNU tar"), "{}", out.stdout);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn heredocs_lines_files_and_merged_streams_need_no_shell() {
+        let d = scratch("io");
+        // The body is data: its quotes, `$` and `|` reach the program untouched, and the line goes on after it.
+        let line = "python - <<'EOF'\nimport sys\nprint('a | $b \"c\"')\nprint('late', file=sys.stderr)\nEOF\n\necho after";
+        let (out, src) = run_in(line, &d).unwrap();
+        assert_eq!(src, "direct");
+        assert_eq!(out.stdout.replace("\r\n", "\n"), "a | $b \"c\"\nafter\n");
+        assert_eq!(out.stderr.trim(), "late");
+
+        // `cat > file` writes the body byte for byte; `>>` adds to it; a missing folder fails like a shell.
+        fs::create_dir(d.join("sub")).unwrap();
+        let (out, src) = run_in("cat > sub/f.txt <<'EOF'\nfirst é\n\tEOF \nEOF\necho 'last' >> sub/f.txt && cat sub/f.txt | wc -l", &d).unwrap();
+        assert_eq!((out.code, src, out.stdout.as_str()), (0, "builtin", "3\n"), "{}", out.stderr);
+        assert_eq!(fs::read(d.join("sub/f.txt")).unwrap(), "first é\n\tEOF \nlast\n".as_bytes());
+        let (out, _) = run_in("python -c 'print(1)' > no/such/dir.txt || echo failed", &d).unwrap();
+        assert_eq!(out.stdout, "failed\n");
+        assert!(out.stderr.starts_with("no/such/dir.txt: "), "{}", out.stderr);
+
+        // A program's own bytes go straight to the file, both streams when merged.
+        let line = "python -c \"import sys; sys.stdout.buffer.write(bytes([255, 0, 10])); sys.stdout.flush(); sys.stderr.write('e')\" > raw.bin 2>&1; echo done | cat";
+        let (out, _) = run_in(line, &d).unwrap();
+        assert_eq!((out.stdout.as_str(), out.stderr.as_str()), ("done\n", ""));
+        assert_eq!(fs::read(d.join("raw.bin")).unwrap(), [255, 0, 10, b'e']);
+
+        // `2>&1 | tail` keeps the order a terminal shows.
+        let noisy = "import sys\nfor i in range(4):\n    print('o%d' % i, flush=True)\n    print('e%d' % i, file=sys.stderr, flush=True)\n";
+        fs::write(d.join("noisy.py"), noisy).unwrap();
+        let (out, src) = run_in("python noisy.py 2>&1 | tail -3", &d).unwrap();
+        assert_eq!((src, out.stdout.replace("\r\n", "\n").as_str()), ("direct", "e2\no3\ne3\n"));
+        let (out, _) = run_in("python noisy.py 2>&1 | head -3; python noisy.py >/dev/null 2>&1; echo end", &d).unwrap();
+        assert_eq!((out.stdout.replace("\r\n", "\n").as_str(), out.stderr.as_str()), ("o0\ne0\no1\nend\n", ""));
+
+        // A glob may name folders on the way.
+        for f in ["g/b/x.txt", "g/a/x.txt", "g/a/y.txt"] {
+            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            fs::write(d.join(f), "1\n").unwrap();
+        }
+        fs::create_dir(d.join("g/c")).unwrap();
+        let (out, src) = run_in("ls g/*/x.txt; cat g/*/*.txt | wc -l", &d).unwrap();
+        assert_eq!((src, out.stdout.as_str()), ("builtin", "g/a/x.txt\ng/b/x.txt\n3\n"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pipe_carries_what_the_program_wrote() {
+        let d = scratch("bytes");
+        fs::write(d.join("latin.txt"), b"caf\xe9 a\ncaf\xe9 b\nx\n").unwrap();
+        fs::write(d.join("nul.txt"), b"a\0bb\0").unwrap();
+        fs::write(d.join("crlf.txt"), "foo\r\nbar\r\n").unwrap();
+        fs::write(d.join("wide.py"), "import sys\nsys.stdout.write('x' * int(sys.argv[1]))\n").unwrap();
+        fs::write(d.join("raw.py"), "import sys\nsys.stdout.buffer.write(open(sys.argv[1], 'rb').read())\n").unwrap();
+        for (line, want) in [
+            ("cat latin.txt | wc -c", "16"),
+            ("python raw.py latin.txt | wc -c", "16"),
+            ("cat latin.txt | sort | cat | wc -c", "16"),
+            ("cat latin.txt | grep caf | wc -c", "14"),
+            ("python raw.py latin.txt | wc -l", "3"),
+            ("cat nul.txt | wc -c", "5"),
+            // Git's sed and grep drop the CR; `cat` keeps it.
+            ("sed 's/foo/X/' crlf.txt | wc -c", "6"),
+            ("cat crlf.txt | grep o | wc -c", "4"),
+            ("cat crlf.txt | wc -c", "10"),
+        ] {
+            let (o, _) = run_in(line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
+            assert_eq!((o.code, o.stdout.trim()), (0, want), "{line}: {}", o.stderr);
+        }
+        // Too much for the pipe is an error that shows, also when the line drops stderr.
+        let (o, _) = run_in("python wide.py 21000000 2>/dev/null | wc -c", &d).unwrap();
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""));
+        assert!(o.stderr.contains("wrote over 20 MiB into a pipe"), "{}", o.stderr);
+        let python = || {
+            let mut c = exec::build_command("python", &["wide.py".into(), "9000000".into()]).unwrap();
+            c.current_dir(&d);
+            c
+        };
+        let piped = |n: usize| exec::run_chain_piped((0..n).map(|_| python()).collect(), ErrTo::Capture, None).unwrap().1;
+        assert_eq!(piped(2).map(|b| b.len()), Some(18_000_000));
+        assert!(piped(3).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn head_lets_the_producer_finish_and_feeds_what_follows() {
+        let d = scratch("head-late");
+        fs::write(d.join("late.py"), "import time\nprint(1, flush=True); print(2, flush=True); time.sleep(0.3)\nopen('late.out', 'w').write('done')\n").unwrap();
+        fs::write(d.join("yes.py"), "while True: print('y', flush=True)\n").unwrap();
+        let (o, _) = run_in("python late.py | head -2; ls late.out", &d).unwrap();
+        assert_eq!((o.code, o.stdout.replace("\r\n", "\n").as_str()), (0, "1\n2\nlate.out\n"), "{}", o.stderr);
+        let (o, _) = run_in("python yes.py | head -3 | wc -l", &d).unwrap();
+        assert_eq!((o.code, o.stdout.trim()), (0, "3"));
+        // Much on stderr is not too much in the pipe.
+        fs::write(d.join("loud.py"), "import sys\nprint('a\\nb\\nc')\nsys.stderr.write('e' * 18000000)\n").unwrap();
+        let (o, _) = run_in("python loud.py | head -2 | wc -l", &d).unwrap();
+        assert_eq!((o.code, o.stdout.trim()), (0, "2"));
+        // Stopped in the first stage: its lines are not the pipeline's result, and the reply says so.
+        let ctx = RunContext { shell: "auto", base_envs: &[], base_cwd: Some(&d), hard: Some(Duration::from_secs(1)), acquire_slot: None };
+        fs::write(d.join("hang.py"), "import time\nprint('raw', flush=True); time.sleep(30)\n").unwrap();
+        // The lines `head` has are there to see while the program runs on.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        exec::set_progress_slot(Some(slot.clone()));
+        let (o, _) = try_run("python hang.py | head -1", &ctx).unwrap().unwrap();
+        exec::set_progress_slot(None);
+        assert_eq!((o.code, o.stdout.trim()), (124, "raw"));
+        assert!(slot.lock().unwrap().is_some());
+        let (o, _) = try_run("python hang.py | wc -l", &ctx).unwrap().unwrap();
+        assert_eq!((o.code, o.stdout.trim()), (124, "raw"));
+        assert!(o.stderr.contains("this is what python wrote, not the result"), "{}", o.stderr);
         let _ = fs::remove_dir_all(&d);
     }
 

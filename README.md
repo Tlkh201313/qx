@@ -158,9 +158,7 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    `NODE_COMPILE_CACHE` (Node 22+), which cuts repeat CLI startup by ~20%.
    `QX_NODE_CACHE=off` disables it.
    A quoted argument does not force a shell: `qx -c 'grep -n "fn main" src'` is
-   tokenized here (double quotes grouped and stripped, exactly what both cmd and
-   Git Bash do to them) and still runs in-process. Single quotes, `$ % ! ^ * ?`,
-   operators, or an escape keep the shell.
+   tokenized here and still runs in-process. See 4 for what does need a shell.
    Python startup is mostly `.pth` hooks. By default qx-launched Python skips
    `pip_system_certs` (which imports all of pip to inject system certs) and
    pynvml's warning-only finder, and keeps system-cert injection through a lazy
@@ -224,12 +222,22 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    - a **cmdlet as `program`** (`Get-ChildItem src`) runs through PowerShell with
      each argument passed as a single-quoted literal, so `$var`, quotes and
      redirection inside arguments are never re-evaluated.
-4. **Shell-free command strings** — `command: "ls -la"` is tokenized and run
-   directly. Only real shell syntax (pipes, redirects, quotes, globs, variables)
-   spawns a shell. Leading `NAME=value` words (`CI=1 npm test`,
+4. **Shell-free command strings** — qx reads the line itself and starts the
+   programs in it. That covers quotes and escapes, `;` `&&` `||`, several lines,
+   `cd <dir>`, `*` and `?`, `2>&1`, `> file`, `>> file`, `/dev/null`, `<<'EOF'`
+   bodies, and pipes into `head tail grep wc sed cut sort uniq tr cat` (run inside
+   qx) or `rg`, `findstr` and `jq`. Words are read by the rules of the shell that
+   would have run the line. Loops, `$(…)`, most variables and anything qx is not
+   sure about go to the real shell, unchanged and before any step has run.
+   `powershell -Command "… $_ …"` runs that script once, as written, on a warm
+   PowerShell: no outer shell gets to expand its `$_` first, and a program
+   it runs reports its own exit code (`powershell.exe` makes any failure 1). In a
+   line for Bash, a Git Bash path (`/c/Users/x`, `--out=/c/x`) reaches a Windows
+   program as `C:/Users/x`, and Git's own `tar`, `curl` and `find` come before
+   those of Windows, both as in Bash. A stage may hand up to 256 MiB to the next;
+   past that the step fails instead of passing on a part. Leading `NAME=value` words (`CI=1 npm test`,
    `RUST_BACKTRACE=1 cargo test`, `A="x y" make`) become the child's environment
-   instead of failing in `cmd.exe`; the guard still judges the whole line. Values
-   with `$`, `%`, backticks or operators stay with the shell. The prefix goes to
+   instead of failing in `cmd.exe`; the guard still judges the whole line. The prefix goes to
    that child (and to built-ins) only: qx's own environment, including its `QX_*`
    switches, is never modified.
 5. **Output compaction for LLM readers** — strips ANSI, collapses repeated
@@ -334,7 +342,8 @@ deletion, wildcard deletion, `find -delete` / `-exec rm`, deleting outside the
 workspace, package publish, inline code that spawns or deletes.
 
 **Shell wrappers are inspected recursively** - the payload of `cmd /c`,
-`powershell -Command`, and `bash -c` is analyzed as if typed directly.
+`powershell -Command`, and `bash -c` is analyzed as if typed directly, with the
+`\"` and `\$` the outer shell removes already undone.
 `env`, `xargs`, `timeout`, `nohup`, `sudo`, `doas`, `wsl`, `command`, and `exec`
 are peeled back too, so `sudo rm -rf /` is judged as `rm -rf /`. Paths are
 expanded before checking: `~`, `%VAR%`, `$env:VAR`, and `$HOME` all resolve to
@@ -435,7 +444,7 @@ totals too. Rows written before the client was recorded name none: `--by client`
 
 Flags: `--max-lines`, `--head`, `--tail`, `--timeout SECS`, `--cwd DIR`,
 `--shell cmd|bash|powershell`, `--capture`. `auto` picks the shell that can parse
-the line: PowerShell for `$x = 1`, `[T]::Method()`, `try { }`, `& $exe`, `@'…'@`
+the line, judged on the text outside quotes: PowerShell for `$x = 1`, `[T]::Method()`, `try { }`, `& $exe`, `@'…'@`
 and `Verb-Noun` cmdlets (no profile, UTF-8 output, exit code preserved); Git Bash
 when a pipeline or redirect runs a POSIX utility (`ls cat head tail wc grep sed awk
 uniq xargs …`; not `find` or `sort`, which Windows has too); otherwise cmd. A cmd

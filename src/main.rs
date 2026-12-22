@@ -515,7 +515,8 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
         }
         let run = run.to_string();
         // A quoted command with no shell syntax does not need a shell at all.
-        if let Some((prog, sargs)) = exec::split_simple(&run) {
+        let bash_paths = !o.stream && exec::bash_places_paths(&sh, &o.shell);
+        if let Some((prog, sargs)) = exec::split_simple(&run).filter(|_| !bash_paths) {
             if std::env::var_os("QX_TRACE").is_some() {
                 eprintln!("[trace] split: {prog:?} {sargs:?}");
             }
@@ -531,7 +532,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
                 return execute(vec![c], &o, &sh);
             }
         }
-        match exec::build_shell_in(&run, &o.shell, o.cwd.as_deref()) {
+        match exec::build_shell_in(&run, if bash_paths { "bash" } else { &o.shell }, o.cwd.as_deref()) {
             Ok(mut c) => {
                 exec::apply_envs(&mut c, &envs);
                 (c, sh)
@@ -623,7 +624,7 @@ fn execute(cmds: Vec<Command>, o: &RunOpts, label: &str) -> i32 {
         return code;
     }
 
-    match exec::run_chain(cmds, o.timeout) {
+    match exec::run_chain(cmds, exec::ErrTo::Capture, o.timeout) {
         Ok(out) => emit(out, o, label),
         Err(e) => {
             eprintln!("qx: {e}");
@@ -1302,7 +1303,7 @@ fn verify_cmd(rest: &[String]) -> i32 {
                         vec![c]
                     })
                 };
-                match cmds_res.and_then(|cmds| exec::run_chain(cmds, Some(timeout)).map_err(|e| e.to_string())) {
+                match cmds_res.and_then(|cmds| exec::run_chain(cmds, exec::ErrTo::Capture, Some(timeout)).map_err(|e| e.to_string())) {
                     Ok(out) => {
                         let raw = out.stdout.len() + out.stderr.len();
                         let so = clean_text(out.stdout);

@@ -2773,10 +2773,12 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                 } else {
                     // The guard judged the whole line; env prefixes only change what runs.
                     // The call's own `env` first: a prefix written in the line is the more specific one.
+                    let bash_paths = exec::bash_places_paths(&c, &shell);
                     let (peeled, c) = exec::peel_env(&c);
                     let mut envs = full_env;
                     envs.extend(peeled);
                     let direct = exec::split_simple(c)
+                        .filter(|_| !bash_paths)
                         .and_then(|(prog, sargs)| run_direct(&prog, &sargs, &envs, cwd.as_deref(), window, hard, "direct").ok());
                     match direct {
                         Some(x) => Ok(x),
@@ -2785,7 +2787,8 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                                 Ok(s) => s,
                                 Err(msg) => return Ok((busy_outcome(msg), "busy")),
                             };
-                            exec::run_shell(c, &shell, &envs, &cwd, Some(hard)).map(|o| (o, "shell"))
+                            let shell = if bash_paths { "bash" } else { &shell };
+                            exec::run_shell(c, shell, &envs, &cwd, Some(hard)).map(|o| (o, "shell"))
                         }
                     }
                 }
@@ -3078,7 +3081,7 @@ fn run_direct(
                 Ok(s) => s,
                 Err(msg) => return Ok((busy_outcome(msg), "busy")),
             };
-            return exec::run_chain(cmds, Some(hard)).map(|o| (o, "direct")).map_err(started);
+            return exec::run_chain(cmds, exec::ErrTo::Capture, Some(hard)).map(|o| (o, "direct")).map_err(started);
         }
     }
     // Built-ins run in this thread and stop at the same `hard` limit as a child: past `timeout`

@@ -738,7 +738,7 @@ fn fail(msg: String) -> BuiltinOut {
     }
 }
 
-fn path_of(cwd: Option<&Path>, s: &str) -> PathBuf {
+pub(crate) fn path_of(cwd: Option<&Path>, s: &str) -> PathBuf {
     let p = PathBuf::from(s);
     if p.is_absolute() {
         p
