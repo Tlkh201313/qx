@@ -319,19 +319,18 @@ fn mask_cookies(line: &str) -> (Cow<'_, str>, usize) {
             continue;
         }
         let set = p >= 4 && b[p - 4..p].eq_ignore_ascii_case(b"set-");
-        let quote = |c: &u8| matches!(c, b'"' | b'\'' | b'\\');
-        let skip = |mut k: usize| {
-            while b.get(k).is_some_and(|c| quote(c) || matches!(c, b' ' | b'\t')) {
-                k += 1;
-            }
-            k
-        };
-        let colon = skip(p + 6);
-        if b.get(colon) != Some(&b':') {
+        let mut k = p + 6;
+        while k < b.len() && matches!(b[k], b'"' | b'\'' | b'\\' | b' ' | b'\t') {
+            k += 1;
+        }
+        if b.get(k) != Some(&b':') {
             p += 6;
             continue;
         }
-        let k = skip(colon + 1);
+        k += 1;
+        while k < b.len() && matches!(b[k], b'"' | b'\'' | b'\\' | b' ' | b'\t') {
+            k += 1;
+        }
         // The header runs to the end of the line, or to the quote that closes it in JSON or a curl command.
         let end = b[k..].iter().position(|c| matches!(c, b'"' | b'\'' | b'\\')).map_or(b.len(), |i| k + i);
         let mut s = k;
