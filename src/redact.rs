@@ -337,7 +337,9 @@ fn mask_cookies(line: &str) -> (Cow<'_, str>, usize) {
         while s < end {
             let e = b[s..end].iter().position(|&c| c == b';').map_or(end, |i| s + i);
             if let Some(eq) = b[s..e].iter().position(|&c| c == b'=') {
-                if e > s + eq + 1 {
+                // A cookie's name is a token (RFC 6265): `"cookie": dict(size=(1, 2))` is code.
+                let token = |c: &u8| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~ ".contains(c);
+                if e > s + eq + 1 && b[s..s + eq].iter().all(token) {
                     ranges.push((s + eq + 1, e));
                 }
             }
@@ -1168,6 +1170,12 @@ mod tests {
                 "{input:?} -> {s:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_call_beside_the_word_cookie_is_code() {
+        let line = r#"    "cookie": dict(size=(0.6, 0.6, 0.15), hand=True),"#;
+        assert_eq!(redact(line).0, line);
     }
 
     #[test]

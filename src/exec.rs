@@ -1630,7 +1630,8 @@ fn snapshot(c: &Capture) -> (Vec<u8>, bool) {
 
 /// A child's output. UTF-8 (and UTF-16 with a BOM) as `decode`; a line that is not valid UTF-8
 /// came from a tool writing in the console's code page (`dir`, `tree`, localized errors), so it is
-/// decoded in that page instead of turning into U+FFFD. Valid UTF-8 lines are never re-read.
+/// decoded in that page instead of turning into U+FFFD. Valid UTF-8 lines are never re-read, and a
+/// line with other whole UTF-8 characters in it was only cut inside one (`cut -b`, `head -c`).
 pub(crate) fn decode_output(bytes: Vec<u8>) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return decode(&bytes);
@@ -1648,6 +1649,7 @@ pub(crate) fn decode_output(bytes: Vec<u8>) -> String {
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         match std::str::from_utf8(line) {
             Ok(s) => out.push_str(s),
+            Err(_) if line.utf8_chunks().any(|c| !c.valid().is_ascii()) => out.push_str(&String::from_utf8_lossy(line)),
             Err(_) => out.push_str(&std_handles::from_console_page(line)),
         }
     }
@@ -3720,6 +3722,8 @@ mod tests {
         if matches!(std_handles::oem_code_page(), 437 | 850 | 858) {
             assert!(s.ends_with("caf\u{e9}\n"), "{s:?}");
         }
+        // `cut -b1-8` of a box-drawing line: only the character it cut is lost.
+        assert_eq!(decode_output(b"\xe2\x94\x80\xe2\x94\x80\xe2\x94\n".to_vec()), "\u{2500}\u{2500}\u{fffd}\n");
     }
 
     #[cfg(windows)]
