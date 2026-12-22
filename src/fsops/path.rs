@@ -131,7 +131,7 @@ impl Root {
 
     /// Names the folder: without it the refusal does not say which one is the inside.
     fn outside(&self, what: String) -> FsError {
-        let w = self.cwd.to_string_lossy();
+        let w = self.cwd.to_string_lossy().replacen(r"\\?\UNC\", r"\\", 1);
         let w = w.strip_prefix(r"\\?\").unwrap_or(&w);
         FsError::new("FS_OUTSIDE_WORKSPACE", format!("{what} (workspace: {w})"))
     }

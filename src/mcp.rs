@@ -1130,7 +1130,6 @@ impl StepMeta {
 
 struct BatchCtx {
     parent_cancel: Option<Arc<AtomicBool>>,
-    suppress_cwd_note: bool,
 }
 
 #[derive(Clone)]
@@ -2084,8 +2083,10 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
         }
     }
     // Every step runs where the batch was judged, even if an `@cd` moves the default mid-batch.
+    let mut used_dir = false;
     for m in expanded.iter_mut().filter_map(Value::as_object_mut) {
         if ["cwd", "workdir"].iter().all(|k| m.get(*k).is_none_or(Value::is_null)) {
+            used_dir = true;
             m.insert("cwd".into(), Value::String(dir.to_string_lossy().into_owned()));
         }
     }
@@ -2110,7 +2111,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
     let exec_one = |item: &Value| -> BatchResult {
         let lbl = batch_item_label(item);
         let t0 = std::time::Instant::now();
-        let batch_ctx = BatchCtx { parent_cancel: parent_cancel.clone(), suppress_cwd_note: true };
+        let batch_ctx = BatchCtx { parent_cancel: parent_cancel.clone() };
         let (resp, meta) = run_call_inner(None, item, Some(&batch_ctx));
         let ms = t0.elapsed().as_millis() as u64;
         let text = resp
@@ -2170,7 +2171,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
 
     let skipped = results.iter().filter(|r| r.is_none()).count();
     let mut out = String::new();
-    if outer_no_cwd && !crate::fsops::default_is_quiet(dir) {
+    if outer_no_cwd && used_dir && !crate::fsops::default_is_quiet(dir) {
         out.push_str(&format!("[qx] no cwd given: ran in {}\n", dir.display()));
     }
     let mut items_j = Vec::with_capacity(total);
@@ -2367,10 +2368,10 @@ fn run_call(id: Option<Value>, args: &Value) -> Value {
 fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> (Value, StepMeta) {
     let mut note = None;
     let (mut reply, meta) = run_call_noting(id, args, batch, &mut note);
-    // Here, so no early return can forget it. A reply that already says it keeps its own.
+    // Here, so no early return can forget it. Only a command that ran has said it already.
     if let (Some(n), Some(Value::String(t))) = (note, reply.pointer_mut("/result/content/0/text")) {
         if !t.contains(&n) {
-            t.insert_str(0, &n);
+            t.insert_str(0, &n.replacen("ran in", "used", 1));
         }
     }
     (reply, meta)
@@ -2462,12 +2463,7 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
                 d
             }
             None => match crate::fsops::default_cwd() {
-                Ok(d) => {
-                    if crate::fsops::project().is_some() {
-                        *note = no_cwd_note(d.clone());
-                    }
-                    d.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."))
-                }
+                Ok(d) => d.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from(".")),
                 Err(msg) => return err(id, &msg),
             },
         };
@@ -2668,9 +2664,10 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
                     None => {
                         let saved = list_macro_names();
                         let extra = if saved.is_empty() { String::new() } else { format!("; saved: {}", saved.join(", ")) };
+                        let cd = if crate::fsops::project().is_some() { "" } else { "@cd, " };
                         return err(
                             id,
-                            &format!("unknown shortcut @{name} (built-in: @cd, @verify, @verify:fast, @test, @lint, @build, @check, @fmt, @status, @diff, @log, @hist, @hist:<q>, @show:<k>, @list, @drop:<name>{extra})"),
+                            &format!("unknown shortcut @{name} (built-in: {cd}@verify, @verify:fast, @test, @lint, @build, @check, @fmt, @status, @diff, @log, @hist, @hist:<q>, @show:<k>, @list, @drop:<name>{extra})"),
                         );
                     }
                 }
@@ -2775,7 +2772,7 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
         cwd.clone().or_else(|| std::env::current_dir().ok()).map(|d| (d, guard_cmd.to_string()))
     };
     // Said on every reply, a replay too, so history keeps it out of what it records.
-    let cwd_note = if cwd_text.is_none() && !batch.is_some_and(|b| b.suppress_cwd_note) {
+    let cwd_note = if cwd_text.is_none() && !inside_batch {
         no_cwd_note(cwd.clone())
     } else {
         None
@@ -4891,7 +4888,6 @@ mod tests {
             ("run", json!({"program": "qx-no-such-program", "args": []})),
             ("run", json!({"program": "pwd", "args": []})),
             ("run", json!({"cmds": ["pwd"]})),
-            ("run", json!({"cmds": []})),
             ("run", json!({})),
             ("run", json!({"program": "sleep", "args": ["1"], "background": true})),
             ("run", json!({"program": "sleep", "args": ["2"], "timeout_ms": 1000})),
@@ -4909,6 +4905,12 @@ mod tests {
                 let t = tool(name, args.clone()).1;
                 assert!(t.matches("no cwd given").count() == 1 && t.contains(&p.display().to_string()), "{args}: {t}");
             }
+        }
+        {
+            let _restore = in_project(&p);
+            let t = tool("run", json!({"cmds": [{"command": "pwd", "cwd": w.to_string_lossy()}]})).1;
+            assert!(t.contains("work_w") && !t.contains("no cwd given"), "nothing ran in the project: {t}");
+            assert!(tool("run", json!({"command": "@no-such-shortcut"})).1.starts_with("[qx] no cwd given: used "));
         }
         // Without a project only a command that ran says it, a job's first reply included.
         let _restore = Restore::set(Default::default());
@@ -4957,6 +4959,9 @@ mod tests {
             assert!(!bad, "{t}");
         }
         assert!(w.join("sub/sub.txt").exists() && w.join("top.txt").exists());
+        // The call names no folder either: the item starts at the default one.
+        let (bad, t) = tool("fs", json!({"ops": [{"path": "again.txt", "content": "x", "cwd": "sub"}]}));
+        assert!(!bad && w.join("sub/again.txt").exists(), "{t}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

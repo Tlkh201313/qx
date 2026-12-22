@@ -486,9 +486,11 @@ const MAX_BATCH_BYTES: usize = CLIENT_REPLY_BYTES - 9_000;
 fn batch_items(args: &Value, op: &str) -> Option<Result<Vec<Value>, FsError>> {
     let inherit = |item: &Value| -> Value {
         let mut m = item.as_object().cloned().unwrap_or_default();
-        // An item's own relative `cwd` starts at the call's.
-        if let (Some(own), Some(outer)) = (m.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()), args["cwd"].as_str()) {
-            m["cwd"] = json!(Path::new(outer).join(own).to_string_lossy());
+        // An item's own relative `cwd` starts at the folder of the call.
+        if let Some(own) = m.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+            if let Some(base) = args["cwd"].as_str().map(PathBuf::from).or_else(|| default_cwd().ok().flatten()) {
+                m["cwd"] = json!(base.join(own).to_string_lossy());
+            }
         }
         if let Some(outer) = args.as_object() {
             for (k, v) in outer {
