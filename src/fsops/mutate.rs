@@ -865,16 +865,19 @@ pub fn patch_cli(
 }
 
 pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
-    let raw = req_path(args)?;
     // `edits` is a batch on one file: applied in order to the text as the earlier ones left it, written
     // once, and all-or-nothing, so a model fixes five places in one round trip instead of five.
     let batch: Option<&Vec<Value>> = args.get("edits").and_then(Value::as_array).filter(|a| !a.is_empty());
     if batch.is_none() && args.get("edits").is_some_and(|v| !v.is_null()) {
         return Err(FsError::arg("edits must be a non-empty array of {old_string, new_string, replace_all?}"));
     }
+    if batch.is_some_and(|b| b.iter().any(|e| path_arg(e).is_some())) {
+        return Err(FsError::arg("edits all apply to the one outer path; for several files use ops: [{op:\"edit\", path, ...}, ...]"));
+    }
     if batch.is_some_and(|b| b.len() > 64) {
         return Err(FsError::arg("edits is capped at 64 per call"));
     }
+    let raw = req_path(args)?;
     let guard = lock_mutation();
     let path = root.resolve_existing(raw).map_err(|e| e.fb("edit"))?;
     root.check_mutable(&path).map_err(|e| e.fb("edit"))?;
@@ -1354,6 +1357,20 @@ mod tests {
         // Changes in two places: the lines between them count as replaced, so these are upper bounds (exact: 2 and 2).
         assert_eq!(line_delta(b"a\nb\nc\nd\ne\n", b"a\nB\nc\nD\ne\n"), (3, 3));
     }
+    #[test]
+    fn a_path_inside_edits_is_refused_instead_of_editing_the_outer_file() {
+        let dir = tmp("edits-path");
+        fs::write(dir.join("e1.txt"), "same\n").unwrap();
+        fs::write(dir.join("e2.txt"), "same\n").unwrap();
+        let edits = json!([{"path": "e2.txt", "old_string": "same", "new_string": "new"}]);
+        for args in [json!({"path": "e1.txt", "edits": edits}), json!({"edits": edits})] {
+            let r = invoke(&dir, "edit", args);
+            assert!(r.is_error && r.text.contains("use ops"), "{}", r.text);
+        }
+        assert_eq!(fs::read_to_string(dir.join("e1.txt")).unwrap(), "same\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_unchanged_write_or_edit_leaves_the_file_alone() {
         let dir = tmp("unchanged");

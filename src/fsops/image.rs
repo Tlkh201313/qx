@@ -653,12 +653,7 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
             raw_paths.len()
         )));
     }
-    let (sheet_edge, detail_diff) = parse_max_edge(args, 1440)?;
-    if args.get("crop").is_some_and(|v| !v.is_null()) || bool_arg(args, "diff_crop", false) || detail_diff {
-        return Err(FsError::arg(
-            "crop, diff_crop, and detail=\"diff\" apply to a single image path, not a multi-image contact sheet",
-        ));
-    }
+    let (sheet_edge, _) = parse_max_edge(args, 1440)?;
     let has_max_edge = args.get("max_edge").is_some_and(|v| !v.is_null());
     let sheet_w = sheet_edge.clamp(512, FULL_MAX_EDGE);
     let changed_only = bool_arg(args, "changed_only", false);
@@ -1165,15 +1160,15 @@ mod tests {
         let rn = invoke(&dir, "read", json!({ "path": "hi.png", "offset": null, "limit": null, "fresh": true }));
         assert!(!rn.is_error && rn.images.len() == 1, "{}", rn.text);
 
-        // Contact sheet rejects crop/diff_crop and respects small max_edge without height bloat.
+        // A crop of several images is one crop of each; a contact sheet respects a small max_edge.
         let file2 = dir.join("hi2.png");
         write_test_png(&file2, 390, 844, [30, 40, 50], None);
         let file3 = dir.join("hi3.png");
         write_test_png(&file3, 390, 844, [40, 50, 60], None);
         let file4 = dir.join("hi4.png");
         write_test_png(&file4, 390, 844, [50, 60, 70], None);
-        let bad = invoke(&dir, "image", json!({ "paths": ["hi.png", "hi2.png"], "crop": [0, 0, 50, 50] }));
-        assert!(bad.is_error, "contact sheet must reject crop");
+        let crops = invoke(&dir, "image", json!({ "paths": ["hi.png", "hi2.png"], "crop": [0, 0, 50, 50], "fresh": true }));
+        assert!(!crops.is_error && crops.images.len() == 2, "{}", crops.text);
         let small = invoke(&dir, "image", json!({ "paths": ["hi.png", "hi2.png", "hi3.png", "hi4.png"], "max_edge": 768, "fresh": true }));
         assert!(!small.is_error, "{}", small.text);
         assert!(small.structured["sent_height"].as_u64().unwrap() <= 768, "small max_edge must bound sheet height: {}", small.text);

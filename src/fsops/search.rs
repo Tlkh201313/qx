@@ -264,7 +264,8 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
         )
         .fb("grep"));
     }
-    let include = opt_str(args, "include");
+    // `glob` and `limit` are other grep tools' names for the same two options.
+    let include = opt_str(args, "include").or_else(|| opt_str(args, "glob"));
     if let Some(inc) = include {
         // A comma inside braces (`*.{ts,tsx}`) is one glob; only a top-level comma is a list.
         if split_top_level(inc).len() > 1 {
@@ -288,7 +289,7 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
         || include_patterns.as_ref().is_some_and(|ps| ps.iter().any(|p| names_skipped_dir(p) || names_ignored_dir(&root_path, p)));
     let max_matches = usize_arg(
         args,
-        "max_matches",
+        if args.get("max_matches").is_none_or(Value::is_null) { "limit" } else { "max_matches" },
         DEFAULT_GREP_MATCHES,
         1,
         MAX_GREP_MATCHES,
@@ -302,8 +303,10 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
     )?;
     // `context`, `-A`, `-B` and `-C` are grep and Claude Code's own names: models send them unprompted,
     // so they are honoured though the schema does not advertise them.
-    let ctx = |k: &str| {
+    let mut context_cut = false;
+    let mut ctx = |k: &str| {
         let n = args.get(k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
+        context_cut |= n.is_some_and(|v| v > MAX_GREP_CONTEXT as u64);
         n.map_or(0, |v| (v as usize).min(MAX_GREP_CONTEXT))
     };
     let c = ctx("context").max(ctx("-C"));
@@ -546,6 +549,9 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
         }
     } else {
         out.push('\n');
+    }
+    if context_cut {
+        out.push_str(&format!("[qx] context is capped at {MAX_GREP_CONTEXT} lines; read the file for more.\n"));
     }
     if literal_fallback {
         out.push_str("[qx] the pattern is not a valid regex; it was searched as plain text.\n");
@@ -2402,10 +2408,27 @@ mod tests {
         // After only, and `context` spelled out; never more than the cap.
         let t = g(json!({"-A": 1}));
         assert!(t.contains("5: hit 5\n6- l6\n7: hit 7\n8- l8\n--\n18: hit 18\n19- l19") && !t.contains("4- l4"), "{t}");
-        assert_eq!(g(json!({"context": 99})), g(json!({"context": MAX_GREP_CONTEXT})));
+        assert!(g(json!({"context": 99})).starts_with(g(json!({"context": MAX_GREP_CONTEXT})).trim_end()));
+        assert!(g(json!({"context": 99})).contains("context is capped at 60 lines"));
+        assert!(!g(json!({"context": MAX_GREP_CONTEXT})).contains("capped"));
         assert!(g(json!({"context": 99})).contains("12- l12\n13- l13"));
         // No context asked: exactly the old shape.
         assert!(!g(json!({})).contains("- l"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_searches_only_the_paths_glob_and_limit_it_was_given() {
+        let dir = tmp("grep-scope");
+        for f in ["a.md", "b.md", "c.rs"] {
+            fs::write(dir.join(f), format!("needle one {f}\nneedle two {f}\n")).unwrap();
+        }
+        let r = invoke(&dir, "grep", json!({"pattern": "needle", "paths": ["a.md", "b.md"]}));
+        assert!(r.text.contains("a.md") && r.text.contains("b.md") && !r.text.contains("c.rs"), "{}", r.text);
+        let r = invoke(&dir, "grep", json!({"pattern": "needle", "glob": "*.md"}));
+        assert!(r.text.contains("b.md") && !r.text.contains("c.rs") && !r.text.contains("ignored"), "{}", r.text);
+        let r = invoke(&dir, "grep", json!({"pattern": "needle", "path": "a.md", "limit": 1}));
+        assert!(r.text.contains("needle one") && !r.text.contains("needle two"), "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
     }
 
