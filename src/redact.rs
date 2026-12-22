@@ -1170,6 +1170,27 @@ mod tests {
         }
     }
 
+    /// No exemption for what looks like code (`"cookie": dict(size=(1, 2))`): a cookie jar prints the same way.
+    #[test]
+    fn a_cookie_is_masked_whatever_its_name_holds() {
+        for line in [
+            "Cookie: session[token]=q7Zk2mXw9",
+            "map[Accept:[*/*] Cookie:[sid=q7Zk2mXw9] Host:[x]]",
+            "Cookie: [JSESSIONID=q7Zk2mXw9; Path=/]",
+            "Set-Cookie:[sid=q7Zk2mXw9; Path=/]",
+            "cookie: {sid=q7Zk2mXw9}",
+            r#""cookie": "user[id]=q7Zk2mXw9; b=2""#,
+            r#""cookie": "f(x)=q7Zk2mXw9""#,
+            "Cookie: f(x)=q7Zk2mXw9",
+            "{'cookie': RequestsCookieJar(sid=q7Zk2mXw9)}",
+            r#""Cookie": Some(sid=q7Zk2mXw9)"#,
+            r#""set-cookie": HeaderValue(sid=q7Zk2mXw9; Path=/)"#,
+            r#""Cookie": dict(sid=q7Zk2mXw9)"#,
+        ] {
+            assert!(!redact(line).0.contains("q7Zk2mXw9"), "{line}");
+        }
+    }
+
     #[test]
     fn values_classed_as_code_do_not_make_the_scan_quadratic() {
         // Each `token:<` is judged "code", so none is masked and none skips the rest of the run.

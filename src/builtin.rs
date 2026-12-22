@@ -900,6 +900,22 @@ struct LsWalk {
     err: String,
 }
 
+/// Put the files or folders named on the line in the order `-t`, `-S` and `-r` ask for; without one they
+/// stay as typed. `key` gives an operand's name, time and size.
+fn sort_operands<T>(rows: &mut [T], opts: &LsOpts, key: impl Fn(&T) -> (&str, Option<SystemTime>, u64)) {
+    if opts.reverse || !matches!(opts.sort, LsSort::Name) {
+        rows.sort_by(|a, b| key(a).0.cmp(key(b).0));
+    }
+    match opts.sort {
+        LsSort::Name => {}
+        LsSort::Time => rows.sort_by_key(|r| std::cmp::Reverse(key(r).1)),
+        LsSort::Size => rows.sort_by_key(|r| std::cmp::Reverse(key(r).2)),
+    }
+    if opts.reverse {
+        rows.reverse();
+    }
+}
+
 fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut> {
     let mut opts = LsOpts {
         full,
@@ -964,6 +980,7 @@ fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut>
                 Err(e) => return Some(fail(format!("ls: {}: {e}", path.display()))),
             }
         }
+        sort_operands(&mut rows, &opts, |r| (r.0, r.3, r.2));
         let style = LongStyle::new(opts.full, rows.iter().map(|r| (r.2, r.3, r.1)));
         if opts.long && !rows.is_empty() {
             out.push_str(&style.header());
@@ -1005,17 +1022,19 @@ fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut>
     let multiple = paths.len() > 1;
     let mut err = String::new();
     let mut files: Vec<(&str, fs::Metadata)> = Vec::new();
-    let mut dirs: Vec<(&str, PathBuf)> = Vec::new();
+    let mut dirs: Vec<(&str, PathBuf, fs::Metadata)> = Vec::new();
     for p in paths {
         let path = path_of(cwd, p);
         match fs::metadata(&path) {
-            Ok(md) if md.is_dir() => dirs.push((p, path)),
+            Ok(md) if md.is_dir() => dirs.push((p, path, md)),
             Ok(md) => files.push((p, md)),
             Err(e) => {
                 let _ = writeln!(err, "ls: {}: {e}", path.display());
             }
         }
     }
+    sort_operands(&mut files, &opts, |(p, md)| (p, md.modified().ok(), md.len()));
+    sort_operands(&mut dirs, &opts, |(p, _, md)| (p, md.modified().ok(), md.len()));
     if opts.long && !files.is_empty() {
         let style = LongStyle::new(opts.full, files.iter().map(|(_, md)| (md.len(), md.modified().ok(), false)));
         out.push_str(&style.header());
@@ -1028,7 +1047,7 @@ fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut>
             out.push('\n');
         }
     }
-    for (p, path) in dirs {
+    for (p, path, _) in dirs {
         if multiple {
             if !out.is_empty() {
                 out.push('\n');
@@ -1986,6 +2005,11 @@ fn bre_to_regex(pat: &str) -> Option<String> {
                 }
                 out.push('^');
                 i += 1;
+                // Nothing to repeat yet: `^*` is a line that starts with a star.
+                if bytes.get(i) == Some(&b'*') {
+                    out.push_str("\\*");
+                    i += 1;
+                }
                 at_anchor_start = false;
             }
             '$' => {
@@ -2026,12 +2050,25 @@ fn ere_safe(pat: &str) -> bool {
                 i += 1 + next.len_utf8();
             }
             b'(' if bytes.get(i + 1) == Some(&b'?') => return false,
+            b'^' if matches!(bytes.get(i + 1), Some(b'*' | b'+' | b'?' | b'{')) => return false,
             b'*' | b'+' | b'?' | b'}' if bytes.get(i + 1) == Some(&b'?') => return false,
             b'{' if bytes.get(i + 1) == Some(&b',') => return false,
             _ => i += 1,
         }
     }
     true
+}
+
+/// Whether the match this pattern reports is the longest one, as POSIX wants. `regex` takes the first
+/// alternative that matches: `foo|foobar` finds `foo` in `foobar`. Plain words are fine unless an
+/// earlier one starts a later one; any other alternation is left to the real tool.
+fn alternation_is_longest(expr: &str) -> bool {
+    if !expr.contains('|') {
+        return true;
+    }
+    let words: Vec<String> = expr.split('|').map(str::to_lowercase).collect();
+    !words.iter().any(|w| needs_regex(w))
+        && !words.iter().enumerate().any(|(i, w)| words[i + 1..].iter().any(|later| later.len() > w.len() && later.starts_with(w)))
 }
 
 fn compile_grep_matcher(
@@ -2067,6 +2104,9 @@ fn compile_grep_matcher(
     } else {
         parts.into_iter().map(|p| format!("(?:{p})")).collect::<Vec<_>>().join("|")
     };
+    if only_matching && !alternation_is_longest(&joined) {
+        return None;
+    }
     let expr = if word_regexp {
         // `-w` matches whole words bounded by start/end or non-word chars (even for `-foo`/`foo-`).
         // Decline `-o` (capturing boundary chars would distort `-o`) and empty branches (`foo|`).
@@ -2669,6 +2709,9 @@ fn parse_one_sed_expr(script: &str, extended: bool) -> Option<SedExpr> {
     } else {
         bre_to_regex(&pat)?
     };
+    if !alternation_is_longest(&expr) {
+        return None;
+    }
     // An earlier expression can put `\n` into the line, and GNU `.` matches it.
     let re = regex::RegexBuilder::new(&expr)
         .size_limit(8 * 1024 * 1024)
@@ -2836,10 +2879,9 @@ fn translate_sed_replacement(raw: &str, delim: char, captures_len: usize) -> Opt
 fn apply_sed_subst(subst: &SedSubst<'_>, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for raw in text.split_inclusive('\n') {
-        let (mut line, has_nl) = match raw.strip_suffix('\n') {
-            Some(l) => (std::borrow::Cow::Borrowed(l), true),
-            None => (std::borrow::Cow::Borrowed(raw), false),
-        };
+        // The CR of a CRLF file belongs to the line's end: `s/x$/y/` matches before it, and it stays.
+        let end = ["\r\n", "\n"].into_iter().find(|e| raw.ends_with(e)).unwrap_or("");
+        let mut line = std::borrow::Cow::Borrowed(&raw[..raw.len() - end.len()]);
         for expr in &subst.exprs {
             let replaced = if expr.global {
                 expr.re.replace_all(&line, expr.replacement.as_str())
@@ -2851,9 +2893,7 @@ fn apply_sed_subst(subst: &SedSubst<'_>, text: &str) -> String {
             }
         }
         out.push_str(&line);
-        if has_nl {
-            out.push('\n');
-        }
+        out.push_str(end);
     }
     out
 }
@@ -4205,6 +4245,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ls_sorts_the_folders_named_on_the_line() {
+        let d = scratch("ls-operands");
+        let t0 = SystemTime::now() - Duration::from_secs(9_000);
+        for (i, n) in ["b_new", "a_old"].iter().enumerate() {
+            fs::create_dir_all(d.join(n)).unwrap();
+            let f = fs::File::create(d.join(n).join("f")).unwrap();
+            drop(f);
+            let dir = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(d.join(n)).unwrap()
+                }
+                #[cfg(not(windows))]
+                fs::File::open(d.join(n)).unwrap()
+            };
+            dir.set_modified(t0 - Duration::from_secs(1_000 * i as u64)).unwrap();
+        }
+        let ls = |args: &[&str]| run("ls", args, &d).unwrap().stdout;
+        assert_eq!(ls(&["-dt", "a_old", "b_new"]), "b_new\na_old\n");
+        assert_eq!(ls(&["-dtr", "a_old", "b_new"]), "a_old\nb_new\n");
+        assert_eq!(ls(&["-t", "a_old", "b_new"]), "b_new:\nf\n\na_old:\nf\n");
+        assert_eq!(ls(&["-r", "a_old", "b_new"]), "b_new:\nf\n\na_old:\nf\n");
+        assert_eq!(ls(&["-d", "b_new", "a_old"]), "b_new\na_old\n");
+        // Names compare as bytes, as in Git Bash.
+        fs::create_dir(d.join("Zed")).unwrap();
+        assert_eq!(ls(&["-dr", "Zed", "a_old", "b_new"]), "b_new\na_old\nZed\n");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn seq_keeps_its_last_value_and_realpath_accepts_a_new_file() {
         let lines = |a: &[&str]| {
             let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
@@ -4293,6 +4364,19 @@ mod tests {
 
         let args = vec!["-a".to_string(), ".".to_string()];
         assert!(cmd_ls(&args, Some(&d), false).unwrap().stdout.contains(".hidden"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ls_sorts_file_operands_by_size_and_in_reverse() {
+        let d = tmp("ls-sort-operands");
+        for (f, n) in [("a.log", 3), ("b.log", 1), ("c.log", 2)] {
+            fs::write(d.join(f), "x".repeat(n)).unwrap();
+        }
+        for (flag, want) in [("-S", "a.log\nc.log\nb.log\n"), ("-Sr", "b.log\nc.log\na.log\n"), ("-r", "c.log\nb.log\na.log\n")] {
+            let args = [flag, "b.log", "a.log", "c.log"].map(String::from);
+            assert_eq!(cmd_ls(&args, Some(&d), false).unwrap().stdout, want, "{flag}");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -5207,6 +5291,31 @@ mod tests {
         for case in declined {
             assert!(run("sed", &case, &d).is_none(), "built-in took {case:?}");
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sed_on_a_crlf_file_matches_the_end_of_a_line_and_keeps_its_ending() {
+        let d = scratch("sed-crlf");
+        fs::write(d.join("cr.txt"), "bar foo\r\nfoo bar\r\nfoo").unwrap();
+        assert_eq!(run("sed", &["s/foo$/X/", "cr.txt"], &d).unwrap().stdout, "bar X\r\nfoo bar\r\nX");
+        run("sed", &["-i", "s/$/;/", "cr.txt"], &d).unwrap();
+        assert_eq!(fs::read_to_string(d.join("cr.txt")).unwrap(), "bar foo;\r\nfoo bar;\r\nfoo;");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn patterns_posix_reads_another_way_go_to_the_real_tool() {
+        let d = scratch("posix-re");
+        fs::write(d.join("t.txt"), "* star\nfoobar\ncategory\n").unwrap();
+        // The longest alternative wins, not the first.
+        assert!(run("sed", &["-E", "s/foo|foobar/X/", "t.txt"], &d).is_none());
+        assert!(run("grep", &["-oE", "cat|category", "t.txt"], &d).is_none());
+        assert_eq!(run("grep", &["-oE", "foo|cat", "t.txt"], &d).unwrap().stdout, "foo\ncat\n");
+        assert_eq!(run("grep", &["-cE", "cat|category", "t.txt"], &d).unwrap().stdout, "1\n");
+        // `^*` is a star at the start of a line.
+        assert_eq!(run("grep", &["-c", "^*", "t.txt"], &d).unwrap().stdout, "1\n");
+        assert_eq!(run("sed", &["s/^* /- /", "t.txt"], &d).unwrap().stdout, "- star\nfoobar\ncategory\n");
         let _ = fs::remove_dir_all(&d);
     }
 
