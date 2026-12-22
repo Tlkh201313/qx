@@ -605,15 +605,22 @@ fn windows_arg(program: &str, arg: String) -> Option<String> {
     (!path.contains(':') && Path::new(&windows[..top]).exists()).then(|| format!("{option}{windows}"))
 }
 
-/// `stage`'s arguments as Bash would hand them to its program, `None` when only Bash can say.
-fn convert_paths(stage: &mut Stage, base_envs: &[(String, String)]) -> Option<()> {
+/// `stage`'s paths as Bash would hand them to its program, `None` when only Bash can say. Any line may
+/// start with `NAME=/c/x`, which is Bash's syntax; arguments are converted in a Bash line only.
+fn convert_paths(stage: &mut Stage, base_envs: &[(String, String)], dialect: Dialect) -> Option<()> {
     let program = &stage.program;
     if builtin::is_builtin(program) || resolve::git_tool(program).is_some_and(|exe| exec::msys_runtime(&exe)) {
         return Some(());
     }
-    // `NAME=/x` and `NAME=a:/x` are converted too; `http://h` is not a path.
-    if stage.envs.iter().any(|(_, v)| v.starts_with('/') || (v.contains(":/") && !v.contains("://"))) {
-        return None;
+    for (_, v) in &mut stage.envs {
+        if v.starts_with('/') {
+            *v = windows_arg(program, std::mem::take(v))?;
+        } else if v.match_indices(":/").any(|(i, _)| i != 1) && !v.contains("://") {
+            return None; // `src:/c/lib` is a list of paths, `C:/lib` is one path
+        }
+    }
+    if dialect != Dialect::Bash {
+        return Some(());
     }
     let is_set = |name| env_is_set(name, base_envs) || env_is_set(name, &stage.envs);
     if is_set("MSYS_NO_PATHCONV") {
@@ -916,9 +923,7 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
                 }
             }
             (stage.program, stage.args) = (program, args);
-            if bash_semantics {
-                convert_paths(&mut stage, base_envs)?;
-            }
+            convert_paths(&mut stage, base_envs, dialect)?;
             if !stage.io_supported(stage_idx + 1 == stage_count, stage_count, dialect) {
                 return None;
             }
@@ -1741,13 +1746,15 @@ mod tests {
             "x --out=/tmp/a",
             "x //c",
             "x /c/Windows:/c/Users",
-            "P=/c/Windows x a",
-            "P=a:/c/Windows x a",
+            "P=src:/c/Windows x a",
+            "P=/tmp x a",
             "echo a | jq /tmp/x",
         ] {
             assert_eq!(args_of(line, "bash"), None, "{line}");
         }
-        assert!(args_of("U=http://h x a", "bash").is_some());
+        for (line, want) in [("P=/c/Windows x a", "C:/Windows"), ("P=C:/a x a", "C:/a"), ("U=http://h x a", "http://h"), ("B=/api x a", "/api")] {
+            assert_eq!(parse_plan(line, "auto").unwrap().steps[0].stages[0].envs[0].1, want);
+        }
         // The first words of a PowerShell call are the shell's to expand; its script is not.
         let home = std::env::var("USERPROFILE").unwrap();
         assert_eq!(args_of(r#"powershell -File s.ps1 "$USERPROFILE" | tail -1"#, "auto").unwrap()[2], home);

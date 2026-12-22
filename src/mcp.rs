@@ -2787,7 +2787,8 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                                 Ok(s) => s,
                                 Err(msg) => return Ok((busy_outcome(msg), "busy")),
                             };
-                            exec::run_shell(c, &shell, &envs, &cwd, Some(hard)).map(|o| (o, "shell"))
+                            let shell = if bash_paths { "bash" } else { &shell };
+                            exec::run_shell(c, shell, &envs, &cwd, Some(hard)).map(|o| (o, "shell"))
                         }
                     }
                 }
