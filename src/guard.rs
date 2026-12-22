@@ -201,7 +201,17 @@ fn check_payload_kind(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool,
 /// Judge `line` as text for PowerShell (`powershell`) or for another/unknown shell.
 /// Non-PowerShell nested payloads (e.g. `cmd /c ...`) keep cmd.exe dual-reading enabled.
 fn check_payload(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool) -> Decision {
-    check_payload_kind(m, line, cwd, powershell, !powershell)
+    check_nested(m, line, cwd, powershell, !powershell)
+}
+
+/// Judge the script one shell hands to another. Written as `-c "… \$HOME …"`, the outer shell takes
+/// the `\` away and the inner one expands `$HOME`: judge both readings, deny wins.
+fn check_nested(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool, try_cmd_sq: bool) -> Decision {
+    let mut d = check_payload_kind(m, line, cwd, powershell, try_cmd_sq);
+    if line.contains("\\$") {
+        merge(&mut d, check_payload_kind(m, &line.replace("\\$", "$"), cwd, powershell, try_cmd_sq));
+    }
+    d
 }
 
 fn too_deep() -> Decision {
@@ -540,12 +550,12 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         }
         "cmd" => {
             if let Some(payload) = shell_payload(args) {
-                merge(&mut d, check_payload_kind(m, &payload, cwd, false, true));
+                merge(&mut d, check_nested(m, &payload, cwd, false, true));
             }
         }
         "bash" | "sh" | "zsh" | "dash" | "ksh" => {
             if let Some(payload) = shell_payload(args) {
-                merge(&mut d, check_payload_kind(m, &payload, cwd, false, false));
+                merge(&mut d, check_nested(m, &payload, cwd, false, false));
             }
         }
         "eval" => merge(&mut d, check_payload(m, &joined(), cwd, false)),
@@ -1514,6 +1524,11 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
         return finalize(m, too_deep());
     };
     let mut d = judge_line(m, command, cwd, true);
+    // Bash, and the argument parser of any program, take `\"` inside quotes for a quote: the script in
+    // `bash -c "rm -rf \"$HOME\""` is one word. Above, that word ends at the first `\"`.
+    if command.contains("\\\"") {
+        merge(&mut d, judge_line(m, &command.replace("\\\"", ESCAPED_QUOTE), cwd, true));
+    }
     // cmd.exe has no single quotes: `echo it's & rd /s /q C:\Windows` runs both commands, while a
     // POSIX or PowerShell parse sees one quoted string. Judge the line both ways when cmd.exe may
     // run it; deny wins. The same reading takes `&>` for a command separator.
@@ -1822,6 +1837,9 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
         // `try { A } catch { B }`, `if x (A) else (B)`: braces, and the parentheses of a cmd body,
         // end a command wherever a block starts or stops.
         let mut tokens = tokenize_with(&s, sq, true, literal);
+        for t in tokens.iter_mut().filter(|t| t.contains(ESCAPED_QUOTE)) {
+            *t = t.replace(ESCAPED_QUOTE, "\"");
+        }
         if paren_aware(&tokens) {
             tokens = split_parens(tokens);
         }
@@ -4265,6 +4283,8 @@ pub fn args_from_text(s: &str) -> Vec<String> {
 const LITERAL_DOLLAR: char = '\u{E000}';
 /// Stands for a quoted `-` that starts a word: PowerShell passes `'-WhatIf'` as a value, not a switch.
 const QUOTED_DASH: char = '\u{E001}';
+/// Stands for a `\"`, so that it splits no word; the words themselves get their `"` back.
+const ESCAPED_QUOTE: &str = "\u{E002}";
 /// Programs whose operands keep the `LITERAL_DOLLAR` mark.
 const DELETES: &[&str] = &["rm", "del", "erase", "rd", "rmdir", "remove-item", "ri"];
 
@@ -8369,6 +8389,31 @@ mod tests {
         assert!(!d.allowed(), "interleaved redirect before QX_GUARD=off must not bypass guard: {}", d.summary());
         let d = check_shell_mode_for(Mode::Safe, r"git status; rm foo,C:\Windows", true, Some(cwd));
         assert!(!d.allowed(), "PowerShell comma-list delete must be denied: {}", d.summary());
+    }
+
+    /// The outer shell reads `\$` as `$` and `\"` as `"`: judge the script the inner one gets.
+    #[test]
+    fn a_nested_script_is_judged_with_its_escapes_undone() {
+        for (line, want) in [
+            (r#"powershell -NoProfile -Command "Remove-Item -Recurse -Force $env:USERPROFILE""#, Level::Deny),
+            (r#"powershell -NoProfile -Command "Remove-Item -Recurse -Force \$env:USERPROFILE""#, Level::Deny),
+            (r#"bash -c "rm -rf \$HOME""#, Level::Deny),
+            (r#"bash -c "rm -rf \"\$HOME\"""#, Level::Deny),
+            (r#"bash -c "rm -rf \"$HOME\"""#, Level::Deny),
+            (r#"bash -c "rm -rf \"/c/Program Files\"""#, Level::Deny),
+            (r#"bash -c "cd /tmp && rm -rf \"/c/Windows\"""#, Level::Deny),
+            (r#"powershell -NoProfile -Command "Remove-Item -Recurse -Force \"C:\Program Files\"""#, Level::Deny),
+            (r#"cmd /c "rd /s /q \"C:\Program Files\"""#, Level::Deny),
+            (r#"git commit -m "never run \"rm -rf /\" here""#, Level::Allow),
+            (r#"echo "a \"b; c\" d" && ls "C:\my dir\" "C:\Windows\""#, Level::Allow),
+            (r#"powershell -NoProfile -Command "Get-Process | Where-Object { \$_.Name -eq 'x' }""#, Level::Allow),
+            (r#"bash -c "echo \$HOME""#, Level::Allow),
+        ] {
+            for shell in ["auto", "bash"] {
+                let d = check_shell(line, shell, None);
+                assert_eq!(d.level, want, "{shell}: {line}: {}", d.summary());
+            }
+        }
     }
 
     #[test]
