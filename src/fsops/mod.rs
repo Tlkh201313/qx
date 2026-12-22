@@ -170,77 +170,129 @@ impl FsError {
     }
 }
 
-/// The directory a call that omits `cwd` runs in, for `run` and `fs` alike. dsh gives the server no
-/// workspace of its own, so it is the last `cwd` a call named, and the reply says which it used.
-/// `@cd` pins it: a call's own `cwd` then applies to that call only. The reply still names the
-/// folder: subagents share this server, so one's `@cd` moves the others' default too.
-struct DefaultCwd {
-    dir: Option<PathBuf>,
-    pinned: bool,
+/// What decides the folder of a call without `cwd`, for `run` and `fs` alike: `pin` or `project` (never
+/// both: `@cd` is refused under a project), else `last`, else the server's own folder. A pinned or project folder that is gone is an
+/// error. The reply names the folder unless `default_is_quiet`: subagents share this server.
+#[derive(Default)]
+pub(crate) struct DefaultCwd {
+    /// `@cd`.
+    pub(crate) pin: Option<PathBuf>,
+    /// The folder the client gave; set at `initialize`.
+    pub(crate) project: Option<PathBuf>,
+    /// The last `cwd` a call named. dsh gives no workspace, so there this is the default.
+    pub(crate) last: Option<PathBuf>,
+    /// Some call named a folder other than the project. Never reset: that caller may still be there.
+    pub(crate) strayed: bool,
 }
 
-static DEFAULT_CWD: Mutex<DefaultCwd> = Mutex::new(DefaultCwd { dir: None, pinned: false });
+// Per thread in tests: they run in parallel and would set `strayed` for each other.
+#[cfg(test)]
+thread_local! {
+    /// A worker thread takes over its caller's state.
+    pub(crate) static TEST_DEFAULT: std::cell::RefCell<std::sync::Arc<Mutex<DefaultCwd>>> = Default::default();
+}
+
+fn with_default<T>(f: impl FnOnce(&mut DefaultCwd) -> T) -> T {
+    #[cfg(test)]
+    let state = TEST_DEFAULT.with_borrow(Clone::clone);
+    #[cfg(not(test))]
+    static STATE: Mutex<DefaultCwd> = Mutex::new(DefaultCwd { pin: None, project: None, last: None, strayed: false });
+    #[cfg(not(test))]
+    let state = &STATE;
+    let mut d = state.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut d)
+}
+
+/// The project folder, only for Claude Code and only when `CLAUDE_PROJECT_DIR` is the folder the
+/// server was started in: a command run from a session inherits the variable, so alone it can name
+/// an outer project.
+pub(crate) fn project_folder(client: crate::client::Client, env: Option<&str>, start: Option<&Path>) -> Option<PathBuf> {
+    let env = Path::new(env.filter(|_| client == crate::client::Client::ClaudeCode)?);
+    let start = start?;
+    // Compared resolved: a junction or a short name is the same folder.
+    let same = env.is_absolute() && std::fs::canonicalize(env).ok()? == std::fs::canonicalize(start).ok()?;
+    (same && start.is_dir()).then(|| start.to_path_buf())
+}
+
+pub(crate) fn set_project(dir: Option<PathBuf>) {
+    with_default(|d| d.project = dir);
+}
+
+pub(crate) fn project() -> Option<PathBuf> {
+    with_default(|d| d.project.clone())
+}
+
+/// Whether running in `dir` without being told needs no note: it is the project folder, no other folder
+/// was named, and there is no linked worktree an agent could be working in.
+pub(crate) fn default_is_quiet(dir: &Path) -> bool {
+    let project = with_default(|d| d.project.clone().filter(|_| !d.strayed));
+    if project.is_none_or(|p| norm_dir_key(&p) != norm_dir_key(dir)) {
+        return false;
+    }
+    // A `.git` file is itself a linked worktree (or a submodule). Looked up each time: one can appear.
+    let git = dir.ancestors().map(|a| a.join(".git")).find_map(|g| g.metadata().ok().map(|m| (g, m)));
+    !git.is_some_and(|(g, m)| m.is_file() || g.join("worktrees").exists())
+}
 
 #[cfg(test)]
 pub(crate) fn last_cwd() -> Option<PathBuf> {
-    DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner()).dir.clone()
+    with_default(|d| d.last.clone())
+}
+
+/// A call named `dir` as its own `cwd` without moving the default.
+pub(crate) fn stray(dir: &Path) {
+    with_default(|d| {
+        if d.project.as_ref().is_some_and(|p| norm_dir_key(p) != norm_dir_key(dir)) {
+            d.strayed = true;
+        }
+    });
 }
 
 pub(crate) fn note_cwd(dir: &Path) {
-    {
-        let mut d = DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner());
-        if !d.pinned {
-            d.dir = Some(dir.to_path_buf());
-        }
-    }
+    stray(dir);
+    with_default(|d| d.last = Some(dir.to_path_buf()));
     #[cfg(not(test))]
     prime(dir);
 }
 
 /// `@cd`: pin the default `cwd`.
 pub(crate) fn pin_cwd(dir: &Path) {
-    *DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner()) = DefaultCwd { dir: Some(dir.to_path_buf()), pinned: true };
+    with_default(|d| d.pin = Some(dir.to_path_buf()));
     #[cfg(not(test))]
     prime(dir);
 }
 
-/// The folder a call that omits `cwd` runs in, if any. A pinned folder that is gone is an error:
-/// running anywhere else would move the call without a word.
+/// The folder a call that omits `cwd` runs in, if any. Running anywhere else than a gone pinned or
+/// project folder would move the call without a word.
 pub(crate) fn default_cwd() -> Result<Option<PathBuf>, String> {
-    let d = DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner());
-    match &d.dir {
+    with_default(|d| match d.pin.as_ref().or(d.project.as_ref()) {
         Some(p) if p.is_dir() => Ok(Some(p.clone())),
-        Some(p) if d.pinned => Err(format!("the folder `@cd` pinned is gone: {}; `@cd` to another", p.display())),
-        _ => Ok(None),
-    }
+        Some(p) if d.pin.is_some() => Err(format!("the folder `@cd` pinned is gone: {}; `@cd` to another", p.display())),
+        Some(p) => Err(format!("the project folder is gone: {}; pass `cwd`", p.display())),
+        None => Ok(d.last.clone().filter(|p| p.is_dir())),
+    })
 }
 
 /// A call's own `cwd`, made absolute. A relative one resolves against the folder `@cd` pinned, as a
 /// shell resolves it after `cd`, else against qx's own directory.
 pub(crate) fn call_cwd(text: &str) -> PathBuf {
     let p = Path::new(text);
-    let base = {
-        let d = DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner());
-        d.dir.clone().filter(|_| d.pinned)
-    };
-    let p = match base {
+    let p = match with_default(|d| d.pin.clone()) {
         Some(b) if p.is_relative() => b.join(p),
         _ => p.to_path_buf(),
     };
     std::path::absolute(&p).unwrap_or(p)
 }
 
-/// Tests share one server process: put the default back the way a test found it.
+/// Tests put the default back the way they found it.
 #[cfg(test)]
-pub(crate) fn swap_default_cwd(dir: Option<PathBuf>, pinned: bool) -> (Option<PathBuf>, bool) {
-    let mut d = DEFAULT_CWD.lock().unwrap_or_else(|e| e.into_inner());
-    let old = std::mem::replace(&mut *d, DefaultCwd { dir, pinned });
-    (old.dir, old.pinned)
+pub(crate) fn swap_default_cwd(new: DefaultCwd) -> DefaultCwd {
+    with_default(|d| std::mem::replace(d, new))
 }
 
 /// The `op` named, or the only one the arguments can mean. Models drop `op` from `{paths}`,
-/// `{path, edits}` and the like; the call would otherwise fail and be sent again. `pattern`
-/// alone (or with `path`) is still glob or grep unless a grep-only or glob-only key pins it.
+/// `{path, edits}` and the like; the call would otherwise fail and be sent again. A grep-only or
+/// glob-only key pins what a `pattern` means; without one its shape does.
 pub(crate) fn op_of(args: &Value) -> String {
     const GREP_ONLY: &[&str] = &["include", "literal", "max_matches", "context", "-C", "-A", "-B"];
     let has = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
@@ -254,7 +306,11 @@ pub(crate) fn op_of(args: &Value) -> String {
             } else if has("max_results") {
                 "glob".into()
             } else {
-                String::new()
+                match args["pattern"].as_str() {
+                    Some(p) if glob_shaped(p) => "glob".into(),
+                    Some(_) => "grep".into(),
+                    None => String::new(),
+                }
             }
         }
         None if ["detail", "max_edge", "crop", "diff_crop", "changed_only"].iter().any(|k| has(k)) => "image".into(),
@@ -268,6 +324,18 @@ pub(crate) fn op_of(args: &Value) -> String {
         None if has("paths") || has("path") || has("file_path") => "read".into(),
         None => String::new(),
     }
+}
+
+/// A file glob rather than a regex: a `*` that does not repeat a `.` or a class, and no regex-only
+/// character or space.
+fn glob_shaped(p: &str) -> bool {
+    let mut prev = None;
+    let star = p.chars().any(|c| {
+        let glob = c == '*' && !matches!(prev, Some('.' | ']'));
+        prev = Some(c);
+        glob
+    });
+    star && !p.contains(|c: char| c.is_whitespace() || r"\()|^$+".contains(c))
 }
 
 /// `globs` as one glob with braces. A comma or a brace without its partner, which would split it wrongly,
@@ -335,7 +403,7 @@ pub fn call(args: &Value) -> Reply {
     let args = &*one_spelling(args);
     // Read before the work, so the note names the folder the call started from.
     let defaulted = matches!(args.get("cwd"), None | Some(Value::Null))
-        .then(|| default_cwd().ok().flatten().or_else(|| std::env::current_dir().ok()))
+        .then(|| default_cwd().map(|d| d.or_else(|| std::env::current_dir().ok())).ok().flatten())
         .flatten();
     let op = op_of(args);
     let mut reply = match batch_items(args, &op) {
@@ -366,7 +434,15 @@ pub fn call(args: &Value) -> Reply {
     if !filters && args.get("include").is_some_and(|v| !v.is_null()) {
         reply.text.push_str(&format!("\n[qx] `{op}` does not read: include"));
     }
-    if let Some(d) = defaulted.filter(|_| !reply.is_error) {
+    // A guessed op that found nothing may have been the wrong guess.
+    let guessed = args.get("op").and_then(Value::as_str).is_none_or(str::is_empty);
+    if guessed && matches!(op.as_str(), "grep" | "glob") && !reply.is_error && reply.structured["count"] == 0 {
+        let other = if op == "grep" { "glob" } else { "grep" };
+        reply.text.push_str(&format!("\n[qx] no `op` given: ran {op}; send `op` to run {other}"));
+    }
+    // With a project an error names the folder too: a wrong folder is one way to get it.
+    let noted = !reply.is_error || project().is_some();
+    if let Some(d) = defaulted.filter(|d| noted && !default_is_quiet(d)) {
         reply.text.push_str(&format!("\n[qx] no cwd given: used {}", d.display()));
     }
     if let Value::Object(map) = &mut reply.structured {
@@ -410,9 +486,13 @@ const MAX_BATCH_BYTES: usize = CLIENT_REPLY_BYTES - 9_000;
 fn batch_items(args: &Value, op: &str) -> Option<Result<Vec<Value>, FsError>> {
     let inherit = |item: &Value| -> Value {
         let mut m = item.as_object().cloned().unwrap_or_default();
+        // An item's own relative `cwd` starts at the call's.
+        if let (Some(own), Some(outer)) = (m.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()), args["cwd"].as_str()) {
+            m["cwd"] = json!(Path::new(outer).join(own).to_string_lossy());
+        }
         if let Some(outer) = args.as_object() {
             for (k, v) in outer {
-                if !matches!(k.as_str(), "ops" | "paths" | "op" | "path" | "file_path") && !m.contains_key(k) {
+                if !matches!(k.as_str(), "ops" | "paths" | "op" | "path" | "file_path") && m.get(k).is_none_or(Value::is_null) {
                     m.insert(k.clone(), v.clone());
                 }
             }
@@ -911,6 +991,45 @@ mod tests {
     }
 
     #[test]
+    fn the_project_folder_needs_claude_code_and_two_agreeing_signals() {
+        use crate::client::Client;
+        let d = tmp("project-folder");
+        fs::create_dir_all(d.join("sub")).unwrap();
+        let s = d.to_str().unwrap();
+        let get = |c, env: Option<&str>| project_folder(c, env, Some(&d));
+        assert_eq!(get(Client::ClaudeCode, Some(s)), Some(d.clone()));
+        if cfg!(windows) {
+            let other = s.replace('\\', "/").to_uppercase();
+            assert_eq!(get(Client::ClaudeCode, Some(&other)), Some(d.clone()));
+        }
+        let (child, parent, gone) = (d.join("sub"), d.parent().unwrap(), d.join("gone"));
+        for env in [None, Some(""), Some("sub"), gone.to_str(), parent.to_str(), child.to_str()] {
+            assert_eq!(get(Client::ClaudeCode, env), None, "{env:?}");
+        }
+        assert_eq!(project_folder(Client::ClaudeCode, gone.to_str(), Some(&gone)), None);
+        // The same folder by another spelling; the answer is the one the server was started in.
+        let dotted = format!("{s}{}.", std::path::MAIN_SEPARATOR);
+        assert_eq!(get(Client::ClaudeCode, Some(&dotted)), Some(d.clone()));
+        if cfg!(windows) {
+            let link = d.with_extension("link");
+            let _ = fs::remove_dir(&link);
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&d).output();
+            if made.is_ok_and(|o| o.status.success()) {
+                assert_eq!(get(Client::ClaudeCode, link.to_str()), Some(d.clone()));
+                assert_eq!(project_folder(Client::ClaudeCode, Some(s), Some(&link)), Some(link.clone()));
+                let _ = fs::remove_dir(&link);
+            } else {
+                println!("skip: cannot create a junction here");
+            }
+        }
+        assert_eq!(project_folder(Client::ClaudeCode, Some(s), None), None);
+        for c in [Client::Codex, Client::Dsh, Client::Generic] {
+            assert_eq!(get(c, Some(s)), None, "{c:?}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_missing_op_is_inferred_only_when_the_arguments_mean_one_thing() {
         let dir = tmp("op-infer");
         fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
@@ -922,9 +1041,9 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n2\n");
         let r = call(&json!({"cwd": cwd, "ops": [{"path": "a.txt"}, {"path": "b.txt", "content": "x"}]}));
         assert!(r.text.contains("1: one") && fs::read_to_string(dir.join("b.txt")).unwrap() == "x", "{}", r.text);
-        // A pattern is glob or grep: still an error.
+        // A lone pattern shaped like a glob lists files.
         let r = call(&json!({"cwd": cwd, "pattern": "*.txt"}));
-        assert!(r.is_error && r.text.contains("op must be one of"), "{}", r.text);
+        assert!(!r.is_error && r.text.contains("a.txt") && !r.text.contains("1: one"), "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -937,7 +1056,7 @@ mod tests {
         let cwd = dir.to_string_lossy();
         for path in ["a.txt", "sub"] {
             let r = call(&json!({"cwd": cwd, "pattern": "two", "path": path}));
-            assert!(r.is_error && r.text.contains("op must be one of"), "{path}: {}", r.text);
+            assert!(!r.is_error && r.text.contains("two") && !r.text.contains("1: one"), "{path}: {}", r.text);
         }
         let r = call(&json!({"cwd": cwd, "pattern": "two", "path": "a.txt", "include": "*.txt"}));
         assert!(!r.is_error && r.text.contains("two") && !r.text.contains("1: one"), "{}", r.text);
@@ -965,7 +1084,42 @@ mod tests {
         assert_eq!(op_of(&json!({"pattern": "x", "include": "*.rs"})), "grep");
         assert_eq!(op_of(&json!({"pattern": "*.rs", "max_results": 10})), "glob");
         assert_eq!(op_of(&json!({"path": "a.txt"})), "read");
-        assert_eq!(op_of(&json!({"pattern": "x", "path": "a.txt"})), "");
+        assert_eq!(op_of(&json!({"pattern": "x", "path": "a.txt"})), "grep");
+        assert_eq!(op_of(&json!({"pattern": 1})), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lone_pattern_is_grep_unless_shaped_like_a_glob_and_an_empty_result_says_which_ran() {
+        for glob in ["*.rs", "src/**/*.ts", "*.{ts,tsx}", "**/.*", "src/**/*.rs"] {
+            assert_eq!(op_of(&json!({"pattern": glob})), "glob", "{glob}");
+            assert_eq!(op_of(&json!({"pattern": glob, "op": ""})), "glob", "{glob}");
+        }
+        for grep in ["foo.*bar", r"fn \w+", "Cargo.toml", "vite.config.*", "[a-z]*", "a b*", r"\d*", "(ab)*", "a|b*", "^a*", "a*$", "ab*+"] {
+            assert_eq!(op_of(&json!({"pattern": grep})), "grep", "{grep}");
+        }
+        let dir = tmp("lone-pattern");
+        fs::create_dir_all(dir.join("src/deep")).unwrap();
+        fs::write(dir.join("src/deep/a.rs"), "fn foo_then_bar() {}\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        let run = |extra: Value| {
+            let mut args = extra;
+            args["cwd"] = json!(cwd);
+            call(&args)
+        };
+        for (pattern, hit) in [("foo.*bar", "foo_then_bar"), (r"fn \w+", "foo_then_bar"), ("src/**/*.rs", "a.rs")] {
+            let r = run(json!({"pattern": pattern}));
+            assert!(!r.is_error && r.text.contains(hit) && !r.text.contains("no `op` given"), "{pattern}: {}", r.text);
+        }
+        let r = run(json!({"pattern": "zzz"}));
+        assert!(r.text.contains("\n[qx] no `op` given: ran grep; send `op` to run glob"), "{}", r.text);
+        let r = run(json!({"pattern": "*.nope", "op": ""}));
+        assert!(r.text.contains("\n[qx] no `op` given: ran glob; send `op` to run grep"), "{}", r.text);
+        // A named op needs no telling, and a batch counts items, not hits.
+        for args in [json!({"op": "grep", "pattern": "zzz"}), json!({"pattern": "zzz", "paths": ["src"]})] {
+            let r = run(args);
+            assert!(!r.text.contains("no `op` given"), "{}", r.text);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

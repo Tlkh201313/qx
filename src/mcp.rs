@@ -457,6 +457,12 @@ fn handle(req: &Value) -> Option<Value> {
                 req.pointer("/params/clientInfo/name").and_then(Value::as_str),
                 |k| std::env::var(k).ok(),
             ));
+            // Once, before the instructions and the tool list that name it.
+            crate::fsops::set_project(crate::fsops::project_folder(
+                client::current(),
+                std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref(),
+                std::env::current_dir().ok().as_deref(),
+            ));
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -464,7 +470,7 @@ fn handle(req: &Value) -> Option<Value> {
                     "protocolVersion": ver,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "qx", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": client::current().instructions()
+                    "instructions": client::current().instructions(crate::fsops::project().as_deref())
                 }
             }))
         }
@@ -567,14 +573,21 @@ fn fit_schema(schema: &mut Value, c: Client) {
     }
 }
 
+const PROJECT_CWD_TEXT: &str = "Working dir. Leave out for the project folder; pass it on every call for any other.";
+
 fn run_schema() -> Value {
     let c = client::current();
+    let (cwd_text, cd) = match crate::fsops::project() {
+        Some(_) => (PROJECT_CWD_TEXT, ""),
+        None => ("Working dir.", "`@cd <dir>` (default `cwd`; relative fs writes still need one), "),
+    };
     let mut schema = json!({
         "name": "run",
         "title": "qx run",
         "description": format!(
-            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains run in-process. Scripts: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]. Shortcuts: `@cd <dir>` (default `cwd`; relative fs writes still need one), `@verify`/`@verify:fast`/`@test`/`@lint`/`@build`/`@check`/`@fmt`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists, with its `cwd`), `cmds:[..]` (`parallel:true`). Output compacted/redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
+            "Fast local command runner (replaces {}). `program`+`args` execs directly; `command` runs shell (auto PowerShell/Bash/cmd). Built-ins (ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which) and pipes/chains run in-process. Scripts: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]. Shortcuts: {}`@verify`/`@verify:fast`/`@test`/`@lint`/`@build`/`@check`/`@fmt`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists, with its `cwd`), `cmds:[..]` (`parallel:true`). Output compacted/redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
             c.native(Native::Shell),
+            cd,
             human(Duration::from_millis(soft_ms()))
         ),
         "inputSchema": {
@@ -584,7 +597,7 @@ fn run_schema() -> Value {
                 "args": { "type": "array", "items": { "type": "string" }, "description": "Arg array (strings)." },
                 "command": { "type": "string", "description": "Shell line (pipes/chains)." },
                 "shell": { "type": "string", "enum": ["auto", "cmd", "bash", "powershell"], "default": "auto" },
-                "cwd": { "type": "string", "description": "Working dir." },
+                "cwd": { "type": "string", "description": cwd_text },
                 "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra env vars." },
                 "timeout_ms": { "type": "integer", "default": 120000, "description": "Wait ms before job (1000..3600000)." },
                 "kill_on_timeout": { "type": "boolean", "description": "Kill at timeout instead of job." },
@@ -634,16 +647,20 @@ fn run_schema() -> Value {
 
 fn fs_schema() -> Value {
     let c = client::current();
+    let (cwd_text, pass_cwd) = match crate::fsops::project() {
+        Some(_) => (PROJECT_CWD_TEXT, ""),
+        None => ("Working dir (defaults to last).", " Pass `cwd`."),
+    };
     let mut schema = json!({
         "name": "fs",
         "title": "qx fs",
-        "description": format!("In-process workspace files & images (replaces {}). ops: read", c.natives(&[Native::Read, Native::Write, Native::Edit, Native::Glob, Native::Grep])) + " (files/dirs/images, `symbol` slice, unchanged stub), image (unchanged/pixel-identical stub=0 tok, 1024px default, `paths` 2..9 tight contact sheet, `diff_crop`/`crop`/`detail=full`), write (prior read to overwrite), edit (unique `old_string` or `symbol`), glob, grep (regex), list, stat, outline, orient, symbols, refs, diff_symbols, context (byte-budgeted bundle), impact (transitive callers + tests), history. Batch via `ops:[..]` (max 32), `paths:[..]`, `edits:[..]`. Pass `cwd`.",
+        "description": format!("In-process workspace files & images (replaces {}). ops: read", c.natives(&[Native::Read, Native::Write, Native::Edit, Native::Glob, Native::Grep])) + " (files/dirs/images, `symbol` slice, unchanged stub), image (unchanged/pixel-identical stub=0 tok, 1024px default, `paths` 2..9 tight contact sheet, `diff_crop`/`crop`/`detail=full`), write (prior read to overwrite), edit (unique `old_string` or `symbol`), glob, grep (regex), list, stat, outline, orient, symbols, refs, diff_symbols, context (byte-budgeted bundle), impact (transitive callers + tests), history. Batch via `ops:[..]` (max 32), `paths:[..]`, `edits:[..]`." + pass_cwd,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "op": { "type": "string", "enum": ["read", "image", "write", "edit", "glob", "grep", "list", "stat", "outline", "orient", "symbols", "refs", "diff_symbols", "context", "impact", "history"] },
-                "cwd": { "type": "string", "description": "Working dir (defaults to last)." },
-                "path": { "type": "string", "description": "File or dir (default '.')." },
+                "op": { "type": "string", "enum": ["read", "image", "write", "edit", "glob", "grep", "list", "stat", "outline", "orient", "symbols", "refs", "diff_symbols", "context", "impact", "history"], "description": "Default read; a lone `pattern` is grep, or glob when shaped like `**/*.rs`." },
+                "cwd": { "type": "string", "description": cwd_text },
+                "path": { "type": "string", "description": "File or dir (default '.'); `f:10-40` or `f:10` reads those lines." },
                 "content": { "type": "string" },
                 "old_string": { "type": "string" },
                 "new_string": { "type": "string" },
@@ -1140,7 +1157,7 @@ fn cd_arg(cmdline: &str) -> Option<&str> {
 
 /// `@cd`'s argument as an existing absolute folder: one literal path, `~` for the home folder, `/c/x`
 /// for `C:\x` on Windows. A relative path resolves against `base`, which is `None` only when the
-/// folder `@cd` pinned is gone.
+/// default folder is gone.
 fn resolve_cd_arg(raw: &str, base: Option<&Path>) -> Result<PathBuf, String> {
     if raw.contains(['$', '%', '\0', '\n', '\r']) {
         return Err("@cd takes one literal folder path (no $VAR or %VAR%)".into());
@@ -1168,7 +1185,7 @@ fn resolve_cd_arg(raw: &str, base: Option<&Path>) -> Result<PathBuf, String> {
     let p = match base {
         _ if p.is_absolute() => p,
         Some(base) => base.join(p),
-        None => return Err("@cd: the folder it pinned is gone; give an absolute path".into()),
+        None => return Err("@cd: the default folder is gone; give an absolute path".into()),
     };
     let p = std::path::absolute(&p).unwrap_or(p);
     if !p.is_dir() {
@@ -1680,7 +1697,8 @@ fn filter_verify_steps(verb: &str, plan: &crate::fsops::VerifyPlan) -> Option<Ve
 fn list_macros_reply(id: Option<Value>, dir: &Path) -> Value {
     let plan = crate::fsops::detect_verify_plan(dir, false);
     let mut out = String::from("built-in git verbs: @status, @diff, @log (accept extra args)\n");
-    out.push_str("session/memory verbs: @cd <dir>, @hist, @hist:<query>, @show:<key>\n");
+    let cd = if crate::fsops::project().is_some() { "" } else { "@cd <dir>, " };
+    out.push_str(&format!("session/memory verbs: {cd}@hist, @hist:<query>, @show:<key>\n"));
     let path = macros_path();
     let saved = {
         let mut g = macro_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -2042,12 +2060,27 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
     };
     let mut expanded: Vec<Value> = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
-        match expand_item_to_args(item, outer, dir) {
+        // An item's own relative `cwd` starts at the batch's folder. Before the call's keys are inherited.
+        let mut item = item.clone();
+        for k in ["cwd", "workdir"] {
+            if let Some(c) = item.get(k).and_then(Value::as_str).filter(|c| !c.is_empty()) {
+                if let Ok(p) = std::path::absolute(dir.join(c)) {
+                    item[k] = json!(p.to_string_lossy());
+                }
+            }
+        }
+        match expand_item_to_args(&item, outer, dir) {
             Ok(mut xs) => expanded.append(&mut xs),
             Err(e) => return (tool_text(id, &format!("cmds[{i}]: {e}"), true), StepMeta::exit(1)),
         }
         if expanded.len() > MAX_BATCH_CMDS {
             return (tool_text(id, &format!("expanded `cmds` exceeds {MAX_BATCH_CMDS} steps"), true), StepMeta::exit(1));
+        }
+    }
+    // An item's own folder does not move the default, but it shows some agent works there.
+    for m in &expanded {
+        if let Some(cwd) = ["cwd", "workdir"].iter().find_map(|k| m[*k].as_str()) {
+            crate::fsops::stray(&crate::fsops::call_cwd(cwd));
         }
     }
     // Every step runs where the batch was judged, even if an `@cd` moves the default mid-batch.
@@ -2137,7 +2170,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
 
     let skipped = results.iter().filter(|r| r.is_none()).count();
     let mut out = String::new();
-    if outer_no_cwd {
+    if outer_no_cwd && !crate::fsops::default_is_quiet(dir) {
         out.push_str(&format!("[qx] no cwd given: ran in {}\n", dir.display()));
     }
     let mut items_j = Vec::with_capacity(total);
@@ -2256,9 +2289,13 @@ fn cancellable<T: Send + 'static>(call: &Inflight, work: impl FnOnce() -> T + Se
     let (tx, rx) = std::sync::mpsc::channel();
     let done = Arc::new(AtomicBool::new(false));
     let stray = Stray(done.clone());
+    #[cfg(test)]
+    let default = crate::fsops::TEST_DEFAULT.with_borrow(Clone::clone);
     std::thread::Builder::new()
         .name("qx-fs".into())
         .spawn(move || {
+            #[cfg(test)]
+            crate::fsops::TEST_DEFAULT.set(default);
             let _stray = stray;
             let _ = tx.send(work());
         })
@@ -2328,6 +2365,27 @@ fn run_call(id: Option<Value>, args: &Value) -> Value {
 }
 
 fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> (Value, StepMeta) {
+    let mut note = None;
+    let (mut reply, meta) = run_call_noting(id, args, batch, &mut note);
+    // Here, so no early return can forget it. A reply that already says it keeps its own.
+    if let (Some(n), Some(Value::String(t))) = (note, reply.pointer_mut("/result/content/0/text")) {
+        if !t.contains(&n) {
+            t.insert_str(0, &n);
+        }
+    }
+    (reply, meta)
+}
+
+/// The note a call without `cwd` carries, unless running in `dir` needs none.
+fn no_cwd_note(dir: Option<PathBuf>) -> Option<String> {
+    dir.or_else(|| std::env::current_dir().ok())
+        .filter(|d| !crate::fsops::default_is_quiet(d))
+        .map(|d| format!("[qx] no cwd given: ran in {}\n", d.display()))
+}
+
+/// `note` is set as soon as the folder is known, under a project only: without one, only a command that
+/// ran names its folder.
+fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, note: &mut Option<String>) -> (Value, StepMeta) {
     let inside_batch = batch.is_some();
     let err = |id, msg: &str| (tool_text(id, msg, true), StepMeta::exit(1));
     // A misspelt key (`cwdd`, `timeout`) would run the command in the wrong place or for the wrong time.
@@ -2404,7 +2462,12 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                 d
             }
             None => match crate::fsops::default_cwd() {
-                Ok(d) => d.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from(".")),
+                Ok(d) => {
+                    if crate::fsops::project().is_some() {
+                        *note = no_cwd_note(d.clone());
+                    }
+                    d.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."))
+                }
                 Err(msg) => return err(id, &msg),
             },
         };
@@ -2425,7 +2488,7 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
     if let Some(d) = cwd.as_ref().filter(|d| !d.is_dir()) {
         return err(id, &format!("cwd is not a directory: {}", d.display()));
     }
-    // No `cwd`: the session default (`@cd`, else the last one named; see `fsops::default_cwd`), else qx's own directory.
+    // No `cwd`: the session default (see `fsops::default_cwd`), else qx's own directory.
     let explicit_cwd = cwd.is_some();
     let mut default_err = None;
     let mut cwd = match cwd {
@@ -2440,10 +2503,14 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
             None
         }),
     };
-    // A pinned folder that is gone fails every call but an `@cd <dir>` that moves off it.
+    // A default folder that is gone fails every call but an `@cd <dir>` that moves off it.
     let cd_line = if program.is_none() { cmdline.and_then(cd_arg) } else { None };
     if let Some(msg) = default_err.as_ref().filter(|_| cd_line.is_none_or(str::is_empty)) {
         return err(id, msg);
+    }
+    let noting = cwd_text.is_none() && !inside_batch && default_err.is_none() && crate::fsops::project().is_some();
+    if noting {
+        *note = no_cwd_note(cwd.clone());
     }
     if let Some(arg) = cd_line {
         if save_name.is_some() || background || inside_batch {
@@ -2452,6 +2519,8 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
         let base = if default_err.is_some() { None } else { cwd.clone().or_else(|| std::env::current_dir().ok()) };
         let target = if arg.is_empty() {
             base.unwrap_or_else(|| PathBuf::from("."))
+        } else if crate::fsops::project().is_some() {
+            return err(id, "@cd is off here: agents share this server, so it would move their calls too; pass `cwd` on the call");
         } else {
             match resolve_cd_arg(arg, base.as_deref()) {
                 Ok(t) => {
@@ -2581,6 +2650,9 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                                 return err(id, &format!("@{name} saved cwd is missing: {sc}"));
                             }
                             cwd = Some(d);
+                            if noting {
+                                *note = no_cwd_note(cwd.clone());
+                            }
                         }
                         match saved {
                             SavedCmd::Direct { program: p, args: mut a } => {
@@ -2704,9 +2776,7 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
     };
     // Said on every reply, a replay too, so history keeps it out of what it records.
     let cwd_note = if cwd_text.is_none() && !batch.is_some_and(|b| b.suppress_cwd_note) {
-        cwd.clone()
-            .or_else(|| std::env::current_dir().ok())
-            .map(|d| format!("[qx] no cwd given: ran in {}\n", d.display()))
+        no_cwd_note(cwd.clone())
     } else {
         None
     };
@@ -2852,10 +2922,9 @@ fn run_call_inner(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> 
                 format!("still running after {}; moved to background job {}", human(rec.started.elapsed()), rec.id())
             };
             let mut reply = running_reply(id, &rec, &headline);
-            if let Some(hint) = &ctx.repeat_hint {
-                if let Some(Value::String(t)) = reply.pointer_mut("/result/content/0/text") {
-                    t.push_str(hint);
-                }
+            if let Some(Value::String(t)) = reply.pointer_mut("/result/content/0/text") {
+                t.insert_str(0, ctx.cwd_note.as_deref().unwrap_or(""));
+                t.push_str(ctx.repeat_hint.as_deref().unwrap_or(""));
             }
             (reply, StepMeta::default())
         }
@@ -3195,6 +3264,8 @@ mod tests {
             "method": "initialize",
             "params": { "protocolVersion": "2024-11-05" }
         });
+        let _server = server_lock();
+        let _restore = Restore::set(Default::default());
         let res = client::scoped(Client::Dsh, || handle(&req)).expect("initialize must answer");
         assert_eq!(res.pointer("/result/serverInfo/name"), Some(&json!("qx")));
         let instructions = res
@@ -4124,7 +4195,7 @@ mod tests {
         assert_eq!(fs_stats_key(&json!({"paths": ["a.txt"]})), "read");
         assert_eq!(fs_stats_key(&json!({"pattern": "x", "include": "*.rs"})), "grep");
         assert_eq!(fs_stats_key(&json!({"pattern": "*.rs", "max_results": 5})), "glob");
-        assert_eq!(fs_stats_key(&json!({"pattern": "x", "path": "a.txt"})), "?");
+        assert_eq!(fs_stats_key(&json!({"pattern": "x", "path": "a.txt"})), "grep");
         assert_eq!(fs_stats_key(&json!({"op": ""})), "?");
         assert_eq!(fs_stats_key(&json!({"op": "grep", "pattern": "x"})), "grep");
     }
@@ -4578,17 +4649,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    struct Restore(crate::fsops::DefaultCwd);
+    impl Restore {
+        fn set(state: crate::fsops::DefaultCwd) -> Self {
+            Restore(crate::fsops::swap_default_cwd(state))
+        }
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::fsops::swap_default_cwd(std::mem::take(&mut self.0));
+        }
+    }
+
     #[test]
     fn cd_pins_the_default_cwd_and_saved_macros_keep_theirs() {
         let _server = server_lock();
-        struct Restore((Option<PathBuf>, bool));
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let (dir, pinned) = self.0.clone();
-                crate::fsops::swap_default_cwd(dir, pinned);
-            }
-        }
-        let _restore = Restore(crate::fsops::swap_default_cwd(None, false));
+        let _restore = Restore::set(Default::default());
         let d = std::env::temp_dir().join(format!("qx-short-verbs-{}", std::process::id()));
         let sub = d.join("sub");
         let _ = std::fs::remove_dir_all(&d);
@@ -4683,5 +4759,247 @@ mod tests {
         assert_eq!(back.pointer("/result/isError"), Some(&json!(false)), "{back}");
         assert!(ends_in(&text(&run(json!({"program": "pwd", "args": []}), 9624)), &d_str));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A project folder (a plain repository) and a second folder beside it.
+    fn project_and_other(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let d = std::env::temp_dir().join(format!("qx-project-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (p, w) = (d.join("proj_p"), d.join("work_w"));
+        std::fs::create_dir_all(p.join(".git")).unwrap();
+        std::fs::create_dir_all(&w).unwrap();
+        (d, p, w)
+    }
+
+    fn in_project(p: &Path) -> Restore {
+        Restore::set(crate::fsops::DefaultCwd { project: Some(p.to_path_buf()), ..Default::default() })
+    }
+
+    fn tool(name: &str, arguments: Value) -> (bool, String) {
+        let r = call_tool(&json!({"params": {"name": name, "arguments": arguments}}), Some(json!(9700)));
+        let text = r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("").to_string();
+        (r.pointer("/result/isError") == Some(&json!(true)), text)
+    }
+
+    #[test]
+    fn a_folder_another_call_named_never_becomes_the_default_of_a_project() {
+        let _server = server_lock();
+        let (d, p, w) = project_and_other("stray");
+        let _restore = in_project(&p);
+        let ran = format!("[qx] no cwd given: ran in {}", p.display());
+        let used = format!("[qx] no cwd given: used {}", p.display());
+
+        // Nothing else named: the project, and nothing said about it.
+        for args in [json!({"program": "pwd", "args": []}), json!({"cmds": ["pwd"]})] {
+            let (bad, t) = tool("run", args);
+            assert!(!bad && t.contains("proj_p") && !t.contains("no cwd given"), "{t}");
+        }
+        let (bad, t) = tool("fs", json!({"op": "stat", "path": "."}));
+        assert!(!bad && !t.contains("no cwd given"), "{t}");
+        let _ = tool("run", json!({"program": "pwd", "args": [], "cwd": p.to_string_lossy()}));
+        assert!(!tool("run", json!({"program": "pwd", "args": []})).1.contains("no cwd given"));
+        let (bad, t) = tool("fs", json!({"op": "read", "path": "nope.txt"}));
+        assert!(bad && !t.contains("no cwd given"), "{t}");
+
+        // Relative writes and edits stay refused, and leave nothing behind.
+        for args in [json!({"path": "x.txt", "content": "x"}), json!({"path": "x.txt", "old_string": "a", "new_string": "b"})] {
+            let (bad, t) = tool("fs", args);
+            assert!(bad && t.contains("need `cwd`"), "{t}");
+        }
+        assert!(!p.join("x.txt").exists());
+
+        // An absolute write elsewhere is refused and the reply says which folder was used.
+        let far = w.join("x.txt");
+        let (bad, t) = tool("fs", json!({"path": far.to_string_lossy(), "content": "x"}));
+        assert!(bad && t.contains(&format!("workspace: {}", p.display())) && !t.contains("no cwd given") && !far.exists(), "{t}");
+        let (bad, t) = tool("fs", json!({"ops": [{"path": far.to_string_lossy(), "content": "x"}]}));
+        assert!(bad && t.contains(&format!("workspace: {}", p.display())), "{t}");
+        std::fs::write(&far, "a\n").unwrap();
+        let (bad, t) = tool("fs", json!({"cwd": p.to_string_lossy(), "path": far.to_string_lossy(), "old_string": "a", "new_string": "b"}));
+        assert!(bad && t.contains(&format!("workspace: {}", p.display())), "{t}");
+
+        // Another call names W: later calls stay in the project and say so.
+        let _ = tool("run", json!({"program": "pwd", "args": [], "cwd": w.to_string_lossy()}));
+        for args in [json!({"program": "pwd", "args": []}), json!({"cmds": ["pwd"]})] {
+            let (bad, t) = tool("run", args);
+            assert!(!bad && t.contains(&ran) && !t.contains("work_w"), "{t}");
+        }
+        let (bad, t) = tool("fs", json!({"op": "stat", "path": "."}));
+        assert!(!bad && t.contains(&used), "{t}");
+        let (bad, t) = tool("fs", json!({"op": "read", "path": "nope.txt"}));
+        assert!(bad && t.contains(&used), "{t}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_named_by_a_batch_item_brings_the_note_back() {
+        let _server = server_lock();
+        let (d, p, w) = project_and_other("item");
+        for (tool_name, args) in [
+            ("run", json!({"cmds": [{"command": "pwd", "cwd": w.to_string_lossy()}]})),
+            ("run", json!({"cmds": [{"command": "pwd", "cwd": w.to_string_lossy()}, "pwd"], "parallel": true})),
+            ("fs", json!({"ops": [{"op": "stat", "path": ".", "cwd": w.to_string_lossy()}]})),
+        ] {
+            let _restore = in_project(&p);
+            let _ = tool(tool_name, args.clone());
+            let (_, t) = tool("run", json!({"program": "pwd", "args": []}));
+            assert!(t.contains("no cwd given") && t.contains("proj_p"), "{args}: {t}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn linked_worktrees_keep_the_note_on() {
+        let _server = server_lock();
+        let (d, p, _) = project_and_other("linked");
+        let _restore = in_project(&p);
+        let noted = || tool("run", json!({"program": "pwd", "args": []})).1.contains("no cwd given");
+        assert!(!noted());
+        std::fs::create_dir_all(p.join(".git/worktrees")).unwrap();
+        assert!(noted());
+        std::fs::remove_dir_all(p.join(".git")).unwrap();
+        std::fs::write(p.join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert!(noted());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_project_refuses_cd_because_agents_share_the_server() {
+        let _server = server_lock();
+        let (d, p, w) = project_and_other("nocd");
+        let _restore = in_project(&p);
+        let (bad, t) = tool("run", json!({"command": format!("@cd \"{}\"", w.display())}));
+        assert!(bad && t.contains("agents share this server") && t.contains("`cwd` on the call"), "{t}");
+        let (bad, t) = tool("run", json!({"program": "pwd", "args": []}));
+        assert!(!bad && t.contains("proj_p") && !t.contains("work_w") && !t.contains("no cwd given"), "{t}");
+        let (bad, t) = tool("run", json!({"command": "@cd"}));
+        assert!(!bad && t.contains(&format!("cwd: {}", p.display())), "{t}");
+        assert!(!tool("run", json!({"command": "@list", "cwd": p.to_string_lossy()})).1.contains("@cd"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn every_reply_of_a_call_without_cwd_says_where_it_ran() {
+        let _server = server_lock();
+        let (d, p, w) = project_and_other("every");
+        let calls = [
+            ("run", json!({"command": "@hist"})),
+            ("run", json!({"command": "@hist:zz"})),
+            ("run", json!({"command": "@list"})),
+            ("run", json!({"command": "@show:nope"})),
+            ("run", json!({"command": "@no-such-shortcut"})),
+            ("run", json!({"program": "qx-no-such-program", "args": []})),
+            ("run", json!({"program": "pwd", "args": []})),
+            ("run", json!({"cmds": ["pwd"]})),
+            ("run", json!({"cmds": []})),
+            ("run", json!({})),
+            ("run", json!({"program": "sleep", "args": ["1"], "background": true})),
+            ("run", json!({"program": "sleep", "args": ["2"], "timeout_ms": 1000})),
+            ("fs", json!({"op": "read"})),
+            ("fs", json!({"op": "read", "path": "nope.txt"})),
+        ];
+        {
+            let _restore = in_project(&p);
+            for (name, args) in &calls {
+                let t = tool(name, args.clone()).1;
+                assert!(!t.contains("no cwd given"), "{args}: {t}");
+            }
+            let _ = tool("run", json!({"program": "pwd", "args": [], "cwd": w.to_string_lossy()}));
+            for (name, args) in &calls {
+                let t = tool(name, args.clone()).1;
+                assert!(t.matches("no cwd given").count() == 1 && t.contains(&p.display().to_string()), "{args}: {t}");
+            }
+        }
+        // Without a project only a command that ran says it, a job's first reply included.
+        let _restore = Restore::set(Default::default());
+        assert!(!tool("run", json!({"command": "@list"})).1.contains("no cwd given"));
+        assert!(!tool("run", json!({"program": "qx-no-such-program", "args": []})).1.contains("no cwd given"));
+        for args in [json!({"program": "sleep", "args": ["1"], "background": true}), json!({"program": "sleep", "args": ["2"], "timeout_ms": 1000})] {
+            let t = tool("run", args.clone()).1;
+            assert!(t.matches("no cwd given").count() == 1, "{args}: {t}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn claude_code_in_its_project_folder_keeps_it_as_the_default() {
+        let _server = server_lock();
+        let _restore = Restore::set(Default::default());
+        let (d, _, w) = project_and_other("wired");
+        let here = std::env::current_dir().unwrap();
+        let old = std::env::var_os("CLAUDE_PROJECT_DIR");
+        std::env::set_var("CLAUDE_PROJECT_DIR", &here);
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "claude-code"}}});
+        let res = handle(&req).expect("initialize must answer");
+        match old {
+            Some(v) => std::env::set_var("CLAUDE_PROJECT_DIR", v),
+            None => std::env::remove_var("CLAUDE_PROJECT_DIR"),
+        }
+        assert!(res.pointer("/result/instructions").and_then(Value::as_str).unwrap().contains("Leave `cwd` out"), "{res}");
+        let _ = tool("run", json!({"program": "pwd", "args": [], "cwd": w.to_string_lossy()}));
+        let t = tool("run", json!({"program": "pwd", "args": []})).1;
+        assert!(t.contains(&format!("ran in {}", here.display())) && !t.contains("work_w"), "{t}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_relative_cwd_on_a_batch_item_starts_at_the_calls_folder() {
+        let _server = server_lock();
+        let _restore = Restore::set(Default::default());
+        let (d, _, w) = project_and_other("relative");
+        std::fs::create_dir_all(w.join("sub")).unwrap();
+        for item in [json!({"command": "pwd", "cwd": "sub"}), json!({"program": "pwd", "args": [], "workdir": "sub"})] {
+            let (bad, t) = tool("run", json!({"cwd": w.to_string_lossy(), "cmds": [item, "pwd"]}));
+            assert!(!bad && t.replace('\\', "/").contains("work_w/sub"), "{t}");
+        }
+        for (file, cwd) in [("sub.txt", json!("sub")), ("top.txt", Value::Null)] {
+            let (bad, t) = tool("fs", json!({"cwd": w.to_string_lossy(), "ops": [{"path": file, "content": "x", "cwd": cwd}]}));
+            assert!(!bad, "{t}");
+        }
+        assert!(w.join("sub/sub.txt").exists() && w.join("top.txt").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_gone_project_is_an_error() {
+        let _server = server_lock();
+        let (d, p, w) = project_and_other("gone");
+        let _restore = in_project(&p);
+        std::fs::remove_dir_all(&p).unwrap();
+        // Not the last named folder, and not qx's own.
+        let _ = tool("run", json!({"program": "pwd", "args": [], "cwd": w.to_string_lossy()}));
+        let gone = format!("the project folder is gone: {}; pass `cwd`", p.display());
+        for (name, args) in [("run", json!({"program": "pwd", "args": []})), ("run", json!({"cmds": ["pwd"]})), ("fs", json!({"op": "stat", "path": "."}))] {
+            let (bad, t) = tool(name, args);
+            assert!(bad && t.contains(&gone) && !t.contains("no cwd given"), "{t}");
+        }
+        for (name, args) in [("run", json!({"program": "pwd", "args": [], "cwd": w.to_string_lossy()})), ("fs", json!({"op": "stat", "path": ".", "cwd": w.to_string_lossy()}))] {
+            let (bad, t) = tool(name, args);
+            assert!(!bad, "{t}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn schema_text_names_the_default_only_when_there_is_a_project() {
+        let cwd_text = |s: &Value| s["inputSchema"]["properties"]["cwd"]["description"].as_str().unwrap().to_string();
+        client::scoped(Client::ClaudeCode, || {
+            let _restore = Restore::set(Default::default());
+            assert_eq!(cwd_text(&run_schema()), "Working dir.");
+            assert_eq!(cwd_text(&fs_schema()), "Working dir (defaults to last).");
+            assert!(fs_schema()["description"].as_str().unwrap().ends_with("`edits:[..]`. Pass `cwd`."));
+            assert!(run_schema()["description"].as_str().unwrap().contains("Shortcuts: `@cd <dir>` (default `cwd`; relative fs writes still need one), `@verify`/"));
+
+            let _restore = in_project(Path::new("/proj_p"));
+            let want = "Working dir. Leave out for the project folder; pass it on every call for any other.";
+            assert_eq!((cwd_text(&run_schema()), cwd_text(&fs_schema())), (want.to_string(), want.to_string()));
+            assert!(fs_schema()["description"].as_str().unwrap().ends_with("`edits:[..]`."));
+            let run = run_schema()["description"].as_str().unwrap().to_string();
+            assert!(!run.contains("@cd") && run.contains("Shortcuts: `@verify`/"), "{run}");
+            assert!(!fs_schema().to_string().contains("proj_p") && !run_schema().to_string().contains("proj_p"));
+        });
+        let props = &fs_schema()["inputSchema"]["properties"];
+        assert_eq!(props["op"]["description"], "Default read; a lone `pattern` is grep, or glob when shaped like `**/*.rs`.");
+        assert_eq!(props["path"]["description"], "File or dir (default '.'); `f:10-40` or `f:10` reads those lines.");
     }
 }
