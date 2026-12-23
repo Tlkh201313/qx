@@ -1,176 +1,290 @@
 //! What a one-liner for an interpreter (`python -c`, `node -e`, `ruby -e`, ..) does to the machine: the commands
 //! it runs and the paths it deletes.
 //!
-//! A command written in the call is judged as that command. What the call computes is a `HOLE` in it, which the
-//! rest of the guard reads as a variable it cannot resolve (`rm -rf $computed`). A hole where the program should
-//! be, or in the code given to another interpreter, leaves a command nobody judged: that is the warning.
+//! Every call that starts a process or deletes something warns, unless the text shows all that decides what it
+//! does: then it is judged as that command or that path. The proof is on the quiet side. A spelling nobody thought
+//! of costs a warning; a list of the ways to hide a command would let it through.
 
 use super::{
-    base_name, check_mode, check_payload, has_secret_ref, innermost, is_drive_root, merge, protected, reads_code, split_segments, tokenize,
-    absolutize, Decision, Mode,
+    absolutize, base_name, check_mode, check_payload, cmd_reads_stdin, has_secret_ref, innermost, is_drive_root, merge, protected, reads_code,
+    split_segments, tokenize, Decision, Mode,
 };
 use std::path::Path;
 
+/// Stands for the part of a command that is computed. The rest of the guard reads it as a variable it cannot
+/// resolve: `rm -rf $computed`.
 const HOLE: &str = "$computed";
 
-/// Names that start a process wherever they are called.
-const SPAWN: &[&str] = &["system", "exec", "popen", "spawn", "posix_spawn", "create_subprocess", "shell_exec", "passthru"];
-/// Names that do so only as part of Python's `subprocess`, under whatever alias.
-const SUBPROCESS: &[&str] = &["run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"];
+/// Names that start a process.
+const SPAWN: &[&str] =
+    &["system", "subprocess", "child_process", "exec", "popen", "spawn", "posix_spawn", "create_subprocess", "shell_exec", "passthru"];
+/// The functions of node's `child_process` and of Python's `subprocess`, which code may call by a name of its own.
+const NODE_CALLS: &[&str] = &["exec", "execsync", "execfile", "execfilesync", "spawn", "spawnsync", "fork"];
+const PYTHON_CALLS: &[&str] = &["run", "call", "check_call", "check_output", "popen", "getoutput", "getstatusoutput"];
 
-#[derive(Clone, Copy, PartialEq)]
-enum Reach {
-    File,
-    Tree,
-    /// A whole tree with `{recursive: true}`.
-    TreeIfAsked,
-}
+/// Programs, beside the shells and interpreters, that run what their arguments say.
+const LAUNCHERS: &[&str] = &[
+    "cmd", "ssh", "wsl", "docker", "podman", "kubectl", "npx", "npm", "pnpm", "yarn", "bunx", "uv", "uvx", "pipx", "make", "find", "xargs", "awk",
+    "watch", "runas", "psexec", "rundll32", "regsvr32", "mshta", "wscript", "cscript", "msiexec", "schtasks", "at", "osascript",
+];
 
-const DELETE: &[(&str, Reach)] = &[
-    ("rmtree", Reach::Tree),
-    ("rm_rf", Reach::Tree),
-    ("rm_r", Reach::Tree),
-    ("remove_dir_all", Reach::Tree),
-    ("rimraf", Reach::Tree),
-    ("rmsync", Reach::TreeIfAsked),
-    ("rmdirsync", Reach::TreeIfAsked),
-    ("rmdir", Reach::TreeIfAsked),
-    (".rm", Reach::TreeIfAsked),
-    ("unlink", Reach::File),
-    ("unlinksync", Reach::File),
-    ("os.remove", Reach::File),
+/// Names that delete, and whether one call takes a whole tree.
+const DELETE: &[(&str, bool)] = &[
+    ("rmtree", true),
+    ("rm_rf", true),
+    ("rm_r", true),
+    ("remove_dir_all", true),
+    ("rimraf", true),
+    ("rmsync", false),
+    ("rmdir", false),
+    (".rm", false),
+    ("unlink", false),
+    ("os.remove", false),
 ];
 
 /// Deleting what one of these lists is deleting a tree, one file at a time.
 const LISTS_FILES: &[&str] = &["os.walk", "glob(", "readdir", "iterdir", "scandir", "listdir"];
+
+/// A call with no closing bracket runs to the end of the text, so many of them cost the square of its length.
+const MAX_READ: usize = 1 << 20;
+
+const QUOTES: [char; 3] = ['\'', '"', '`'];
 
 fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
 pub(super) fn check(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
+    // As long as `text`, so an offset in one is an offset in the other.
     let l = text.to_ascii_lowercase();
     let network = ["fetch(", "requests.", "urllib", "http.client", "socket", "invoke-restmethod", "invoke-webrequest"];
     if network.iter().any(|n| l.contains(n)) && has_secret_ref(&l) {
         d.deny("inline code can upload credentials to the network");
     }
-    let unseen = spawns(m, text, &l, cwd, d);
-    if deletes(text, &l, cwd, d) {
-        d.warn("inline code performs recursive deletion");
-    } else if unseen {
+    let mut code = Code { m, text, l: &l, cwd, read: 0, unseen: false };
+    code.spawns(d);
+    let deletes = code.deletes(d);
+    if code.read > MAX_READ {
+        d.deny("inline code nests too many calls to judge safely");
+    }
+    if let Some(why) = deletes {
+        d.warn(why);
+    } else if code.unseen {
         d.warn("inline code spawns a command qx cannot see (it is computed, not written in the call)");
     }
 }
 
-/// Judge every command the code runs. True when one of them is not in the text. `l` is `text` in lower case.
-fn spawns(m: Mode, text: &str, l: &str, cwd: Option<&Path>, d: &mut Decision) -> bool {
-    let node = l.contains("child_process");
-    let aliased: &[&str] = if node || l.contains("subprocess") { SUBPROCESS } else { &[] };
-    // A shell with no script runs what it reads, and here the code writes that.
-    let fed = l.contains("input") || l.contains("stdin");
-    let mut unseen = false;
-    for mark in SPAWN.iter().chain(aliased) {
-        for (i, _) in l.match_indices(mark) {
-            let (before, after) = (&l[..i], &l[i + mark.len()..]);
-            // `filesystem`, `ctx_execute` and `cursor.execute(` name no process. `/re/.exec(line)` and
-            // `db.exec(sql)` start none either: a method called `exec` does so only on a few modules.
-            let other_exec = *mark == "exec"
-                && (after.starts_with("ut")
-                    || after.starts_with('_')
-                    || (after.starts_with('(')
-                        && before.ends_with('.')
-                        && !node
-                        && !["os.", "kernel.", "process."].iter().any(|o| before.ends_with(o))));
-            if before.ends_with(is_word) || other_exec {
-                continue;
+struct Code<'a> {
+    m: Mode,
+    text: &'a str,
+    /// `text` in lower case.
+    l: &'a str,
+    cwd: Option<&'a Path>,
+    /// Bytes given to the lexer so far.
+    read: usize,
+    /// A command is run that the text does not show.
+    unseen: bool,
+}
+
+impl Code<'_> {
+    /// The call whose name ends at byte `at`.
+    fn call(&mut self, at: usize) -> Option<Call> {
+        if self.read > MAX_READ {
+            return None;
+        }
+        let (call, read) = Call::parse(&self.text[at..])?;
+        self.read += read;
+        Some(call)
+    }
+
+    fn spawns(&mut self, d: &mut Decision) {
+        let l = self.l;
+        let node = l.contains("child_process");
+        // `require('child_process')`, `__import__('subprocess')`: the module may go by any name from here on.
+        let mut loaded = false;
+        for mark in SPAWN {
+            for (i, _) in l.match_indices(mark) {
+                let (before, after) = (&l[..i], &l[i + mark.len()..]);
+                // `filesystem`, `ctx_execute` and `cursor.execute(` name no process. `/re/.exec(line)` and
+                // `db.exec(sql)` start none either: a method called `exec` does so only on a few modules.
+                let method = before.ends_with('.')
+                    && after.starts_with(['_', '('])
+                    && !node
+                    && !["os.", "kernel.", "process.", "builtins."].iter().any(|o| before.ends_with(o));
+                if before.ends_with(is_word) || (*mark == "exec" && (after.starts_with("ut") || method)) {
+                    continue;
+                }
+                if before.ends_with(QUOTES) && after.starts_with(QUOTES) {
+                    loaded = true;
+                } else if let Some(call) = self.call(i + mark.len()) {
+                    self.judge(&call, d);
+                }
             }
-            let Some(call) = Call::parse(&text[i + mark.len()..]) else {
-                // `const run = require('child_process').execSync;` runs under a name of its own.
-                unseen |= before.ends_with("child_process').") || before.ends_with("child_process\").");
-                continue;
-            };
-            if !call.literals.is_empty() {
-                merge(d, check_payload(m, &call.literals.join(" "), cwd, false));
-            }
-            unseen |= match call.command() {
-                Command::None => false,
-                Command::Line(line) => {
-                    if line.contains(HOLE) {
-                        merge(d, check_payload(m, &line, cwd, false));
+        }
+        if loaded {
+            self.uses(if node { NODE_CALLS } else { PYTHON_CALLS }, true, |_| true, d);
+        }
+        // `import subprocess as sp`, `from subprocess import run`.
+        if let Some((_, rest)) = l.split_once("subprocess as ") {
+            let alias = format!("{}.", rest.split(|c| !is_word(c)).next().unwrap_or(""));
+            self.uses(PYTHON_CALLS, false, |before| before.ends_with(&alias), d);
+        }
+        if l.contains("from subprocess import") {
+            self.uses(PYTHON_CALLS, false, |before| !before.ends_with('.') && !before.ends_with("def "), d);
+        }
+    }
+
+    /// Judge the calls of `names`, where `on` accepts the text before the name. With `every`, a name that is passed
+    /// on, renamed or never called leaves a command unseen: `promisify(exec)`, `{execSync: run}`, `cp[name](x)`.
+    fn uses(&mut self, names: &[&str], every: bool, on: impl Fn(&str) -> bool, d: &mut Decision) {
+        let l = self.l;
+        let mut called = false;
+        for name in names {
+            for (i, _) in l.match_indices(name) {
+                let (before, after) = (&l[..i], &l[i + name.len()..]);
+                if before.ends_with(is_word) || after.starts_with(is_word) || !on(before) {
+                    continue;
+                }
+                if after.trim_start().starts_with('(') {
+                    called = true;
+                    if let Some(call) = self.call(i + name.len()) {
+                        self.judge(&call, d);
                     }
-                    split_segments(&line, false).iter().any(|(seg, _)| hidden(&tokenize(seg), fed))
+                    continue;
                 }
-                Command::Argv(words) => {
-                    merge(d, check_mode(m, &words[0], &words[1..], cwd));
-                    hidden(&words, fed)
-                }
-            };
+                // `const {exec, spawn} = require(..)` only makes the name.
+                let listed = before.trim_end().ends_with(['{', ',']) && after.trim_start().starts_with(['}', ',']);
+                let bound = after.split_once('}').is_some_and(|(names, rest)| !names.contains('(') && rest.trim_start().starts_with('='));
+                self.unseen |= every && !(listed && bound);
+            }
+        }
+        self.unseen |= every && !called;
+    }
+
+    /// Judge one call that starts a process as the command it runs.
+    fn judge(&mut self, call: &Call, d: &mut Decision) {
+        let (m, cwd) = (self.m, self.cwd);
+        if call.toks.is_empty() {
+            return; // `platform.system()`
+        }
+        if !call.literals.is_empty() {
+            merge(d, check_payload(m, &call.literals.join(" "), cwd, false));
+        }
+        let Some(words) = call.words() else {
+            self.unseen = true;
+            return;
+        };
+        let Some((first, rest)) = words.split_first() else { return };
+        // One string is a line that a shell splits. With a space and more words after it, it may be that line and
+        // a callback, or the path of a program: it has to pass as both.
+        if rest.is_empty() || first.text.contains(char::is_whitespace) {
+            if first.open {
+                merge(d, check_payload(m, &first.text, cwd, false));
+            }
+            self.unseen |= !shows_line(first);
+        }
+        if !rest.is_empty() {
+            let args: Vec<String> = rest.iter().map(|w| w.text.clone()).collect();
+            merge(d, check_mode(m, &first.text, &args, cwd));
+            self.unseen |= !shows_program(&words);
         }
     }
-    unseen
+
+    /// Judge every path the code deletes. `Some` when it deletes a whole tree, or a path that is not in the text.
+    fn deletes(&mut self, d: &mut Decision) -> Option<&'static str> {
+        const TREE: &str = "inline code performs recursive deletion";
+        let l = self.l;
+        let recursive = l.contains("recursive");
+        let lists = LISTS_FILES.iter().any(|w| l.contains(w));
+        let mut tree = l.contains("rm -rf") || l.contains("del /f");
+        let mut unseen = false;
+        for (mark, whole_tree) in DELETE {
+            for (i, _) in l.match_indices(mark) {
+                let (before, after) = (&l[..i], &l[i + mark.len()..]);
+                let mut call = self.call(i + mark.len());
+                let called = call.is_some();
+                // `Path('x').unlink()` has its path in the call before it.
+                if call.as_ref().is_some_and(|c| c.toks.is_empty()) {
+                    call = before.strip_suffix(").").and_then(|b| b.rfind('(')).and_then(|open| self.call(open));
+                }
+                // The two shortest marks also sit inside other names: `form_result(1)`, `.rmap(f)`.
+                let deletes = match *mark {
+                    "rm_r" => !before.ends_with(is_word),
+                    ".rm" => !after.strip_prefix("sync").unwrap_or(after).starts_with(is_word),
+                    _ => true,
+                };
+                if deletes {
+                    let named = call.as_ref().is_some_and(Call::is_one_literal);
+                    tree |= (called && (*whole_tree || recursive)) || (lists && !named);
+                    unseen |= called && !named;
+                }
+                let Some(raw) = call.as_ref().and_then(|c| c.literals.first()) else { continue };
+                if raw == "/" || raw == "\\" || is_drive_root(raw) {
+                    d.deny("inline code deletes a filesystem root");
+                } else if let Some(r) = protected(&absolutize(raw, self.cwd), self.cwd) {
+                    d.deny(format!("inline code deletes {r}: {raw}"));
+                }
+            }
+        }
+        match (tree, unseen) {
+            (true, _) => Some(TREE),
+            (_, true) => Some("inline code deletes a path qx cannot see (it is computed, not written in the call)"),
+            _ => None,
+        }
+    }
 }
 
-/// Whether what these words finally run is not in them: a computed program, or an interpreter whose script or
-/// code is computed.
-fn hidden(words: &[String], fed: bool) -> bool {
-    if words.is_empty() {
+/// Whether a command line shows all that decides what it runs. Without a hole it was judged as if typed; with
+/// one, it has to be a single plain command.
+fn shows_line(line: &Word) -> bool {
+    let plain = line.text.replace(HOLE, "");
+    if line.open && plain.contains([';', '|', '&', '<', '>', '(', ')', '{', '}', '$', '%', '`', '\n']) {
         return false;
     }
-    let opaque = |w: &str| w.contains(HOLE) || w.starts_with('$');
-    let (program, args) = innermost(words);
+    split_segments(&line.text, false).iter().all(|(segment, _)| {
+        let words: Vec<Word> = tokenize(segment).into_iter().map(|t| Word { open: t.contains(HOLE), text: t }).collect();
+        words.is_empty() || shows_program(&words)
+    })
+}
+
+/// The same for a program and its arguments: the program is written out, and when it runs what its arguments say,
+/// so are they, up to the script it is given.
+fn shows_program(words: &[Word]) -> bool {
+    let (program, args) = innermost(&words.iter().map(|w| w.text.clone()).collect::<Vec<_>>());
+    if program.contains(['$', '%', '{', '=']) {
+        return false;
+    }
+    let open = words.iter().any(|w| w.open);
     let name = base_name(&program);
-    if opaque(&program) {
-        return true;
+    if !reads_code(&name) {
+        let hidden = cmd_reads_stdin(&name, &args) || (open && LAUNCHERS.contains(&name.as_str()));
+        return !hidden;
     }
-    if !reads_code(&name) && name != "cmd" {
-        return false;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        // It reads its code from a pipe, and the text does not say what is written there.
+        [] => false,
+        _ if !open => args.iter().any(|a| !a.starts_with('-')) || matches!(args[..], ["--version" | "-V" | "-v" | "--help" | "-h"]),
+        ["-m", module, ..] => !module.contains(HOLE),
+        [script, ..] => !script.starts_with('-') && !script.contains(HOLE),
     }
-    for a in &args {
-        if opaque(a) {
-            return true;
-        }
-        let option = a.starts_with('-') || (name == "cmd" && a.starts_with('/'));
-        if !option {
-            return false;
-        }
-    }
-    fed
-}
-
-/// Judge every path the code deletes. True when it deletes a whole tree.
-fn deletes(text: &str, l: &str, cwd: Option<&Path>, d: &mut Decision) -> bool {
-    let mut tree = l.contains("rm -rf") || l.contains("del /f");
-    let lists = LISTS_FILES.iter().any(|w| l.contains(w));
-    for (mark, reach) in DELETE {
-        for (i, _) in l.match_indices(mark) {
-            let (before, after) = (&l[..i], &l[i + mark.len()..]);
-            let call = Call::parse(&text[i + mark.len()..]);
-            // `Path('x').unlink()` has its path in the call before it.
-            let on = before.strip_suffix(").").and_then(|b| b.rfind('(')).and_then(|open| Call::parse(&text[open..]));
-            let target = [&call, &on].into_iter().flatten().find_map(|c| c.literals.first());
-            // Marks match inside a longer name too, for the path alone: a protected one is worth a false match.
-            if (mark.starts_with('.') || !before.ends_with(is_word)) && !after.starts_with(is_word) {
-                tree |= lists && target.is_none();
-                tree |= call.is_some() && (*reach == Reach::Tree || (*reach == Reach::TreeIfAsked && l.contains("recursive")));
-            }
-            let Some(raw) = target else { continue };
-            if raw == "/" || raw == "\\" || is_drive_root(raw) {
-                d.deny("inline code deletes a filesystem root");
-            } else if let Some(r) = protected(&absolutize(raw, cwd), cwd) {
-                d.deny(format!("inline code deletes {r}: {raw}"));
-            }
-        }
-    }
-    tree
 }
 
 #[derive(Debug)]
 enum Tok {
-    Literal { text: String, interpolates: bool },
+    /// `open`: the language fills in part of it, as in `f'{x}'`, `` `${x}` `` and `"$x"`.
+    Literal { text: String, open: bool },
     Open(char),
     Close,
     Comma,
     Code(String),
+}
+
+/// One word of a command. `open` when part of it is computed.
+#[derive(Debug, Default)]
+struct Word {
+    text: String,
+    open: bool,
 }
 
 /// The arguments of one call, as far as the text shows them.
@@ -180,52 +294,85 @@ struct Call {
     toks: Vec<Tok>,
 }
 
-enum Command {
-    /// A call without arguments: `platform.system()`.
-    None,
-    /// One string for a shell to split.
-    Line(String),
-    Argv(Vec<String>),
-}
-
 impl Call {
-    /// The call that starts `rest`: `.run(['rm','-rf','/'])`, `('rm -rf x')`, or perl's `system 'rm -rf x';`.
-    fn parse(rest: &str) -> Option<Call> {
+    /// The call that starts `rest`, and how much of it was read: `.run(['rm','-rf','/'])`, `('rm -rf x')`, or
+    /// perl's `system 'rm -rf x';`.
+    fn parse(rest: &str) -> Option<(Call, usize)> {
         let rest = rest.trim_start_matches(|c: char| is_word(c) || c == '.').trim_start();
-        let toks = match rest.strip_prefix('(') {
+        let (toks, read) = match rest.strip_prefix('(') {
             Some(body) => lex(body, true),
             None if rest.starts_with(['\'', '"']) => lex(rest, false),
             None => return None,
         };
         let literals = toks.iter().filter_map(|t| if let Tok::Literal { text, .. } = t { Some(text.clone()) } else { None }).collect();
-        Some(Call { literals, toks })
+        Some((Call { literals, toks }, read))
     }
 
-    fn command(&self) -> Command {
-        let args = split_commas(&self.toks);
-        let Some(first) = args.first().filter(|a| !a.is_empty()) else { return Command::None };
-        let mut words = if matches!(first[0], Tok::Open('[' | '(')) { list(first) } else { vec![word(first)] };
-        // `spawn('sh', ['-c', cmd])`, `system('rm', '-rf', d)`: the words go on until an option or a callback.
-        for arg in &args[1..] {
+    /// `os.remove('a.txt')`: nothing about the target is left open.
+    fn is_one_literal(&self) -> bool {
+        matches!(self.toks[..], [Tok::Literal { open: false, .. }])
+    }
+
+    /// The words of the command: every argument that is not an option of the call itself. `None` when an option
+    /// names another program or shell.
+    fn words(&self) -> Option<Vec<Word>> {
+        let mut words: Vec<Word> = Vec::new();
+        for (n, arg) in split_commas(&self.toks).into_iter().enumerate() {
+            if n > 0 && is_callback(arg) {
+                continue;
+            }
             match arg {
-                [Tok::Open('['), ..] => words.extend(list(arg)),
-                [Tok::Literal { .. }] => words.push(word(arg)),
-                [Tok::Code(c)] if c.trim().chars().all(|c| is_word(c) || c == '.') => words.push(HOLE.to_string()),
-                _ => break,
+                [] => {}
+                // The mode of `popen('sh', 'w')`.
+                [Tok::Literal { text, .. }] if n == 1 && matches!(text.as_str(), "r" | "w" | "rb" | "wb") => {}
+                [Tok::Code(c), ..] if n > 0 && option(c).is_some() => {
+                    if changes_program(arg) {
+                        return None;
+                    }
+                }
+                [Tok::Open('{'), inner @ ..] if n > 0 => {
+                    if split_commas(inner).into_iter().any(changes_program) {
+                        return None;
+                    }
+                }
+                [Tok::Open('[' | '('), ..] => {
+                    let mut list = list(arg);
+                    // `os.execvp('git', ['git', 'status'])` starts the list with the program's own name.
+                    if words.len() == 1 && list.first().is_some_and(|w| base_name(&w.text) == base_name(&words[0].text)) {
+                        list.remove(0);
+                    }
+                    words.append(&mut list);
+                }
+                _ => words.push(word(arg)),
             }
         }
-        let is_line = !matches!(first[0], Tok::Open(_)) && words[0].contains(char::is_whitespace);
-        match words.len() {
-            0 => Command::None,
-            1 => Command::Line(words.swap_remove(0)),
-            _ if is_line => Command::Line(words.swap_remove(0)),
-            _ => Command::Argv(words),
-        }
+        Some(words)
     }
 }
 
-/// The items of a `[..]` or `(..)`; what is added to it afterwards (`[..] + rest`) is one computed word.
-fn list(arg: &[Tok]) -> Vec<String> {
+/// `(err, out) => ..`, `e => ..`, `function (err) {..}`.
+fn is_callback(arg: &[Tok]) -> bool {
+    arg.iter().any(|t| matches!(t, Tok::Code(c) if c.contains("=>") || c.trim_start().starts_with("function")))
+}
+
+/// The name and the value of `cwd=d` or `cwd: d`; the value is empty when it is a token of its own.
+fn option(code: &str) -> Option<(&str, &str)> {
+    let (name, value) = code.split_once(['=', ':'])?;
+    let name = name.trim();
+    (!name.is_empty() && name.chars().all(is_word) && !value.starts_with('=')).then_some((name, value.trim()))
+}
+
+/// `executable=x`, `{shell: 'zsh'}`. `shell=True` keeps the shell the line is judged for.
+fn changes_program(arg: &[Tok]) -> bool {
+    let Some(Tok::Code(c)) = arg.first() else { return false };
+    option(c).is_some_and(|(name, value)| {
+        let on_or_off = arg.len() <= 2 && matches!(value, "True" | "False" | "true" | "false");
+        matches!(name, "executable" | "execPath") || (name == "shell" && !on_or_off)
+    })
+}
+
+/// The items of a `[..]` or `(..)`; what is done to it afterwards (`[..] + rest`) is one computed word.
+fn list(arg: &[Tok]) -> Vec<Word> {
     let mut depth = 0usize;
     let end = arg.iter().position(|t| {
         match t {
@@ -236,9 +383,9 @@ fn list(arg: &[Tok]) -> Vec<String> {
         depth == 0
     });
     let (inside, after) = arg.split_at(end.unwrap_or(arg.len()));
-    let mut words: Vec<String> = split_commas(&inside[1..]).into_iter().filter(|a| !a.is_empty()).map(word).collect();
+    let mut words: Vec<Word> = split_commas(&inside[1..]).into_iter().filter(|a| !a.is_empty()).map(word).collect();
     if after.len() > 1 {
-        words.push(HOLE.to_string());
+        words.push(Word { text: HOLE.to_string(), open: true });
     }
     words
 }
@@ -257,25 +404,27 @@ fn split_commas(toks: &[Tok]) -> Vec<&[Tok]> {
 }
 
 /// One argument as the text it will be, with a hole for each part that is computed.
-fn word(arg: &[Tok]) -> String {
-    let mut out = String::new();
-    let hole = |out: &mut String| {
-        if !out.ends_with(HOLE) {
-            out.push_str(HOLE);
-        }
-    };
+fn word(arg: &[Tok]) -> Word {
+    let mut out = Word::default();
     for (i, t) in arg.iter().enumerate() {
         match t {
-            Tok::Literal { text, interpolates } => {
+            Tok::Literal { text, open } => {
                 let next = if let Some(Tok::Code(c)) = arg.get(i + 1) { c.trim_start() } else { "" };
-                out.push_str(&with_holes(text, *interpolates || next.starts_with(".format"), next.starts_with('%')));
+                let text = with_holes(text, *open || next.starts_with(".format"), next.starts_with('%'));
+                out.open |= *open || text.contains(HOLE);
+                out.text.push_str(&text);
             }
             Tok::Code(c) => match c.trim() {
                 // `shutil.which('bash')` names its program.
                 "" | "+" | "." | ".split" | ".strip" | "shutil.which" => {}
-                "sys.executable" if arg.len() == 1 => out.push_str("python"),
-                "process.execPath" if arg.len() == 1 => out.push_str("node"),
-                _ => hole(&mut out),
+                "sys.executable" if arg.len() == 1 => out.text.push_str("python"),
+                "process.execPath" if arg.len() == 1 => out.text.push_str("node"),
+                _ => {
+                    out.open = true;
+                    if !out.text.ends_with(HOLE) {
+                        out.text.push_str(HOLE);
+                    }
+                }
             },
             Tok::Open(_) | Tok::Close | Tok::Comma => {}
         }
@@ -312,8 +461,9 @@ fn with_holes(text: &str, braces: bool, percent: bool) -> String {
     out
 }
 
-/// The tokens up to the end of the call: its closing bracket, or for a call without brackets the statement's end.
-fn lex(body: &str, bracketed: bool) -> Vec<Tok> {
+/// The tokens up to the end of the call (its closing bracket, or for a call without brackets the statement's end)
+/// and the number of bytes that took.
+fn lex(body: &str, bracketed: bool) -> (Vec<Tok>, usize) {
     let (mut toks, mut code, mut depth) = (Vec::new(), String::new(), 0usize);
     let mut chars = body.chars();
     let flush = |code: &mut String, toks: &mut Vec<Tok>| {
@@ -334,9 +484,11 @@ fn lex(body: &str, bracketed: bool) -> Vec<Tok> {
                 }
                 flush(&mut code, &mut toks);
                 let text = literal(&mut chars, c);
-                // Ruby's `"#{x}"` and a template's `${x}` need no prefix.
-                let interpolates = c == '`' || (is_prefix && prefix.contains('f')) || (c == '"' && text.contains("#{"));
-                toks.push(Tok::Literal { text, interpolates });
+                // Perl, PHP and Ruby fill in `"$x"` and `"#{x}"`, node a template's `${x}`.
+                let open = (is_prefix && prefix.contains('f') && text.contains('{'))
+                    || (c == '`' && text.contains("${"))
+                    || (c == '"' && (text.contains('$') || text.contains("#{")));
+                toks.push(Tok::Literal { text, open });
             }
             '(' | '[' | '{' => {
                 flush(&mut code, &mut toks);
@@ -346,7 +498,7 @@ fn lex(body: &str, bracketed: bool) -> Vec<Tok> {
             ')' | ']' | '}' => {
                 flush(&mut code, &mut toks);
                 if depth == 0 {
-                    return toks;
+                    break;
                 }
                 depth -= 1;
                 toks.push(Tok::Close);
@@ -360,7 +512,7 @@ fn lex(body: &str, bracketed: bool) -> Vec<Tok> {
         }
     }
     flush(&mut code, &mut toks);
-    toks
+    (toks, body.len() - chars.as_str().len())
 }
 
 /// The rest of a literal after its opening `quote`. `\\` and `\'` are escapes; `C:\Windows` keeps its backslash.
@@ -426,6 +578,30 @@ mod tests {
             r#"node -e "const go=require('child_process').execSync; go(cmd)""#,
             r#"node -e "require('child_process').spawn('sh',['-c',cmd])""#,
             r#"ruby -e "Kernel.exec(c)""#,
+            // The option of an interpreter may take a value of its own.
+            r#"python -c "import subprocess; subprocess.run(['powershell','-NoProfile','-ExecutionPolicy','Bypass','-Command',cmd])""#,
+            r#"python -c "import subprocess; subprocess.run(['bash','-o','pipefail','-c',cmd])""#,
+            r#"python -c "import subprocess,sys; subprocess.run([sys.executable,'-X','utf8','-c',code])""#,
+            r#"python -c "import subprocess; subprocess.run(['cmd','/c','call',bat])""#,
+            r#"python -c "import subprocess; subprocess.run(['C:/Program Files/Git/bin/bash.exe','-c',cmd])""#,
+            r#"python -c "import subprocess; subprocess.run(['ssh',host,cmd])""#,
+            r#"python -c "import subprocess; subprocess.run(['git'], executable=x)""#,
+            r#"python -c "import os; os.popen('sh','w').write(cmd)""#,
+            r#"python -c "import os; os.system('FOO=1 ' + cmd)""#,
+            r#"python -c "import os; os.system('echo $(' + cmd + ')')""#,
+            r#"python -c "import os,sys; os.execvp('bash',['bash','-c',sys.argv[1]])""#,
+            r#"ruby -e "system('bash','-c',ARGV[0])""#,
+            r#"perl -e 'system("bash","-c",$ARGV[0])'"#,
+            r#"perl -e 'system("$cmd -rf x")'"#,
+            r#"php -r 'exec("{$c}");'"#,
+            r#"node -e "require('child_process').spawnSync('bash', process.argv.slice(1))""#,
+            r#"node -e "require('child_process').spawn('git', ['log'], {shell: sh})""#,
+            r#"node -e "const {exec}=require('child_process'); const p=require('util').promisify(exec); p(cmd)""#,
+            r#"node -e "const {execSync:r}=require('child_process'); r(cmd)""#,
+            r#"node -e "const cp=require('child_process'); const r=cp.execSync; r(cmd)""#,
+            r#"node -e "const cp=require('child_process'); cp[name](cmd)""#,
+            r#"node -e "const {execSync}=require('child_process'); cmds.forEach(execSync)""#,
+            r#"node -e "require('child_process').fork(script)""#,
         ] {
             assert!(says(c, "a command qx cannot see"), "{c}: {:?}", judge(Mode::Safe, c).reasons);
             assert_eq!(judge(Mode::Strict, c).level, Level::Deny, "{c}");
@@ -442,6 +618,7 @@ mod tests {
             (r#"python -c "__import__('os').system('rm -rf /c/Windows')""#, Level::Deny),
             (r#"python -c "import subprocess; subprocess.run(['bash','-c','rm -rf /c/Windows'])""#, Level::Deny),
             (r#"python -c "import os; os.system('git reset --hard')""#, Level::Warn),
+            (r#"python -c "import os; os.execvp('git',['git','reset','--hard'])""#, Level::Warn),
             (r#"python -c "import subprocess; subprocess.run(['rm','-r',d])""#, Level::Deny),
             (r#"python -c "import os; os.system(f'del /q {d}')""#, Level::Deny),
         ] {
@@ -456,9 +633,15 @@ mod tests {
             r#"python -c "import subprocess,shutil; subprocess.run([shutil.which('bash'),'-c','pwd; ls -a'])""#,
             r#"python -c "import subprocess; subprocess.run(['bash','-c','git status'])""#,
             r#"python -c "import subprocess,sys; print(subprocess.check_output([sys.executable, 'x.py', a], text=True))""#,
+            r#"python -c "import subprocess,sys; subprocess.run([sys.executable, '-m', 'pytest', path], check=True)""#,
+            r#"python -c "import subprocess; subprocess.run('git status', shell=True)""#,
+            r#"python -c "import subprocess; subprocess.run(['node','--version'])""#,
+            r#"python -c "import subprocess as sp; sp.run(['git','status']); model.run(None, feeds)""#,
+            r#"python -c "import asyncio; p=asyncio.create_subprocess_exec('git','status'); asyncio.run(p)""#,
             r#"python -c "import subprocess; print(subprocess.PIPE)""#,
             r#"python -c "import os; os.system(r'echo hi'); os.system(f'echo {x}')""#,
             r#"node -e "require('child_process').execSync('git status')""#,
+            r#"node -e "const {execSync, spawn}=require('child_process'); execSync('git status'); spawn('git', ['log', rev])""#,
             r#"node -e "require('child_process').execFileSync('git', ['log', rev], {stdio: 'pipe'})""#,
             r#"node -e "require('child_process').exec('git status', (e, out) => console.log(out))""#,
             r#"node -e "const m=/a(b)/.exec(line); console.log(m)""#,
@@ -485,6 +668,9 @@ mod tests {
             r#"node -e "require('fs').promises.rmdir('src',{recursive:true})""#,
             r#"node -e "const fs=require('fs'); fs.readdirSync('.').forEach(fs.unlinkSync)""#,
             r#"ruby -e "FileUtils.rm_rf(d)""#,
+            r#"python -c "import os; [os.remove(f'{r}/{x}') for r,d,f in os.walk('.') for x in f]""#,
+            r#"python -c "import os; [os.remove(os.path.join('src',f)) for f in os.listdir('src')]""#,
+            r#"node -e "const fs=require('fs'); for (const f of fs.readdirSync('src')) fs.unlinkSync('src/'+f)""#,
         ] {
             assert!(says(c, "recursive deletion"), "{c}: {:?}", judge(Mode::Safe, c).reasons);
         }
@@ -492,9 +678,11 @@ mod tests {
             r#"python -c "import os; os.remove('a.txt'); os.rmdir('d')""#,
             r#"node -e "require('fs').unlinkSync('a.txt'); require('fs').rmSync('b.txt')""#,
             r#"python -c "import pathlib; pathlib.Path('a').unlink(); form_result(1)""#,
-            r#"python -c "import os; os.remove(p)""#,
         ] {
             assert_eq!(judge(Mode::Strict, c).level, Level::Allow, "{c}: {:?}", judge(Mode::Strict, c).reasons);
+        }
+        for c in [r#"python -c "import os; os.remove(p)""#, r#"node -e "require('fs').unlinkSync(process.argv[1])""#] {
+            assert!(says(c, "a path qx cannot see"), "{c}: {:?}", judge(Mode::Safe, c).reasons);
         }
         for c in [
             r#"python -c "import os; os.remove('C:/Windows/x.dll')""#,
@@ -502,5 +690,18 @@ mod tests {
         ] {
             assert_eq!(judge(Mode::Safe, c).level, Level::Deny, "{c}: {:?}", judge(Mode::Safe, c).reasons);
         }
+    }
+
+    #[test]
+    fn odd_text_is_judged_without_a_panic_or_a_long_wait() {
+        let started = std::time::Instant::now();
+        let odd = ["system(".repeat(5_000), format!("system({}", "[".repeat(30_000)), format!("exec(['é','ü'+'{}", "ß".repeat(500)), "%(system('%' % ".repeat(900)];
+        for code in &odd {
+            check(Mode::Safe, code, None, &mut Decision::allow());
+        }
+        let mut d = Decision::allow();
+        check(Mode::Safe, &odd[0], None, &mut d);
+        assert_eq!(d.level, Level::Deny);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }
