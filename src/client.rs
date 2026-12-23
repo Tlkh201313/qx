@@ -19,6 +19,8 @@ pub enum Client {
     Cursor,
     Omp,
     Antigravity,
+    /// Grok Build. Its shell and its agent daemon both read `~/.grok/config.toml`.
+    Grok,
     Generic,
     /// qx's own benchmark and test traffic (`QX_CLIENT=bench`): worded like the generic client, and
     /// filed under its own name in the ledger so `qx gain` can leave it out.
@@ -75,7 +77,7 @@ impl Native {
 
 impl Client {
     // Used by `qx setup` to walk every client it can register.
-    pub const ALL: [Client; 9] = [
+    pub const ALL: [Client; 10] = [
         Client::Dsh,
         Client::ClaudeCode,
         Client::Codex,
@@ -85,6 +87,7 @@ impl Client {
         Client::Cursor,
         Client::Omp,
         Client::Antigravity,
+        Client::Grok,
     ];
 
     // Used by `qx setup` to name each client in its own config.
@@ -99,6 +102,7 @@ impl Client {
             Client::Cursor => "cursor",
             Client::Omp => "omp",
             Client::Antigravity => "antigravity",
+            Client::Grok => "grok",
             Client::Generic => "generic",
             Client::Bench => "bench",
         }
@@ -123,6 +127,7 @@ impl Client {
             "cursor" => Client::Cursor,
             "omp" | "oh-my-pi" => Client::Omp,
             "antigravity" => Client::Antigravity,
+            "grok" | "grok-build" => Client::Grok,
             "generic" => Client::Generic,
             "bench" => Client::Bench,
             _ => return None,
@@ -130,7 +135,8 @@ impl Client {
     }
 
     /// `QX_CLIENT`, then the exact `clientInfo.name`, then `CLAUDECODE=1`, then generic.
-    /// Hermes reports the SDK default `mcp`, which is not distinctive, so it needs `QX_CLIENT`.
+    /// Hermes reports the SDK default `mcp`, which is not distinctive, so it needs `QX_CLIENT`. Grok's shell
+    /// reports `grok-shell-<server>`; its daemon says `Cursor`, as Cursor's own does, so it needs `QX_CLIENT` too.
     pub fn detect(client_info_name: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Client {
         if let Some(c) = env("QX_CLIENT").as_deref().and_then(Client::from_key) {
             return c;
@@ -150,6 +156,7 @@ impl Client {
                 {
                     Some(Client::Antigravity)
                 }
+                n if n.to_ascii_lowercase().starts_with("grok") => Some(Client::Grok),
                 _ => None,
             };
             if let Some(c) = named {
@@ -172,6 +179,8 @@ impl Client {
             // Cursor hides MCP tools behind one meta-tool; a server in ~/.cursor/mcp.json is `user-<name>`.
             Client::Cursor => format!("`CallMcpTool` (server `user-qx`, toolName `{tool}`)"),
             Client::Antigravity => format!("qx `{tool}`"),
+            // The daemon reaches MCP tools through one meta-tool (namespace, toolName), the shell by the qualified id.
+            Client::Grok => format!("`CallDynamicTool` (`user-qx`, `{tool}`) or `qx__{tool}`"),
             Client::Generic | Client::Bench => format!("the qx `{tool}` tool"),
             _ => format!("mcp__qx__{tool}"),
         }
@@ -219,6 +228,7 @@ impl Client {
                 "`run_command`",
                 "`run_command`",
             ],
+            Client::Grok => ["`Shell`", "`Read`", "`Write`", "`StrReplace`", "`Glob`", "`Grep`"],
             Client::Generic | Client::Bench => ["shell", "read", "write", "edit", "glob", "grep"],
         };
         named[n.index() as usize]
@@ -234,10 +244,17 @@ impl Client {
         std::env::var("QX_EXIT_ERROR").ok().as_deref() == Some("1")
     }
 
+    /// Whether several chats or subagents talk to one qx process, so that "you already have this text" may
+    /// be said to one that never saw it.
+    pub fn shares_server(self) -> bool {
+        matches!(self, Client::ClaudeCode | Client::Grok | Client::Cursor)
+    }
+
     pub fn structured(self) -> Structured {
         match self {
-            // omp appends `structuredContent` to the text as JSON, so the model would read it twice.
-            Client::ClaudeCode | Client::Codex | Client::Cursor | Client::Omp | Client::Antigravity => Structured::Off,
+            // omp appends `structuredContent` to the text as JSON, so the model would read it twice. Grok
+            // shows the text, and its daemon drops a whole reply whose structured copy fails the schema.
+            Client::ClaudeCode | Client::Codex | Client::Cursor | Client::Omp | Client::Antigravity | Client::Grok => Structured::Off,
             Client::Hermes => Structured::Meta,
             Client::Dsh | Client::OpenCode | Client::Pi | Client::Generic | Client::Bench => Structured::Full,
         }
@@ -317,6 +334,7 @@ impl Client {
             Client::Generic => 8,
             Client::Bench => 9,
             Client::Antigravity => 10,
+            Client::Grok => 11,
         }
     }
 
@@ -332,6 +350,7 @@ impl Client {
             7 => Client::Omp,
             9 => Client::Bench,
             10 => Client::Antigravity,
+            11 => Client::Grok,
             _ => Client::Generic,
         }
     }
@@ -401,6 +420,22 @@ mod tests {
         assert_eq!(Client::detect(Some("antigravity-acp"), none), Client::Antigravity);
         assert_eq!(Client::detect(Some("gemini-cli"), none), Client::Antigravity);
         assert_eq!(Client::from_key("nope"), None);
+        // Grok: by `QX_CLIENT`, or by the name its shell gives (`grok-shell-<server>`).
+        for key in ["grok", "Grok", "grok-build"] {
+            assert_eq!(Client::from_key(key), Some(Client::Grok));
+        }
+        assert_eq!(Client::detect(Some("grok-shell-qx"), none), Client::Grok);
+        assert_eq!(Client::detect(Some("Cursor"), |k| (k == "QX_CLIENT").then(|| "grok".into())), Client::Grok);
+        // Its daemon and Cursor's both say `Cursor`: a guess would file one under the other.
+        assert_eq!(Client::detect(Some("Cursor"), none), Client::Generic);
+    }
+
+    #[test]
+    fn every_client_survives_the_trip_through_its_index() {
+        for c in Client::ALL.into_iter().chain([Client::Generic, Client::Bench]) {
+            assert_eq!(Client::from_index(c.index()), c);
+            assert_eq!(Client::from_key(c.key()), Some(c));
+        }
     }
 
     #[test]

@@ -1108,7 +1108,7 @@ mod tests {
             assert!(r.is_error);
             assert_eq!(r.structured["code"], "FS_NOT_OBSERVED");
             assert!(r.text.contains("read it first") && !r.text.contains("native"), "{c:?}: {}", r.text);
-            assert!(r.structured["fallback"].is_null(), "{c:?}");
+            assert_eq!(r.structured["fallback"], "none", "{c:?}");
         }
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "old\n");
         let _ = fs::remove_dir_all(&dir);

@@ -1,4 +1,4 @@
-//! Codex's `~/.codex/config.toml`: a line-based block editor.
+//! Codex's `~/.codex/config.toml` and Grok's `~/.grok/config.toml`: a line-based block editor.
 //!
 //! TOML has no stable round-trip crate in this project's dependency budget
 //! (`serde_json` only), so the qx tables are treated as text: every table in the
@@ -8,6 +8,18 @@
 
 use super::{Action, Edit};
 use std::path::Path;
+
+/// What differs between the clients that keep their servers in this shape.
+pub struct Owner {
+    /// The `QX_CLIENT` value.
+    client: &'static str,
+    /// Keys a fresh entry gets; one the user set stays.
+    defaults: &'static [(&'static str, u32)],
+}
+
+pub const CODEX: Owner = Owner { client: "codex", defaults: &[("startup_timeout_sec", 20), ("tool_timeout_sec", 600)] };
+/// Grok's own limits (30 s to start, 6000 s per call) already fit qx.
+pub const GROK: Owner = Owner { client: "grok", defaults: &[] };
 
 /// `[mcp_servers.qx]`, `[mcp_servers."qx"]` and any subtable of either.
 fn is_qx_header(trimmed: &str) -> bool {
@@ -119,11 +131,11 @@ fn qx_tables(lines: &[&str]) -> Vec<(usize, usize)> {
     out
 }
 
-pub fn edit_codex(text: Option<&str>, exe: &Path, a: Action) -> Edit {
+pub fn edit(owner: &Owner, text: Option<&str>, exe: &Path, a: Action) -> Edit {
     let Some(text) = text else {
         return match a {
             Action::Remove => Edit::Unchanged,
-            Action::Install => Edit::Changed(render(exe, &Kept::default(), "\n")),
+            Action::Install => Edit::Changed(render(owner, exe, &Kept::default(), "\n")),
         };
     };
     // A BOM is not part of the first line: set it aside and put it back on what is written.
@@ -131,15 +143,15 @@ pub fn edit_codex(text: Option<&str>, exe: &Path, a: Action) -> Edit {
         Some(body) => ("\u{feff}", body),
         None => ("", text),
     };
-    match edit_codex_body(body, exe, a) {
+    match edit_body(owner, body, exe, a) {
         Edit::Changed(out) if !out.is_empty() => Edit::Changed(format!("{bom}{out}")),
         other => other,
     }
 }
 
-fn edit_codex_body(text: &str, exe: &Path, a: Action) -> Edit {
+fn edit_body(owner: &Owner, text: &str, exe: &Path, a: Action) -> Edit {
     if refuses(text, a) {
-        return Edit::Refuse(refusal(exe));
+        return Edit::Refuse(refusal(owner, exe));
     }
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let trailing_newline = text.ends_with('\n');
@@ -155,7 +167,7 @@ fn edit_codex_body(text: &str, exe: &Path, a: Action) -> Edit {
         if out.last().is_some_and(|l| !l.trim().is_empty()) {
             out.push(String::new());
         }
-        out.extend(render(exe, &Kept::default(), eol).lines().map(str::to_string));
+        out.extend(render(owner, exe, &Kept::default(), eol).lines().map(str::to_string));
         let refs: Vec<&str> = out.iter().map(String::as_str).collect();
         return verdict(join(&refs, eol, true), text);
     }
@@ -183,7 +195,7 @@ fn edit_codex_body(text: &str, exe: &Path, a: Action) -> Edit {
             }
         }
         Action::Install => {
-            let block: Vec<String> = render(exe, &kept, eol).lines().map(str::to_string).collect();
+            let block: Vec<String> = render(owner, exe, &kept, eol).lines().map(str::to_string).collect();
             let block_len = block.len();
             let needs_gap = out.get(at).is_some_and(|l| !l.trim().is_empty());
             for (offset, line) in block.into_iter().enumerate() {
@@ -199,7 +211,7 @@ fn edit_codex_body(text: &str, exe: &Path, a: Action) -> Edit {
 }
 
 /// The `command` of the qx entry, for `qx doctor`.
-pub fn codex_command(text: &str) -> Option<String> {
+pub fn command(text: &str) -> Option<String> {
     let text = text.trim_start_matches('\u{feff}');
     let lines: Vec<&str> = text.lines().collect();
     for (start, end) in qx_tables(&lines) {
@@ -288,7 +300,7 @@ fn kept(lines: &[&str], tables: &[(usize, usize)]) -> Kept {
     out
 }
 
-fn render(exe: &Path, kept: &Kept, eol: &str) -> String {
+fn render(owner: &Owner, exe: &Path, kept: &Kept, eol: &str) -> String {
     let mut lines = vec![
         "[mcp_servers.qx]".to_string(),
         format!("command = {}", toml_path(exe)),
@@ -296,13 +308,13 @@ fn render(exe: &Path, kept: &Kept, eol: &str) -> String {
     ];
     lines.extend(kept.main.iter().cloned());
     // A timeout the user tuned stays; a fresh entry gets ours.
-    for (key, default) in [("startup_timeout_sec", 20), ("tool_timeout_sec", 600)] {
-        let set = kept.main.iter().any(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == key));
+    for (key, default) in owner.defaults {
+        let set = kept.main.iter().any(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == *key));
         if !set {
             lines.push(format!("{key} = {default}"));
         }
     }
-    lines.extend([String::new(), "[mcp_servers.qx.env]".to_string(), "QX_CLIENT = \"codex\"".to_string()]);
+    lines.extend([String::new(), "[mcp_servers.qx.env]".to_string(), format!("QX_CLIENT = \"{}\"", owner.client)]);
     lines.extend(kept.env.iter().cloned());
     lines.extend(kept.subs.iter().cloned());
     lines.join(eol)
@@ -393,10 +405,10 @@ fn refuses(text: &str, action: Action) -> bool {
     false
 }
 
-fn refusal(exe: &Path) -> String {
+fn refusal(owner: &Owner, exe: &Path) -> String {
     format!(
         "config.toml uses an inline table or dotted key qx will not rewrite. Paste this instead:\n{}",
-        render(exe, &Kept::default(), "\n")
+        render(owner, exe, &Kept::default(), "\n")
     )
 }
 
@@ -421,6 +433,25 @@ mod tests {
     use super::*;
 
     const EXE: &str = r"C:\q\qx.exe";
+
+    fn edit_codex(text: Option<&str>, exe: &Path, a: Action) -> Edit {
+        edit(&CODEX, text, exe, a)
+    }
+
+    #[test]
+    fn grok_gets_its_own_client_key_and_keeps_what_the_user_set() {
+        let exe = Path::new(EXE);
+        let fresh = changed(edit(&GROK, None, exe, Action::Install));
+        assert_eq!(fresh, "[mcp_servers.qx]\ncommand = 'C:\\q\\qx.exe'\nargs = [\"mcp\"]\n\n[mcp_servers.qx.env]\nQX_CLIENT = \"grok\"");
+        // The entry as Grok users have it today: a rewrite changes the exe and nothing else.
+        let src = "[ui]\ntheme = \"dark\"\n\n[mcp_servers.qx]\ncommand = 'old.exe'\nargs = [\"mcp\"]\nenabled = true\n\n[mcp_servers.qx.env]\nQX_CLIENT = \"grok\"\n\n[mcp_servers.other]\ncommand = 'o'\n";
+        let out = changed(edit(&GROK, Some(src), exe, Action::Install));
+        assert_eq!(out, src.replace("old.exe", EXE));
+        assert!(matches!(edit(&GROK, Some(&out), exe, Action::Install), Edit::Unchanged));
+        let removed = changed(edit(&GROK, Some(&out), exe, Action::Remove));
+        assert_eq!(removed, "[ui]\ntheme = \"dark\"\n\n[mcp_servers.other]\ncommand = 'o'\n");
+        assert_eq!(command(&out).as_deref(), Some(EXE));
+    }
 
     fn changed(edit: Edit) -> String {
         match edit {
@@ -487,7 +518,7 @@ model = \"y\"
             matches!(edit_codex(Some(&out), Path::new(EXE), Action::Install), Edit::Unchanged),
             "second run rewrote the file:\n{out}"
         );
-        assert_eq!(codex_command(&out).as_deref(), Some(EXE));
+        assert_eq!(command(&out).as_deref(), Some(EXE));
     }
 
     #[test]
@@ -641,7 +672,7 @@ model = \"y\"
     #[test]
     fn a_bom_before_the_qx_header_does_not_add_a_second_table() {
         let src = "\u{feff}[mcp_servers.qx]\ncommand = 'old'\nargs = [\"mcp\"]\n";
-        assert_eq!(codex_command(src).as_deref(), Some("old"));
+        assert_eq!(command(src).as_deref(), Some("old"));
         let out = changed(edit_codex(Some(src), Path::new(EXE), Action::Install));
         assert!(out.starts_with('\u{feff}'), "the BOM stays: {out:?}");
         assert_eq!(count(&out, "[mcp_servers.qx]\n"), 1, "{out}");
@@ -654,7 +685,7 @@ model = \"y\"
     fn a_qx_header_inside_a_multiline_string_is_text_not_a_table() {
         let exe = Path::new(EXE);
         let src = "[notes]\ntext = \"\"\"\n[mcp_servers.qx]\ncommand = 'inside'\n\"\"\"\nlit = '''\n[mcp_servers.qx.env]\n'''\nafter = 1\n";
-        assert_eq!(codex_command(src), None);
+        assert_eq!(command(src), None);
         assert!(matches!(edit_codex(Some(src), exe, Action::Remove), Edit::Unchanged));
         let out = changed(edit_codex(Some(src), exe, Action::Install));
         assert!(out.starts_with(src), "the strings keep their bytes: {out}");

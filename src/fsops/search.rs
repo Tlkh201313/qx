@@ -71,16 +71,19 @@ pub(crate) fn prime(dir: &Path) {
 
 pub(super) fn glob(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let pattern = req_str(args, "pattern")?;
-    let reply = glob_once(root, args, pattern)?;
+    let reply = glob_once(root, args, pattern);
     // `app/[id]/*.tsx` and `pages/[id].tsx` name a folder or file called `[id]`, which as a pattern is a
     // one-letter class. When that finds nothing, every bracket is tried as a plain character.
-    if reply.structured["count"] == 0 && pattern.contains('[') {
-        let retry = glob_once(root, args, &pattern.replace('[', "[[]"))?;
-        if retry.structured["count"] != 0 {
+    let nothing = match &reply {
+        Ok(r) => r.structured["count"] == 0,
+        Err(e) => e.code == SCAN_CAPPED,
+    };
+    if nothing && pattern.contains('[') {
+        if let Some(retry) = glob_once(root, args, &pattern.replace('[', "[[]")).ok().filter(|r| r.structured["count"] != 0) {
             return Ok(retry);
         }
     }
-    Ok(reply)
+    reply
 }
 
 fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError> {
@@ -167,7 +170,7 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
                 keep_newest(&mut hits, max_results, modified, &p);
             }
         }
-        scan_capped = walked >= MAX_WALK_FILES;
+        scan_capped = walked >= walk_cap();
         scanned = walked;
     }
 
@@ -175,6 +178,12 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let shown = hits.len().min(max_results);
     let mut out = String::new();
+    if scan_capped {
+        if count == 0 {
+            return Err(capped_without_a_hit(root, &root_path, scanned));
+        }
+        out.push_str(&capped_note(root, &root_path, scanned));
+    }
     for (_, p) in hits.iter().take(shown) {
         out.push_str(&root.display(p));
         out.push('\n');
@@ -193,9 +202,6 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
             "[qx] showing {shown} of {}{count} paths; {more}.\n",
             if scan_capped { "at least " } else { "" },
         ));
-    }
-    if scan_capped {
-        out.push_str("[qx] scan stopped at the file budget; results may be incomplete.\n");
     }
     // Said only when nothing was found: with hits the line is ~45 tokens on every call, and the
     // `all` option is in the tool's description.
@@ -216,6 +222,44 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
         is_error: false,
         images: Vec::new(),
     })
+}
+
+/// The first line of a search that ran out of its file budget: more may match than what follows.
+fn capped_note(root: &Root, dir: &Path, scanned: usize) -> String {
+    format!("[qx] incomplete: the scan stopped after {scanned} files, so more may match; {}\n", narrower(root, dir))
+}
+
+const SCAN_CAPPED: &str = "FS_SCAN_CAPPED";
+
+/// The same with nothing found. An error, because "no matches" would be a guess about the files never seen.
+fn capped_without_a_hit(root: &Root, dir: &Path, scanned: usize) -> FsError {
+    FsError::new(
+        SCAN_CAPPED,
+        format!("nothing matched in the first {scanned} files, where the scan stopped, so the rest is unknown; {}", narrower(root, dir)),
+    )
+}
+
+/// `search a narrower `path`, such as a, b`: up to five folders in `dir` that hold a user's own files.
+fn narrower(root: &Root, dir: &Path) -> String {
+    let own = |e: &fs::DirEntry| {
+        #[cfg(windows)]
+        let hidden = {
+            use std::os::windows::fs::MetadataExt;
+            e.metadata().map_or(true, |m| m.file_attributes() & 0x2 != 0)
+        };
+        #[cfg(not(windows))]
+        let hidden = false;
+        let name = e.file_name().to_string_lossy().into_owned();
+        !hidden && !name.starts_with('.') && !skip_dir(&name, false) && e.file_type().is_ok_and(|t| t.is_dir())
+    };
+    let mut dirs: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().filter(own).map(|e| e.path()).collect();
+    dirs.sort();
+    let names: Vec<String> = dirs.iter().take(5).map(|d| root.display(d)).collect();
+    if names.is_empty() {
+        "search a narrower `path`".to_string()
+    } else {
+        format!("search a narrower `path`, such as {}", names.join(", "))
+    }
 }
 
 /// The newest hits of a glob, as a min-heap whose top is the worst one kept: memory stays
@@ -340,8 +384,9 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
         });
         skipped_dirs = skipped;
         files = parts.into_iter().flatten().collect();
-        scan_capped = files.len() >= MAX_WALK_FILES;
+        scan_capped = files.len() >= walk_cap();
     }
+    let walked = files.len();
     // No sort here: matching files are sorted by path below, which fixes the output order.
     if let Some(patterns) = &include_patterns {
         let globs = compile_globs(patterns, ignore_case);
@@ -424,6 +469,12 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let mut out = String::new();
     let mut shown = 0usize;
     let mut unshown_files = 0usize;
+    if scan_capped {
+        if total == 0 {
+            return Err(capped_without_a_hit(root, &root_path, walked));
+        }
+        out.push_str(&capped_note(root, &root_path, walked));
+    }
     if total > 0 {
         out.push_str(&format!(
             "Found {total} match{} in {with_matches} file{}\n",
@@ -565,9 +616,6 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
     }
     if total == 0 && !skipped_dirs.is_empty() {
         out.push_str(&skip_note(&skipped_dirs));
-    }
-    if scan_capped {
-        out.push_str("[qx] scan stopped at the file budget; results may be incomplete.\n");
     }
     if panicked.load(Ordering::Relaxed) {
         out.push_str("[qx] a scan worker failed; results may be incomplete.\n");
@@ -1211,7 +1259,7 @@ where
 {
     if !all {
         if let Some((snap, prefix)) = crate::index::snapshot(root) {
-            return walk_snapshot(&snap, &prefix, hints, MAX_WALK_FILES, init, visit);
+            return walk_snapshot(&snap, &prefix, hints, walk_cap(), init, visit);
         }
     }
     // A hint that steps out of the root (`..`) or is not a plain directory name falls back to the root.
@@ -1223,7 +1271,7 @@ where
         vec![(root.to_path_buf(), 0)]
     };
     let depth = max_depth.unwrap_or(MAX_WALK_DEPTH).min(MAX_WALK_DEPTH);
-    let (parts, skipped, _) = walk_from(root, all, starts, (depth, MAX_WALK_FILES), init, visit);
+    let (parts, skipped, _) = walk_from(root, all, starts, (depth, walk_cap()), init, visit);
     (parts, skipped)
 }
 
@@ -1343,7 +1391,7 @@ where
         skipped: Mutex::new(std::collections::BTreeSet::new()),
         state: Mutex::new(WalkState {
             pending: starts.len(),
-            dirs: starts,
+            dirs: starts.into(),
         }),
         wake: Condvar::new(),
         files: AtomicUsize::new(0),
@@ -1394,7 +1442,9 @@ struct Walk<'a> {
 }
 
 struct WalkState {
-    dirs: Vec<(PathBuf, usize)>,
+    /// Oldest first, so the walk goes level by level: when it runs out of files, what it saw is the top of
+    /// the tree, where a user's own files are, and not the bottom of one deep cache.
+    dirs: std::collections::VecDeque<(PathBuf, usize)>,
     /// Directories queued or being read; the walk is over when it reaches zero.
     pending: usize,
 }
@@ -1418,7 +1468,7 @@ impl Walk<'_> {
             let (dir, depth) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(next) = st.dirs.pop() {
+                    if let Some(next) = st.dirs.pop_front() {
                         break next;
                     }
                     if st.pending == 0 {
@@ -1478,7 +1528,7 @@ impl Walk<'_> {
                 }
                 if let Some(child) = child_dir(&entry, self.root) {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.dirs.push((child, depth + 1));
+                    st.dirs.push_back((child, depth + 1));
                     st.pending += 1;
                     self.wake.notify_one();
                 }
@@ -2347,6 +2397,42 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_that_runs_out_says_so_first_and_never_claims_nothing_matched() {
+        let dir = tmp("scan-cap");
+        for d in ["deep/a/b/c", "notes"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for i in 0..30 {
+            fs::write(dir.join(format!("deep/a/b/c/f{i:02}.txt")), "alpha\n").unwrap();
+        }
+        fs::write(dir.join("notes/top.md"), "needle\n").unwrap();
+        fs::create_dir_all(dir.join("notes/[id]")).unwrap();
+        fs::write(dir.join("notes/[id]/page.tsx"), "").unwrap();
+        TEST_WALK_CAP.set(Some(10));
+        // The shallow file is reached before the budget goes on the deep folder.
+        let g = invoke(&dir, "glob", json!({"pattern": "**/*.md", "all": true}));
+        let r = invoke(&dir, "grep", json!({"pattern": "needle", "all": true}));
+        let bracket = invoke(&dir, "glob", json!({"pattern": "**/[id]/page.tsx", "all": true}));
+        assert!(!bracket.is_error && bracket.text.contains("page.tsx"), "{}", bracket.text);
+        let none = [
+            invoke(&dir, "glob", json!({"pattern": "**/*.zip", "all": true})),
+            invoke(&dir, "grep", json!({"pattern": "absent", "all": true})),
+        ];
+        TEST_WALK_CAP.set(None);
+        for (found, hit) in [(g, "notes/top.md"), (r, "needle")] {
+            let first = found.text.lines().next().unwrap().to_string();
+            assert!(!found.is_error && found.text.replace('\\', "/").contains(hit), "{}", found.text);
+            assert!(first.starts_with("[qx] incomplete: the scan stopped after 10 files") && first.contains("such as deep, notes"), "{first}");
+            assert_eq!((&found.structured["scan_capped"], &found.structured["truncated"]), (&json!(true), &json!(true)));
+        }
+        for r in none {
+            assert!(r.is_error && r.structured["code"] == "FS_SCAN_CAPPED", "{}", r.text);
+            assert!(r.text.starts_with("Error: nothing matched in the first 10 files") && r.text.contains("such as deep, notes"), "{}", r.text);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_walk_that_cannot_read_a_folder_says_files_may_be_missing() {
         let dir = tmp("walk-lost");
         fs::write(dir.join("f.txt"), "x").unwrap();
@@ -2360,7 +2446,7 @@ mod tests {
             cap: MAX_WALK_FILES,
             ignored: IgnoredDirs::default(),
             skipped: Mutex::new(Default::default()),
-            state: Mutex::new(WalkState { dirs: Vec::new(), pending: 0 }),
+            state: Mutex::new(WalkState { dirs: Default::default(), pending: 0 }),
             wake: Condvar::new(),
             files: AtomicUsize::new(0),
             lost: AtomicBool::new(false),

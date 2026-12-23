@@ -21,6 +21,7 @@ pub struct Paths {
     pub dsh_home: PathBuf,
     pub hermes_home: PathBuf,
     pub codex_home: PathBuf,
+    pub grok_home: PathBuf,
     /// `CLAUDE_CONFIG_DIR`: Claude Code then keeps both its files there instead of under the home.
     pub claude_config_dir: Option<PathBuf>,
     /// omp's agent dir: `PI_CODING_AGENT_DIR`, else `~/<PI_CONFIG_DIR or .omp>/agent`.
@@ -46,6 +47,7 @@ impl Paths {
             dsh_home: pick("DSH_HOME", home.join(".dsh")),
             hermes_home: pick("HERMES_HOME", local_app_data.join("hermes")),
             codex_home: pick("CODEX_HOME", home.join(".codex")),
+            grok_home: pick("GROK_HOME", home.join(".grok")),
             claude_config_dir: var("CLAUDE_CONFIG_DIR").map(PathBuf::from),
             omp_agent_dir: pick(
                 "PI_CODING_AGENT_DIR",
@@ -149,13 +151,14 @@ fn plan_with(c: Client, p: &Paths, exe: &Path, a: Action, node: bool) -> Result<
                 },
             ])
         }
-        Client::Codex => {
-            let file = p.codex_home.join("config.toml");
+        Client::Codex | Client::Grok => {
+            let (home, owner) = if c == Client::Grok { (&p.grok_home, &toml::GROK) } else { (&p.codex_home, &toml::CODEX) };
+            let file = home.join("config.toml");
             let text = read_optional(&file)?;
             Ok(vec![Change {
                 client: c,
                 file,
-                edit: toml::edit_codex(text.as_deref(), exe, a),
+                edit: toml::edit(owner, text.as_deref(), exe, a),
             }])
         }
         Client::Dsh => {
@@ -887,7 +890,8 @@ fn leaves_nothing_of_the_users(client: Client, text: &str, existing: &[u8]) -> b
 fn only_qx_lines(client: Client, existing: &str) -> bool {
     let exe = Path::new("qx");
     let fresh = match client {
-        Client::Codex => toml::edit_codex(None, exe, Action::Install),
+        Client::Codex => toml::edit(&toml::CODEX, None, exe, Action::Install),
+        Client::Grok => toml::edit(&toml::GROK, None, exe, Action::Install),
         Client::Dsh => yaml::edit_dsh(None, exe, Action::Install),
         Client::Hermes => yaml::edit_hermes(None, exe, Action::Install),
         _ => return false,
@@ -1028,11 +1032,12 @@ fn status_with(c: Client, p: &Paths, node: bool) -> Status {
             }
             (Some(file), command)
         }
-        Client::Codex => {
-            let file = p.codex_home.join("config.toml");
+        Client::Codex | Client::Grok => {
+            let home = if c == Client::Grok { &p.grok_home } else { &p.codex_home };
+            let file = home.join("config.toml");
             let command = std::fs::read_to_string(&file)
                 .ok()
-                .and_then(|text| toml::codex_command(&text));
+                .and_then(|text| toml::command(&text));
             (Some(file), command)
         }
         Client::Dsh => {
@@ -1143,6 +1148,7 @@ fn installed(c: Client, p: &Paths) -> bool {
         Client::ClaudeCode => claude_file(p).is_file() || claude_settings(p).parent().is_some_and(Path::is_dir),
         Client::OpenCode => p.home.join(".config").join("opencode").is_dir(),
         Client::Codex => p.codex_home.is_dir(),
+        Client::Grok => p.grok_home.is_dir(),
         Client::Dsh => p.dsh_home.is_dir(),
         Client::Hermes => p.hermes_home.is_dir(),
         Client::Pi => pi::pi_version().is_some(),
@@ -1313,6 +1319,7 @@ mod tests {
             dsh_home: root.join("dsh"),
             hermes_home: root.join("hermes"),
             codex_home: root.join("codex"),
+            grok_home: root.join("grok"),
             claude_config_dir: None,
             omp_agent_dir: root.join(".omp").join("agent"),
         }
@@ -2305,6 +2312,21 @@ ew\qx.exe");
             |p| vec![(f(p), "\u{feff}model = \"o3\"\r\n")],
             real_plan(Client::Codex),
         );
+    }
+
+    #[test]
+    fn e2e_grok_roundtrip() {
+        let f = |p: &Paths| p.grok_home.join("config.toml");
+        roundtrip("e2e-grok-fresh", |_| vec![], real_plan(Client::Grok));
+        roundtrip(
+            "e2e-grok-other",
+            |p| vec![(f(p), "[ui]\ntheme = \"dark\"\n\n[mcp_servers.other]\ncommand = \"x\"\n")],
+            real_plan(Client::Grok),
+        );
+        let p = Paths::from_lookup(|k| (k == "USERPROFILE").then(|| r"C:\h".into()));
+        assert_eq!(p.grok_home, Path::new(r"C:\h").join(".grok"));
+        let p = Paths::from_lookup(|k| (k == "GROK_HOME").then(|| r"D:\g".into()));
+        assert_eq!(p.grok_home, Path::new(r"D:\g"));
     }
 
     #[test]

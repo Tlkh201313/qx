@@ -27,8 +27,10 @@ fn table() -> &'static Mutex<HashMap<String, Seen>> {
     T.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Also off for a client whose chats or subagents share one server: qx cannot tell whether the one that
+/// asks now is the one that got the text.
 pub fn off() -> bool {
-    std::env::var("QX_RUN_MEMORY").ok().as_deref() == Some("off")
+    std::env::var("QX_RUN_MEMORY").ok().as_deref() == Some("off") || crate::client::current().shares_server()
 }
 
 /// The note to send in place of `stdout`/`stderr`, when this command already produced exactly this
@@ -49,7 +51,7 @@ pub fn seen(key: &str, stdout: &str, stderr: &str, code: i32, timing: bool) -> O
     if let Some(s) = t.get(key) {
         if s.hash == hash && s.code == code && now.duration_since(s.sent) < IDLE {
             return Some(format!(
-                "[qx] unchanged ({} ago, exit {code}, {len}B); mode:\"full\" shows it again",
+                "[qx] unchanged ({} ago, exit {code}, {len}B): the text you already have is still current; mode:\"full\" sends it again",
                 age(now.duration_since(s.sent))
             ));
         }
