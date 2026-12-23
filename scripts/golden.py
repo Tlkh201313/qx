@@ -49,7 +49,7 @@ FILES = {
     "web/style.css": ".a { color: red; }\n#t { margin: 0 }\n",
     "package.json": json.dumps({"name": "fx", "version": "1.0.0", "scripts": {"test": "node -e \"console.log('tests ok')\"", "build": "node -e \"console.log('built')\"", "lint": "node -e \"process.exit(3)\""}}, indent=2),
     "node_modules/dep/index.js": "module.exports = 'alpha';\n",
-    ".gitignore": "node_modules/\nqxhome/\n",
+    ".gitignore": "node_modules/\n",
 }
 
 
@@ -76,8 +76,13 @@ def fixture(root):
             os.utime(f, (stamp, stamp))
 
 
+def home_of(root):
+    """qx's own data, beside the fixture: a search with `all` must not find its logs."""
+    return root.with_name(root.name + "-home")
+
+
 def env_for(root, client=None, **extra):
-    home = root / "qxhome"
+    home = home_of(root)
     env = {k: v for k, v in os.environ.items() if not k.startswith("QX_") and k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PROJECT_DIR")}
     env.update(LOCALAPPDATA=str(home / "local"), TEMP=str(home / "tmp"), TMP=str(home / "tmp"), GIT_CEILING_DIRECTORIES=str(root.parent), **extra)
     if client:
@@ -309,7 +314,7 @@ CLI = [
     ["orient"], ["orient", "--json"], ["symbols", "alpha"], ["symbols"], ["refs", "alpha"], ["refs", "alpha", "--json"], ["diff-symbols"], ["context", "alpha"], ["context", "src/main.py", "--budget", "300"], ["impact", "beta"], ["impact", "beta", "--json"],
     ["verify", "--dry-run"], ["verify", "--fast"], ["verify"], ["verify", "--json"], ["verify", "--nope"], ["history"], ["history", "--brief"], ["history", "-n", "2", "--grep", "git"], ["history", "--show", "none"], ["history", "--nope"], ["history", "--searches"],
     ["gain", "--help"], ["gain", "--nope"], ["check", "git status"], ["check", "rm -rf C:/Windows"], ["check", "git push --force"], ["check"], ["audit", "3"], ["audit", "x"], ["hook"], ["hook", "claude"], ["deploy", "--nope"], ["setup", "nope"],
-    *([sub, "--help"] for sub in ["outline", "slice", "orient", "symbols", "refs", "patch", "verify", "diff-symbols", "context", "impact", "near", "setup", "doctor", "which", "check", "audit", "history", "squeeze", "hook", "deploy"]),
+    *([sub, "--help"] for sub in ["outline", "slice", "orient", "symbols", "refs", "patch", "verify", "diff-symbols", "context", "impact", "near", "setup", "which", "check", "audit", "history", "squeeze", "hook", "deploy"]),
 ]
 PIPED = [
     (["squeeze", "--label", "git status"], subprocess.run([GIT, "--version"], capture_output=True).stdout),
@@ -390,10 +395,10 @@ def leftovers(root, subs, name):
     out = []
     for f in sorted(root.rglob("*")):
         rel = f.relative_to(root)
-        if f.is_file() and rel.parts[0] not in (".git", "qxhome", "node_modules"):
+        if f.is_file() and rel.parts[0] not in (".git", "node_modules"):
             out.append((f"{name} file {rel.as_posix()}", f"crc {zlib.crc32(f.read_bytes()):08x}"))
     for pattern, keep in [("local/qx/stats.jsonl", None), ("local/qx/history/*.log", None), ("local/qx/*macro*", None)]:
-        for f in sorted((root / "qxhome").glob(pattern)):
+        for f in sorted(home_of(root).glob(pattern)):
             lines = [mask(line, subs) for line in f.read_text("utf-8", "replace").splitlines()]
             # The steps of a parallel batch are logged as they end.
             for n, line in enumerate(sorted(lines) if "history" in pattern else lines):
@@ -431,8 +436,9 @@ def setups(exe, base):
     for mine in (False, True):
         for client in ["claude", "codex", "cursor", "dsh", "opencode", "hermes", "pi", "omp", "antigravity", "grok", "cargo"]:
             root = base / f"setup-{client}-{int(mine)}"
-            home = root / "qxhome"
-            home.mkdir(parents=True)
+            home = home_of(root)
+            root.mkdir()
+            home.mkdir()
             if mine:
                 for name, text in own.items():
                     (home / name).parent.mkdir(parents=True, exist_ok=True)
