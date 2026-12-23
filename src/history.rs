@@ -63,11 +63,14 @@ struct Rec<'a> {
     ts: u64,
 }
 
+#[derive(Default)]
 struct Query<'a> {
     n: usize,
     grep: Option<&'a str>,
     searches: bool,
     brief: bool,
+    /// `QX_HISTORY=off`: what is listed is old, and nothing is added to it.
+    off: bool,
 }
 
 // ---------------------------------------------------------------- public API
@@ -681,7 +684,7 @@ mod tests {
     fn outside_a_git_repo_the_folder_keeps_its_own_history_and_says_where() {
         let (store, work) = (tmp("nogit-store"), tmp("nogit-work"));
         assert!(locate(&work).is_none(), "the temp folder must not be in a repo");
-        let q = |brief| Query { n: 20, grep: None, searches: false, brief, off: false };
+        let q = |brief| Query { n: 20, brief, ..Query::default() };
         let (root, rel) = place(&work).unwrap();
         let rec = Rec { cmd: "echo hi", kind: Kind::Run, code: 3, ms: 1, reply: "hi", hits: None, fp: None, ts: 100 };
         record_in(&store, &root, &rel, &rec, &CAPS);
@@ -973,7 +976,7 @@ mod tests {
         assert!(replay_in(&dir, &root, ".", "cargo test", 1100, Some(FP), &CAPS).is_some());
         let kept = compact(&std::fs::read(&file).unwrap(), 1 << 20);
         std::fs::write(&file, kept).unwrap();
-        let all = list_in(&file, 1200, &Query { n: 20, grep: None, searches: false, brief: false });
+        let all = list_in(&file, 1200, &Query { n: 20, ..Query::default() });
         assert!(all.contains("cargo test"), "{all}");
         assert!(show_in(&file, &key_of(".", "cargo test"), 1200).is_some());
     }
@@ -987,17 +990,17 @@ mod tests {
         let search = Rec { cmd: "fn main", kind: Kind::Search, code: 0, ms: 2, reply: "src/main.rs", hits: Some(4), fp: None, ts: 160 };
         record_in(&dir, &root, "src", &search, &CAPS);
 
-        let all = list_in(&file, 220, &Query { n: 20, grep: None, searches: false, brief: false });
+        let all = list_in(&file, 220, &Query { n: 20, ..Query::default() });
         let lines: Vec<&str> = all.lines().collect();
         assert_eq!(lines.len(), 2, "{all}");
         assert!(lines[0].contains("fn main") && lines[0].contains("4 hits"), "{all}");
         assert!(lines[1].contains("cargo test"), "{all}");
 
-        let searches = list_in(&file, 220, &Query { n: 20, grep: None, searches: true, brief: false });
+        let searches = list_in(&file, 220, &Query { n: 20, searches: true, ..Query::default() });
         assert_eq!(searches.lines().count(), 1);
-        let grepped = list_in(&file, 220, &Query { n: 20, grep: Some("CARGO"), searches: false, brief: false });
+        let grepped = list_in(&file, 220, &Query { n: 20, grep: Some("CARGO"), ..Query::default() });
         assert!(grepped.contains("cargo test") && !grepped.contains("fn main"));
-        let brief = list_in(&file, 220, &Query { n: 50, grep: None, searches: false, brief: true });
+        let brief = list_in(&file, 220, &Query { n: 50, brief: true, ..Query::default() });
         assert!(brief.contains("cargo test → exit 3 (2m)"), "{brief}");
 
         let shown = show_in(&file, &key_of(".", "cargo test"), 220).unwrap();
