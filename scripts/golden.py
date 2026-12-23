@@ -250,6 +250,10 @@ ls out""".splitlines()),
     *({"command": c} for c in ["git status", "git status --short", "git diff", "git diff --stat", "git show --stat HEAD", "git log -3", "git branch -a", "git diff HEAD -- src", "git push --force"]),
     # npm without npm
     {"command": "npm test"}, {"command": "npm run build"}, {"command": "npm run lint"}, {"command": "npm run nope"},
+    # Bash or PowerShell: loops, conditions, and a script that is only being saved
+    {"command": "for i in 1 2; do echo $i; done"}, {"command": "for f in a.txt nope.txt; do\n  if [ -f $f ]; then echo has $f; else echo no $f; fi\ndone"}, {"command": "case a in a) echo one;; *) echo two;; esac"},
+    {"command": "@'\n#!/bin/bash\n# don't stop\nfor i in 1 2; do\n  echo ran $i >> leak.txt\ndone\n'@ | Set-Content run.sh"}, {"command": "$s = @'\nit's\nif true; then echo x >> leak.txt; fi\n'@\n$s | Set-Content run2.sh"},
+    {"command": "foreach ($i in 1..2) { \"n $i\" }"}, {"command": "if ($true) { 'yes' } else { 'no' }"}, {"command": "for %i in (1 2) do @echo %i"}, {"command": "for d in /c/Windows; do rm -rf $d; done"}, {"command": "ls leak.txt run.sh run2.sh"},
     # shortcuts
     *({"command": c} for c in ["@status", "@diff", "@log", "@verify", "@verify:fast", "@test", "@build", "@lint", "@fmt", "@check", "@list", "@nope", "@drop:nope", "@hist", "@hist:git", "@show:none", "@test -- extra", "@cd src", "@cd nope"]),
     {"command": "echo saved one", "save": "one"}, {"command": "@one"}, {"command": "@one more words"}, {"command": "echo a | sort", "save": "piped"}, {"command": "@piped"},

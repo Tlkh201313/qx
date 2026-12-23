@@ -3234,6 +3234,7 @@ fn run_direct(
         let none = builtin::BuiltinOut { code: 124, stdout: String::new(), stderr: String::new(), elapsed: Duration::ZERO };
         return Ok((stopped(none.into()), "builtin"));
     }
+    let hard = exec::time_left().unwrap_or(hard);
     let mut cmd = exec::build_command_env(program, args, cwd, envs)?;
     exec::apply_envs(&mut cmd, envs);
     if let Some(d) = cwd {

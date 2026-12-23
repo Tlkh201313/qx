@@ -1522,6 +1522,7 @@ fn run_stage0(
         return done(stopped_outcome(none.into()), false);
     }
 
+    let remaining = exec::time_left().or(remaining);
     let cmd = match stage_command(program, args, cwd, envs, dialect) {
         Ok(c) => c,
         Err(_) if allow_fallback => return Stage0Result::FallbackToShell,

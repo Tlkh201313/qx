@@ -1189,7 +1189,7 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
     let v = Scan::of(s);
     let code = v.code.as_str();
     let chained = code.contains("&&") || code.contains("||");
-    if posix_compound(code) {
+    if posix_compound(code) && !here_string(s) && !segments(code).into_iter().any(|seg| verb_noun(first_word(seg))) {
         return "bash";
     }
     if powershell_syntax(&v) {
@@ -1239,6 +1239,17 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
 fn posix_compound(code: &str) -> bool {
     let starts: Vec<&str> = segments(code).into_iter().map(first_word).collect();
     [("do", "done"), ("then", "fi"), ("case", "esac")].iter().any(|(open, close)| starts.contains(open) && starts.contains(close))
+}
+
+/// `@'` or `@"` that starts a word and ends a line opens a PowerShell here-string. An apostrophe in its text can end the quote
+/// early for `Scan`, which then takes a script that is only being saved for the line's own code.
+fn here_string(s: &str) -> bool {
+    ["@'", "@\""].iter().any(|open| {
+        s.match_indices(open).any(|(i, _)| {
+            let starts_word = s[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || "(=,;|&{[+".contains(c));
+            starts_word && s[i + 2..].trim_start_matches([' ', '\t', '\r']).starts_with('\n')
+        })
+    })
 }
 
 /// `%NAME%`: a variable to cmd.exe. `'%d of %d' % x` and `%H:%M` are not.
@@ -2003,6 +2014,11 @@ thread_local! {
 
 pub fn set_deadline(at: Option<Instant>) {
     DEADLINE.with(|d| d.set(at));
+}
+
+/// What is left of the deadline, for the real tool when a built-in used some of the time and then declined.
+pub fn time_left() -> Option<Duration> {
+    DEADLINE.with(|d| d.get().map(|t| t.saturating_duration_since(Instant::now())))
 }
 
 /// The call running on this thread was cancelled or has run out of time: in-process work
@@ -3433,6 +3449,24 @@ mod tests {
             }
         }
         assert_eq!(pick_shell("sort < t.txt"), "cmd");
+    }
+
+    #[test]
+    fn a_script_in_a_here_string_is_saved_not_run() {
+        for line in [
+            "@'\n#!/bin/bash\n# don't stop\nfor i in 1 2; do\n  echo ran $i\ndone\n'@ | Set-Content run.sh",
+            "$s = @'\n# don't stop\nfor i in 1 2; do echo $i; done\n'@\n$s > run.sh",
+            "@'\nit's\nif true; then\n  echo x\nfi\n'@ | Out-File run.sh",
+            "@\"\nsay \"hi\nfor i in 1 2; do echo x; done\n\"@ | Set-Content run.sh",
+            "# it's\nSet-Content run.sh 'for i in 1 2; do echo x; done'",
+        ] {
+            assert_eq!(pick_shell(line), "powershell", "{line}");
+        }
+        if resolve::git_bash().is_some() {
+            for line in ["for a in \"$@\"\ndo\n  ssh root@\"$a\" ls\ndone", "for a in x y; do\n  echo \"root@\"\ndone"] {
+                assert_eq!(pick_shell(line), "bash", "{line}");
+            }
+        }
     }
 
     #[test]

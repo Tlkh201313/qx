@@ -6,6 +6,7 @@
 
 use serde_json::json;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -1575,7 +1576,68 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
             }
         }
     }
+    for body in bash_bodies(command) {
+        if !spend() {
+            merge(&mut d, too_deep());
+            break;
+        }
+        merge(&mut d, check_shell_mode(m, &body, cwd));
+    }
     finalize(m, d)
+}
+
+/// What Bash runs that the line shows only in parts: the body of `for NAME in ITEMS; do ..` once per item with
+/// `$NAME` filled in, and each arm of a `case` without its pattern. Items that a command prints are not listed.
+fn bash_bodies(line: &str) -> Vec<String> {
+    use regex::Regex;
+    const MAX_ITEMS: usize = 64;
+    static FOR: OnceLock<Regex> = OnceLock::new();
+    static CASE: OnceLock<Regex> = OnceLock::new();
+    if !line.contains("done") && !line.contains("esac") {
+        return Vec::new();
+    }
+    let shown = blank_quoted(line);
+    let mut out = Vec::new();
+    for c in FOR.get_or_init(|| Regex::new(r"\bfor\s+([A-Za-z_]\w*)\s+in\b([^;\n]*)[;\n]\s*do\b").unwrap()).captures_iter(&shown) {
+        let (name, items) = (&shown[c.get(1).unwrap().range()], &line[c.get(2).unwrap().range()]);
+        if items.contains("$(") || items.contains('`') {
+            continue;
+        }
+        let used = Regex::new(&format!(r"\$\{{{name}\b[^}}]*\}}|\${name}\b")).unwrap();
+        let body = &line[c.get(0).unwrap().end()..];
+        out.extend(tokenize(items).iter().take(MAX_ITEMS).map(|item| used.replace_all(body, regex::NoExpand(item)).into_owned()));
+    }
+    for c in CASE.get_or_init(|| Regex::new(r"(?s)\bcase\b.+?\bin\b(.*?)\besac\b").unwrap()).captures_iter(&shown) {
+        let mut at = c.get(1).unwrap().start();
+        for arm in c[1].split(";;") {
+            if let Some(end) = arm.find(')') {
+                out.push(line[at + end + 1..at + arm.len()].to_string());
+            }
+            at += arm.len() + 2;
+        }
+    }
+    out
+}
+
+/// `s` with its quoted text blanked, byte for byte, so that a pattern finds only what a shell reads as syntax.
+/// A quote that never closes blanks nothing.
+fn blank_quoted(s: &str) -> String {
+    let (mut quote, mut escaped, mut out) = (None, false, String::with_capacity(s.len()));
+    for b in s.bytes() {
+        let plain = quote.is_none() && !escaped && b.is_ascii();
+        match (quote, b) {
+            _ if escaped => escaped = false,
+            (None | Some(b'"'), b'\\') => escaped = true,
+            (None, b'\'' | b'"') => quote = Some(b),
+            (Some(q), _) if b == q => quote = None,
+            _ => {}
+        }
+        out.push(if plain { b as char } else { '_' });
+    }
+    if quote.is_some() {
+        return s.bytes().map(|b| if b.is_ascii() { b as char } else { '_' }).collect();
+    }
+    out
 }
 
 /// Functions defined in `line` (`name() { .. }`, `function name { .. }`), once per later call of them,
@@ -3822,7 +3884,7 @@ fn allowed_root(path: &Path) -> bool {
 }
 
 fn system_dirs() -> &'static Vec<(String, &'static str)> {
-    static DIRS: std::sync::OnceLock<Vec<(String, &'static str)>> = std::sync::OnceLock::new();
+    static DIRS: OnceLock<Vec<(String, &'static str)>> = OnceLock::new();
     DIRS.get_or_init(|| {
         let mut dirs: Vec<(String, &'static str)> = Vec::new();
         for (var, label) in [
@@ -5637,6 +5699,32 @@ mod tests {
         assert!(denied(&format!("rm -rf ~{name}/")), "~{name}/");
         // No such user: bash keeps the word as a literal relative name.
         assert!(!denied("rm -rf ~qx-no-such-user-dir"));
+    }
+
+    #[test]
+    fn a_bash_loop_is_judged_per_item_and_a_case_per_arm() {
+        let level = |c: &str| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj"))).level;
+        for deny in [
+            "for d in /c/Windows; do rm -rf $d; done",
+            "for d in build /c/Windows\ndo\n  rm -rf \"${d}\"\ndone",
+            "for d in a 'C:/Program Files'; do echo $d; rm -rf \"$d\"; done",
+            "for a in /c; do for b in Windows; do rm -rf $a/$b; done; done",
+            "for d in /c/Windows/; do rm -rf ${d%/}; done",
+            "case a in a) git push --force;; esac",
+            "case $1 in\n  (x|y) echo 1 ;;\n  *) rm -rf /c/Windows ;;\nesac",
+        ] {
+            assert_eq!(level(deny), Level::Deny, "{deny}");
+        }
+        for ok in [
+            "for i in 1 2 3; do echo $i; done",
+            "for f in src/a.rs src/b.rs; do wc -l \"$f\"; done",
+            "for d in /c/Windows; do ls $d; done",
+            "for d in /c/Windows; do echo $dir; done",
+            "git commit -m \"for d in /c/Windows; do rm -rf $d; done\"",
+            "case a in a) git push;; *) echo no;; esac",
+        ] {
+            assert_eq!(level(ok), Level::Allow, "{ok}");
+        }
     }
 
     #[test]

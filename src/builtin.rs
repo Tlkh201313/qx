@@ -2496,8 +2496,9 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     let mut hits = 0usize;
     let mut printed = false;
     for (disp, path) in &files {
+        // The caller marks it as timed out; what was found so far is worth having.
         if crate::exec::should_stop() {
-            return None;
+            return Some(BuiltinOut { code: 1, stdout: out, stderr: String::new(), elapsed: Duration::ZERO });
         }
         if fs::metadata(path).ok()?.len() > READ_CAP {
             return None;
