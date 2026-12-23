@@ -38,15 +38,15 @@ impl Reply {
     /// The exit code a batch shows for this step; qx's own when no command ran.
     pub fn code(&self) -> i32 {
         match self.exit {
-            Some(code) => code,
             None if self.blocked => 126,
-            None if self.timed_out => 124,
+            None | Some(0) if self.timed_out => 124,
             None => i32::from(self.is_error),
+            Some(code) => code,
         }
     }
 
     pub fn failed(&self) -> bool {
-        self.code() != 0 || self.blocked || self.timed_out
+        self.code() != 0
     }
 
     /// qx did not run this step, as opposed to one that ran and failed.

@@ -1315,7 +1315,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                 let real = (pipe.is_binary() && counted()).then(|| start_real().ok()).flatten();
                 let in_process = if real.is_none() { filter() } else { None };
                 let (f_out, passed) = if let Some(b) = in_process {
-                    let mut o = exec::Outcome::from(b);
+                    let mut o = b;
                     let text = std::mem::take(&mut o.stdout);
                     (o, Some(Piped::Text(text)))
                 } else {
