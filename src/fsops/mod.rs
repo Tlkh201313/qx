@@ -53,6 +53,21 @@ const MAX_GREP_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Past this a file is skipped (and said so); between the two it is streamed.
 const MAX_GREP_STREAM_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_WALK_FILES: usize = 200_000;
+
+/// The most files one scan visits. Tests lower it for their own thread: 200,000 files take minutes to make.
+fn walk_cap() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_WALK_CAP.get() {
+        return n;
+    }
+    MAX_WALK_FILES
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WALK_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 const MAX_WALK_DEPTH: usize = 64;
 const DEFAULT_READ_LINES: usize = 2_000;
 const MAX_READ_LINES: usize = 2_000;
@@ -81,6 +96,9 @@ pub struct Reply {
     pub is_error: bool,
     pub images: Vec<ImageBlock>,
 }
+
+/// `fallback` of a structured reply when no native tool does better than what qx answered.
+pub(crate) const NO_FALLBACK: &str = "none";
 
 #[derive(Debug)]
 struct FsError {
@@ -131,6 +149,9 @@ impl FsError {
     /// Whether a native tool does what qx refused here. Any other error (a missing path, an ambiguous
     /// `old_string`, a write before a read) fails the same way in the native tool, so the reply names
     /// the fix instead of a detour that costs the model a second failed call.
+    ///
+    /// The structured `fallback` is always a string (`NO_FALLBACK` here): the output schema says so, and a
+    /// client that checks it (the MCP JS SDK) throws the whole reply away over a `null`.
     fn native_can_help(&self) -> bool {
         matches!(
             self.code,
@@ -162,7 +183,7 @@ impl FsError {
             structured: json!({
                 "op": op,
                 "code": self.code,
-                "fallback": self.native_can_help().then_some(self.fallback),
+                "fallback": if self.native_can_help() { self.fallback } else { NO_FALLBACK },
             }),
             is_error: true,
             images: Vec::new(),
@@ -450,6 +471,7 @@ pub fn call(args: &Value) -> Reply {
             "duration_ms".to_string(),
             json!(started.elapsed().as_millis() as u64),
         );
+        map.entry("fallback").or_insert_with(|| json!(NO_FALLBACK));
     }
     reply
 }
@@ -537,52 +559,86 @@ fn batch_items(args: &Value, op: &str) -> Option<Result<Vec<Value>, FsError>> {
     None
 }
 
+/// Why a batch did not run an op, and what the model can do about it.
+#[derive(Clone, Copy, PartialEq)]
+enum Skip {
+    Size,
+    Images,
+    AfterFailure,
+}
+
+impl Skip {
+    const ALL: [Skip; 3] = [Skip::AfterFailure, Skip::Size, Skip::Images];
+
+    fn reason(self) -> &'static str {
+        match self {
+            Skip::Size => "the batch reached its reply size cap",
+            Skip::Images => "the batch reached its cap of 8 images",
+            Skip::AfterFailure => "an earlier write or edit in this batch failed",
+        }
+    }
+
+    fn next(self) -> &'static str {
+        match self {
+            Skip::AfterFailure => "fix that one, then send",
+            _ => "send these in another call",
+        }
+    }
+}
+
+/// Runs the ops in order. An op that is not run is reported apart from one that failed: its `results` entry
+/// has `skipped` and the `reason`, and the first line of the text names it, so nothing has to be guessed.
 fn run_batch(items: &[Value]) -> Reply {
     let n = items.len();
     let mut text = String::new();
     let mut results = Vec::with_capacity(n);
     let mut images: Vec<ImageBlock> = Vec::new();
     let (mut failed, mut stopped) = (0usize, false);
-    let mut capped: Vec<usize> = Vec::new();
+    let mut skipped: Vec<(Skip, usize)> = Vec::new();
+    let names: Vec<(String, String)> = items
+        .iter()
+        .map(|item| {
+            let what = path_arg(item).or_else(|| opt_str(item, "pattern")).unwrap_or("");
+            (op_of(item), what.to_string())
+        })
+        .collect();
+    // Clipped: a label costs reply room, and its number already says which op it is.
+    let label = |i: usize| {
+        let (op, what) = &names[i];
+        let end = what.char_indices().nth(120).map_or(what.len(), |(at, _)| at);
+        format!("{} {op} {}{}", i + 1, &what[..end], if end < what.len() { ".." } else { "" })
+    };
     const MAX_BATCH_IMAGES: usize = 8;
     let mut total_raw = 0usize;
     let mut total_reply = 0usize;
     let mut any_reply_override = false;
     for (i, item) in items.iter().enumerate() {
-        let op = op_of(item);
-        let what = path_arg(item)
-            .or_else(|| opt_str(item, "pattern"))
-            .unwrap_or("")
-            .to_string();
+        let (op, what) = (names[i].0.as_str(), names[i].1.as_str());
+        let mutates = matches!(op, "write" | "edit");
+        let skip = if stopped {
+            Some(Skip::AfterFailure)
+        } else if text.len() > MAX_BATCH_BYTES {
+            Some(Skip::Size)
+        } else if op == "image" && images.len() >= MAX_BATCH_IMAGES {
+            Some(Skip::Images)
+        } else {
+            None
+        };
+        if let Some(why) = skip {
+            results.push(json!({ "op": op, "path": what, "ok": false, "skipped": true, "reason": why.reason() }));
+            skipped.push((why, i));
+            continue;
+        }
         text.push_str(&format!("== {}/{} {} {} ==\n", i + 1, n, op, what));
-        let mutates = matches!(op.as_str(), "write" | "edit");
-        if stopped {
-            text.push_str("skipped: an earlier write or edit in this batch failed\n\n");
-            results.push(json!({ "op": op, "path": what, "ok": false, "skipped": true }));
-            failed += 1;
-            continue;
-        }
-        if text.len() > MAX_BATCH_BYTES {
-            text.push_str("skipped: batch output cap reached; ask for the rest in another call\n\n");
-            results.push(json!({ "op": op, "path": what, "ok": false, "skipped": true }));
-            capped.push(i + 1);
-            failed += 1;
-            continue;
-        }
-        if op == "image" && images.len() >= MAX_BATCH_IMAGES {
-            text.push_str("skipped: batch image cap (8) reached; request remaining images in another call\n\n");
-            results.push(json!({ "op": op, "path": what, "ok": false, "skipped": true }));
-            failed += 1;
-            continue;
-        }
         crate::stats::take_raw();
         crate::stats::take_reply();
         let _img_guard = image::BatchImageCapGuard::set(images.len() >= MAX_BATCH_IMAGES);
-        // The tail keeps space for the headers and notes that follow the text.
-        let _room = read::ReadRoom::set(CLIENT_REPLY_BYTES.saturating_sub(text.len() + 1_000));
-        let r = match dispatch(&op, item) {
+        // The tail keeps space for the headers and notes, and for the names of every op this one may push out.
+        let rest: usize = (i + 1..n).map(|j| label(j).len() + 2).sum();
+        let _room = read::ReadRoom::set(CLIENT_REPLY_BYTES.saturating_sub(text.len() + 1_000 + rest));
+        let r = match dispatch(op, item) {
             Ok(r) => r,
-            Err(e) => e.reply(&op),
+            Err(e) => e.reply(op),
         };
         drop(_img_guard);
         let item_raw = crate::stats::take_raw();
@@ -611,15 +667,22 @@ fn run_batch(items: &[Value]) -> Reply {
         crate::stats::note_raw(total_raw);
         crate::stats::note_reply(total_reply);
     }
-    // The reply may be cut at the client cap, taking the per-op skip lines with it: say it first.
-    if let (Some(a), Some(b)) = (capped.first(), capped.last()) {
-        let ops = if a == b { format!("op {a}") } else { format!("ops {a}-{b}") };
-        text.insert_str(0, &format!("[qx] {ops} of {n} not run (batch output cap); ask for them in another call\n\n"));
+    // First, because the reply may be cut at the client cap and because the model has to act on it.
+    let mut head = String::new();
+    for why in Skip::ALL {
+        let ops: Vec<String> = skipped.iter().filter(|(w, _)| *w == why).map(|(_, i)| label(*i)).collect();
+        if !ops.is_empty() {
+            head.push_str(&format!("[qx] {} of {n} ops not run ({}); {}: {}\n", ops.len(), why.reason(), why.next(), ops.join(", ")));
+        }
+    }
+    if !head.is_empty() {
+        text.insert_str(0, &format!("{head}\n"));
     }
     Reply {
         text: text.trim_end().to_string(),
-        structured: json!({ "op": "batch", "count": n, "failed": failed, "results": results }),
-        is_error: failed == n,
+        structured: json!({ "op": "batch", "count": n, "failed": failed, "skipped": skipped.len(), "results": results }),
+        // The call failed only when nothing it ran worked; a skipped op is no failure.
+        is_error: failed + skipped.len() == n,
         images,
     }
 }
@@ -850,10 +913,21 @@ fn usize_arg(
             .map(|n| n as usize)
             .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as usize))
             .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
-            .ok_or_else(|| FsError::arg(format!("{key} must be an integer")))?,
+            .ok_or_else(|| FsError::arg(format!("`{key}` must be a whole number, {min} or more (got {v})")))?,
     };
     Ok(n.clamp(min, max))
 }
+
+/// `offset: -40` asks `read` for the last 40 lines, as `tail -40` does.
+fn tail_arg(args: &Value) -> Option<usize> {
+    let v = args.get("offset")?;
+    v.as_i64()
+        .or_else(|| v.as_f64().map(|f| f as i64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|n| *n < 0)
+        .map(|n| n.unsigned_abs() as usize)
+}
+
 fn bool_arg(args: &Value, key: &str, default: bool) -> bool {
     match args.get(key) {
         Some(Value::Bool(b)) => *b,
@@ -965,8 +1039,48 @@ mod tests {
             ops.push(json!({"op":"edit","path":format!("e{i}.txt"),"old_string":"a","new_string":"b"}));
         }
         let r = call(&json!({"cwd": dir.to_string_lossy(), "ops": ops}));
-        assert!(r.text.starts_with("[qx] ops 2-13 of 13 not run (batch output cap)"), "{}", &r.text[..200]);
+        let first = r.text.lines().next().unwrap();
+        assert!(first.starts_with("[qx] 12 of 13 ops not run (the batch reached its reply size cap); send these in another call: 2 edit e0.txt, "), "{first}");
+        assert!(first.ends_with("13 edit e11.txt"), "{first}");
         assert_eq!(fs::read_to_string(dir.join("e0.txt")).unwrap(), "a\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_skipped_op_is_reported_apart_from_a_failed_one() {
+        let dir = tmp("batch-skips");
+        fs::write(dir.join("big.txt"), ("x".repeat(60) + "\n").repeat(800)).unwrap();
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let run = |ops: Value| call(&json!({"cwd": dir.to_string_lossy(), "ops": ops}));
+        let stat = json!({"op": "stat", "path": "a.txt"});
+
+        // Six ops, the first fills the reply: the others are named, with the reason, and nothing "failed".
+        let r = run(json!([{"op":"read","path":"big.txt"}, stat, stat, stat, stat, stat]));
+        assert!(!r.is_error);
+        assert_eq!((&r.structured["failed"], &r.structured["skipped"]), (&json!(0), &json!(5)));
+        let results = r.structured["results"].as_array().unwrap();
+        assert_eq!(results.len(), 6);
+        for x in &results[1..] {
+            assert_eq!((&x["path"], &x["skipped"]), (&json!("a.txt"), &json!(true)));
+            assert_eq!(x["reason"], "the batch reached its reply size cap");
+        }
+        assert!(r.text.len() <= CLIENT_REPLY_BYTES && !r.text.contains("reply cut at"), "{} bytes", r.text.len());
+
+        // Long patterns further on do not take the room of the op that runs first.
+        let long = json!({"op": "grep", "path": "a.txt", "pattern": "y".repeat(5_000)});
+        let r = run(json!([{"op":"read","path":"big.txt"}, long, long, long, long, long, long, long, long, long, long]));
+        assert!(r.text.contains("1: xxxx") && r.text.len() <= CLIENT_REPLY_BYTES, "{}", &r.text[..400]);
+
+        // A failed edit stops the ops after it, which are skipped, not failed.
+        let bad = json!({"op":"edit","path":"a.txt","old_string":"nope","new_string":"b"});
+        let r = run(json!([stat, bad, stat]));
+        assert!(!r.is_error && r.text.starts_with("[qx] 1 of 3 ops not run (an earlier write or edit in this batch failed); fix that one, then send: 3 stat a.txt\n"), "{}", r.text);
+        assert_eq!((&r.structured["failed"], &r.structured["skipped"]), (&json!(1), &json!(1)));
+        // Nothing that ran worked: that is a failed call.
+        assert!(run(json!([bad, stat])).is_error);
+        // Six small ones all run.
+        let r = run(json!([stat, stat, stat, stat, stat, stat]));
+        assert!(!r.is_error && r.structured["skipped"] == 0 && r.text.starts_with("== 1/6 stat a.txt =="), "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1162,7 +1276,7 @@ mod tests {
         let r = call(&json!({"cwd": dir, "ops":[
             {"op":"read","path":"b.txt"}, {"op":"edit","path":"b.txt","old_string":"nope","new_string":"x"},
             {"op":"read","path":"b.txt"}]}) );
-        assert!(!r.is_error && r.text.contains("skipped"), "{}", r.text);
+        assert!(!r.is_error && r.text.starts_with("[qx] 1 of 3 ops not run"), "{}", r.text);
         let r = call(&json!({"cwd": dir, "ops":[{"op":"read","ops":[]}]}));
         assert!(r.is_error, "{}", r.text);
         let _ = fs::remove_dir_all(&dir);

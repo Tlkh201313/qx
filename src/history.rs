@@ -5,7 +5,8 @@
 //! `<key:16 hex> <json>`. Only a passing slow test/lint run (`cargo test`, `pytest`, ...) is answered
 //! from the file (`before`), and only when the tree is unchanged since that run started; `list`/`show`
 //! let an agent find what it already ran.
-//! `QX_HISTORY=off` turns record and replay off. Outside a git repo there is no history at all.
+//! `QX_HISTORY=off` turns record and replay off. Outside a git repo the folder itself stands in for the repo
+//! root: its commands are kept and listed the same way, but never replayed (there is no tree to compare).
 //!
 //! Known limit: the tree fingerprint covers what `git status` lists. Ignored files and dirs (`target/`,
 //! `.venv`, `node_modules`) and paths outside the repo are not covered, so a change there is not seen.
@@ -102,7 +103,7 @@ pub fn record(cwd: &Path, cmd: &str, kind: Kind, code: i32, ms: u64, reply: &str
     if !enabled() {
         return;
     }
-    let Some((root, rel)) = locate(cwd) else { return };
+    let Some((root, rel)) = place(cwd) else { return };
     let rec = Rec { cmd, kind, code, ms, reply, hits, fp: fp.as_deref(), ts: now() };
     record_in(&dir(), &root, &rel, &rec, &CAPS);
 }
@@ -126,14 +127,22 @@ fn search_cmd(cmd: &str) -> bool {
 }
 
 pub fn list(cwd: &Path, n: usize, grep: Option<&str>, searches: bool, brief: bool) -> String {
-    let Some((root, _)) = locate(cwd) else {
-        return "no history: not inside a git repo".to_string();
+    list_at(&dir(), cwd, now(), &Query { n, grep, searches, brief })
+}
+
+fn list_at(store: &Path, cwd: &Path, now: u64, q: &Query) -> String {
+    let Some((root, _)) = place(cwd) else {
+        return "no history: the folder has no absolute path".to_string();
     };
-    list_in(&log_file(&dir(), &root), now(), &Query { n, grep, searches, brief })
+    let rows = list_in(&log_file(store, &root), now, q);
+    if q.brief || locate(cwd).is_some() {
+        return rows;
+    }
+    format!("[qx] not a git repo: the commands run in {} itself, kept in {}\n{rows}", crate::near::plain(&root).display(), store.display())
 }
 
 pub fn show(cwd: &Path, key: &str) -> Option<String> {
-    let (root, _) = locate(cwd)?;
+    let (root, _) = place(cwd)?;
     show_in(&log_file(&dir(), &root), key, now())
 }
 
@@ -155,6 +164,11 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Where the history of `cwd` is filed: under its repo root, or under the folder itself outside git.
+fn place(cwd: &Path) -> Option<(PathBuf, String)> {
+    locate(cwd).or_else(|| Some((std::path::absolute(cwd).ok()?, ".".to_string())))
 }
 
 /// The repo root (nearest ancestor holding `.git`, dir or file) and `cwd` relative to it.
@@ -576,7 +590,7 @@ fn one_line(s: &str, max: usize) -> String {
 
 fn list_in(file: &Path, now: u64, q: &Query) -> String {
     let Ok(data) = std::fs::read(file) else {
-        return "no history for this repo yet".to_string();
+        return "no history here yet".to_string();
     };
     let limit = if q.brief { q.n.min(BRIEF_MAX) } else { q.n };
     let needle = q.grep.map(str::to_lowercase);
@@ -656,6 +670,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn outside_a_git_repo_the_folder_keeps_its_own_history_and_says_where() {
+        let (store, work) = (tmp("nogit-store"), tmp("nogit-work"));
+        assert!(locate(&work).is_none(), "the temp folder must not be in a repo");
+        let q = |brief| Query { n: 20, grep: None, searches: false, brief };
+        let (root, rel) = place(&work).unwrap();
+        let rec = Rec { cmd: "echo hi", kind: Kind::Run, code: 3, ms: 1, reply: "hi", hits: None, fp: None, ts: 100 };
+        record_in(&store, &root, &rel, &rec, &CAPS);
+        let out = list_at(&store, &work, 110, &q(false));
+        let first = out.lines().next().unwrap();
+        assert!(first.starts_with("[qx] not a git repo: the commands run in ") && first.contains(&*store.to_string_lossy()), "{out}");
+        assert!(out.contains("echo hi"), "{out}");
+        // `fs` hands its folder over in the `\\?\` form.
+        let long = std::fs::canonicalize(&work).unwrap();
+        assert!(!list_at(&store, &long, 110, &q(false)).contains(r"\\?\"), "{}", list_at(&store, &long, 110, &q(false)));
+        // In a repo nothing is said, and another folder has a history of its own.
+        std::fs::create_dir_all(work.join("repo").join(".git")).unwrap();
+        assert_eq!(list_at(&store, &work.join("repo"), 110, &q(false)), "no history here yet");
+        let _ = std::fs::remove_dir_all(&store);
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     fn have_git() -> bool {

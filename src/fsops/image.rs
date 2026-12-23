@@ -389,7 +389,9 @@ pub(super) fn view_single_loaded(
     let (max_edge, detail_diff) = parse_max_edge(args, DEFAULT_MAX_EDGE)?;
     let explicit_crop = parse_crop(args)?;
     let diff_crop = bool_arg(args, "diff_crop", false) || detail_diff;
-    let fresh = bool_arg(args, "fresh", false);
+    // Grok and Cursor keep one server for every chat of a window: the image may have gone to another one.
+    let shared = matches!(crate::client::current(), crate::client::Client::Grok | crate::client::Client::Cursor);
+    let fresh = bool_arg(args, "fresh", false) || shared;
     let mem_on = super::read::read_memory_on();
     let display = root.display(path);
 

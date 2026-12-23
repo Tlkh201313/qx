@@ -175,6 +175,7 @@ mod tests {
             dsh_home: root.join("dsh"),
             hermes_home: root.join("hermes"),
             codex_home: root.join("codex"),
+            grok_home: root.join("grok"),
             claude_config_dir: None,
             omp_agent_dir: root.join(".omp").join("agent"),
         }
