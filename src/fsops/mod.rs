@@ -606,7 +606,7 @@ fn run_batch(items: &[Value]) -> Reply {
     let label = |i: usize| {
         let (op, what) = &names[i];
         let end = what.char_indices().nth(120).map_or(what.len(), |(at, _)| at);
-        format!("{} {op} {}{}", i + 1, &what[..end], if end < what.len() { ".." } else { "" })
+        format!("{} {op} {}{}", i + 1, what[..end].replace(['\r', '\n'], " "), if end < what.len() { ".." } else { "" })
     };
     const MAX_BATCH_IMAGES: usize = 8;
     let mut total_raw = 0usize;
@@ -1075,6 +1075,9 @@ mod tests {
         let bad = json!({"op":"edit","path":"a.txt","old_string":"nope","new_string":"b"});
         let r = run(json!([stat, bad, stat]));
         assert!(!r.is_error && r.text.starts_with("[qx] 1 of 3 ops not run (an earlier write or edit in this batch failed); fix that one, then send: 3 stat a.txt\n"), "{}", r.text);
+        // A pattern of two lines does not break the line that names it.
+        let two = call(&json!({"cwd": dir, "ops": [{"op": "edit", "path": "a.txt", "old_string": "nope", "new_string": "x"}, {"op": "grep", "pattern": "a\nb"}]}));
+        assert!(two.text.contains("then send: 2 grep a b\n"), "{}", two.text);
         assert_eq!((&r.structured["failed"], &r.structured["skipped"]), (&json!(1), &json!(1)));
         // Nothing that ran worked: that is a failed call.
         assert!(run(json!([bad, stat])).is_error);

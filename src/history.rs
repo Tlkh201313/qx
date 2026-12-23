@@ -127,7 +127,7 @@ fn search_cmd(cmd: &str) -> bool {
 }
 
 pub fn list(cwd: &Path, n: usize, grep: Option<&str>, searches: bool, brief: bool) -> String {
-    list_at(&dir(), cwd, now(), &Query { n, grep, searches, brief })
+    list_at(&dir(), cwd, now(), &Query { n, grep, searches, brief, off: switched_off() })
 }
 
 fn list_at(store: &Path, cwd: &Path, now: u64, q: &Query) -> String {
@@ -138,7 +138,8 @@ fn list_at(store: &Path, cwd: &Path, now: u64, q: &Query) -> String {
     if q.brief || locate(cwd).is_some() {
         return rows;
     }
-    format!("[qx] not a git repo: the commands run in {} itself, kept in {}\n{rows}", crate::near::plain(&root).display(), store.display())
+    let kept = if q.off { "new ones are not kept (QX_HISTORY=off)".to_string() } else { format!("kept in {}", store.display()) };
+    format!("[qx] not a git repo: the commands run in {} itself, {kept}\n{rows}", crate::near::plain(&root).display())
 }
 
 pub fn show(cwd: &Path, key: &str) -> Option<String> {
@@ -150,7 +151,11 @@ pub fn show(cwd: &Path, key: &str) -> Option<String> {
 
 fn enabled() -> bool {
     // Same switch shape as `stats::enabled`: the test suite must not write into the user's real history.
-    !cfg!(test) && !std::env::var("QX_HISTORY").is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0")
+    !cfg!(test) && !switched_off()
+}
+
+fn switched_off() -> bool {
+    std::env::var("QX_HISTORY").is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0")
 }
 
 /// Same base as `stats::data_dir()`, with `%TEMP%\qx` as the fallback.
@@ -676,7 +681,7 @@ mod tests {
     fn outside_a_git_repo_the_folder_keeps_its_own_history_and_says_where() {
         let (store, work) = (tmp("nogit-store"), tmp("nogit-work"));
         assert!(locate(&work).is_none(), "the temp folder must not be in a repo");
-        let q = |brief| Query { n: 20, grep: None, searches: false, brief };
+        let q = |brief| Query { n: 20, grep: None, searches: false, brief, off: false };
         let (root, rel) = place(&work).unwrap();
         let rec = Rec { cmd: "echo hi", kind: Kind::Run, code: 3, ms: 1, reply: "hi", hits: None, fp: None, ts: 100 };
         record_in(&store, &root, &rel, &rec, &CAPS);
@@ -684,6 +689,8 @@ mod tests {
         let first = out.lines().next().unwrap();
         assert!(first.starts_with("[qx] not a git repo: the commands run in ") && first.contains(&*store.to_string_lossy()), "{out}");
         assert!(out.contains("echo hi"), "{out}");
+        let off = list_at(&store, &work, 110, &Query { off: true, ..q(false) });
+        assert!(off.contains("itself, new ones are not kept (QX_HISTORY=off)\n") && !off.contains(" kept in "), "{off}");
         // `fs` hands its folder over in the `\\?\` form.
         let long = std::fs::canonicalize(&work).unwrap();
         assert!(!list_at(&store, &long, 110, &q(false)).contains(r"\\?\"), "{}", list_at(&store, &long, 110, &q(false)));
