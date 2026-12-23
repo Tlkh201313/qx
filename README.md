@@ -340,9 +340,11 @@ prompts, or use `QX_GUARD=strict`, which turns every warning into a block.
 **Warn + audit** (still runs): `git reset --hard`, `git clean -f`, branch
 deletion, wildcard deletion, `find -delete` / `-exec rm`, deleting outside the
 workspace, package publish, inline code that deletes, or that starts a process.
-A Python call with its whole command written out (`subprocess.run(['git', 'status'])`,
-`os.system('dir')`) is judged as that command instead, and `exec` on a SQLite
-handle is not a process.
+A Python call with its whole command written out in plain text
+(`subprocess.run(['git', 'status'])`, `os.system('dir')`) is judged as that
+command instead. One with a backslash, `$`, `%` or `{}` in it still warns, since a
+shell or Python may run something else. `exec` on a SQLite handle that the code
+opens itself is not a process.
 
 **Shell wrappers are inspected recursively** - the payload of `cmd /c`,
 `powershell -Command`, and `bash -c` is analyzed as if typed directly, with the
