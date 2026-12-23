@@ -1096,23 +1096,6 @@ impl Drop for DeadlineGuard {
     }
 }
 
-fn stopped_outcome(mut o: exec::Outcome) -> exec::Outcome {
-    o.timed_out = true;
-    o.code = 124;
-    o
-}
-
-fn busy_outcome(msg: String) -> exec::Outcome {
-    exec::Outcome {
-        code: 124,
-        stdout: String::new(),
-        stderr: msg,
-        elapsed: Duration::ZERO,
-        timed_out: true,
-        cut: false,
-    }
-}
-
 fn builtins_disabled(base_envs: &[(String, String)]) -> bool {
     base_envs
         .iter()
@@ -1272,14 +1255,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                 // `||` / `;` recovery stay intact.
                 any_ran = true;
                 (
-                    exec::Outcome {
-                        code: 127,
-                        stdout: String::new(),
-                        stderr: format!("{msg}\n"),
-                        elapsed: Duration::ZERO,
-                        timed_out: false,
-                        cut: false,
-                    },
+                    exec::Outcome { code: 127, stderr: format!("{msg}\n"), ..exec::Outcome::default() },
                     Some(Piped::Text(String::new())),
                     1,
                 )
@@ -1351,7 +1327,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     };
                     let _slot = match ctx.acquire_slot.map(|f| f(rem)) {
                         Some(Ok(g)) => Some(g),
-                        Some(Err(msg)) => return Some(Ok((busy_outcome(msg), "busy"))),
+                        Some(Err(msg)) => return Some(Ok((exec::Outcome::busy(msg), "busy"))),
                         None => None,
                     };
                     any_external = true;
@@ -1465,7 +1441,7 @@ fn run_stage0(
             }
             let _slot = match acquire_slot.map(|f| f(remaining)) {
                 Some(Ok(g)) => Some(g),
-                Some(Err(msg)) => return Stage0Result::Busy(busy_outcome(msg)),
+                Some(Err(msg)) => return Stage0Result::Busy(exec::Outcome::busy(msg)),
                 None => None,
             };
             return if reader == Reader::Reply {
@@ -1477,31 +1453,23 @@ fn run_stage0(
     }
 
     if let Some(bytes) = (reader == Reader::Stage).then(|| cat_bytes(program, args, cwd)).flatten() {
-        let none = builtin::BuiltinOut { code: 0, stdout: String::new(), stderr: String::new(), elapsed: Duration::ZERO };
-        return Stage0Result::Done { out: none.into(), external: false, pipe: Some(Piped::Bytes(bytes)), next: 1 };
+        return Stage0Result::Done { out: exec::Outcome::default(), external: false, pipe: Some(Piped::Bytes(bytes)), next: 1 };
     }
     // Try in-process built-in first (microseconds, zero process spawn).
     let built_in = match &stage.stdin {
         Some(body) => builtin::try_filter(program, args, body, envs),
         None => builtin::try_exec(program, args, cwd, envs),
     };
-    if let Some(b) = built_in {
-        let mut o: exec::Outcome = b.into();
+    if let Some(mut o) = built_in {
         if let Target::File { path, append } = &stage.stdout {
             let written = open_target(cwd, path, *append).and_then(|mut f| std::io::Write::write_all(&mut f, o.stdout.as_bytes()));
             o = written.map_or_else(|e| not_written(path, &e), |()| exec::Outcome { stdout: String::new(), ..o });
         }
-        let out = if exec::should_stop() && o.code != 0 { stopped_outcome(o) } else { o };
+        let out = if exec::should_stop() && o.code != 0 { o.stopped() } else { o };
         return done(out, false);
     }
     if exec::should_stop() {
-        let none = builtin::BuiltinOut {
-            code: 124,
-            stdout: String::new(),
-            stderr: String::new(),
-            elapsed: Duration::ZERO,
-        };
-        return done(stopped_outcome(none.into()), false);
+        return done(exec::Outcome::default().stopped(), false);
     }
 
     let remaining = exec::time_left().or(remaining);
@@ -1512,7 +1480,7 @@ fn run_stage0(
     };
     let _slot = match acquire_slot.map(|f| f(remaining)) {
         Some(Ok(g)) => Some(g),
-        Some(Err(msg)) => return Stage0Result::Busy(busy_outcome(msg)),
+        Some(Err(msg)) => return Stage0Result::Busy(exec::Outcome::busy(msg)),
         None => None,
     };
     let stdin = stage.stdin.clone().map(String::into_bytes);
@@ -1550,7 +1518,7 @@ fn open_target(cwd: Option<&Path>, path: &str, append: bool) -> std::io::Result<
 
 /// A shell does not start a command whose output file it cannot open.
 fn not_written(path: &str, e: &std::io::Error) -> exec::Outcome {
-    builtin::BuiltinOut { code: 1, stdout: String::new(), stderr: format!("{path}: {e}\n"), elapsed: Duration::ZERO }.into()
+    exec::Outcome { code: 1, stderr: format!("{path}: {e}\n"), ..exec::Outcome::default() }
 }
 
 #[cfg(test)]

@@ -589,10 +589,10 @@ fn run_builtin(program: &str, args: &[String], envs: &[(String, String)], o: &Ru
     let b = builtin::try_exec(program, args, o.cwd.as_deref(), envs);
     let stopped = exec::should_stop();
     exec::set_deadline(None);
-    let mut out: exec::Outcome = match b {
-        Some(b) => b.into(),
+    let mut out = match b {
+        Some(out) => out,
         // It gave up because the time ran out: the real tool would start over with a fresh limit.
-        None if stopped => builtin::BuiltinOut { code: 124, stdout: String::new(), stderr: String::new(), elapsed: o.timeout.unwrap_or_default() }.into(),
+        None if stopped => exec::Outcome { code: 124, elapsed: o.timeout.unwrap_or_default(), ..exec::Outcome::default() },
         None => return None,
     };
     // A built-in that finished its work right at the deadline did the work: it is reported done.

@@ -3,6 +3,7 @@
 //! Every handler is conservative: if it sees a flag or shape it does not fully
 //! understand it returns `None` and qx falls back to the real executable.
 
+use crate::exec::Outcome;
 use crate::resolve;
 use std::fmt::Write as _;
 use std::fs;
@@ -11,20 +12,13 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub struct BuiltinOut {
-    pub code: i32,
-    pub stdout: String,
-    pub stderr: String,
-    pub elapsed: Duration,
-}
-
 /// A `NAME=value` prefix on the command line (`QX_LS_FULL=1 ls`) reaches built-ins like it reaches a child.
 fn env_of(envs: &[(String, String)], key: &str) -> Option<String> {
     let mine = envs.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key));
     mine.map(|(_, v)| v.clone()).or_else(|| std::env::var(key).ok())
 }
 
-pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(String, String)]) -> Option<BuiltinOut> {
+pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(String, String)]) -> Option<Outcome> {
     if env_of(envs, "QX_NO_BUILTINS").as_deref() == Some("1") {
         return None;
     }
@@ -62,12 +56,7 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "pwd" => cmd_pwd(args, cwd),
         "echo" => cmd_echo(args),
         "true" => Some(ok(String::new())),
-        "false" => Some(BuiltinOut {
-            code: 1,
-            stdout: String::new(),
-            stderr: String::new(),
-            elapsed: Duration::ZERO,
-        }),
+        "false" => Some(Outcome { code: 1, ..Outcome::default() }),
         "ls" | "dir" => cmd_ls(args, cwd, env_of(envs, "QX_LS_FULL").is_some()),
         "cat" | "type" => cmd_cat(args, cwd),
         "head" => cmd_head(args, cwd, false),
@@ -167,7 +156,7 @@ fn ps_cmdlet(name: &str, args: &[String]) -> Option<(&'static str, Vec<String>)>
     }
 }
 
-fn cmd_test_path(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_test_path(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let (mut path, mut kind) = (None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -205,7 +194,7 @@ fn clear_readonly(p: &Path) {
 
 /// `Remove-Item` / `ri` for common file and tree removals. Declines `-WhatIf`, `-Confirm`,
 /// wildcards, comma lists, and non-empty directories without `-Recurse` to real PowerShell.
-fn cmd_remove_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_remove_item(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let (mut path, mut recursive, mut force, mut ignore_missing) = (None, false, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -356,7 +345,7 @@ fn parse_ps_src_dst(args: &[String], kind: PsKind) -> Option<PsSrcDst> {
     })
 }
 
-fn ps_src_metadata(cmdlet: &str, src: &Path, silent: bool, missing: impl FnOnce() -> String) -> Result<fs::Metadata, Option<BuiltinOut>> {
+fn ps_src_metadata(cmdlet: &str, src: &Path, silent: bool, missing: impl FnOnce() -> String) -> Result<fs::Metadata, Option<Outcome>> {
     match fs::symlink_metadata(src) {
         Ok(m) => Ok(m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Some(if silent { ok(String::new()) } else { fail(missing()) })),
@@ -366,7 +355,7 @@ fn ps_src_metadata(cmdlet: &str, src: &Path, silent: bool, missing: impl FnOnce(
 
 /// `Copy-Item` / `cpi` for single files and recursive directory trees. Declines wildcards,
 /// provider paths, non-recursive directory copies, and unsupported flags to real PowerShell.
-fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let p = parse_ps_src_dst(args, PsKind::Copy)?;
     let src = path_of(cwd, &p.src);
     let dst = path_of(cwd, &p.dst);
@@ -409,7 +398,7 @@ fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 /// `Move-Item` / `mi` with PowerShell overwrite rules (`-Force` needed to replace distinct
 /// existing files; case-renames always allowed). Declines wildcards, providers, symlinks, and
 /// unsupported flags to real PowerShell.
-fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let p = parse_ps_src_dst(args, PsKind::Move)?;
     let src = path_of(cwd, &p.src);
     let dst = path_of(cwd, &p.dst);
@@ -476,7 +465,7 @@ fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 
 /// `Rename-Item` / `rni` renames in place (`src.with_file_name(new_name)`), rejects separators in
 /// `-NewName`, and refuses to overwrite distinct existing items even with `-Force`.
-fn cmd_rename_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_rename_item(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let p = parse_ps_src_dst(args, PsKind::Rename)?;
     if p.dst.contains(['/', '\\', ':']) || matches!(p.dst.as_str(), "." | "..") {
         return (!p.ignore_missing).then(|| {
@@ -513,7 +502,7 @@ fn cmd_rename_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 /// `New-Item` / `ni` for directories and files (`-ItemType Directory|File`, `-Path`, `-Name`,
 /// `-Value`, `-Force`). Declines link item types, non-ASCII values, wildcards, provider paths,
 /// type conflicts, and unsupported flags to real PowerShell.
-fn cmd_new_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_new_item(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let (mut path, mut name, mut is_dir, mut force, mut value) = (None, None, None, false, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -630,7 +619,7 @@ fn cmd_new_item(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 /// `Set-Content` and `Add-Content` / `ac` for ASCII writes and appends (`-Path`, `-LiteralPath`,
 /// `-lp`, `-Value`, `-NoNewline`, `-Force`; positional `path value`). Preserves read-only attributes
 /// under `-Force` and declines `sc` (`sc.exe`), non-ASCII values, symlinks, and unsupported flags.
-fn cmd_write_content(args: &[String], cwd: Option<&Path>, append: bool) -> Option<BuiltinOut> {
+fn cmd_write_content(args: &[String], cwd: Option<&Path>, append: bool) -> Option<Outcome> {
     let (mut path, mut value, mut no_newline, mut force) = (None, None, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -720,22 +709,17 @@ pub fn is_builtin(name: &str) -> bool {
     NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
 
-fn ok(stdout: String) -> BuiltinOut {
-    BuiltinOut {
-        code: 0,
-        stdout,
-        stderr: String::new(),
-        elapsed: Duration::ZERO,
-    }
+fn ok(stdout: String) -> Outcome {
+    Outcome { stdout, ..Outcome::default() }
 }
 
-fn fail(msg: String) -> BuiltinOut {
-    BuiltinOut {
-        code: 1,
-        stdout: String::new(),
-        stderr: format!("{msg}\n"),
-        elapsed: Duration::ZERO,
-    }
+/// Exit 1 when anything was written to stderr.
+fn done(stdout: String, stderr: String) -> Outcome {
+    Outcome { code: i32::from(!stderr.is_empty()), stdout, stderr, ..Outcome::default() }
+}
+
+fn fail(msg: String) -> Outcome {
+    done(String::new(), format!("{msg}\n"))
 }
 
 pub(crate) fn path_of(cwd: Option<&Path>, s: &str) -> PathBuf {
@@ -755,7 +739,7 @@ fn wildcard(s: &str) -> bool {
 
 // ---------------------------------------------------------------- basics
 
-fn cmd_pwd(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_pwd(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     if !args.is_empty() {
         return None;
     }
@@ -768,7 +752,7 @@ fn cmd_pwd(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 }
 
-fn cmd_echo(args: &[String]) -> Option<BuiltinOut> {
+fn cmd_echo(args: &[String]) -> Option<Outcome> {
     let mut newline = true;
     let mut start = 0;
     while let Some(a) = args.get(start) {
@@ -793,7 +777,7 @@ fn cmd_echo(args: &[String]) -> Option<BuiltinOut> {
     Some(ok(s))
 }
 
-fn cmd_sleep(args: &[String]) -> Option<BuiltinOut> {
+fn cmd_sleep(args: &[String]) -> Option<Outcome> {
     if args.len() != 1 || args[0].starts_with('-') {
         return None;
     }
@@ -816,13 +800,8 @@ fn cmd_sleep(args: &[String]) -> Option<BuiltinOut> {
 }
 
 /// A built-in cut short by a cancel or the call's timeout: exit 124, like a killed child.
-fn stopped() -> BuiltinOut {
-    BuiltinOut {
-        code: 124,
-        stdout: String::new(),
-        stderr: "qx: stopped (cancelled or timed out)\n".to_string(),
-        elapsed: Duration::ZERO,
-    }
+fn stopped() -> Outcome {
+    Outcome { code: 124, stderr: "qx: stopped (cancelled or timed out)\n".to_string(), ..Outcome::default() }
 }
 
 /// `remove_dir_all`, one top-level entry at a time so a cancel or timeout stops it between entries.
@@ -916,7 +895,7 @@ fn sort_operands<T>(rows: &mut [T], opts: &LsOpts, key: impl Fn(&T) -> (&str, Op
     }
 }
 
-fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut> {
+fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<Outcome> {
     let mut opts = LsOpts {
         full,
         all: false,
@@ -1013,7 +992,7 @@ fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut>
             let _ = writeln!(out, "[qx] -R depth capped at {LS_MAX_DEPTH}");
         }
         // An unreadable subdirectory is an error, not a quiet gap in an otherwise successful listing.
-        return Some(BuiltinOut { code: i32::from(!walk.err.is_empty()), stdout: out, stderr: walk.err, elapsed: Duration::ZERO });
+        return Some(done(out, walk.err));
     }
 
     // Like ls: the file operands first, as one listing, then each directory under a `name:` header, so a
@@ -1063,7 +1042,7 @@ fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<BuiltinOut>
             }
         }
     }
-    Some(BuiltinOut { code: i32::from(!err.is_empty()), stdout: out, stderr: err, elapsed: Duration::ZERO })
+    Some(done(out, err))
 }
 
 fn list_dir(path: &Path, opts: &LsOpts) -> std::io::Result<String> {
@@ -1508,7 +1487,7 @@ fn read_text_ends(path: &Path) -> std::io::Result<(String, bool)> {
     Ok((crate::exec::decode_owned(head), true))
 }
 
-fn cmd_cat(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_cat(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let mut number = false;
     let mut files: Vec<&str> = Vec::new();
     for a in args {
@@ -1526,7 +1505,6 @@ fn cmd_cat(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 
     let mut out = String::new();
     let mut err = String::new();
-    let mut code = 0;
     let mut n = 0usize;
     for f in files {
         let path = path_of(cwd, f);
@@ -1555,16 +1533,10 @@ fn cmd_cat(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             }
             Err(e) => {
                 err.push_str(&format!("cat: {}: {e}\n", path.display()));
-                code = 1;
             }
         }
     }
-    Some(BuiltinOut {
-        code,
-        stdout: out,
-        stderr: err,
-        elapsed: Duration::ZERO,
-    })
+    Some(done(out, err))
 }
 
 /// `usize::parse` accepts `+2`, which `tail -n +2` means as "from line 2".
@@ -1646,7 +1618,7 @@ pub fn head_line_limit(program: &str, args: &[String]) -> Option<usize> {
     if files.is_empty() || files == ["-"] { Some(n) } else { None }
 }
 
-fn cmd_head(args: &[String], cwd: Option<&Path>, tail: bool) -> Option<BuiltinOut> {
+fn cmd_head(args: &[String], cwd: Option<&Path>, tail: bool) -> Option<Outcome> {
     let (window, files) = parse_head_args(args, false)?;
     if files.len() != 1 || files[0] == "-" {
         return None;
@@ -1786,7 +1758,7 @@ fn read_head_tail(path: &Path, count: usize, tail: bool) -> std::io::Result<Opti
     Ok(Some(ring.into_iter().collect()))
 }
 
-fn cmd_wc(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_wc(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let mut lines_f = false;
     let mut words_f = false;
     let mut bytes_f = false;
@@ -2429,7 +2401,7 @@ fn grep_body(
 /// `-l`, `-v`, `-q`, `-c`, `-o`, `-w`, `-h`/`-H`, `-e`, `-A/-B/-C` and `--include=*.ext`.
 /// Anything subtle (backreferences, POSIX bracket classes, unreadable/binary hits, >32 MiB files)
 /// returns `None` so real `grep` answers.
-fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let spec = parse_grep_args(args)?;
     let included = |file: &Path| {
         spec.include
@@ -2498,7 +2470,7 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     for (disp, path) in &files {
         // The caller marks it as timed out; what was found so far is worth having.
         if crate::exec::should_stop() {
-            return Some(BuiltinOut { code: 1, stdout: out, stderr: String::new(), elapsed: Duration::ZERO });
+            return Some(Outcome { code: 1, stdout: out, ..Outcome::default() });
         }
         if fs::metadata(path).ok()?.len() > READ_CAP {
             return None;
@@ -2534,12 +2506,7 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             break;
         }
     }
-    Some(BuiltinOut {
-        code: if hits > 0 { 0 } else { 1 },
-        stdout: out,
-        stderr: String::new(),
-        elapsed: Duration::ZERO,
-    })
+    Some(Outcome { code: i32::from(hits == 0), stdout: out, ..Outcome::default() })
 }
 /// Characters that make the pattern a regex, or (a newline) several patterns. A literal scan
 /// must never answer these.
@@ -2918,7 +2885,7 @@ fn write_atomic_sed(path: &Path, content: &str) -> std::io::Result<()> {
 /// `sed -n 'A,Bp'` (and `-n Ap`) prints one line range, and `sed [-E|-r] [-i] 's/pat/rep/[g]'`
 /// applies a simple substitution. Every other script, flag, `$` address or multi-address form
 /// returns `None` so real `sed` answers.
-fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     if let Some(subst) = parse_sed_subst(args) {
         if subst.files.is_empty() {
             return None;
@@ -2943,7 +2910,6 @@ fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         }
         if subst.in_place {
             let mut err = String::new();
-            let mut code = 0;
             for (path, text) in loaded {
                 let updated = apply_sed_subst(&subst, &text);
                 // Avoid rewriting unchanged files so dev watchers and cargo rebuilds stay idle.
@@ -2952,15 +2918,9 @@ fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                 }
                 if let Err(e) = write_atomic_sed(&path, &updated) {
                     let _ = writeln!(err, "sed: {}: {e}", path.display());
-                    code = 1;
                 }
             }
-            return Some(BuiltinOut {
-                code,
-                stdout: String::new(),
-                stderr: err,
-                elapsed: Duration::ZERO,
-            });
+            return Some(done(String::new(), err));
         }
         let mut out = String::new();
         for (_, text) in loaded {
@@ -3049,7 +3009,7 @@ fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
 /// Run a downstream pipeline filter (`| head`, `| tail`, `| grep`, `| wc`, `| sed -n`, `| cut`,
 /// `| sort`, `| uniq`, `| tr`, `| cat`) in-process on `stdin`. Conservative: any unsupported flag,
 /// file operand or subtle locale case returns `None` so the caller falls back to the real shell.
-pub fn try_filter(program: &str, args: &[String], stdin: &str, envs: &[(String, String)]) -> Option<BuiltinOut> {
+pub fn try_filter(program: &str, args: &[String], stdin: &str, envs: &[(String, String)]) -> Option<Outcome> {
     if env_of(envs, "QX_NO_BUILTINS").as_deref() == Some("1") {
         return None;
     }
@@ -3080,7 +3040,7 @@ pub fn is_filter_name(program: &str) -> bool {
     )
 }
 
-fn filter_head(args: &[String], stdin: &str, tail: bool) -> Option<BuiltinOut> {
+fn filter_head(args: &[String], stdin: &str, tail: bool) -> Option<Outcome> {
     let (window, files) = parse_head_args(args, tail)?;
     if !(files.is_empty() || files == ["-"]) {
         return None;
@@ -3116,7 +3076,7 @@ fn filter_head(args: &[String], stdin: &str, tail: bool) -> Option<BuiltinOut> {
     }
 }
 
-fn filter_grep(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+fn filter_grep(args: &[String], stdin: &str) -> Option<Outcome> {
     let spec = parse_grep_args(args)?;
     if spec.recursive || spec.include.is_some() {
         return None;
@@ -3132,15 +3092,10 @@ fn filter_grep(args: &[String], stdin: &str) -> Option<BuiltinOut> {
     if capped {
         return Some(ok(out));
     }
-    Some(BuiltinOut {
-        code: if hits > 0 { 0 } else { 1 },
-        stdout: out,
-        stderr: String::new(),
-        elapsed: Duration::ZERO,
-    })
+    Some(Outcome { code: i32::from(hits == 0), stdout: out, ..Outcome::default() })
 }
 
-fn filter_wc(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+fn filter_wc(args: &[String], stdin: &str) -> Option<Outcome> {
     let (mut lines_f, mut words_f, mut bytes_f) = (false, false, false);
     for a in args {
         if a.starts_with('-') && a.len() > 1 {
@@ -3195,7 +3150,7 @@ fn filter_wc(args: &[String], stdin: &str) -> Option<BuiltinOut> {
     Some(ok(out))
 }
 
-fn filter_sed(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+fn filter_sed(args: &[String], stdin: &str) -> Option<Outcome> {
     if let Some(subst) = parse_sed_subst(args) {
         if subst.in_place || !(subst.files.is_empty() || subst.files == ["-"]) {
             return None;
@@ -3256,7 +3211,7 @@ fn parse_cut_ranges(spec: &str) -> Option<Vec<(usize, usize)>> {
     Some(merged)
 }
 
-fn filter_cut(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+fn filter_cut(args: &[String], stdin: &str) -> Option<Outcome> {
     let mut chars_spec: Option<String> = None;
     let mut fields_spec: Option<String> = None;
     let mut delim: char = '\t';
@@ -3407,7 +3362,7 @@ fn leading_num(s: &str) -> Option<f64> {
     Some(if v == 0.0 { 0.0 } else { v })
 }
 
-fn filter_sort(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+fn filter_sort(args: &[String], stdin: &str) -> Option<Outcome> {
     let (mut reverse, mut numeric, mut unique, mut fold) = (false, false, false, false);
     let mut saw_dash = false;
     for a in args {
@@ -3498,7 +3453,7 @@ fn filter_sort(args: &[String], stdin: &str) -> Option<BuiltinOut> {
     Some(ok(out))
 }
 
-fn filter_uniq(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+fn filter_uniq(args: &[String], stdin: &str) -> Option<Outcome> {
     let (mut count, mut repeated, mut unique_only, mut fold) = (false, false, false, false);
     let mut saw_dash = false;
     for a in args {
@@ -3611,7 +3566,7 @@ fn expand_tr_set(s: &str) -> Option<Vec<u8>> {
     Some(chars)
 }
 
-fn filter_tr(args: &[String], stdin: &str) -> Option<BuiltinOut> {
+fn filter_tr(args: &[String], stdin: &str) -> Option<Outcome> {
     if !stdin.is_ascii() {
         return None;
     }
@@ -3645,7 +3600,7 @@ fn filter_tr(args: &[String], stdin: &str) -> Option<BuiltinOut> {
 
 // ---------------------------------------------------------------- mutation
 
-fn cmd_mkdir(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_mkdir(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let mut parents = false;
     let mut paths: Vec<&str> = Vec::new();
     for a in args {
@@ -3665,21 +3620,14 @@ fn cmd_mkdir(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         return None;
     }
     let mut err = String::new();
-    let mut code = 0;
     for p in paths {
         let path = path_of(cwd, p);
         let res = if parents { fs::create_dir_all(&path) } else { fs::create_dir(&path) };
         if let Err(e) = res {
             err.push_str(&format!("mkdir: {}: {e}\n", path.display()));
-            code = 1;
         }
     }
-    Some(BuiltinOut {
-        code,
-        stdout: String::new(),
-        stderr: err,
-        elapsed: Duration::ZERO,
-    })
+    Some(done(String::new(), err))
 }
 
 fn norm_path(path: &Path) -> String {
@@ -3722,7 +3670,7 @@ fn dangerous(path: &Path, call_cwd: Option<&Path>) -> bool {
     false
 }
 
-fn cmd_rm(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_rm(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let mut force = false;
     let mut recursive = false;
     let mut paths: Vec<&str> = Vec::new();
@@ -3755,20 +3703,17 @@ fn cmd_rm(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 
     let mut err = String::new();
-    let mut code = 0;
     for p in paths {
         let path = path_of(cwd, p);
         // Like GNU rm: `.` and `..` are never removed, however they are spelled.
         let dot = matches!(p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next(), Some("." | ".."));
         if dot || dangerous(&path, cwd) {
             err.push_str(&format!("rm: refusing to remove {}\n", path.display()));
-            code = 1;
             continue;
         }
         if fs::symlink_metadata(&path).is_err() {
             if !force {
                 err.push_str(&format!("rm: {}: no such file or directory\n", path.display()));
-                code = 1;
             }
             continue;
         }
@@ -3791,15 +3736,9 @@ fn cmd_rm(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                 return Some(stopped());
             }
             err.push_str(&format!("rm: {}: {e}\n", path.display()));
-            code = 1;
         }
     }
-    Some(BuiltinOut {
-        code,
-        stdout: String::new(),
-        stderr: err,
-        elapsed: Duration::ZERO,
-    })
+    Some(done(String::new(), err))
 }
 
 fn copy_rec(src: &Path, dst: &Path, depth: usize, force: bool) -> std::io::Result<()> {
@@ -3876,7 +3815,7 @@ fn into_self(src: &Path, target: &Path, allow_same: bool) -> bool {
     }
 }
 
-fn cmd_cp(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_cp(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let mut recursive = false;
     let mut paths: Vec<&str> = Vec::new();
     for a in args {
@@ -3902,7 +3841,6 @@ fn cmd_cp(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 
     let mut err = String::new();
-    let mut code = 0;
     for s in srcs {
         let src = path_of(cwd, s);
         if src.is_dir() && !recursive {
@@ -3910,7 +3848,6 @@ fn cmd_cp(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                 "cp: {}: is a directory (use -r)\n",
                 src.display()
             ));
-            code = 1;
             continue;
         }
         // `cp -r src/. dst` copies what is inside `src`; `file_name()` would drop the `.` and nest it.
@@ -3922,7 +3859,6 @@ fn cmd_cp(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         };
         if src.is_dir() && target.is_file() {
             err.push_str(&format!("cp: cannot overwrite non-directory '{}' with directory '{}'\n", target.display(), src.display()));
-            code = 1;
             continue;
         }
         if into_self(&src, &target, false) {
@@ -3931,20 +3867,13 @@ fn cmd_cp(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                 src.display(),
                 target.display()
             ));
-            code = 1;
             continue;
         }
         if let Err(e) = copy_rec(&src, &target, 0, false) {
             err.push_str(&format!("cp: {} -> {}: {e}\n", src.display(), target.display()));
-            code = 1;
         }
     }
-    Some(BuiltinOut {
-        code,
-        stdout: String::new(),
-        stderr: err,
-        elapsed: Duration::ZERO,
-    })
+    Some(done(String::new(), err))
 }
 
 /// The copy half of a move across volumes (the caller deletes the source afterwards), with GNU mv's
@@ -3978,7 +3907,7 @@ fn move_across(src: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(&temp, target).inspect_err(|_| cleanup(&temp))
 }
 
-fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let mut paths: Vec<&str> = Vec::new();
     for a in args {
         if a.starts_with('-') && a.len() > 1 {
@@ -3999,7 +3928,6 @@ fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     }
 
     let mut err = String::new();
-    let mut code = 0;
     for s in srcs {
         let src = path_of(cwd, s);
         let target = if dst.is_dir() {
@@ -4013,7 +3941,6 @@ fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                 src.display(),
                 target.display()
             ));
-            code = 1;
             continue;
         }
         if let Err(e) = fs::rename(&src, &target) {
@@ -4021,7 +3948,6 @@ fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             // failure (locked dir, non-empty target) must not merge or duplicate the tree.
             if !matches!(e.raw_os_error(), Some(17 | 18)) {
                 err.push_str(&format!("mv: {} -> {}: {e}\n", src.display(), target.display()));
-                code = 1;
                 continue;
             }
             if let Err(e2) = move_across(&src, &target) {
@@ -4030,7 +3956,6 @@ fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
                     src.display(),
                     target.display()
                 ));
-                code = 1;
                 continue;
             }
             let gone = if src.is_dir() {
@@ -4040,19 +3965,13 @@ fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             };
             if let Err(e) = gone {
                 err.push_str(&format!("mv: {}: copied, but removing the source failed: {e}\n", src.display()));
-                code = 1;
             }
         }
     }
-    Some(BuiltinOut {
-        code,
-        stdout: String::new(),
-        stderr: err,
-        elapsed: Duration::ZERO,
-    })
+    Some(done(String::new(), err))
 }
 
-fn cmd_touch(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_touch(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     if args.is_empty() || args.iter().any(|a| a.starts_with('-') || wildcard(a)) {
         return None;
     }
@@ -4062,7 +3981,6 @@ fn cmd_touch(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
         return None;
     }
     let mut err = String::new();
-    let mut code = 0;
     for a in args {
         let path = path_of(cwd, a);
         let res = fs::OpenOptions::new()
@@ -4072,20 +3990,14 @@ fn cmd_touch(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             .and_then(|f| f.set_modified(SystemTime::now()));
         if let Err(e) = res {
             err.push_str(&format!("touch: {}: {e}\n", path.display()));
-            code = 1;
         }
     }
-    Some(BuiltinOut {
-        code,
-        stdout: String::new(),
-        stderr: err,
-        elapsed: Duration::ZERO,
-    })
+    Some(done(String::new(), err))
 }
 
 // ---------------------------------------------------------------- misc
 
-fn cmd_which(args: &[String]) -> Option<BuiltinOut> {
+fn cmd_which(args: &[String]) -> Option<Outcome> {
     if args.is_empty() || args.iter().any(|a| a.starts_with('-') || a.contains(['\\', '/'])) {
         return None;
     }
@@ -4100,15 +4012,10 @@ fn cmd_which(args: &[String]) -> Option<BuiltinOut> {
             }
         }
     }
-    Some(BuiltinOut {
-        code,
-        stdout: out,
-        stderr: String::new(),
-        elapsed: Duration::ZERO,
-    })
+    Some(Outcome { code, stdout: out, ..Outcome::default() })
 }
 
-fn cmd_basename(args: &[String]) -> Option<BuiltinOut> {
+fn cmd_basename(args: &[String]) -> Option<Outcome> {
     // A second operand is a suffix to strip.
     let [a] = args else { return None };
     if a.starts_with('-') {
@@ -4117,7 +4024,7 @@ fn cmd_basename(args: &[String]) -> Option<BuiltinOut> {
     Some(ok(format!("{}\n", Path::new(a).file_name().unwrap_or_default().to_string_lossy())))
 }
 
-fn cmd_dirname(args: &[String]) -> Option<BuiltinOut> {
+fn cmd_dirname(args: &[String]) -> Option<Outcome> {
     if args.is_empty() || args.iter().any(|a| a.starts_with('-')) {
         return None;
     }
@@ -4133,7 +4040,7 @@ fn cmd_dirname(args: &[String]) -> Option<BuiltinOut> {
     Some(ok(out))
 }
 
-fn cmd_realpath(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
+fn cmd_realpath(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     if args.is_empty() || args.iter().any(|a| a.starts_with('-')) {
         return None;
     }
@@ -4165,10 +4072,10 @@ fn cmd_realpath(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
             }
         }
     }
-    Some(BuiltinOut { code: i32::from(!err.is_empty()), stdout: out, stderr: err, elapsed: Duration::ZERO })
+    Some(done(out, err))
 }
 
-fn cmd_whoami(args: &[String]) -> Option<BuiltinOut> {
+fn cmd_whoami(args: &[String]) -> Option<Outcome> {
     if !args.is_empty() {
         return None;
     }
@@ -4183,7 +4090,7 @@ fn cmd_whoami(args: &[String]) -> Option<BuiltinOut> {
     Some(ok(line.to_lowercase()))
 }
 
-fn cmd_hostname(args: &[String]) -> Option<BuiltinOut> {
+fn cmd_hostname(args: &[String]) -> Option<Outcome> {
     if !args.is_empty() {
         return None;
     }
@@ -4193,7 +4100,7 @@ fn cmd_hostname(args: &[String]) -> Option<BuiltinOut> {
     Some(ok(format!("{host}\n")))
 }
 
-fn cmd_seq(args: &[String]) -> Option<BuiltinOut> {
+fn cmd_seq(args: &[String]) -> Option<Outcome> {
     if args.is_empty() || args.len() > 3 || args.iter().any(|a| a.starts_with('-')) {
         return None;
     }
@@ -4822,7 +4729,7 @@ mod tests {
         d
     }
 
-    fn run(name: &str, args: &[&str], cwd: &Path) -> Option<BuiltinOut> {
+    fn run(name: &str, args: &[&str], cwd: &Path) -> Option<Outcome> {
         let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         try_exec(name, &a, Some(cwd), &[])
     }

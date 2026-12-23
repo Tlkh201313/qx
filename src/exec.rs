@@ -345,7 +345,7 @@ fn is_python(program: &str, exe: &Path) -> bool {
     name == "py" || name.starts_with("python") || stem(exe).starts_with("python")
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Outcome {
     pub code: i32,
     pub stdout: String,
@@ -356,9 +356,15 @@ pub struct Outcome {
     pub cut: bool,
 }
 
-impl From<crate::builtin::BuiltinOut> for Outcome {
-    fn from(b: crate::builtin::BuiltinOut) -> Self {
-        Outcome { code: b.code, stdout: b.stdout, stderr: b.stderr, elapsed: b.elapsed, timed_out: false, cut: false }
+impl Outcome {
+    /// Cut short by a cancel or the call's time limit.
+    pub fn stopped(self) -> Outcome {
+        Outcome { code: 124, timed_out: true, ..self }
+    }
+
+    /// Never started: no process slot came free in time.
+    pub fn busy(msg: String) -> Outcome {
+        Outcome { stderr: msg, ..Outcome::default() }.stopped()
     }
 }
 
@@ -2586,14 +2592,7 @@ fn chain(
     mut run: impl FnMut(Command, Option<Duration>) -> std::io::Result<Outcome>,
 ) -> std::io::Result<Outcome> {
     let start = Instant::now();
-    let mut all = Outcome {
-        code: 0,
-        stdout: String::new(),
-        stderr: String::new(),
-        elapsed: Duration::ZERO,
-        timed_out: false,
-        cut: false,
-    };
+    let mut all = Outcome::default();
     for (i, cmd) in cmds.into_iter().enumerate() {
         let o = match run(cmd, timeout.map(|t| t.saturating_sub(start.elapsed()))) {
             Ok(o) => o,

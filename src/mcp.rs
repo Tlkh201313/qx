@@ -2883,7 +2883,7 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
                         None => {
                             let _slot = match spawn_slot(std::time::Instant::now() + window) {
                                 Ok(s) => s,
-                                Err(msg) => return Ok((busy_outcome(msg), "busy")),
+                                Err(msg) => return Ok((exec::Outcome::busy(msg), "busy")),
                             };
                             let shell = if bash_paths { "bash" } else { &shell };
                             exec::run_shell(c, shell, &envs, &cwd, Some(hard)).map(|o| (o, "shell"))
@@ -3181,7 +3181,7 @@ fn run_direct(
             }
             let _slot = match spawn_slot(std::time::Instant::now() + timeout) {
                 Ok(s) => s,
-                Err(msg) => return Ok((busy_outcome(msg), "busy")),
+                Err(msg) => return Ok((exec::Outcome::busy(msg), "busy")),
             };
             return exec::run_chain(cmds, exec::ErrTo::Capture, Some(hard)).map(|o| (o, "direct")).map_err(started);
         }
@@ -3196,20 +3196,13 @@ fn run_direct(
     }
     let _deadline = Deadline;
     exec::set_deadline(Some(std::time::Instant::now() + hard));
-    let stopped = |mut o: exec::Outcome| {
-        o.timed_out = true;
-        o.code = 124;
-        o
-    };
-    if let Some(b) = builtin::try_exec(program, args, cwd, envs) {
-        let o: exec::Outcome = b.into();
+    if let Some(o) = builtin::try_exec(program, args, cwd, envs) {
         // A built-in that finished its work right at the deadline did the work: report it done.
-        return Ok((if exec::should_stop() && o.code != 0 { stopped(o) } else { o }, "builtin"));
+        return Ok((if exec::should_stop() && o.code != 0 { o.stopped() } else { o }, "builtin"));
     }
     // A built-in that declined because it was stopped must not start the real tool instead.
     if exec::should_stop() {
-        let none = builtin::BuiltinOut { code: 124, stdout: String::new(), stderr: String::new(), elapsed: Duration::ZERO };
-        return Ok((stopped(none.into()), "builtin"));
+        return Ok((exec::Outcome::default().stopped(), "builtin"));
     }
     let hard = exec::time_left().unwrap_or(hard);
     let mut cmd = exec::build_command_env(program, args, cwd, envs)?;
@@ -3219,14 +3212,9 @@ fn run_direct(
     }
     let _slot = match spawn_slot(std::time::Instant::now() + timeout) {
         Ok(s) => s,
-        Err(msg) => return Ok((busy_outcome(msg), "busy")),
+        Err(msg) => return Ok((exec::Outcome::busy(msg), "busy")),
     };
     exec::run_captured(cmd, Some(hard)).map(|o| (o, plain)).map_err(started)
-}
-
-/// A call that never got a process slot: reported like a timeout, with the reason, and never run.
-fn busy_outcome(msg: String) -> exec::Outcome {
-    exec::Outcome { code: 124, stdout: String::new(), stderr: msg, elapsed: Duration::ZERO, timed_out: true, cut: false }
 }
 
 fn tool_text(id: Option<Value>, text: &str, is_error: bool) -> Value {
