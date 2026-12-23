@@ -5,7 +5,6 @@
 //! no process spawning, no network, no daemon.
 
 use serde_json::json;
-use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -1534,12 +1533,6 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
     let Some(_level) = Depth::enter(cwd) else {
         return finalize(m, too_deep());
     };
-    // In a Bash loop a `\` before a newline carries the line on. Read as written it is a lone `\`, the root.
-    let command = match join_continued(command) {
-        Cow::Owned(joined) if !POWERSHELL.with(std::cell::Cell::get) && bash_for().is_match(&blank_quoted(&joined)) => Cow::Owned(joined),
-        _ => Cow::Borrowed(command),
-    };
-    let command = &*command;
     let mut d = judge_line(m, command, cwd, true);
     // Bash, and the argument parser of any program, take `\"` inside quotes for a quote: the script in
     // `bash -c "rm -rf \"$HOME\""` is one word. Above, that word ends at the first `\"`.
@@ -1588,8 +1581,8 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
             }
         }
     }
-    // Bash loop items and `case` arms. They have their own allowance and give their readings back, so they cannot
-    // make the rest of the line too complex to judge. One that does not fit keeps what the whole line was given.
+    // Bash loop items and `case` arms only add to the verdict on the line as written. They have their own
+    // allowance and give their readings back, so they cannot make the rest of the line too complex to judge.
     let shared = BUDGET.with(std::cell::Cell::get);
     for body in bash_bodies(command) {
         let fits = LOOP_BYTES.with(|left| left.get().checked_sub(body.len()).map(|rest| left.set(rest)).is_some());
@@ -1599,14 +1592,6 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
     }
     BUDGET.with(|b| b.set(shared));
     finalize(m, d)
-}
-
-fn join_continued(line: &str) -> Cow<'_, str> {
-    if line.contains("\\\n") || line.contains("\\\r\n") {
-        Cow::Owned(line.replace("\\\r\n", " ").replace("\\\n", " "))
-    } else {
-        Cow::Borrowed(line)
-    }
 }
 
 /// `for NAME in ITEMS; do`, up to and with the `do`.
@@ -1705,10 +1690,11 @@ fn bash_bodies(line: &str) -> Vec<String> {
     use regex::Regex;
     const MAX_ITEMS: usize = 64;
     static CASE: OnceLock<Regex> = OnceLock::new();
-    let line = &*join_continued(line);
     if !line.contains("done") && !line.contains("esac") {
         return Vec::new();
     }
+    // A list may go on after a `\` at the end of a line.
+    let line = &*line.replace("\\\r\n", " ").replace("\\\n", " ");
     let shown = blank_quoted(line);
     let words = shell_words(&shown);
     let mut out = Vec::new();
@@ -5876,6 +5862,19 @@ mod tests {
         ] {
             assert_eq!(level(split), level(joined), "{split}");
         }
+    }
+
+    #[test]
+    fn a_backslash_before_a_newline_hides_nothing_from_the_guard() {
+        let lp = "for i in 1 2; do echo $i; done";
+        for deny in [
+            format!("# clean C:\\build\\\nrm -rf /c/Windows\n{lp}"),
+            format!("echo a\\\\\nrm -rf /c/Windows\n{lp}"),
+            format!("{lp}\n# force it \\\ngit push --force"),
+        ] {
+            assert_eq!(level(&deny), Level::Deny, "{deny}");
+        }
+        assert_eq!(level("for d in build; do\n# out is D:\\out\\\nrm -rf $d\ndone"), Level::Warn);
     }
 
     #[test]
