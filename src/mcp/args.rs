@@ -1,30 +1,8 @@
 //! Reading a `run` call's fields: a field of the wrong type is an error, never a default.
 
+use crate::digest::run_label;
 use crate::exec;
 use serde_json::{json, Value};
-
-/// The command line the digest classifies. Plain words stop after four args (long paths and
-/// test names would only confuse the classifier), but every `-flag` counts: `-- --nocapture`
-/// and `-s` ask for the output itself.
-pub(crate) fn run_label(program: Option<&str>, args: &[String], cmdline: Option<&str>) -> String {
-    let Some(p) = program else {
-        return cmdline.unwrap_or("").to_string();
-    };
-    let base = p.rsplit(['\\', '/']).next().unwrap_or(p);
-    let base = base.len().checked_sub(4).filter(|&i| base.is_char_boundary(i) && base[i..].eq_ignore_ascii_case(".exe")).map_or(base, |i| &base[..i]);
-    let mut l = base.to_string();
-    for (i, a) in args.iter().enumerate() {
-        if !(a.starts_with('-') || (i < 4 && l.len() <= 80)) {
-            continue;
-        }
-        if l.len() >= 400 {
-            break;
-        }
-        l.push(' ');
-        l.push_str(a);
-    }
-    l
-}
 
 /// A string argument under any of the names a model may use (dsh's own shell tool says `workdir`).
 pub(super) fn text_arg<'a>(args: &'a Value, keys: &[&str]) -> Result<Option<&'a str>, String> {

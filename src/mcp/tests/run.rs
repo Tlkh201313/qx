@@ -1,12 +1,6 @@
 use super::*;
 
 #[test]
-fn run_label_uses_the_program_basename() {
-    let l = run_label(Some(r"C:\Program Files\Git\bin\git.EXE"), &["status".to_string()], None);
-    assert_eq!(l, "git status");
-}
-
-#[test]
 fn a_non_string_argument_is_an_error_not_a_different_command() {
     let _server = server_lock();
     let r = call(json!({"program":"echo","args":["a", 5]}));
@@ -117,18 +111,6 @@ fn an_env_prefix_reaches_builtins_and_the_log_keeps_args() {
         assert_eq!(text(r).lines().count(), 230, "{r}");
     }
     let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn the_digest_label_keeps_trailing_flags() {
-    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
-    let l = run_label(Some("cargo"), &s(&["test", "--workspace", "--all-features", "--", "--nocapture"]), None);
-    assert!(l.ends_with("--nocapture"), "{l}");
-    // the same label makes the digest hand back a passing run's own output
-    assert!(digest::digest(&l, "running 1 test\nhello\ntest a ... ok\ntest result: ok. 1 passed\n", "", 0).is_none());
-    let paths: Vec<String> = (0..50).map(|i| format!("path{i}/file.rs")).collect();
-    assert!(run_label(Some("rg"), &paths, None).len() < 100);
-    assert_eq!(run_label(None, &[], Some("echo hi")), "echo hi");
 }
 
 #[test]

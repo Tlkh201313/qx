@@ -563,7 +563,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
         };
         let rest = &args[i + 1..];
         // The same label the MCP server builds: every flag counts (`-- --nocapture` keeps test output).
-        let label = mcp::run_label(Some(program), rest, None);
+        let label = digest::run_label(Some(program), rest, None);
         if let Some(code) = direct_exec(program, rest, &[], &o, &label) {
             return code;
         }

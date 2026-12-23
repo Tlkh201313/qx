@@ -16,8 +16,6 @@ mod shortcut;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use args::run_label;
-
 use cancel::{cancel, cancel_all, Gate, Inflight, Pending, SHUTDOWN, SPAWN_GATE};
 use run::run_call;
 use schema::{fs_schema, run_schema};

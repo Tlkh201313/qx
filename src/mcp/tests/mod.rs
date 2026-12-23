@@ -9,7 +9,6 @@ use super::render::*;
 use super::run::*;
 use super::schema::*;
 use super::shortcut::*;
-use crate::digest;
 use std::path::{Path, PathBuf};
 
 mod cancel;
