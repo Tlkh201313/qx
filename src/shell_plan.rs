@@ -137,13 +137,7 @@ const PATH_ONLY_ENV_BUILTINS: &[&str] = &[
 ];
 
 fn env_is_set(name: &str, base_envs: &[(String, String)]) -> bool {
-    base_envs.iter().any(|(k, _)| {
-        if cfg!(windows) {
-            k.eq_ignore_ascii_case(name)
-        } else {
-            k == name
-        }
-    }) || std::env::var_os(name).is_some()
+    base_envs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) || std::env::var_os(name).is_some()
 }
 
 fn resolve_safe_env(name: &str, base_envs: &[(String, String)]) -> Option<String> {
@@ -153,13 +147,7 @@ fn resolve_safe_env(name: &str, base_envs: &[(String, String)]) -> Option<String
     let val = base_envs
         .iter()
         .rev()
-        .find(|(k, _)| {
-            if cfg!(windows) {
-                k.eq_ignore_ascii_case(name)
-            } else {
-                k == name
-            }
-        })
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.clone())
         .or_else(|| std::env::var(name).ok())?;
     if val.is_empty() || val.contains(['\0', '\r', '\n']) {
@@ -208,11 +196,10 @@ fn expand_safe_dollar(
     {
         return None;
     }
-    let used_msys_env = cfg!(windows) && MSYS_CONVERTED_ENV_VARS.contains(&name) && val.contains(['\\', ':']);
+    let used_msys_env = MSYS_CONVERTED_ENV_VARS.contains(&name) && val.contains(['\\', ':']);
     Some((val, end, used_msys_env))
 }
 
-#[cfg(windows)]
 fn msys_drive_path(s: &str) -> Option<String> {
     let b = s.as_bytes();
     if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
@@ -220,11 +207,6 @@ fn msys_drive_path(s: &str) -> Option<String> {
         let rest = if b.len() == 2 { "/" } else { &s[2..] };
         return Some(format!("{drive}:{rest}"));
     }
-    None
-}
-
-#[cfg(not(windows))]
-fn msys_drive_path(_s: &str) -> Option<String> {
     None
 }
 
@@ -1723,20 +1705,17 @@ mod tests {
         assert!(parse_plan_env(r#"cat "$TEMP/a""#, "bash", &[("TEMP".into(), String::new())]).is_none());
         assert!(parse_plan_env("cat $TEMP/a", "bash", &[("TEMP".into(), d_str.clone()), ("IFS".into(), "e".into())]).is_none());
 
-        #[cfg(windows)]
-        {
-            assert!(parse_plan_env(r#"echo "$TEMP""#, "bash", &envs_temp).is_none());
-            assert!(parse_plan_env(r#"cd "$TEMP/envsub" && cat note.txt"#, "auto", &envs_temp).is_some());
-            let msys = d_str.replace('\\', "/");
-            if let Some((drv, rest)) = msys.split_once(':') {
-                let msys_path = format!("/{}{rest}", drv.to_ascii_lowercase());
-                let (out, src) = run_in(&format!("cd '{msys_path}/envsub' && cat note.txt"), &d).unwrap();
-                assert_eq!((out.code, src, out.stdout.as_str()), (0, "builtin", "hello\n"));
-            }
-            assert!(parse_plan("cd /tmp && ls", "auto").is_none());
-            assert!(parse_plan("cd /c && echo ok", "auto").is_none());
-            assert!(parse_plan("cd /d && echo ok", "auto").is_none());
+        assert!(parse_plan_env(r#"echo "$TEMP""#, "bash", &envs_temp).is_none());
+        assert!(parse_plan_env(r#"cd "$TEMP/envsub" && cat note.txt"#, "auto", &envs_temp).is_some());
+        let msys = d_str.replace('\\', "/");
+        if let Some((drv, rest)) = msys.split_once(':') {
+            let msys_path = format!("/{}{rest}", drv.to_ascii_lowercase());
+            let (out, src) = run_in(&format!("cd '{msys_path}/envsub' && cat note.txt"), &d).unwrap();
+            assert_eq!((out.code, src, out.stdout.as_str()), (0, "builtin", "hello\n"));
         }
+        assert!(parse_plan("cd /tmp && ls", "auto").is_none());
+        assert!(parse_plan("cd /c && echo ok", "auto").is_none());
+        assert!(parse_plan("cd /d && echo ok", "auto").is_none());
 
         let _ = fs::remove_dir_all(&d);
     }
@@ -1787,7 +1766,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn a_bash_line_hands_a_windows_program_windows_paths() {
         if resolve::git_bash().is_none() {
             return;
@@ -1843,7 +1821,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn a_bash_line_starts_gits_tools_before_those_of_windows() {
         let Some(tar) = resolve::git_tool("tar") else { return };
         assert!(tar.ends_with(r"usr\bin\tar.exe"), "{}", tar.display());

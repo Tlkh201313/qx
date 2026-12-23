@@ -29,10 +29,6 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
-    if !cfg!(windows) {
-        eprintln!("qx setup cargo: only for Windows MSVC toolchains");
-        return 2;
-    }
     let Some(home) = crate::resolve::cargo_home() else {
         eprintln!("qx setup cargo: no cargo home (set CARGO_HOME or USERPROFILE)");
         return 2;

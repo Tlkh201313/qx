@@ -1,7 +1,7 @@
 //! Command history memory: what ran in which repo, and what qx answered.
 //!
-//! One append-only file per repo root under `stats::data_dir()/history/` (`%LOCALAPPDATA%\qx\history\`
-//! on Windows, `$XDG_DATA_HOME`/`$HOME/.local/share/qx/history/` on Unix, fallback temp dir), lines of
+//! One append-only file per repo root under `stats::data_dir()/history/` (`%LOCALAPPDATA%\qx\history\`,
+//! or the temp dir without one), lines of
 //! `<key:16 hex> <json>`. Only a passing slow test/lint run (`cargo test`, `pytest`, ...) is answered
 //! from the file (`before`), and only when the tree is unchanged since that run started; `list`/`show`
 //! let an agent find what it already ran.
@@ -434,13 +434,12 @@ fn open_locked(path: &Path) -> Option<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(true);
     // FILE_SHARE_READ: lookups can still read while a writer holds the file.
-    #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
     for _ in 0..200 {
         match opts.open(path) {
             Ok(f) => return Some(f),
             // ERROR_SHARING_VIOLATION: another qx process is appending; it holds the file for moments.
-            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
             Err(_) => return None,
         }
     }

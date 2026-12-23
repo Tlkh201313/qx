@@ -744,14 +744,7 @@ pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Resu
 pub(crate) fn norm_dir_key(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
     let s = s.trim_start_matches("//?/").trim_end_matches('/');
-    #[cfg(windows)]
-    {
-        s.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        s.to_string()
-    }
+    s.to_ascii_lowercase()
 }
 
 fn is_grep_body_line(line: &str) -> bool {
@@ -1117,10 +1110,8 @@ mod tests {
         let s = d.to_str().unwrap();
         let get = |c, env: Option<&str>| project_folder(c, env, Some(&d));
         assert_eq!(get(Client::ClaudeCode, Some(s)), Some(d.clone()));
-        if cfg!(windows) {
-            let other = s.replace('\\', "/").to_uppercase();
-            assert_eq!(get(Client::ClaudeCode, Some(&other)), Some(d.clone()));
-        }
+        let other = s.replace('\\', "/").to_uppercase();
+        assert_eq!(get(Client::ClaudeCode, Some(&other)), Some(d.clone()));
         let (child, parent, gone) = (d.join("sub"), d.parent().unwrap(), d.join("gone"));
         for env in [None, Some(""), Some("sub"), gone.to_str(), parent.to_str(), child.to_str()] {
             assert_eq!(get(Client::ClaudeCode, env), None, "{env:?}");
@@ -1129,17 +1120,15 @@ mod tests {
         // The same folder by another spelling; the answer is the one the server was started in.
         let dotted = format!("{s}{}.", std::path::MAIN_SEPARATOR);
         assert_eq!(get(Client::ClaudeCode, Some(&dotted)), Some(d.clone()));
-        if cfg!(windows) {
-            let link = d.with_extension("link");
+        let link = d.with_extension("link");
+        let _ = fs::remove_dir(&link);
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&d).output();
+        if made.is_ok_and(|o| o.status.success()) {
+            assert_eq!(get(Client::ClaudeCode, link.to_str()), Some(d.clone()));
+            assert_eq!(project_folder(Client::ClaudeCode, Some(s), Some(&link)), Some(link.clone()));
             let _ = fs::remove_dir(&link);
-            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&d).output();
-            if made.is_ok_and(|o| o.status.success()) {
-                assert_eq!(get(Client::ClaudeCode, link.to_str()), Some(d.clone()));
-                assert_eq!(project_folder(Client::ClaudeCode, Some(s), Some(&link)), Some(link.clone()));
-                let _ = fs::remove_dir(&link);
-            } else {
-                println!("skip: cannot create a junction here");
-            }
+        } else {
+            println!("skip: cannot create a junction here");
         }
         assert_eq!(project_folder(Client::ClaudeCode, Some(s), None), None);
         for c in [Client::Codex, Client::Dsh, Client::Generic] {

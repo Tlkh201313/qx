@@ -1185,18 +1185,11 @@ impl Rules {
 
 /// The system directory Claude Code reads managed settings files from.
 fn managed_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("ProgramFiles").map(|pf| Path::new(&pf).join("ClaudeCode"))
-    } else if cfg!(target_os = "macos") {
-        Some(PathBuf::from("/Library/Application Support/ClaudeCode"))
-    } else {
-        Some(PathBuf::from("/etc/claude-code"))
-    }
+    std::env::var_os("ProgramFiles").map(|pf| Path::new(&pf).join("ClaudeCode"))
 }
 
 /// The JSON policies in `SOFTWARE\Policies\ClaudeCode\Settings` under `HKLM` and `HKCU`, which
 /// Claude Code reads as managed settings; `None` when one exists but cannot be read.
-#[cfg(windows)]
 fn registry_policies() -> Option<Vec<String>> {
     use std::ffi::c_void;
     #[link(name = "advapi32")]
@@ -1244,11 +1237,6 @@ fn registry_policies() -> Option<Vec<String>> {
         }
     }
     Some(out)
-}
-
-#[cfg(not(windows))]
-fn registry_policies() -> Option<Vec<String>> {
-    Some(Vec::new())
 }
 
 /// The texts `Rules::allows_both` checks: the whole line, then per command its text from the

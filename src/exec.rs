@@ -40,11 +40,7 @@ pub fn prepare(cmd: &mut Command) {
     cmd.env_clear();
 
     let path = std::env::join_paths(resolve::path_dirs()).unwrap_or_else(|_| {
-        OsString::from(if cfg!(windows) {
-            r"C:\Windows\System32;C:\Windows"
-        } else {
-            "/usr/local/bin:/usr/bin:/bin"
-        })
+        OsString::from(r"C:\Windows\System32;C:\Windows")
     });
     cmd.env("PATH", path);
     cmd.env("PATHEXT", resolve::pathext_string());
@@ -77,12 +73,7 @@ pub fn apply_node_cache(cmd: &mut Command) {
         return;
     }
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = if cfg!(windows) {
-        var("LOCALAPPDATA").or_else(|| var("TEMP"))
-    } else {
-        var("LOCALAPPDATA").or_else(|| var("XDG_CACHE_HOME"))
-    };
-    if let Some(base) = base {
+    if let Some(base) = var("LOCALAPPDATA").or_else(|| var("TEMP")) {
         cmd.env("NODE_COMPILE_CACHE", base.join("qx").join("node-cache"));
     }
 }
@@ -128,7 +119,6 @@ const CERTS_STUB: &str = "def bootstrap():\n    return None\n";
 /// instead of importing all of pip. pip's `--trusted-host` adapter patch runs
 /// lazily when pip's session module is imported.
 const CERTS_TLS_STUB: &str = r#"_bootstrapped = False
-
 
 def bootstrap():
     global _bootstrapped
@@ -280,7 +270,6 @@ PYNVML_UTILS_MSG = (
     "Github at https://github.com/gpuopenanalytics/pynvml/."
 )
 
-
 class PynvmlFinder:
     def __init__(self):
         self.has_warned_pynvml = False
@@ -295,7 +284,6 @@ class PynvmlFinder:
             warnings.warn(PYNVML_UTILS_MSG, FutureWarning, stacklevel=2)
             self.has_warned_pynvml_utils = True
         return None
-
 
 finder = PynvmlFinder()
 sys.meta_path.insert(0, finder)
@@ -614,7 +602,6 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
             }
             match raw {
                 // The text after `/c` is a command line: raw, as `cmd_exe` passes it.
-                #[cfg(windows)]
                 Some(raw) => {
                     use std::os::windows::process::CommandExt;
                     c.raw_arg(raw);
@@ -684,7 +671,6 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
 /// `cmd [/d] [/s] [/q] /c|/k <text>`: the raw argument string cmd.exe needs. Rust's own quoting turns
 /// every inner quote into `\"`, which cmd prints literally. A single text argument is the command line
 /// as written; several are joined, with all but the first quoted when they need it.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn cmd_c_line(exe: &Path, args: &[String]) -> Option<String> {
     if !exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("cmd")) {
         return None;
@@ -753,7 +739,6 @@ fn git_root(cmd: &Command) -> Option<PathBuf> {
 /// Appends `args` so the program parses them back unchanged. `Command` quotes for the MSVC
 /// runtime; an MSYS/Cygwin program reads its command line by other rules (`msys_quote`).
 fn add_args<S: AsRef<str>>(c: &mut Command, args: &[S]) {
-    #[cfg(windows)]
     if args.iter().any(|a| msys_quote(a.as_ref()).is_some()) && msys_runtime(Path::new(c.get_program())) {
         use std::os::windows::process::CommandExt;
         for a in args {
@@ -769,7 +754,6 @@ fn add_args<S: AsRef<str>>(c: &mut Command, args: &[S]) {
 
 /// Git's `usr\bin` tools link `msys-2.0.dll`; its `bin\bash.exe` and `bin\sh.exe` are launchers
 /// that pass their command line on to `usr\bin`.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn msys_runtime(exe: &Path) -> bool {
     let Some(dir) = exe.parent() else { return false };
     let shell = exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("bash") || s.eq_ignore_ascii_case("sh"));
@@ -783,7 +767,6 @@ pub(crate) fn msys_runtime(exe: &Path) -> bool {
 /// `\"` outside quotes keeps the backslash, a word holding `* ? [ { ( "` or a leading `~` is
 /// globbed (`a{2}` becomes `a2`, `\\` becomes `\`), and a leading `@` names a response file.
 /// Inside double quotes only `\\` and `\"` are escapes.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn msys_quote(a: &str) -> Option<String> {
     const RISKY: [char; 13] = [' ', '\t', '\n', '\r', '"', '\'', '*', '?', '[', '{', '}', '(', ')'];
     // shortcut: a drive path (`C:\a b`) keeps `Command`'s quoting, whose backslashes MSYS reads
@@ -1012,13 +995,8 @@ fn powershell_script(program: &str, args: &[String]) -> Option<String> {
 fn cmd_exe(line: &str) -> Result<Command, String> {
     cmd_fits(line)?;
     let mut c = Command::new("cmd.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.raw_arg(format!("/d /s /c \"{line}\""));
-    }
-    #[cfg(not(windows))]
-    c.args(["/d", "/s", "/c", line]);
+    use std::os::windows::process::CommandExt;
+    c.raw_arg(format!("/d /s /c \"{line}\""));
     Ok(c)
 }
 
@@ -1771,11 +1749,9 @@ pub(crate) fn decode_output(bytes: Vec<u8>) -> String {
 /// inherit them, and a daemon it starts (`start /b server`) would hold an MCP client's pipe open
 /// after qx exits. `Stdio::inherit` still works: std hands the child its own duplicate.
 pub fn seal_std_handles() {
-    #[cfg(windows)]
     std_handles::seal();
 }
 
-#[cfg(windows)]
 mod std_handles {
     use std::ffi::c_void;
 
@@ -1852,14 +1828,6 @@ mod std_handles {
     }
 }
 
-#[cfg(not(windows))]
-mod std_handles {
-    pub fn from_console_page(bytes: &[u8]) -> String {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-}
-
-#[cfg(windows)]
 mod job {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -1955,26 +1923,11 @@ mod job {
     }
 }
 
-/// No job objects off Windows: the kill path falls back to the process itself.
-#[cfg(not(windows))]
-mod job {
-    pub struct Job;
-
-    impl Job {
-        pub fn assign(_: &std::process::Child) -> Option<Job> {
-            None
-        }
-        pub fn release(&self) {}
-        pub fn terminate(&self, _: u32) {}
-    }
-}
-
 /// Block until the child exits or the remaining timeout elapses.
 ///
 /// Polling `try_wait` every 15 ms made short commands (`npm run` scripts,
 /// `cmd /c exit`) land on 15 ms boundaries. Waiting on the process handle
 /// removes that quantization and wakes as soon as the child is gone.
-#[cfg(windows)]
 fn wait_until_exit(child: &std::process::Child, timeout: Option<Duration>) {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -1996,14 +1949,6 @@ fn wait_until_exit(child: &std::process::Child, timeout: Option<Duration>) {
             .unwrap_or(Duration::from_millis(15));
         std::thread::sleep(nap);
     }
-}
-
-#[cfg(not(windows))]
-fn wait_until_exit(_child: &std::process::Child, timeout: Option<Duration>) {
-    let nap = timeout
-        .map(|t| t.min(Duration::from_millis(50)))
-        .unwrap_or(Duration::from_millis(50));
-    std::thread::sleep(nap);
 }
 
 /// Set once by the CLI when its stdin is a pipe or file rather than a terminal.
@@ -2155,10 +2100,7 @@ pub struct Io {
     pub err: ErrTo,
 }
 
-#[cfg(windows)]
 type PipeEnd = Box<dyn orphans::Pipe>;
-#[cfg(not(windows))]
-type PipeEnd = Box<dyn Read + Send>;
 
 /// A started child and the read ends of the streams it writes to qx.
 struct Started {
@@ -2177,7 +2119,6 @@ impl Started {
 }
 
 /// One anonymous pipe: its read end, and a write end to hand to a child.
-#[cfg(windows)]
 fn pipe() -> std::io::Result<(std::fs::File, std::os::windows::io::OwnedHandle)> {
     use std::ffi::c_void;
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -2210,7 +2151,6 @@ fn start(mut cmd: Command, io: Io) -> std::io::Result<Started> {
         (OutTo::Null, err) => {
             cmd.stdout(Stdio::null()).stderr(if err == ErrTo::Capture { Stdio::piped() } else { Stdio::null() });
         }
-        #[cfg(windows)]
         (OutTo::Capture, ErrTo::Merged) => {
             let (read, write) = pipe()?;
             cmd.stdout(write.try_clone()?).stderr(write);
@@ -2251,7 +2191,6 @@ pub fn run_captured(cmd: Command, timeout: Option<Duration>) -> std::io::Result<
 /// Run `cmd` with its streams where `io` says; what is captured comes back in the `Outcome`.
 pub fn run_io(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Result<Outcome> {
     let begun = Instant::now();
-    #[cfg(windows)]
     if io.stdin.is_none() && matches!(io.out, OutTo::Capture) && io.err == ErrTo::Capture {
         if let Some((child, job)) = warm::take(&cmd) {
             let mut o = collect(Started::of(child, job), timeout, begun)?;
@@ -2299,7 +2238,6 @@ fn collect_bytes(
     start: Instant,
 ) -> std::io::Result<(Outcome, Vec<u8>, bool)> {
     let Started { mut child, job, out, err } = started;
-    #[cfg(windows)]
     let pipes = {
         let raw = |p: &Option<PipeEnd>| p.as_ref().map(|p| (**p).as_raw_handle());
         (raw(&out), raw(&err))
@@ -2322,14 +2260,11 @@ fn collect_bytes(
     let out_end = out_done.recv_timeout(drain.saturating_duration_since(Instant::now()));
     let err_end = err_done.recv_timeout(drain.saturating_duration_since(Instant::now()));
     // A reader still waiting would hold its thread for as long as the daemon lives.
-    #[cfg(windows)]
-    {
-        if let (Err(mpsc::RecvTimeoutError::Timeout), Some(pipe)) = (&out_end, pipes.0) {
-            release_reader(&out_sink, &out_done, pipe);
-        }
-        if let (Err(mpsc::RecvTimeoutError::Timeout), Some(pipe)) = (&err_end, pipes.1) {
-            release_reader(&err_sink, &err_done, pipe);
-        }
+    if let (Err(mpsc::RecvTimeoutError::Timeout), Some(pipe)) = (&out_end, pipes.0) {
+        release_reader(&out_sink, &out_done, pipe);
+    }
+    if let (Err(mpsc::RecvTimeoutError::Timeout), Some(pipe)) = (&err_end, pipes.1) {
+        release_reader(&err_sink, &err_done, pipe);
     }
     drop((out_end, err_end)); // the pipes whose readers finished close here
     let (so, so_cut) = snapshot(&out_sink);
@@ -2347,7 +2282,6 @@ fn collect_bytes(
 /// Free a reader that a background descendant (`start /b server`) keeps waiting on a pipe it
 /// holds open: the thread ends, and the pipe goes to the shared drainer, so the daemon can still
 /// write to it.
-#[cfg(windows)]
 fn release_reader(c: &Capture, done: &mpsc::Receiver<PipeEnd>, pipe: std::os::windows::io::RawHandle) {
     #[link(name = "kernel32")]
     extern "system" {
@@ -2373,7 +2307,6 @@ fn release_reader(c: &Capture, done: &mpsc::Receiver<PipeEnd>, pipe: std::os::wi
 /// Pipes a background descendant still holds after its command returned. One thread drains them
 /// all and throws the bytes away: the daemon neither blocks on a full pipe nor fails on a closed
 /// one. The thread ends with the last pipe; the next orphan starts a new one.
-#[cfg(windows)]
 mod orphans {
     use std::ffi::c_void;
     use std::io::Read;
@@ -2445,7 +2378,6 @@ mod orphans {
 /// One powershell.exe already past its startup (0.3 s idle, seconds on a busy machine), parked
 /// on stdin until a call hands it a script. Only a long-lived process (the MCP server) parks
 /// one. Each runs one script and exits, so no `$env:`, location or variable outlives its call.
-#[cfg(windows)]
 mod warm {
     use super::{job, powershell, Outcome, PS_FLAGS};
     use std::ffi::OsString;
@@ -2595,7 +2527,6 @@ mod warm {
     }
 }
 
-#[cfg(windows)]
 pub use warm::enable as keep_powershell_warm;
 pub use warm::top_up as top_up_powershell;
 
@@ -3039,7 +2970,6 @@ mod tests {
         assert!(build_shell("echo a\necho b", "cmd").is_err());
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_named_powershell_runs_its_script_once_and_as_written() {
         let run = |args: &[&str]| {
@@ -3073,7 +3003,6 @@ mod tests {
     }
 
     /// A background descendant keeps the write end open: the call still returns, and frees its reader.
-    #[cfg(windows)]
     #[test]
     fn a_daemon_on_a_merged_pipe_does_not_hold_the_call() {
         let t = Instant::now();
@@ -3217,7 +3146,6 @@ mod tests {
         assert!(!cut);
     }
 
-    #[cfg(windows)]
     #[test]
     fn child_environment_keeps_pathext_resolvable() {
         let cmd = build_command(
@@ -3291,7 +3219,6 @@ mod tests {
         assert!(!is_python("git", Path::new(r"C:\x\git.exe")));
     }
 
-    #[cfg(windows)]
     #[test]
     fn reaps_fast_child_without_timeout() {
         let cmd = build_command(
@@ -3303,7 +3230,6 @@ mod tests {
         assert_eq!(out.code, 0);
     }
 
-    #[cfg(windows)]
     #[test]
     fn timeout_kills_the_process_tree() {
         let cmd = build_command(
@@ -3373,14 +3299,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn a_program_called_with_an_argument_list_gets_it_as_typed() {
         let args = ["-c", "print(__import__('sys').argv[1:])", "/c/Windows/x", "/c"].map(String::from);
         let o = run_captured(build_command("python", &args).unwrap(), None).unwrap();
         assert_eq!(o.stdout.trim(), "['/c/Windows/x', '/c']");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_powershell_line_finds_gits_tools_and_hands_them_utf8() {
         if resolve::git_root_dir().is_none() {
@@ -3652,7 +3576,6 @@ mod tests {
         assert!(!posix_flags("timeout", &["5".to_string(), "/nobreak".to_string()], None));
     }
 
-    #[cfg(windows)]
     #[test]
     fn windows_switches_pick_the_windows_tool_even_when_gits_come_first_on_path() {
         let d = scratch("wintwin");
@@ -3826,7 +3749,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_parked_powershell_answers_like_a_cold_one() {
         let dir = std::env::temp_dir().join(format!("qx-warm-{}", std::process::id()));
@@ -3893,7 +3815,6 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(4), "waited {:?} for the background ping", t.elapsed());
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_background_child_holding_the_pipes_keeps_no_reader_thread() {
         let slot = ProgressSlot::default();
@@ -3930,7 +3851,6 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(8));
     }
 
-    #[cfg(windows)]
     #[test]
     fn cmd_c_with_separate_arguments_still_expands_variables() {
         let args = ["/c".to_string(), "echo".to_string(), "%QX_C_ARG%".to_string()];
@@ -3940,7 +3860,6 @@ mod tests {
         assert_eq!(o.stdout.trim(), "expanded", "stderr: {}", o.stderr);
     }
 
-    #[cfg(windows)]
     #[test]
     fn process_output_in_the_oem_code_page_is_decoded() {
         // `dir`, `tree` and localized errors print in the console's code page, not UTF-8.
@@ -3955,7 +3874,6 @@ mod tests {
         assert_eq!(decode_output(b"\xe2\x94\x80\xe2\x94\x80\xe2\x94\n".to_vec()), "\u{2500}\u{2500}\u{fffd}\n");
     }
 
-    #[cfg(windows)]
     #[test]
     fn qx_does_not_hand_its_own_stdio_to_children() {
         // A daemon started by a command would otherwise hold qx's stdout (an MCP pipe) open forever.
@@ -3973,7 +3891,6 @@ mod tests {
         assert_eq!(cmd_quote("a b"), "\"a b\"");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_bare_quote_in_an_argument_cannot_start_a_second_command() {
         let args = ["/b".to_string(), "a\"b".to_string(), "c&echo PWNED".to_string()];
@@ -3986,7 +3903,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn cmd_c_receives_its_text_unmangled() {
         let args = ["/c".to_string(), "echo \"a b\"".to_string()];

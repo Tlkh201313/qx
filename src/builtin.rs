@@ -2904,11 +2904,6 @@ fn write_atomic_sed(path: &Path, content: &str) -> std::io::Result<()> {
     let res = (|| {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            opts.mode(target_md.permissions().mode());
-        }
         let mut f = opts.open(&tmp)?;
         f.write_all(content.as_bytes())?;
         drop(f);
@@ -4246,13 +4241,8 @@ mod tests {
             let f = fs::File::create(d.join(n).join("f")).unwrap();
             drop(f);
             let dir = {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(d.join(n)).unwrap()
-                }
-                #[cfg(not(windows))]
-                fs::File::open(d.join(n)).unwrap()
+                use std::os::windows::fs::OpenOptionsExt;
+                fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(d.join(n)).unwrap()
             };
             dir.set_modified(t0 - Duration::from_secs(1_000 * i as u64)).unwrap();
         }
@@ -5011,21 +5001,17 @@ mod tests {
         let d = scratch("links");
         fs::create_dir_all(d.join("tree/sub")).unwrap();
         fs::write(d.join("target.txt"), "x").unwrap();
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::symlink_file;
-            if symlink_file(d.join("target.txt"), d.join("link.txt")).is_ok() {
-                fs::remove_file(d.join("target.txt")).unwrap();
-                assert_eq!(run("rm", &["-f", "link.txt"], &d).unwrap().code, 0);
-                assert!(fs::symlink_metadata(d.join("link.txt")).is_err());
-            }
+        use std::os::windows::fs::symlink_file;
+        if symlink_file(d.join("target.txt"), d.join("link.txt")).is_ok() {
+            fs::remove_file(d.join("target.txt")).unwrap();
+            assert_eq!(run("rm", &["-f", "link.txt"], &d).unwrap().code, 0);
+            assert!(fs::symlink_metadata(d.join("link.txt")).is_err());
         }
         assert!(!has_link(&d.join("tree"), 0));
         // A file link is copied as a link by GNU `cp -r` and listed as one by `ls -l`; the builtins
         // would show or copy its target, so both leave it to the real tool.
         fs::create_dir_all(d.join("ftree")).unwrap();
         fs::write(d.join("ftree/real.txt"), "x").unwrap();
-        #[cfg(windows)]
         if std::os::windows::fs::symlink_file(d.join("ftree/real.txt"), d.join("ftree/link.txt")).is_ok() {
             assert!(has_link(&d.join("ftree"), 0));
             assert!(run("cp", &["-r", "ftree", "ftree2"], &d).is_none());
@@ -5034,7 +5020,6 @@ mod tests {
             assert!(run("ls", &["-l", "ftree/link.txt"], &d).is_none());
             assert!(run("ls", &["ftree"], &d).is_some());
         }
-        #[cfg(windows)]
         if std::os::windows::fs::symlink_dir(d.join("tree/sub"), d.join("tree/jump")).is_ok() {
             assert!(has_link(&d.join("tree"), 0));
             assert!(run("cp", &["-r", "tree", "tree2"], &d).is_none());

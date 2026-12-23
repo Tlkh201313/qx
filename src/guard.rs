@@ -4622,7 +4622,6 @@ mod tests {
         assert!(!check_mode(Mode::Safe, "Invoke-Expression", &payload, None).allowed());
     }
 
-    #[cfg(windows)]
     #[test]
     fn parent_escape_without_cwd_reaches_the_real_target() {
         if !runs_on_the_system_drive() {
@@ -5642,7 +5641,6 @@ mod tests {
 
     /// `..\..\Windows` lands on the drive qx runs from; it is protected only when that is the
     /// system drive (CI checks out on D:, where `D:\Windows` is just a folder).
-    #[cfg(windows)]
     fn runs_on_the_system_drive() -> bool {
         let drive = |p: &std::path::Path| p.to_string_lossy().trim_start_matches(r"\?\").chars().next().map(|c| c.to_ascii_uppercase());
         let sys = std::env::var_os("SystemRoot").map(PathBuf::from).and_then(|p| drive(&p));
@@ -5651,7 +5649,6 @@ mod tests {
 
     #[test]
     fn a_relative_cwd_is_relative_to_qx_not_to_nothing() {
-        #[cfg(windows)]
         if !runs_on_the_system_drive() {
             println!("skip: not running from the system drive");
             return;
@@ -5769,7 +5766,6 @@ mod tests {
 
     /// `C:\PROGRA~1\new.bat` names a file under `C:\Program Files` even though the file does not exist
     /// yet, so `canonicalize` cannot expand the short name of the whole path.
-    #[cfg(windows)]
     #[test]
     fn short_name_of_a_new_file_is_still_protected() {
         use std::os::windows::process::CommandExt;

@@ -38,7 +38,6 @@ impl Limits {
 
 pub fn serve() -> i32 {
     // The server outlives its calls, so a parked PowerShell is ready for the next one.
-    #[cfg(windows)]
     exec::keep_powershell_warm();
     #[cfg(not(test))]
     crate::warmup::start();
@@ -1177,7 +1176,7 @@ fn resolve_cd_arg(raw: &str, base: Option<&Path>) -> Result<PathBuf, String> {
         home()?
     } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
         home()?.join(rest)
-    } else if cfg!(windows) && b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+    } else if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
         PathBuf::from(format!("{}:\\{}", (b[1] as char).to_ascii_uppercase(), s.get(3..).unwrap_or("")))
     } else {
         PathBuf::from(s)
@@ -1349,11 +1348,6 @@ fn write_macros_file(path: &Path, entries: &[MacroEntry]) -> std::io::Result<Opt
     ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
     let mut f = opts.open(&tmp)?;
     let write_res = f.write_all(&body).and_then(|()| f.flush());
     drop(f);
@@ -1369,9 +1363,7 @@ fn write_macros_file(path: &Path, entries: &[MacroEntry]) -> std::io::Result<Opt
                 break;
             }
             Err(e) => {
-                let retryable = cfg!(windows)
-                    && matches!(e.raw_os_error(), Some(5 | 32))
-                    || e.kind() == std::io::ErrorKind::PermissionDenied;
+                let retryable = matches!(e.raw_os_error(), Some(5 | 32)) || e.kind() == std::io::ErrorKind::PermissionDenied;
                 last_err = Some(e);
                 if !retryable || attempt == 2 {
                     break;
@@ -1524,8 +1516,7 @@ fn peel_simple_cd<'a>(cmd: &'a str, base_cwd: Option<&Path>, shell: &str) -> Opt
         return None;
     }
     // Reject Windows drive-relative paths (`C:foo`), which resolve against per-drive cwd instead of `base_cwd`.
-    if cfg!(windows)
-        && raw_dir.len() >= 2
+    if raw_dir.len() >= 2
         && raw_dir.as_bytes()[0].is_ascii_alphabetic()
         && raw_dir.as_bytes()[1] == b':'
         && !raw_dir.as_bytes().get(2).is_some_and(|b| matches!(b, b'\\' | b'/'))
@@ -1544,7 +1535,6 @@ fn peel_simple_cd<'a>(cmd: &'a str, base_cwd: Option<&Path>, shell: &str) -> Opt
         return None;
     }
     let dir_owned: PathBuf = if is_bash
-        && cfg!(windows)
         && raw_dir.len() >= 3
         && raw_dir.as_bytes()[0] == b'/'
         && raw_dir.as_bytes()[1].is_ascii_alphabetic()
@@ -1556,7 +1546,7 @@ fn peel_simple_cd<'a>(cmd: &'a str, base_cwd: Option<&Path>, shell: &str) -> Opt
         PathBuf::from(raw_dir)
     };
     // `cmd.exe` without `/d` does not change drive letter.
-    if is_cmd && !has_slash_d && cfg!(windows) && dir_owned.is_absolute() {
+    if is_cmd && !has_slash_d && dir_owned.is_absolute() {
         let cur = base_cwd.map(PathBuf::from).or_else(|| std::env::current_dir().ok())?;
         let drive_of = |p: &Path| {
             let s = crate::fsops::norm_dir_key(p);
@@ -3463,7 +3453,7 @@ mod tests {
             let r = client::scoped(Client::Codex, || call(args));
             (stats::take_exit(), r.pointer("/result/isError") == Some(&json!(true)))
         };
-        let (three, zero) = if cfg!(windows) { ("exit 3", "echo a") } else { ("sh -c 'exit 3'", "echo a") };
+        let (three, zero) = ("exit 3", "echo a");
         assert_eq!(exit(json!({"command": three})), (Some(3), false));
         assert_eq!(exit(json!({"command": zero})), (Some(0), false));
         assert_eq!(exit(json!({"cmds": [zero, three]})), (Some(3), false));
@@ -3687,7 +3677,6 @@ mod tests {
         assert_ne!(r.pointer("/result/isError"), Some(&json!(true)), "{r}");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_shell_as_program_runs_the_line_in_that_shell() {
         let _server = server_lock();
@@ -3731,7 +3720,6 @@ mod tests {
         assert_ne!(ok.pointer("/result/isError"), Some(&json!(true)), "{ok}");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_call_cancelled_before_it_starts_does_not_run() {
         let _server = server_lock();
@@ -3778,7 +3766,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[cfg(windows)]
     #[test]
     fn cancel_stops_the_running_command() {
         let _server = server_lock();
@@ -3795,7 +3782,6 @@ mod tests {
         assert_eq!(r.pointer("/result/structuredContent/timed_out"), Some(&json!(true)));
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_cancel_that_arrives_before_the_call_gets_a_slot_is_not_lost() {
         let _server = server_lock();
@@ -3917,7 +3903,6 @@ mod tests {
 
     /// Replies land here instead of stdout, so `serve_io` can be driven by a test.
     // Only the Windows server tests drive these two.
-    #[cfg_attr(not(windows), allow(dead_code))]
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
 
@@ -3931,7 +3916,6 @@ mod tests {
         }
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     impl Sink {
         /// Every reply, with a batch reply spread out so an id can be looked up directly.
         fn replies(&self) -> Vec<Value> {
@@ -3954,10 +3938,8 @@ mod tests {
     /// A line source that answers everything at once and only reports EOF once a call has really
     /// taken the worker slot. Which of the two calls wins that slot is a thread-startup race, so
     /// the winner's id is recorded for the test instead of being assumed.
-    #[cfg_attr(not(windows), allow(dead_code))]
     struct SlowEof(std::io::Cursor<Vec<u8>>, Arc<std::sync::Mutex<Option<String>>>);
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     impl SlowEof {
         fn new(text: &str) -> (Self, Arc<std::sync::Mutex<Option<String>>>) {
             let slot = Arc::new(std::sync::Mutex::new(None));
@@ -4228,7 +4210,6 @@ mod tests {
         assert!(r.pointer("/result/structuredContent/timed_out").is_none(), "{r}");
     }
 
-    #[cfg(windows)]
     #[test]
     fn qx_npm_run_plain_script_end_to_end() {
         // A plain script must not pay for cmd.exe, and it must still see the script's own output.
@@ -4256,7 +4237,6 @@ mod tests {
         assert_eq!(r.pointer("/result/structuredContent/source"), Some(&json!("direct")));
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_declined_builtin_reaches_git_coreutils() {
         // Runs a real child, so it must not overlap a server test that sets `SHUTDOWN`.
@@ -4300,7 +4280,6 @@ mod tests {
         assert!(text.contains('3'), "{text}");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_busy_batch_answers_every_id() {
         let _server = server_lock();
@@ -4327,7 +4306,6 @@ mod tests {
         assert!(refused.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("qx busy"), "{refused}");
     }
 
-    #[cfg(windows)]
     #[test]
     fn eof_cancels_running_and_queued_calls_promptly() {
         let _server = server_lock();
@@ -4363,7 +4341,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn calls_beyond_the_limit_get_busy() {
         let _server = server_lock();
@@ -4815,12 +4792,10 @@ mod tests {
             runmem_key(Some(&d), &format!("cd {sub_quoted} && git status")),
             runmem_key(Some(&sub), "git status")
         );
-        if cfg!(windows) {
-            assert_eq!(
-                runmem_key(Some(&d), &format!("cd /d {sub_quoted} && git status")),
-                runmem_key(Some(&sub), "git status")
-            );
-        }
+        assert_eq!(
+            runmem_key(Some(&d), &format!("cd /d {sub_quoted} && git status")),
+            runmem_key(Some(&sub), "git status")
+        );
         assert!(peel_simple_cd("cd - && ls", None, "bash").is_none());
         assert!(peel_simple_cd("cd $HOME && ls", None, "bash").is_none());
         assert!(peel_simple_cd(&format!("cd {sub_quoted} || echo fail"), Some(&d), "auto").is_none());
@@ -4829,9 +4804,7 @@ mod tests {
         assert!(peel_simple_cd(&format!("cd '{sub_str}' && cargo test"), Some(&d), "cmd").is_none());
         assert!(peel_simple_cd(&format!("cd {sub_quoted}; cargo test"), Some(&d), "cmd").is_none());
         assert!(peel_simple_cd("cd /c/Windows && cargo test", Some(&d), "cmd").is_none());
-        if cfg!(windows) {
-            assert!(peel_simple_cd("cd C:foo && cargo test", Some(&d), "cmd").is_none());
-        }
+        assert!(peel_simple_cd("cd C:foo && cargo test", Some(&d), "cmd").is_none());
         // `@hist <arg>` fails cleanly (standalone and inside `cmds`), never reaching the shell.
         let h_sp = call_tool(
             &json!({"params": {"name": "run", "arguments": {"command": "@hist foo", "cwd": cwd}}}),
@@ -4932,7 +4905,7 @@ mod tests {
         let slash_d = run(json!({"command": format!("@cd /D \"{sub_str}\"")}), 9626);
         assert_eq!(slash_d.pointer("/result/isError"), Some(&json!(false)), "{slash_d}");
         assert!(text(&run(json!({"command": "@cd"}), 9627)).contains(&sub_str));
-        assert_eq!(resolve_cd_arg("/d", None).ok(), cfg!(windows).then(|| PathBuf::from("D:\\")).filter(|p| p.is_dir()));
+        assert_eq!(resolve_cd_arg("/d", None).ok(), Some(PathBuf::from("D:\\")).filter(|p| p.is_dir()));
 
         // A macro saved as `build` before `@build` existed keeps working and wins.
         assert!(valid_macro_name("build") && !valid_macro_name("cd"));

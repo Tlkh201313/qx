@@ -1205,7 +1205,7 @@ mod tests {
         fs::write(dir.join("a.txt#L2"), "hash file\nsecond\n").unwrap();
         let r = invoke(&dir, "read", json!({"path": "a.txt#L2"}));
         assert!(r.text.contains("hash file") && r.text.contains("second"), "{}", r.text);
-        // On Windows this is a stream of `a.txt`, elsewhere a file of its own: either way it opens.
+        // A stream of `a.txt`, not a line range.
         fs::write(dir.join("a.txt:2"), "stream\n").unwrap();
         let r = invoke(&dir, "read", json!({"path": "a.txt:2"}));
         assert!(r.text.contains("stream") && !r.text.contains("two"), "{}", r.text);

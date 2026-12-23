@@ -407,23 +407,20 @@ mod tests {
             assert!(r.is_error && r.structured["code"] == "FS_BAD_ARG", "{raw:?}: {}", r.text);
         }
         assert!(!dir.join("newdir").exists() && !dir.join("a").exists());
-        #[cfg(windows)]
-        {
-            // 192.0.2.0/24 is reserved for documentation: probing it would wait for a timeout.
-            let t = Instant::now();
-            let r = invoke(&dir, "write", json!({"path":"\\\\192.0.2.1\\share\\x.txt","content":"x"}));
-            assert!(r.is_error && r.structured["code"] == "FS_OUTSIDE_WORKSPACE", "{}", r.text);
-            assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
-            // `edit` resolves the path another way and must not probe the share either.
-            let t = Instant::now();
-            let r = invoke(&dir, "edit", json!({"path":"\\\\192.0.2.1\\share\\x.txt","old_string":"a","new_string":"b"}));
-            assert!(r.is_error && r.structured["code"] == "FS_OUTSIDE_WORKSPACE", "{}", r.text);
-            assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
-            // A workspace on a share owns the paths under it, however they are spelled.
-            assert_eq!(unc_share(Path::new(r"\\localhost\C$\ws\a.txt")), unc_share(Path::new(r"\\?\UNC\LOCALHOST\c$\ws")));
-            assert_ne!(unc_share(Path::new(r"\\localhost\C$\ws")), unc_share(Path::new(r"\\other\C$\ws")));
-            assert_eq!(unc_share(Path::new(r"C:\ws")), None);
-        }
+        // 192.0.2.0/24 is reserved for documentation: probing it would wait for a timeout.
+        let t = Instant::now();
+        let r = invoke(&dir, "write", json!({"path":"\\\\192.0.2.1\\share\\x.txt","content":"x"}));
+        assert!(r.is_error && r.structured["code"] == "FS_OUTSIDE_WORKSPACE", "{}", r.text);
+        assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+        // `edit` resolves the path another way and must not probe the share either.
+        let t = Instant::now();
+        let r = invoke(&dir, "edit", json!({"path":"\\\\192.0.2.1\\share\\x.txt","old_string":"a","new_string":"b"}));
+        assert!(r.is_error && r.structured["code"] == "FS_OUTSIDE_WORKSPACE", "{}", r.text);
+        assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+        // A workspace on a share owns the paths under it, however they are spelled.
+        assert_eq!(unc_share(Path::new(r"\\localhost\C$\ws\a.txt")), unc_share(Path::new(r"\\?\UNC\LOCALHOST\c$\ws")));
+        assert_ne!(unc_share(Path::new(r"\\localhost\C$\ws")), unc_share(Path::new(r"\\other\C$\ws")));
+        assert_eq!(unc_share(Path::new(r"C:\ws")), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

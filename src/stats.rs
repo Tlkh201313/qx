@@ -79,17 +79,6 @@ pub(crate) fn data_dir() -> Option<PathBuf> {
     if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(base).join("qx"));
     }
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_absolute())
-        {
-            return Some(PathBuf::from(xdg).join("qx"));
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(home).join(".local").join("share").join("qx"));
-        }
-    }
     None
 }
 
@@ -230,7 +219,6 @@ fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(true);
     // FILE_SHARE_READ: `qx gain` can still read while a writer holds the file.
-    #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
     let mut held = None;
     for _ in 0..200 {
@@ -240,7 +228,7 @@ fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
                 break;
             }
             // ERROR_SHARING_VIOLATION: another qx process is appending; it holds the file for moments.
-            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
             Err(_) => return,
         }
     }
@@ -1026,7 +1014,6 @@ mod tests {
         assert_eq!(median(&mut [4, 1, 9, 2]), 4);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_rotation_waits_for_another_writer_and_keeps_its_line() {
         use std::io::{Seek, SeekFrom};

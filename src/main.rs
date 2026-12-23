@@ -1,5 +1,8 @@
 //! qx — fast local command executor for coding agents.
 
+#[cfg(not(windows))]
+compile_error!("qx runs on Windows only");
+
 mod builtin;
 mod client;
 mod compact;

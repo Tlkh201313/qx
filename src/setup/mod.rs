@@ -1701,10 +1701,7 @@ ew\qx.exe");
         let real = p.home.join("dotfiles").join("settings.json");
         put(&real, "{}\n");
         let link = p.home.join("settings.json");
-        #[cfg(windows)]
         let made = std::os::windows::fs::symlink_file(&real, &link);
-        #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(&real, &link);
         if made.is_err() {
             println!("skip: this account may not create symlinks");
             return;

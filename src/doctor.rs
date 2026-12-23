@@ -117,7 +117,7 @@ pub fn run() -> i32 {
     python_startup();
 
     // 6. Rust builds: linker and debug level live in cargo's own config, which `qx setup cargo` edits.
-    if cfg!(windows) && crate::resolve::find_on_path("cargo").is_some() {
+    if crate::resolve::find_on_path("cargo").is_some() {
         use crate::setup::cargo::State;
         match crate::setup::cargo::state() {
             State::On => println!("\n[cargo] fast local builds: on (rust-lld, line tables only; `qx setup cargo --remove` undoes it)"),
@@ -244,9 +244,6 @@ fn clients_section() {
 /// Windows: Claude Code starts Git Bash for every hook written in shell form. Also warns while
 /// rtk's own hook is configured.
 fn claude_hooks_section() {
-    if !cfg!(windows) {
-        return;
-    }
     let paths = crate::setup::Paths::from_env();
     if paths.home.as_os_str().is_empty() {
         return;
@@ -426,9 +423,6 @@ fn opencode_plugins_report(dirs: &[PathBuf]) -> Vec<String> {
 /// Scan enabled Claude Code plugin hook manifests for synchronous shell-form hooks (which pay a
 /// Git Bash startup on every matching tool call on Windows).
 fn claude_plugin_hooks_section() {
-    if !cfg!(windows) {
-        return;
-    }
     let paths = crate::setup::Paths::from_env();
     if paths.home.as_os_str().is_empty() {
         return;
