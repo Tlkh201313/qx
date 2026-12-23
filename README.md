@@ -429,8 +429,7 @@ qx --stream <cmd>                       # live output (default on a TTY)
 qx which npm                            # show the real binary / shim bypass
 qx near src/raed.rs                     # existing paths close to a missing one (exit 1: none)
 qx doctor                               # why is this machine slow?
-$env:QX_STATS = 1; qx <cmd>             # record savings (captured runs)
-qx gain                                 # savings report
+qx gain                                 # savings report (QX_STATS=off stops recording)
 qx gain --by client                     # the same, one row per agent CLI
 ```
 
@@ -868,7 +867,8 @@ would change, and `qx doctor` says whether cargo reads the block.
 ## Design notes
 
 - Zero async runtime, zero wrapper daemon - `std::process` only.
-- Two dependencies: `serde_json` for the MCP protocol and `regex` for `fs grep` and the built-in `grep`.
+- Three dependencies: `serde_json` for the MCP protocol, `regex` for `fs grep` and the built-in `grep`, and
+  `image` for `fs` image reads.
 - Capture mode reads stdout and stderr on separate threads, so large output can
   never deadlock the child. Each stream is capped at 16 MiB; the excess is
   drained, not buffered.
@@ -883,7 +883,12 @@ would change, and `qx doctor` says whether cargo reads the block.
   nothing; the raw form also keeps quoted executable paths working.
 - npm/npx acceleration is deliberately fail-closed: if the package shape or
   arguments are not fully understood, qx runs real npm/npx instead of guessing.
-- Stats are opt-in (`QX_STATS=1`) so the fast path stays free of file I/O.
+- Stats are on by default and stay on this PC, in `%LOCALAPPDATA%\qx\stats.jsonl`: the first word of each
+  command, its time, exit code, output sizes and the client's name, never its arguments. The server writes them
+  from a thread of their own. `QX_STATS=off` turns them off.
+- `qx history` keeps each command with its exit code, time and the first 4 KB of its reply, secrets masked, in
+  `%LOCALAPPDATA%\qx\history` (one file per repo, 64 MB in all). `QX_HISTORY=off` turns it off, and with it the
+  replay of an unchanged test run.
 
 ## Tests, forks and contributing
 

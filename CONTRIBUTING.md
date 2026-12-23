@@ -134,8 +134,8 @@ A pull request is ready when:
 
 - A bug fix comes with a test that fails without the fix.
 - Every check in step 3 passes, and CI is green.
-- It adds no new crate. qx depends on `regex` and `serde_json` only; open an issue first if you
-  need more.
+- It adds no new crate. qx depends on `regex`, `serde_json` and `image` only; open an issue first if
+  you need more.
 - The safety gate (`src/guard.rs`, tried with `qx check '<command>'`) blocks at least what it
   blocked before.
 - Speed or size claims in the description come with numbers measured before and after.

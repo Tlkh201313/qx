@@ -577,7 +577,12 @@ fn run_builtin(program: &str, args: &[String], envs: &[(String, String)], o: &Ru
     let b = builtin::try_exec(program, args, o.cwd.as_deref(), envs);
     let stopped = exec::should_stop();
     exec::set_deadline(None);
-    let mut out: exec::Outcome = b?.into();
+    let mut out: exec::Outcome = match b {
+        Some(b) => b.into(),
+        // It gave up because the time ran out: the real tool would start over with a fresh limit.
+        None if stopped => builtin::BuiltinOut { code: 124, stdout: String::new(), stderr: String::new(), elapsed: o.timeout.unwrap_or_default() }.into(),
+        None => return None,
+    };
     // A built-in that finished its work right at the deadline did the work: it is reported done.
     if stopped && out.code != 0 {
         out.timed_out = true;
@@ -1538,7 +1543,7 @@ USAGE
     println!(
         r#"  qx gain [--since 7d] [--line|--json] [--all] [--by client]  calls, timings and output savings per tool; --line: one-line summary; --by client: one row per agent CLI; --all: count qx's own benchmark rows (QX_CLIENT=bench) too (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
-                                     commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
+                                     commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns; QX_HISTORY=off keeps and replays nothing)
   qx check <program|command>         dry-run the safety gate
   qx audit [N]                       review recent warnings/blocks
 
@@ -1554,7 +1559,7 @@ FLAGS
   --cwd DIR           working directory
   --shell cmd|bash|powershell    shell for -c (default auto: cmdlet or $variable
                                  syntax -> powershell, a POSIX utility in a pipeline
-                                 -> Git Bash, else cmd)
+                                 or a loop with `done` -> Git Bash, else cmd)
 
 SAFETY GATE
   QX_GUARD=safe|strict|off   default safe (deny catastrophic, warn risky)

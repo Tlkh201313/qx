@@ -999,11 +999,7 @@ impl Stage {
 
 /// The command that starts a stage's program.
 fn stage_command(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(String, String)], dialect: Dialect) -> Result<Command, String> {
-    let bash = dialect == Dialect::Bash;
-    let mut cmd = exec::build_command_in(program, args, cwd, envs, bash)?;
-    if bash {
-        exec::add_git_tools(&mut cmd);
-    }
+    let mut cmd = exec::build_command_in(program, args, cwd, envs, dialect == Dialect::Bash)?;
     exec::apply_envs(&mut cmd, envs);
     if let Some(d) = cwd {
         cmd.current_dir(d);

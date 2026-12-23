@@ -418,18 +418,6 @@ fn prepend_paths(cmd: &mut Command, front: &[std::path::PathBuf]) {
     }
 }
 
-/// Give the child of a line Bash would have run the PATH Bash gives it: Git's tools first, so a script
-/// that starts `grep` or `find` still gets those. A PATH already chosen for the child stays.
-pub fn add_git_tools(cmd: &mut Command) {
-    if cmd.get_envs().any(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
-        return;
-    }
-    let root = resolve::git_bash().and_then(|b| b.ancestors().find(|d| d.join(r"usr\bin").is_dir()).map(Path::to_path_buf));
-    if let Some(git) = root {
-        prepend_paths(cmd, &[git.join("mingw64").join("bin"), git.join("usr").join("bin")]);
-    }
-}
-
 /// PowerShell has no `head`, `tail`, `grep` or `sed`: `cargo build 2>&1 | tail -3; $x = …` finds Git's.
 /// Last on PATH, so its aliases and every program found before keep their meaning.
 fn add_git_tools_last(cmd: &mut Command) {
@@ -1201,6 +1189,9 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
     let v = Scan::of(s);
     let code = v.code.as_str();
     let chained = code.contains("&&") || code.contains("||");
+    if posix_compound(code) {
+        return "bash";
+    }
     if powershell_syntax(&v) {
         return "powershell";
     }
@@ -1241,6 +1232,13 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
     } else {
         "cmd"
     }
+}
+
+/// `for f in *.c; do …; done`, `if …; then …; fi`, `case … esac`. PowerShell and cmd have their own `for` and
+/// `if`, but neither has the closing word.
+fn posix_compound(code: &str) -> bool {
+    let starts: Vec<&str> = segments(code).into_iter().map(first_word).collect();
+    [("do", "done"), ("then", "fi"), ("case", "esac")].iter().any(|(open, close)| starts.contains(open) && starts.contains(close))
 }
 
 /// `%NAME%`: a variable to cmd.exe. `'%d of %d' % x` and `%H:%M` are not.
@@ -1296,7 +1294,7 @@ fn bash_invocation(s: &str) -> bool {
             }
             match w.as_str() {
                 "bash" | "bash.exe" => *matched = true,
-                "sh" | "sh.exe" if resolve::find_on_path(&w).is_none() => *matched = true,
+                "sh" | "sh.exe" if resolve::missing_from_path(&w) => *matched = true,
                 _ => {}
             }
             true
@@ -1327,7 +1325,7 @@ fn bash_invocation(s: &str) -> bool {
 fn missing_posix_tool(code: &str) -> bool {
     segments(code).into_iter().any(|seg| {
         let w = first_word(seg);
-        BASH_ONLY.contains(&w) && resolve::find_on_path(w).is_none() && resolve::git_coreutil(w).is_some()
+        BASH_ONLY.contains(&w) && resolve::missing_from_path(w) && resolve::git_coreutil(w).is_some()
     }) && resolve::git_bash().is_some()
 }
 /// `ls logs\*.tmp` or `rm -f C:\x\*.tmp` on cmd: Git's tool globs the word itself and reads
@@ -3371,7 +3369,24 @@ mod tests {
         for line in ["python a.py x \\\n  y", "cmd //c \"echo hi\""] {
             assert_eq!(pick_shell(line), "bash", "{line}");
         }
+        for line in [
+            "for i in 1 2; do echo $i; done",
+            "for f in *.py; do echo \"$f\"; done | sort",
+            "for i in 1 2\ndo\n  echo \"n $i\"\ndone",
+            "if [ -f a.txt ]; then echo yes; else echo no; fi",
+            "if test -d x; then $PY a.py; fi",
+            "case abc in a*) echo hit;; esac",
+            "until true; do echo x; done; echo end",
+            "while read -r l; do echo \"$l\"; done < a.txt",
+        ] {
+            assert_eq!(pick_shell(line), "bash", "{line}");
+        }
         for (line, shell) in [
+            ("for %i in (1 2) do @echo %i", "cmd"),
+            ("if exist a.txt echo there", "cmd"),
+            ("do { 'x' } while ($false)", "powershell"),
+            ("foreach ($i in 1..2) { $i }; echo done", "powershell"),
+            ("if ($true) { 'yes' } else { 'no' }", "powershell"),
             // Windows' own `find` and `sort`, and PowerShell's.
             ("tasklist | find /i \"explorer\"", "cmd"),
             ("sort /r a.txt", "cmd"),

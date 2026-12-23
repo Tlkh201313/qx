@@ -4035,6 +4035,9 @@ fn replace_var_ci(s: &str, name: &str, val: &str) -> String {
 
 fn expand_dollar_env(s: &str) -> String {
     let mut out = s.to_string();
+    if !s.contains('$') {
+        return out;
+    }
     // PowerShell's `$HOME` is the profile directory; so is POSIX's when HOME itself is unset.
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok();
     for (name, value) in [
