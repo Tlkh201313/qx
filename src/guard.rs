@@ -4,8 +4,6 @@
 //! between the model and a destructive command. Rules are static and fast:
 //! no process spawning, no network, no daemon.
 
-mod inline;
-
 use serde_json::json;
 use std::path::{Component, Path, PathBuf};
 
@@ -1431,7 +1429,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         "twine" => d.warn("uploading a package is irreversible"),
         "python" | "python3" | "py" | "node" | "perl" | "ruby" | "php" => {
             if let Some(code) = inline_code(&name, args) {
-                inline::check(m, &code, cwd, &mut d);
+                check_code(m, &code, cwd, &mut d);
             }
         }
         _ => {}
@@ -3542,6 +3540,105 @@ fn check_ps_exfil(text: &str, d: &mut Decision) {
     if words.iter().any(|w| !is_url(w) && has_secret_ref(w)) {
         d.deny("PowerShell can upload credentials to the network");
     }
+}
+
+fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
+    let l = text.to_ascii_lowercase();
+    let network = l.contains("fetch(")
+        || l.contains("requests.")
+        || l.contains("urllib")
+        || l.contains("http.client")
+        || l.contains("socket")
+        || l.contains("invoke-restmethod")
+        || l.contains("invoke-webrequest");
+    if network && has_secret_ref(&l) {
+        d.deny("inline code can upload credentials to the network");
+    }
+    // A call that runs a command line is judged as that line; a call that deletes, by the path it is given.
+    const SPAWN: &[&str] = &[
+        "system", "subprocess", "child_process", "execsync", "exec", "popen", "spawn", "posix_spawn", "shell_exec", "passthru",
+    ];
+    const DELETE: &[&str] = &["rmtree", "rmsync", "rmdirsync", "unlink", "rm_rf", "rm_r", "rmdir", "os.remove", "remove_dir_all", "rimraf"];
+    let (mut spawn, mut deletes) = (false, l.contains("rm -rf") || l.contains("del /f"));
+    for (marks, runs) in [(SPAWN, true), (DELETE, false)] {
+        for mk in marks {
+            for (i, _) in l.match_indices(mk) {
+                // A spawn call starts a word: `filesystem`, `ctx_execute` and `cursor.execute(` name no
+                // process. Delete marks keep matching anywhere; they guard protected paths.
+                if runs
+                    && (l[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                        || (*mk == "exec" && l[i + mk.len()..].starts_with("ut")))
+                {
+                    continue;
+                }
+                let Some(lits) = call_literals(&text[i + mk.len()..]) else { continue };
+                if runs {
+                    spawn = true;
+                    if !lits.is_empty() {
+                        merge(d, check_payload(m, &lits.join(" "), cwd, false));
+                    }
+                    continue;
+                }
+                deletes = true;
+                let Some(raw) = lits.first().map(String::as_str) else { continue };
+                if raw == "/" || raw == "\\" || is_drive_root(raw) {
+                    d.deny("inline code deletes a filesystem root");
+                } else if let Some(r) = protected(&absolutize(raw, cwd), cwd) {
+                    d.deny(format!("inline code deletes {r}: {raw}"));
+                }
+            }
+        }
+    }
+    if deletes {
+        d.warn("inline code performs recursive deletion");
+    } else if spawn {
+        d.warn("inline code spawns a subprocess");
+    }
+}
+
+/// The string literals of the call that starts `rest` (`.run(['rm','-rf','/'])`, `('rm -rf x')`, or
+/// perl's paren-less `system 'rm -rf x';`); `None` when no call follows.
+fn call_literals(rest: &str) -> Option<Vec<String>> {
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.').trim_start();
+    let (body, paren) = match rest.strip_prefix('(') {
+        Some(b) => (b, true),
+        None if rest.starts_with(['\'', '"']) => (rest, false),
+        None => return None,
+    };
+    let (mut depth, mut out, mut chars) = (usize::from(paren), Vec::new(), body.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                if paren && depth == 0 {
+                    break;
+                }
+            }
+            ';' | '\n' if !paren && depth == 0 => break,
+            '\'' | '"' => {
+                let mut lit = String::new();
+                while let Some(x) = chars.next() {
+                    if x == c {
+                        break;
+                    }
+                    if x == '\\' {
+                        // `\\` and `\'` are escapes; `C:\Windows` keeps its backslash.
+                        match chars.next() {
+                            Some(n) if n == c || n == '\\' => lit.push(n),
+                            Some(n) => lit.extend(['\\', n]),
+                            None => lit.push('\\'),
+                        }
+                        continue;
+                    }
+                    lit.push(x);
+                }
+                out.push(lit);
+            }
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
 fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
@@ -5781,6 +5878,28 @@ mod tests {
             r#"node -e "require('fs').rmSync('dist', {recursive: true})""#,
         ] {
             assert!(!denied(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn only_a_real_spawn_call_warns_that_inline_code_spawns() {
+        let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        let warns = |c: &str| check(c).reasons.iter().any(|r| r.contains("spawns a subprocess"));
+        for spawn in [
+            r#"python -c "import os; os.system('echo hi')""#,
+            r#"python -c "import subprocess; subprocess.run(['git','status'])""#,
+            r#"python -c "import os; os.posix_spawn('/bin/echo', ['echo'], {})""#,
+            r#"node -e "require('child_process').execSync('git status')""#,
+            r#"node -e "const {exec}=require('x'); exec('ls')""#,
+        ] {
+            assert!(warns(spawn), "{spawn}");
+        }
+        for quiet in [
+            r#"python -c "print('mcp__ctx_execute')""#,
+            r#"python -c "import sqlite3; c=sqlite3.connect('a.db'); c.execute('select 1')""#,
+            r#"python -c "print('filesystem', 'ecosystem')""#,
+        ] {
+            assert!(!warns(quiet), "{quiet}: {:?}", check(quiet).reasons);
         }
     }
 

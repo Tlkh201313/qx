@@ -340,10 +340,7 @@ prompts, or use `QX_GUARD=strict`, which turns every warning into a block.
 
 **Warn + audit** (still runs): `git reset --hard`, `git clean -f`, branch
 deletion, wildcard deletion, `find -delete` / `-exec rm`, deleting outside the
-workspace, package publish, inline code that deletes a whole tree or a path it computes, or
-runs a command it computes (`subprocess.run(cmd)`, `os.system(f'{cmd}')`, `['bash', '-c', script]`). A
-command written out in the call (`subprocess.run(['git', 'log', rev])`) is judged as that command
-instead.
+workspace, package publish, inline code that spawns or deletes.
 
 **Shell wrappers are inspected recursively** - the payload of `cmd /c`,
 `powershell -Command`, and `bash -c` is analyzed as if typed directly, with the
@@ -720,8 +717,8 @@ Agents should send the plain line in `command`, with no `pwsh -Command` or `bash
 without a shell and picks the right one for the rest. Structured results also carry `stdout` and `stderr`, so Code
 Mode clients that only surface `structuredContent` still receive command output.
 For `fs`, structured results carry counts, truncation flags, skips, and
-`duration_ms`; errors carry a stable `FS_*` code and a `fallback` hint naming
-the native dsh tool. A path that does not exist ends its error with
+`duration_ms`; errors carry a stable `FS_*` code and a `fallback`: the client's
+own tool that can still do it, or `none`. A path that does not exist ends its error with
 `; did you mean: a, b, c` when something close to it does.
 
 ### Limits and shutdown
