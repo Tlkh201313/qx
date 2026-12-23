@@ -71,16 +71,19 @@ pub(crate) fn prime(dir: &Path) {
 
 pub(super) fn glob(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let pattern = req_str(args, "pattern")?;
-    let reply = glob_once(root, args, pattern)?;
+    let reply = glob_once(root, args, pattern);
     // `app/[id]/*.tsx` and `pages/[id].tsx` name a folder or file called `[id]`, which as a pattern is a
     // one-letter class. When that finds nothing, every bracket is tried as a plain character.
-    if reply.structured["count"] == 0 && pattern.contains('[') {
-        let retry = glob_once(root, args, &pattern.replace('[', "[[]"))?;
-        if retry.structured["count"] != 0 {
+    let nothing = match &reply {
+        Ok(r) => r.structured["count"] == 0,
+        Err(e) => e.code == SCAN_CAPPED,
+    };
+    if nothing && pattern.contains('[') {
+        if let Some(retry) = glob_once(root, args, &pattern.replace('[', "[[]")).ok().filter(|r| r.structured["count"] != 0) {
             return Ok(retry);
         }
     }
-    Ok(reply)
+    reply
 }
 
 fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError> {
@@ -226,10 +229,12 @@ fn capped_note(root: &Root, dir: &Path, scanned: usize) -> String {
     format!("[qx] incomplete: the scan stopped after {scanned} files, so more may match; {}\n", narrower(root, dir))
 }
 
+const SCAN_CAPPED: &str = "FS_SCAN_CAPPED";
+
 /// The same with nothing found. An error, because "no matches" would be a guess about the files never seen.
 fn capped_without_a_hit(root: &Root, dir: &Path, scanned: usize) -> FsError {
     FsError::new(
-        "FS_SCAN_CAPPED",
+        SCAN_CAPPED,
         format!("nothing matched in the first {scanned} files, where the scan stopped, so the rest is unknown; {}", narrower(root, dir)),
     )
 }
@@ -2401,10 +2406,14 @@ mod tests {
             fs::write(dir.join(format!("deep/a/b/c/f{i:02}.txt")), "alpha\n").unwrap();
         }
         fs::write(dir.join("notes/top.md"), "needle\n").unwrap();
+        fs::create_dir_all(dir.join("notes/[id]")).unwrap();
+        fs::write(dir.join("notes/[id]/page.tsx"), "").unwrap();
         TEST_WALK_CAP.set(Some(10));
         // The shallow file is reached before the budget goes on the deep folder.
         let g = invoke(&dir, "glob", json!({"pattern": "**/*.md", "all": true}));
         let r = invoke(&dir, "grep", json!({"pattern": "needle", "all": true}));
+        let bracket = invoke(&dir, "glob", json!({"pattern": "**/[id]/page.tsx", "all": true}));
+        assert!(!bracket.is_error && bracket.text.contains("page.tsx"), "{}", bracket.text);
         let none = [
             invoke(&dir, "glob", json!({"pattern": "**/*.zip", "all": true})),
             invoke(&dir, "grep", json!({"pattern": "absent", "all": true})),

@@ -602,7 +602,12 @@ fn run_batch(items: &[Value]) -> Reply {
             (op_of(item), what.to_string())
         })
         .collect();
-    let label = |i: usize| format!("{} {} {}", i + 1, names[i].0, names[i].1);
+    // Clipped: a label costs reply room, and its number already says which op it is.
+    let label = |i: usize| {
+        let (op, what) = &names[i];
+        let end = what.char_indices().nth(120).map_or(what.len(), |(at, _)| at);
+        format!("{} {op} {}{}", i + 1, &what[..end], if end < what.len() { ".." } else { "" })
+    };
     const MAX_BATCH_IMAGES: usize = 8;
     let mut total_raw = 0usize;
     let mut total_reply = 0usize;
@@ -1060,6 +1065,11 @@ mod tests {
             assert_eq!(x["reason"], "the batch reached its reply size cap");
         }
         assert!(r.text.len() <= CLIENT_REPLY_BYTES && !r.text.contains("reply cut at"), "{} bytes", r.text.len());
+
+        // Long patterns further on do not take the room of the op that runs first.
+        let long = json!({"op": "grep", "path": "a.txt", "pattern": "y".repeat(5_000)});
+        let r = run(json!([{"op":"read","path":"big.txt"}, long, long, long, long, long, long, long, long, long, long]));
+        assert!(r.text.contains("1: xxxx") && r.text.len() <= CLIENT_REPLY_BYTES, "{}", &r.text[..400]);
 
         // A failed edit stops the ops after it, which are skipped, not failed.
         let bad = json!({"op":"edit","path":"a.txt","old_string":"nope","new_string":"b"});

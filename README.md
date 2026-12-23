@@ -341,8 +341,8 @@ prompts, or use `QX_GUARD=strict`, which turns every warning into a block.
 **Warn + audit** (still runs): `git reset --hard`, `git clean -f`, branch
 deletion, wildcard deletion, `find -delete` / `-exec rm`, deleting outside the
 workspace, package publish, inline code that deletes a whole tree or runs a command it computes
-(`subprocess.run(cmd)`). A command written out in the call (`subprocess.run(['git', 'status'])`) is
-judged as that command instead.
+(`subprocess.run(cmd)`, `os.system(f'{cmd}')`, `['bash', '-c', script]`). A command written out in the
+call (`subprocess.run(['git', 'log', rev])`) is judged as that command instead.
 
 **Shell wrappers are inspected recursively** - the payload of `cmd /c`,
 `powershell -Command`, and `bash -c` is analyzed as if typed directly, with the

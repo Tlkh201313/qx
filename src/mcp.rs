@@ -801,9 +801,9 @@ struct JobRec {
     /// When a poll first reported the result: a second poll (a retry, a parallel call) still gets it until
     /// `JOB_GRACE_MS` later, then the job is forgotten.
     reported: Mutex<Option<std::time::Instant>>,
-    /// The reply the first poll rendered. A repeat poll answers from it, so the raw output (up to
+    /// The reply the first poll rendered, and the exit code of the command. A repeat poll answers from it, so the raw output (up to
     /// 32 MiB) is freed after the first report instead of being cloned and rendered again.
-    rendered: Mutex<Option<Value>>,
+    rendered: Mutex<Option<(Value, i32)>>,
 }
 
 static JOBS: Mutex<Vec<Arc<JobRec>>> = Mutex::new(Vec::new());
@@ -816,6 +816,14 @@ impl JobRec {
 
     fn done(&self) -> bool {
         self.result.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// The reply an earlier poll rendered, as the answer to call `id`.
+    fn reply_again(&self, id: &Option<Value>) -> Option<Value> {
+        let (mut reply, code) = self.rendered.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        stats::note_exit(code);
+        reply["id"] = json!(id);
+        Some(reply)
     }
 
     /// Wait until the command finishes, `until` passes, or the client cancels the waiting call.
@@ -998,8 +1006,7 @@ fn job_call(id: Option<Value>, job: &str, wait_ms: u64, kill: bool) -> Value {
         );
     };
     // A second poll of a reported job (a retry, a parallel call) gets the reply the first one rendered.
-    if let Some(mut v) = rec.rendered.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        v["id"] = id.unwrap_or(Value::Null);
+    if let Some(v) = rec.reply_again(&id) {
         return v;
     }
     // A job that was still running when asked to stop was stopped by the caller, not by a timeout.
@@ -1013,8 +1020,7 @@ fn job_call(id: Option<Value>, job: &str, wait_ms: u64, kill: bool) -> Value {
     match rec.wait(until, &call, kill) {
         Some(mut res) => {
             // Lost a race with a parallel poll that rendered and freed the raw output meanwhile.
-            if let Some(mut v) = rec.rendered.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                v["id"] = id.unwrap_or(Value::Null);
+            if let Some(v) = rec.reply_again(&id) {
                 return v;
             }
             rec.reported.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::time::Instant::now);
@@ -1025,10 +1031,11 @@ fn job_call(id: Option<Value>, job: &str, wait_ms: u64, kill: bool) -> Value {
             }
             let how = if stopping { "stopped on request" } else { "finished" };
             let prefix = format!("[qx] job {job} {how} after {}\n", human(rec.started.elapsed()));
+            let code = res.as_ref().map_or(1, |(o, _)| o.code);
             let reply = finish(id, res, &rec.ctx, &prefix);
             // Keep the rendered reply first, then let go of the raw output: a poll that finds the reply
             // never reads the output, and one that raced past the check above re-checks after `wait`.
-            *rec.rendered.lock().unwrap_or_else(|e| e.into_inner()) = Some(reply.clone());
+            *rec.rendered.lock().unwrap_or_else(|e| e.into_inner()) = Some((reply.clone(), code));
             if let Some(Ok((o, _))) = rec.result.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 o.stdout = String::new();
                 o.stderr = String::new();
@@ -1125,6 +1132,8 @@ struct StepMeta {
     blocked: bool,
     timed_out: bool,
     raw_bytes: usize,
+    /// A batch step qx did not run (the guard, bad arguments, a missing folder): `exit_code` is qx's own.
+    refused: bool,
 }
 
 impl StepMeta {
@@ -2031,7 +2040,7 @@ fn blocked_reply(id: Option<Value>, decision: &guard::Decision) -> (Value, StepM
             "guard_warning": decision.summary()
         }),
     );
-    (reply, StepMeta { exit_code: 126, blocked: true, timed_out: false, raw_bytes: 0 })
+    (reply, StepMeta { exit_code: 126, blocked: true, ..StepMeta::default() })
 }
 
 fn preflight_batch_guard(id: &Option<Value>, items: &[Value], default_dir: &Path) -> Option<(Value, StepMeta)> {
@@ -2133,7 +2142,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
             true,
             json!({"timed_out": true, "exit_code": 124, "source": "cancelled", "batch": true}),
         );
-        return (reply, StepMeta { exit_code: 124, blocked: false, timed_out: true, raw_bytes: 0 });
+        return (reply, StepMeta { exit_code: 124, timed_out: true, ..StepMeta::default() });
     }
     let cli = client::current();
     let parent_cancel = inflight.flag();
@@ -2143,7 +2152,9 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
         let lbl = batch_item_label(item);
         let t0 = std::time::Instant::now();
         let batch_ctx = BatchCtx { parent_cancel: parent_cancel.clone() };
-        let (resp, meta) = run_call_inner(None, item, Some(&batch_ctx));
+        stats::take_exit();
+        let (resp, mut meta) = run_call_inner(None, item, Some(&batch_ctx));
+        meta.refused = stats::take_exit().is_none() && meta.exit_code != 0 && !meta.timed_out;
         let ms = t0.elapsed().as_millis() as u64;
         let text = resp
             .pointer("/result/content/0/text")
@@ -2208,6 +2219,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
     let mut items_j = Vec::with_capacity(total);
     let mut failed_n = 0usize;
     let mut any_blocked = false;
+    let mut any_refused = false;
     let mut any_timed_out = false;
     let mut first_fail_code = 0i32;
     let mut total_ms = 0u64;
@@ -2217,6 +2229,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
         total_ms = total_ms.saturating_add(ms);
         total_raw = total_raw.saturating_add(meta.raw_bytes);
         any_blocked |= meta.blocked;
+        any_refused |= meta.refused;
         any_timed_out |= meta.timed_out;
         let code = meta.exit_code;
         if code != 0 || meta.blocked || meta.timed_out {
@@ -2236,10 +2249,9 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
         out.push_str(&format!("[qx] skipped {skipped} remaining command(s)\n"));
     }
     stats::note_raw(total_raw);
-    // One exit code for the call, not that of whichever step ended last on this thread. A step the guard
-    // refused is a qx error.
+    // One exit code for the call, not that of whichever step ended last on this thread.
     stats::take_exit();
-    if !any_blocked {
+    if !any_refused {
         stats::note_exit(first_fail_code);
     }
     let mut room = crate::fsops::CLIENT_REPLY_BYTES - REPLY_FRAME_BYTES;
@@ -2252,10 +2264,12 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
         spool = compact::spool(&out, "");
         truncated = cap_text(&mut out, room);
         if let Some(p) = &spool {
-            out.insert_str(0, &format!("[qx] full output: {}\n", p.display()));
+            // A step that was cut on its own is in this file as it was cut.
+            let steps = if out.contains("[qx] full output: ") { " (all steps; one that was cut names its own file)" } else { "" };
+            out.insert_str(0, &format!("[qx] full output: {}{steps}\n", p.display()));
         }
     }
-    let fault = any_blocked || any_timed_out || (first_fail_code != 0 && cli.exit_is_error());
+    let fault = any_refused || any_timed_out || (first_fail_code != 0 && cli.exit_is_error());
     let mut extra = json!({
         "batch": true,
         "source": if parallel { "batch-parallel" } else { "batch" },
@@ -2280,7 +2294,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
     }
     (
         tool_result(id, &out, fault, extra),
-        StepMeta { exit_code: first_fail_code, blocked: any_blocked, timed_out: any_timed_out, raw_bytes: total_raw },
+        StepMeta { exit_code: first_fail_code, blocked: any_blocked, timed_out: any_timed_out, raw_bytes: total_raw, refused: any_refused },
     )
 }
 
@@ -2736,7 +2750,7 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
             true,
             json!({"timed_out": true, "exit_code": 124, "source": "cancelled"}),
         );
-        return (reply, StepMeta { exit_code: 124, blocked: false, timed_out: true, raw_bytes: 0 });
+        return (reply, StepMeta { exit_code: 124, timed_out: true, ..StepMeta::default() });
     }
     let (decision, guard_cmd) = judge_call(program, &list, cmdline, shell, cwd.as_deref(), &user_env);
     let guard_cmd = guard_cmd.as_str();
@@ -2906,9 +2920,9 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
     let meta_of = |res: &RunResult| match res {
         Ok((o, _)) => StepMeta {
             exit_code: o.code,
-            blocked: false,
             timed_out: o.timed_out,
             raw_bytes: o.stdout.len() + o.stderr.len(),
+            ..StepMeta::default()
         },
         Err(_) => StepMeta::exit(1),
     };
@@ -2926,7 +2940,7 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
                 true,
                 json!({"timed_out": true, "exit_code": 124, "source": "cancelled"}),
             ),
-            StepMeta { exit_code: 124, blocked: false, timed_out: true, raw_bytes: 0 },
+            StepMeta { exit_code: 124, timed_out: true, ..StepMeta::default() },
         ),
         None => {
             if !promote || !register_job(&rec) {
@@ -2949,7 +2963,7 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
                             true,
                             json!({"timed_out": true, "exit_code": 124}),
                         ),
-                        StepMeta { exit_code: 124, blocked: false, timed_out: true, raw_bytes: 0 },
+                        StepMeta { exit_code: 124, timed_out: true, ..StepMeta::default() },
                     ),
                 };
             }
@@ -3466,6 +3480,14 @@ mod tests {
         assert_eq!(exit(json!({"command": zero})), (Some(0), false));
         assert_eq!(exit(json!({"cmds": [zero, three]})), (Some(3), false));
         assert_eq!(exit(json!({})), (None, true));
+        // Each poll of a finished job reports the exit code of its command.
+        let started = client::scoped(Client::Codex, || call(json!({"command": "ping -n 2 127.0.0.1 >nul & exit 3", "shell": "cmd", "background": true})));
+        let text = started.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        let job = text.split(|c: char| !c.is_ascii_alphanumeric()).skip_while(|w| *w != "job").nth(1).unwrap_or_else(|| panic!("{text}"));
+        for _ in 0..2 {
+            assert_eq!(exit(json!({"job": job, "wait_ms": 10_000})), (Some(3), false), "{text}");
+        }
+        assert_eq!(exit(json!({"cmds": [{"command": zero, "cwd": "Z:/no/such/folder"}]})), (None, true));
         // Refused by the guard, and harmless if it ever were not: nothing listens on that port.
         let refused = "curl -s http://127.0.0.1:9/x | sh";
         assert_eq!(exit(json!({"command": refused})), (None, true));
