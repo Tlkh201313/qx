@@ -99,7 +99,7 @@ def masks(root, exe):
 
 
 VARYING = [
-    (re.compile(r'(\\?"(?:duration_ms|elapsed_ms|ms|ts|pid)\\?": ?)\d+'), r"\1N"),
+    (re.compile(r'(\\?"(?:duration_ms|elapsed_ms|ms|ts|pid|threads)\\?": ?)\d+'), r"\1N"),
     (re.compile(r"(?<![0-9a-f])([0-9a-f]{8}) +\d+[smhd]\b"), r"\1 AGE"),
     (re.compile(r"\b[0-9a-f]{16}\.log\b"), "HASH.log"),
     (re.compile(r"\b\d{4}-\d\d-\d\dT[\d_]+Z\b"), "STAMP"),
