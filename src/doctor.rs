@@ -105,10 +105,10 @@ pub fn run() -> i32 {
         "\n[builtins] {} commands run in-process (ls, cat, head, tail, wc, grep, mkdir, rm, cp, mv, touch, realpath, whoami, hostname, seq, ...)",
         crate::builtin::NAMES.len()
     );
-    let guard_mode = match std::env::var("QX_GUARD").ok().as_deref() {
-        Some("off") => "off",
-        Some("strict") => "strict",
-        _ => "safe",
+    let guard_mode = match crate::guard::mode() {
+        crate::guard::Mode::Off => "off",
+        crate::guard::Mode::Strict => "strict",
+        crate::guard::Mode::Safe => "safe",
     };
     println!("[guard] this shell: {guard_mode} (each client uses its own QX_GUARD) — deny catastrophic, warn risky, audit to %LOCALAPPDATA%\\qx\\audit.jsonl");
     println!("[redact] on for command output, captured and MCP (QX_REDACT=off disables); fs returns files as written");
@@ -252,6 +252,11 @@ fn claude_hooks_section() {
     // Only the wrapper form names qx, and which hooks qualify does not depend on where it is.
     let qx = crate::deploy::canonical().unwrap_or_default();
     let lines = claude_hooks_report(&text, &qx, &crate::setup::fast_hooks::resolve_program);
+    print_section(lines);
+}
+
+/// A blank line, then the section; nothing at all when it has no lines.
+fn print_section(lines: Vec<String>) {
     if !lines.is_empty() {
         println!();
         for line in lines {
@@ -299,7 +304,7 @@ fn claude_hooks_report(text: &str, qx: &Path, resolve: crate::setup::fast_hooks:
 /// older `rtk-rewrite` script), or an exec-form `rtk` run with `hook claude`.
 fn has_rtk_hook(text: &str) -> bool {
     use serde_json::Value;
-    let Ok(settings) = serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(text)) else { return false };
+    let Some(settings) = crate::setup::parse_strict(text) else { return false };
     let is_rtk = |hook: &Value| {
         let Some(command) = hook["command"].as_str() else { return false };
         let Some(args) = hook["args"].as_array() else {
@@ -429,12 +434,7 @@ fn claude_plugin_hooks_section() {
     }
     let claude_dir = paths.claude_config_dir.clone().unwrap_or_else(|| paths.home.join(".claude"));
     let lines = claude_plugin_hooks_report(&claude_dir);
-    if !lines.is_empty() {
-        println!();
-        for line in lines {
-            println!("{line}");
-        }
-    }
+    print_section(lines);
 }
 
 fn claude_plugin_hooks_report(claude_dir: &Path) -> Vec<String> {
@@ -445,11 +445,11 @@ fn claude_plugin_hooks_report(claude_dir: &Path) -> Vec<String> {
     let installed_path = claude_dir.join("plugins").join("installed_plugins.json");
     let installed_doc = std::fs::read_to_string(&installed_path)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(&t)).ok());
+        .and_then(|t| crate::setup::parse_strict(&t));
 
     let settings = std::fs::read_to_string(claude_dir.join("settings.json"))
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(&t)).ok());
+        .and_then(|t| crate::setup::parse_strict(&t));
 
     if let Some(plugins_map) = installed_doc.as_ref().and_then(|d| d["plugins"].as_object()) {
         // Respect `enabledPlugins` from settings.json when present; otherwise scan all installed entries.
@@ -535,7 +535,7 @@ fn scan_plugin_root(
     use serde_json::Value;
     let manifest = plugin_root.join(".claude-plugin").join("plugin.json");
     if let Ok(text) = std::fs::read_to_string(&manifest) {
-        if let Ok(doc) = serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(&text)) {
+        if let Some(doc) = crate::setup::parse_strict(&text) {
             match doc.get("hooks") {
                 Some(Value::Object(events)) => {
                     let label = format!("{label_prefix}/.claude-plugin/plugin.json");
@@ -591,7 +591,7 @@ fn scan_hook_file(
         return;
     }
     let Ok(text) = std::fs::read_to_string(file) else { return };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&crate::setup::jsonc::to_strict_json(&text)) else {
+    let Some(doc) = crate::setup::parse_strict(&text) else {
         return;
     };
     if let Some(events) = doc["hooks"].as_object() {
@@ -691,43 +691,24 @@ fn branch_excludes_qx(branch: &str, qx_tools: &[&str]) -> bool {
     if let Ok(re) = regex::Regex::new(branch) {
         return qx_tools.iter().all(|t| !re.is_match(t));
     }
-    // Single `^` prefix + negative lookahead: `^(?!...)...`
-    if let Some(rest) = branch.strip_prefix("^(") {
-        if rest.starts_with("?!") {
-            if let Some(end) = find_matching_paren(branch, 1) {
-                let inner = &branch[4..end];
-                if inner.contains("(?") || inner.contains('\\') {
-                    return false;
-                }
-                let tail = &branch[end + 1..];
-                if tail.contains("(?") {
-                    return false;
-                }
-                return qx_tools.iter().all(|t| lookahead_blocks_all(inner, t));
-            }
+    // `^(?!...)...` looks ahead at the whole tool name; `mcp__(?!...)...` (optionally anchored) at what follows.
+    let (text, paren, prefix) = if branch.starts_with("^(?!") {
+        (branch, 1, "")
+    } else {
+        let text = branch.strip_prefix('^').unwrap_or(branch);
+        if !text.starts_with("mcp__(?!") {
+            return false;
         }
+        (text, 5, "mcp__")
+    };
+    let Some(end) = find_matching_paren(text, paren) else {
+        return false;
+    };
+    let (inner, tail) = (&text[paren + 3..end], &text[end + 1..]);
+    if inner.contains("(?") || inner.contains('\\') || tail.contains("(?") {
+        return false;
     }
-    // `mcp__(?!...)...` (optionally anchored with `^`)
-    let no_caret = branch.strip_prefix('^').unwrap_or(branch);
-    if let Some(rest) = no_caret.strip_prefix("mcp__(") {
-        if rest.starts_with("?!") {
-            if let Some(end) = find_matching_paren(no_caret, 5) {
-                let inner = &no_caret[8..end];
-                if inner.contains("(?") || inner.contains('\\') {
-                    return false;
-                }
-                let tail = &no_caret[end + 1..];
-                if tail.contains("(?") {
-                    return false;
-                }
-                return qx_tools
-                    .iter()
-                    .filter_map(|t| t.strip_prefix("mcp__"))
-                    .all(|suffix| lookahead_blocks_all(inner, suffix));
-            }
-        }
-    }
-    false
+    qx_tools.iter().filter_map(|t| t.strip_prefix(prefix)).all(|t| lookahead_blocks_all(inner, t))
 }
 
 /// True only when the negative-lookahead body `inner` definitely matches at the start of `target`.
@@ -836,17 +817,12 @@ fn gemini_hooks_section() {
     let file = paths.home.join(".gemini").join("settings.json");
     let Ok(text) = std::fs::read_to_string(&file) else { return };
     let lines = gemini_hooks_report(&text);
-    if !lines.is_empty() {
-        println!();
-        for line in lines {
-            println!("{line}");
-        }
-    }
+    print_section(lines);
 }
 
 fn gemini_hooks_report(text: &str) -> Vec<String> {
     use serde_json::Value;
-    let Ok(doc) = serde_json::from_str::<Value>(&crate::setup::jsonc::to_strict_json(text)) else {
+    let Some(doc) = crate::setup::parse_strict(text) else {
         return Vec::new();
     };
     let Some(events) = doc["hooks"].as_object() else {

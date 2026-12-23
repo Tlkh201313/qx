@@ -167,6 +167,24 @@ fn sender() -> &'static Mutex<Option<SyncSender<String>>> {
     })
 }
 
+/// Open for read+write, denying other writers, so one process never compacts a stale copy over a line
+/// another one has just appended. The ledger and the history logs share it.
+pub(crate) fn open_locked(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    // FILE_SHARE_READ: readers can still read while a writer holds the file.
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
+    for _ in 0..200 {
+        match opts.open(path) {
+            Ok(f) => return Some(f),
+            // ERROR_SHARING_VIOLATION: another qx process is appending; it holds the file for moments.
+            Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Append `text`, first keeping only the newest half (from a line boundary) once the file passes
 /// `ROTATE_AT`. The file is held without write sharing for the whole step, so one qx process never
 /// rotates a stale copy over lines another one has just appended.
@@ -178,23 +196,8 @@ fn append(path: &std::path::Path, text: &[u8]) {
 /// ledger handle is held, which is what makes the read-modify-write of the sidecar safe across processes.
 fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
     use std::io::{Read, Seek, SeekFrom};
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create(true);
-    // FILE_SHARE_READ: `qx gain` can still read while a writer holds the file.
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
-    let mut held = None;
-    for _ in 0..200 {
-        match opts.open(path) {
-            Ok(f) => {
-                held = Some(f);
-                break;
-            }
-            // ERROR_SHARING_VIOLATION: another qx process is appending; it holds the file for moments.
-            Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
-            Err(_) => return,
-        }
-    }
-    let Some(mut f) = held else { return };
+    // `qx gain` can still read while this holds the file.
+    let Some(mut f) = open_locked(path) else { return };
     let mut totals = read_totals(path);
     let rotate = f.metadata().is_ok_and(|m| m.len() >= rotate_at);
     // The ledger is read whole only when it must be: to cut it, or to seed missing totals from it.

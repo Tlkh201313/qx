@@ -27,7 +27,7 @@ pub(super) fn render(outcome: exec::Outcome, source: &str, ctx: &RunCtx, prefix:
     let mut se = strip(outcome.stderr);
     // Redact first, like the CLI: compaction must not cut a secret block in half.
     let mut redactions = 0usize;
-    if std::env::var("QX_REDACT").ok().as_deref() != Some("off") {
+    if redact::mode() != redact::Mode::Off {
         let (a, n) = redact::redact(&so);
         so = a;
         redactions += n;

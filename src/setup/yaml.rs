@@ -5,7 +5,8 @@
 //! indent at or above its own. Everything outside the block is copied verbatim.
 //! Shapes we cannot be sure about are refused, never guessed at.
 
-use super::{Action, Edit};
+use super::jsonc::eol;
+use super::{join, verdict, Action, Edit};
 use std::path::Path;
 
 fn indent_of(line: &str) -> usize {
@@ -31,14 +32,6 @@ fn block_end(lines: &[&str], start: usize, indent: usize) -> usize {
         end -= 1;
     }
     end
-}
-
-fn eol_of(text: Option<&str>) -> &'static str {
-    if text.is_some_and(|t| t.contains("\r\n")) {
-        "\r\n"
-    } else {
-        "\n"
-    }
 }
 
 fn has_tab_indent(text: &str) -> bool {
@@ -70,7 +63,7 @@ fn dsh_env(lines: &[&str], start: usize, end: usize) -> Option<(usize, usize)> {
 pub fn edit_dsh(text: Option<&str>, exe: &Path, a: Action) -> Edit {
     let mut lines: Vec<String> = text.unwrap_or("").lines().map(str::to_string).collect();
     let had_newline = text.is_some_and(|t| t.ends_with('\n') || t.is_empty());
-    let eol = eol_of(text);
+    let eol = eol(text.unwrap_or_default());
     let block = {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         dsh_item(&refs)
@@ -92,7 +85,7 @@ pub fn edit_dsh(text: Option<&str>, exe: &Path, a: Action) -> Edit {
                 lines.push(String::new());
             }
             lines.extend(dsh_new_item(exe).lines().map(str::to_string));
-            verdict(finish(lines, had_newline, eol), text)
+            verdict(join(&lines, eol, had_newline), text)
         }
         (Some((start, end)), action) => {
             match action {
@@ -121,7 +114,7 @@ pub fn edit_dsh(text: Option<&str>, exe: &Path, a: Action) -> Edit {
                     if last && from > 0 && lines[from - 1].trim().is_empty() {
                         lines.remove(from - 1);
                     }
-                    verdict(finish(lines, had_newline, eol), text)
+                    verdict(join(&lines, eol, had_newline), text)
                 }
                 Action::Install => {
                     let (command, env, env_indent) = {
@@ -165,7 +158,7 @@ pub fn edit_dsh(text: Option<&str>, exe: &Path, a: Action) -> Edit {
                             lines.insert(env + 1, format!("{}QX_CLIENT: dsh", " ".repeat(ci)));
                         }
                     }
-                    verdict(finish(lines, had_newline, eol), text)
+                    verdict(join(&lines, eol, had_newline), text)
                 }
             }
         }
@@ -219,15 +212,6 @@ fn top_child(lines: &[&str], key: &str) -> Option<(usize, usize)> {
     Some((start, block_end(lines, start, 0)))
 }
 
-/// A rewrite that produces the same bytes is not a change.
-fn verdict(out: String, original: Option<&str>) -> Edit {
-    if original == Some(out.as_str()) {
-        Edit::Unchanged
-    } else {
-        Edit::Changed(out)
-    }
-}
-
 pub fn edit_hermes(text: Option<&str>, exe: &Path, a: Action) -> Edit {
     // A BOM is not part of the first line: set it aside and put it back on what is written.
     match text.and_then(|t| t.strip_prefix('\u{feff}')) {
@@ -251,7 +235,7 @@ fn edit_hermes_body(text: Option<&str>, exe: &Path, a: Action) -> Edit {
         return Edit::Refuse(refusal_hermes(exe, "config.yaml uses tab indentation"));
     }
     let had_newline = text.is_some_and(|t| t.ends_with('\n') || t.is_empty());
-    let eol = eol_of(text);
+    let eol = eol(text.unwrap_or_default());
     let mut lines: Vec<String> = source.lines().map(str::to_string).collect();
 
     let servers = {
@@ -267,7 +251,7 @@ fn edit_hermes_body(text: Option<&str>, exe: &Path, a: Action) -> Edit {
                 }
                 lines.push("mcp_servers:".to_string());
                 lines.push(hermes_block(exe, "  ", &Kept::default()));
-                verdict(finish(expand(lines), had_newline, eol), text)
+                verdict(join(&expand(lines), eol, had_newline), text)
             }
         };
     };
@@ -305,7 +289,7 @@ fn edit_hermes_body(text: Option<&str>, exe: &Path, a: Action) -> Edit {
                 })
                 .unwrap_or(servers + 1);
             lines.insert(insert_at, block);
-            verdict(finish(expand(lines), had_newline, eol), text)
+            verdict(join(&expand(lines), eol, had_newline), text)
         }
         (Some(start), action) => {
             let qend = {
@@ -323,7 +307,7 @@ fn edit_hermes_body(text: Option<&str>, exe: &Path, a: Action) -> Edit {
                             lines.remove(servers - 1);
                         }
                     }
-                    verdict(finish(lines, had_newline, eol), text)
+                    verdict(join(&lines, eol, had_newline), text)
                 }
                 Action::Install => {
                     // `qx: {…}` keeps the user's keys on one line; rewriting it would drop them.
@@ -340,7 +324,7 @@ fn edit_hermes_body(text: Option<&str>, exe: &Path, a: Action) -> Edit {
                     let kept = kept(&lines, start, qend);
                     let block = hermes_block(exe, &" ".repeat(child_indent), &kept);
                     lines.splice(start..qend, std::iter::once(block));
-                    verdict(finish(expand(lines), had_newline, eol), text)
+                    verdict(join(&expand(lines), eol, had_newline), text)
                 }
             }
         }
@@ -469,14 +453,6 @@ fn yaml_scalar(line: &str, key: &str) -> Option<String> {
         None => after_key(rest, ""),
     };
     (!value.is_empty()).then_some(value)
-}
-
-fn finish(lines: Vec<String>, trailing_newline: bool, eol: &str) -> String {
-    let mut out = lines.join(eol);
-    if trailing_newline && !out.is_empty() {
-        out.push_str(eol);
-    }
-    out
 }
 
 fn refusal_dsh(exe: &Path, why: &str) -> String {

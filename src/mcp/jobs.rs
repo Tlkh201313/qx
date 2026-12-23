@@ -218,7 +218,7 @@ pub(super) fn running_reply(rec: &JobRec, headline: &str) -> Reply {
     );
     let tidy = |s: String| {
         let s = if s.contains('\x1b') { compact::strip_ansi(&s) } else { s };
-        let s = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { s } else { redact::redact(&s).0 };
+        let s = if redact::mode() == redact::Mode::Off { s } else { redact::redact(&s).0 };
         compact::compact(&s, 40, 10, 30).0
     };
     let (so, se) = (tidy(so), tidy(se));

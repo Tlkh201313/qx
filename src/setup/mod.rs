@@ -72,6 +72,23 @@ pub enum Edit {
     Refuse(String),
 }
 
+/// A rewrite that produces the same bytes is not a change.
+fn verdict(out: String, original: Option<&str>) -> Edit {
+    if original == Some(out.as_str()) {
+        Edit::Unchanged
+    } else {
+        Edit::Changed(out)
+    }
+}
+
+fn join<S: std::borrow::Borrow<str>>(lines: &[S], eol: &str, trailing_newline: bool) -> String {
+    let mut out = lines.join(eol);
+    if trailing_newline && !out.is_empty() {
+        out.push_str(eol);
+    }
+    out
+}
+
 pub struct Change {
     pub client: Client,
     pub file: PathBuf,
@@ -708,7 +725,7 @@ fn edit_json_file(
 }
 
 /// The document as strict JSON, or `None` when the edit broke it.
-fn parse_strict(text: &str) -> Option<Value> {
+pub(crate) fn parse_strict(text: &str) -> Option<Value> {
     serde_json::from_str(&jsonc::to_strict_json(text)).ok()
 }
 

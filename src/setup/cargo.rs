@@ -5,6 +5,7 @@
 //! share the dir, so the settings live in `$CARGO_HOME/config.toml`, which all of them read, inside
 //! one marked block that `--remove` takes out again.
 
+use super::jsonc::eol;
 use super::{Action, Change, Edit};
 use crate::client::Client;
 use std::path::Path;
@@ -164,7 +165,7 @@ fn block(triple: &str, eol: &str) -> String {
 /// The new text of `config.toml` (`None`: no file yet).
 pub fn edit(text: Option<&str>, triple: &str, a: Action) -> Edit {
     let text = text.unwrap_or("");
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = eol(text);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let start = lines.iter().position(|l| l.trim_start_matches('\u{feff}').starts_with(MARK));
     let span = match start {

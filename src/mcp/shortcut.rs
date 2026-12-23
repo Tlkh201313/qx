@@ -199,7 +199,7 @@ pub(super) fn list_macros_reply(dir: &Path) -> Reply {
     if saved.is_empty() {
         out.push_str("saved macros: (none; pass `save: \"name\"` on any `run` call)\n");
     } else {
-        let do_redact = std::env::var("QX_REDACT").ok().as_deref() != Some("off");
+        let do_redact = redact::mode() != redact::Mode::Off;
         out.push_str("saved macros:\n");
         for e in saved {
             let raw_desc = saved_cmd_desc(&e.cmd);

@@ -434,7 +434,7 @@ fn cancellable<T: Send + 'static>(call: &Inflight, work: impl FnOnce() -> T + Se
 
 fn call_tool(req: &Value, id: &Option<Value>) -> Reply {
     let name = req.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
-    // Borrowed: a write's `content` can be megabytes, and cloning it per call bought nothing.
+    // Borrowed, since a write's `content` can be megabytes. Only `fs` copies it, for its own thread.
     static NO_ARGS: OnceLock<Value> = OnceLock::new();
     let args = req.pointer("/params/arguments").unwrap_or_else(|| NO_ARGS.get_or_init(|| json!({})));
     if name == "fs" {

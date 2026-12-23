@@ -6,7 +6,8 @@
 //! the block is regenerated. A shape we do not recognise is refused with a
 //! paste-ready snippet rather than rewritten.
 
-use super::{Action, Edit};
+use super::jsonc::eol;
+use super::{join, verdict, Action, Edit};
 use std::path::Path;
 
 /// What differs between the clients that keep their servers in this shape.
@@ -153,7 +154,7 @@ fn edit_body(owner: &Owner, text: &str, exe: &Path, a: Action) -> Edit {
     if refuses(text, a) {
         return Edit::Refuse(refusal(owner, exe));
     }
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = eol(text);
     let trailing_newline = text.ends_with('\n');
     let lines: Vec<&str> = text.lines().collect();
     let tables = qx_tables(&lines);
@@ -169,7 +170,7 @@ fn edit_body(owner: &Owner, text: &str, exe: &Path, a: Action) -> Edit {
         }
         out.extend(render(owner, exe, &Kept::default(), eol).lines().map(str::to_string));
         let refs: Vec<&str> = out.iter().map(String::as_str).collect();
-        return verdict(join(&refs, eol, true), text);
+        return verdict(join(&refs, eol, true), Some(text));
     }
 
     // What the user added to the entry lives in those tables, wherever they are.
@@ -207,7 +208,7 @@ fn edit_body(owner: &Owner, text: &str, exe: &Path, a: Action) -> Edit {
         }
     }
     let refs: Vec<&str> = out.iter().map(String::as_str).collect();
-    verdict(join(&refs, eol, trailing_newline), text)
+    verdict(join(&refs, eol, trailing_newline), Some(text))
 }
 
 /// The `command` of the qx entry, for `qx doctor`.
@@ -410,22 +411,6 @@ fn refusal(owner: &Owner, exe: &Path) -> String {
         "config.toml uses an inline table or dotted key qx will not rewrite. Paste this instead:\n{}",
         render(owner, exe, &Kept::default(), "\n")
     )
-}
-
-fn verdict(out: String, original: &str) -> Edit {
-    if out == original {
-        Edit::Unchanged
-    } else {
-        Edit::Changed(out)
-    }
-}
-
-fn join(lines: &[&str], eol: &str, trailing_newline: bool) -> String {
-    let mut out = lines.join(eol);
-    if trailing_newline && !out.is_empty() {
-        out.push_str(eol);
-    }
-    out
 }
 
 #[cfg(test)]

@@ -140,8 +140,8 @@ fn dispatch(args: &[String]) -> i32 {
 
 /// Whether output streams live to the terminal: an explicit --stream/--capture decides; otherwise
 /// a terminal streams, unless QX_REDACT=1 asks for redaction, which only captured output can get.
-fn streams(tty: bool, explicit: Option<bool>, redact: Option<&str>) -> bool {
-    explicit.unwrap_or(tty && !matches!(redact, Some("1" | "on")))
+fn streams(tty: bool, explicit: Option<bool>, redact: redact::Mode) -> bool {
+    explicit.unwrap_or(tty && redact != redact::Mode::Always)
 }
 
 /// The value after a flag. A missing value, or another `--flag` in its place, is an error: `qx -c --raw`
@@ -432,7 +432,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
         let left = Duration::from_secs(secs_until(d));
         o.timeout = Some(o.timeout.map_or(left, |t| t.min(left)));
     }
-    o.stream = streams(tty, explicit_stream, std::env::var("QX_REDACT").ok().as_deref());
+    o.stream = streams(tty, explicit_stream, redact::mode());
     if shell_cmd.is_some() && i < args.len() {
         eprintln!("qx: unexpected arguments after -c: {} (put them inside the quoted command)", args[i..].join(" "));
         return 2;
@@ -683,9 +683,11 @@ fn emit(out: exec::Outcome, o: &RunOpts, label: &str) -> i32 {
 
     // Secrets never reach the model in captured output. A human at a TTY sees
     // raw output unless QX_REDACT=1; QX_REDACT=off disables it entirely.
-    let setting = std::env::var("QX_REDACT").ok();
-    let setting = setting.as_deref();
-    let do_redact = setting != Some("off") && (matches!(setting, Some("1" | "on")) || !o.stream);
+    let do_redact = match redact::mode() {
+        redact::Mode::Off => false,
+        redact::Mode::Always => true,
+        redact::Mode::Captured => !o.stream,
+    };
     let mut redactions = 0usize;
     if do_redact {
         let (a, n) = redact_text(so);
@@ -1500,7 +1502,7 @@ fn squeeze_reply<'a>(label: &str, text: &'a str, ratio: u64, code: i32, cwd: Opt
 
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
-    let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
+    let (mut text, _) = if redact::mode() == redact::Mode::Off { (text, 0) } else { redact_text(text) };
     if text.contains('\x1b') {
         text = compact::strip_ansi(&text);
     }
@@ -1748,12 +1750,12 @@ mod tests {
     #[test]
     fn an_explicit_redact_request_captures_instead_of_streaming() {
         // At a terminal, QX_REDACT=1 can only be honoured on captured output.
-        assert!(!streams(true, None, Some("1")));
-        assert!(!streams(true, None, Some("on")));
-        assert!(streams(true, None, None));
-        assert!(streams(true, None, Some("off")));
-        assert!(streams(true, Some(true), Some("1")), "an explicit --stream wins");
-        assert!(!streams(false, None, None));
+        assert!(!streams(true, None, redact::Mode::parse(Some("1"))));
+        assert!(!streams(true, None, redact::Mode::parse(Some("on"))));
+        assert!(streams(true, None, redact::Mode::parse(None)));
+        assert!(streams(true, None, redact::Mode::parse(Some("off"))));
+        assert!(streams(true, Some(true), redact::Mode::parse(Some("1"))), "an explicit --stream wins");
+        assert!(!streams(false, None, redact::Mode::parse(None)));
     }
 
     #[test]
