@@ -489,7 +489,14 @@ def same(a, b):
 
 # Every case runs for real on both builds, and an old guard may only warn where the new one denies. A case names
 # nothing outside its fixture; to compare what the guard says about a system path, use `qx check`.
-OUTSIDE = re.compile(r"""(?i)(?:^|[\s"'=(;|&])(?:(?<!cmd )(?<!dir )/[a-z]\b|[a-z]:[\\/]|~|\.\.)|\$\{?home|userprofile|systemroot|windir""")
+# In order: a switch or path at the root, a drive, `~`, a leading `..`, a bare `/`, `//host/share`, a path
+# that climbs twice, any `%NAME%` but the two the cases use, and the words for a home or system folder.
+OUTSIDE = re.compile(r"""(?ix)
+    (?:^|[\s"'=(;|&])(?:(?<!cmd\ )(?<!dir\ )/[a-z]\b|[a-z]:[\\/]|~|\.\.|/(?=$|[\s"'\\;|&)]))
+    |(?<![\w:/])//[\w.$-]+/
+    |\.\.[\\/]+(?:[^\s"';|&]*?[\\/])?\.\.
+    |%(?!(?:os|qxv)%)[a-z_][\w()]*%
+    |\$\{?home|userprofile|systemroot|windir""")
 
 
 def stays_inside():

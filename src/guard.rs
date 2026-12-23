@@ -5,6 +5,7 @@
 //! no process spawning, no network, no daemon.
 
 use serde_json::json;
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -107,9 +108,13 @@ const MAX_DEPTH: usize = 24;
 /// doubles per nesting level even though the depth stays under `MAX_DEPTH`.
 const MAX_WORK: usize = 2_000;
 
+/// How many bytes of Bash loop bodies and `case` arms one top-level check reads beyond the line as written.
+const MAX_LOOP_BYTES: usize = 8 * 1024;
+
 thread_local! {
     static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_WORK) };
+    static LOOP_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_LOOP_BYTES) };
     /// The directory the top-level call runs in. A `cd` later in the line moves the shell, not the
     /// workspace: deleting this directory or a parent of it stays refused wherever the shell went.
     static ORIGIN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -160,6 +165,7 @@ impl Depth {
                 if d.get() == 0 {
                     // a new top-level check
                     BUDGET.with(|b| b.set(MAX_WORK));
+                    LOOP_BYTES.with(|b| b.set(MAX_LOOP_BYTES));
                     ORIGIN.with(|o| *o.borrow_mut() = abs_cwd(cwd));
                 }
                 d.set(d.get() + 1);
@@ -1528,6 +1534,12 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
     let Some(_level) = Depth::enter(cwd) else {
         return finalize(m, too_deep());
     };
+    // In a Bash loop a `\` before a newline carries the line on. Read as written it is a lone `\`, the root.
+    let command = match join_continued(command) {
+        Cow::Owned(joined) if !POWERSHELL.with(std::cell::Cell::get) && bash_for().is_match(&blank_quoted(&joined)) => Cow::Owned(joined),
+        _ => Cow::Borrowed(command),
+    };
+    let command = &*command;
     let mut d = judge_line(m, command, cwd, true);
     // Bash, and the argument parser of any program, take `\"` inside quotes for a quote: the script in
     // `bash -c "rm -rf \"$HOME\""` is one word. Above, that word ends at the first `\"`.
@@ -1576,36 +1588,144 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
             }
         }
     }
+    // Bash loop items and `case` arms. They have their own allowance and give their readings back, so they cannot
+    // make the rest of the line too complex to judge. One that does not fit keeps what the whole line was given.
+    let shared = BUDGET.with(std::cell::Cell::get);
     for body in bash_bodies(command) {
-        if !spend() {
-            merge(&mut d, too_deep());
-            break;
+        let fits = LOOP_BYTES.with(|left| left.get().checked_sub(body.len()).map(|rest| left.set(rest)).is_some());
+        if fits {
+            merge(&mut d, check_shell_mode(m, &body, cwd));
         }
-        merge(&mut d, check_shell_mode(m, &body, cwd));
     }
+    BUDGET.with(|b| b.set(shared));
     finalize(m, d)
 }
 
-/// What Bash runs that the line shows only in parts: the body of `for NAME in ITEMS; do ..` once per item with
+fn join_continued(line: &str) -> Cow<'_, str> {
+    if line.contains("\\\n") || line.contains("\\\r\n") {
+        Cow::Owned(line.replace("\\\r\n", " ").replace("\\\n", " "))
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
+/// `for NAME in ITEMS; do`, up to and with the `do`.
+fn bash_for() -> &'static regex::Regex {
+    static FOR: OnceLock<regex::Regex> = OnceLock::new();
+    FOR.get_or_init(|| regex::Regex::new(r"\bfor\s+([A-Za-z_]\w*)\s+in\b([^;\n]*)[;\n]\s*do\b").unwrap())
+}
+
+/// The words of a blanked line: where each starts, and whether a shell reads it as the start of a command.
+fn shell_words(shown: &str) -> Vec<(usize, &str, bool)> {
+    let bytes = shown.as_bytes();
+    let breaks = |i: usize| match bytes[i] {
+        b'{' => i == 0 || bytes[i - 1] != b'$',
+        c => c.is_ascii_whitespace() || b";&|()<>".contains(&c),
+    };
+    let (mut out, mut command, mut i) = (Vec::new(), true, 0);
+    while i < bytes.len() {
+        if breaks(i) {
+            command |= b";\n&|({".contains(&bytes[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !breaks(i) {
+            i += 1;
+        }
+        let word = &shown[start..i];
+        out.push((start, word, command));
+        command &= matches!(word, "do" | "then" | "else");
+    }
+    out
+}
+
+/// Where the `done` of the loop whose body starts at `from` stands.
+fn loop_end(words: &[(usize, &str, bool)], from: usize) -> Option<usize> {
+    let mut open = 1;
+    words.iter().filter(|&&(at, _, command)| command && at >= from).find_map(|&(at, word, _)| {
+        match word {
+            "do" => open += 1,
+            "done" => open -= 1,
+            _ => {}
+        }
+        (open == 0).then_some(at)
+    })
+}
+
+/// The `( .. )` and `$( .. )` groups of a blanked line, as the places of their parentheses.
+fn subshells(shown: &str) -> Vec<(usize, usize)> {
+    let (mut open, mut out) = (Vec::new(), Vec::new());
+    for (i, b) in shown.bytes().enumerate() {
+        match b {
+            b'(' => open.push(i),
+            b')' => out.extend(open.pop().map(|from| (from, i))),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The `cd`s and assignments that are commands of their own before `at`: a loop body read alone still runs after them.
+fn carried(line: &str, shown: &str, words: &[(usize, &str, bool)], at: usize) -> String {
+    const SEPARATORS: [char; 6] = [';', '\n', '&', '|', '(', ')'];
+    let mut out = String::new();
+    let groups = subshells(shown);
+    for (i, &(start, word, command)) in words.iter().enumerate().take_while(|(_, w)| w.0 < at) {
+        // A subshell that has ended takes its `cd` and assignments with it.
+        if groups.iter().any(|&(open, close)| open < start && start < close && close < at) {
+            continue;
+        }
+        let mut end = start + word.len();
+        if command && word == "cd" {
+            for &(next, operand, _) in &words[i + 1..] {
+                if shown[end..next].contains(SEPARATORS) {
+                    break;
+                }
+                end = next + operand.len();
+                if !operand.starts_with('-') {
+                    break;
+                }
+            }
+        } else {
+            let alone = || shown[end..].trim_start_matches([' ', '\t', '\r']).chars().next().is_none_or(|c| c != '(' && SEPARATORS.contains(&c));
+            if !(command && crate::exec::assignment_word(word) && alone()) {
+                continue;
+            }
+        }
+        out.push_str(&line[start..end]);
+        out.push_str("; ");
+    }
+    out
+}
+
+/// What Bash runs that the line shows only in parts: the body of `for NAME in ITEMS; do .. done` once per item with
 /// `$NAME` filled in, and each arm of a `case` without its pattern. Items that a command prints are not listed.
 fn bash_bodies(line: &str) -> Vec<String> {
     use regex::Regex;
     const MAX_ITEMS: usize = 64;
-    static FOR: OnceLock<Regex> = OnceLock::new();
     static CASE: OnceLock<Regex> = OnceLock::new();
+    let line = &*join_continued(line);
     if !line.contains("done") && !line.contains("esac") {
         return Vec::new();
     }
     let shown = blank_quoted(line);
+    let words = shell_words(&shown);
     let mut out = Vec::new();
-    for c in FOR.get_or_init(|| Regex::new(r"\bfor\s+([A-Za-z_]\w*)\s+in\b([^;\n]*)[;\n]\s*do\b").unwrap()).captures_iter(&shown) {
+    for c in bash_for().captures_iter(&shown) {
         let (name, items) = (&shown[c.get(1).unwrap().range()], &line[c.get(2).unwrap().range()]);
         if items.contains("$(") || items.contains('`') {
             continue;
         }
         let used = Regex::new(&format!(r"\$\{{{name}\b[^}}]*\}}|\${name}\b")).unwrap();
-        let body = &line[c.get(0).unwrap().end()..];
-        out.extend(tokenize(items).iter().take(MAX_ITEMS).map(|item| used.replace_all(body, regex::NoExpand(item)).into_owned()));
+        let (head, from) = (c.get(0).unwrap().start(), c.get(0).unwrap().end());
+        let body = &line[from..loop_end(&words, from).unwrap_or(line.len())];
+        // Without the variable the body reads the same as in the whole line, which is judged already.
+        if !used.is_match(body) {
+            continue;
+        }
+        let before = carried(line, &shown, &words, head);
+        out.extend(tokenize(items).iter().take(MAX_ITEMS).map(|item| format!("{before}{}", used.replace_all(body, regex::NoExpand(item)))));
     }
     for c in CASE.get_or_init(|| Regex::new(r"(?s)\bcase\b.+?\bin\b(.*?)\besac\b").unwrap()).captures_iter(&shown) {
         let mut at = c.get(1).unwrap().start();
@@ -1616,6 +1736,8 @@ fn bash_bodies(line: &str) -> Vec<String> {
             at += arm.len() + 2;
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|body| seen.insert(body.clone()));
     out
 }
 
@@ -5724,6 +5846,73 @@ mod tests {
             "case a in a) git push;; *) echo no;; esac",
         ] {
             assert_eq!(level(ok), Level::Allow, "{ok}");
+        }
+    }
+
+    fn words(n: usize) -> String {
+        (1..=n).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn ordinary_loops_are_allowed_and_not_warned() {
+        let each = |n: usize| format!("for i in {}; do echo $i; done", words(n));
+        let nested = format!("for a in {0}; do for b in {0}; do for c in {0}; do echo $a$b$c; done; done; done", words(12));
+        for ok in [
+            [each(10), each(10), each(10)].join("; "),
+            [each(3), each(3), each(3), each(3), each(3)].join("\n"),
+            format!("{0}; echo $(date); {0}", each(25)),
+            nested,
+            "for f in a.log \\\nb.log; do cat \"$f\"; done".to_string(),
+        ] {
+            assert_eq!(level(&ok), Level::Allow, "{ok}");
+        }
+    }
+
+    #[test]
+    fn a_loop_over_a_continued_line_is_judged_like_its_one_line_form() {
+        for (split, joined) in [
+            ("for f in a.log \\\nb.log; do rm -f \"$f\"; done", "for f in a.log b.log; do rm -f \"$f\"; done"),
+            ("for d in build \\\r\n/c/Windows; do rm -rf $d; done", "for d in build /c/Windows; do rm -rf $d; done"),
+        ] {
+            assert_eq!(level(split), level(joined), "{split}");
+        }
+    }
+
+    #[test]
+    fn a_delete_in_a_loop_is_denied_wherever_the_loop_stands() {
+        let ten = words(10);
+        for deny in [
+            format!("for i in {ten}; do echo $i; done; for i in {ten}; do echo $i; done; for d in a /c/Windows; do rm -rf $d; done"),
+            "cd /c; for d in Windows; do rm -rf $d; done".to_string(),
+            "cd /c && for d in Windows; do rm -rf $d; done".to_string(),
+            "t=/c; for d in Windows; do rm -rf $t/$d; done".to_string(),
+            "while true; do for d in /c/Windows; do rm -rf $d; done; done".to_string(),
+            "for d in /c/Windows; do if true; then rm -rf $d; fi; done; echo ok; ls".to_string(),
+        ] {
+            assert_eq!(level(&deny), Level::Deny, "{deny}");
+        }
+    }
+
+    #[test]
+    fn a_cd_in_a_subshell_does_not_reach_a_later_loop() {
+        let bare = "for d in Windows; do rm -rf $d; done";
+        for before in ["(cd /c && ls); ", "top=$(cd /c && pwd); "] {
+            assert_eq!(level(&format!("{before}{bare}")), level(bare), "{before}");
+        }
+        assert_eq!(level(&format!("(cd /c; {bare})")), Level::Deny);
+    }
+
+    #[test]
+    fn a_long_loop_is_judged_quickly() {
+        let lines: String = (0..200).map(|i| format!("rm -f out/file{i}.txt\n")).collect();
+        let body: String = (0..100).map(|i| format!("echo $i out/file{i}.txt\n")).collect();
+        for script in [
+            format!("for i in {}; do echo $i; done\n{lines}", words(60)),
+            format!("for i in {}; do\n{body}done", words(60)),
+        ] {
+            let start = std::time::Instant::now();
+            assert_eq!(level(&script), Level::Allow);
+            assert!(start.elapsed().as_secs_f64() < 2.0, "took {:?}", start.elapsed());
         }
     }
 

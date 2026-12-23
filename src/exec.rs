@@ -1189,7 +1189,7 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
     let v = Scan::of(s);
     let code = v.code.as_str();
     let chained = code.contains("&&") || code.contains("||");
-    if posix_compound(code) && !here_string(s) && !segments(code).into_iter().any(|seg| verb_noun(first_word(seg))) {
+    if posix_compound(code) && !here_string(s) && !ps_assignment(code) && !segments(code).into_iter().any(|seg| verb_noun(first_word(seg))) {
         return "bash";
     }
     if powershell_syntax(&v) {
@@ -1246,8 +1246,19 @@ fn posix_compound(code: &str) -> bool {
 fn here_string(s: &str) -> bool {
     ["@'", "@\""].iter().any(|open| {
         s.match_indices(open).any(|(i, _)| {
-            let starts_word = s[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || "(=,;|&{[+".contains(c));
+            let starts_word = s[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || "(=,;|&{[+:".contains(c));
             starts_word && s[i + 2..].trim_start_matches([' ', '\t', '\r']).starts_with('\n')
+        })
+    })
+}
+
+/// A line that starts `$name =`: PowerShell assigns there, Bash would run the value of `$name`.
+fn ps_assignment(code: &str) -> bool {
+    code.lines().any(|line| {
+        line.trim_start().strip_prefix('$').is_some_and(|rest| {
+            let value = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':');
+            let after = value.trim_start();
+            value.len() < rest.len() && after.starts_with('=') && !after.starts_with("==")
         })
     })
 }
@@ -3459,11 +3470,17 @@ mod tests {
             "@'\nit's\nif true; then\n  echo x\nfi\n'@ | Out-File run.sh",
             "@\"\nsay \"hi\nfor i in 1 2; do echo x; done\n\"@ | Set-Content run.sh",
             "# it's\nSet-Content run.sh 'for i in 1 2; do echo x; done'",
+            "sc run.sh -Value:@'\n# don't stop\nfor i in 1 2; do\n  echo ran $i\ndone\n'@",
+            "# don't\n$s = 'for i in 1 2; do echo $i\ndone'",
         ] {
             assert_eq!(pick_shell(line), "powershell", "{line}");
         }
         if resolve::git_bash().is_some() {
-            for line in ["for a in \"$@\"\ndo\n  ssh root@\"$a\" ls\ndone", "for a in x y; do\n  echo \"root@\"\ndone"] {
+            for line in [
+                "for a in \"$@\"\ndo\n  ssh root@\"$a\" ls\ndone",
+                "for a in x y; do\n  echo \"root@\"\ndone",
+                "for a in x y; do\n  [[ $a = b && $c = d ]] && echo y\ndone",
+            ] {
                 assert_eq!(pick_shell(line), "bash", "{line}");
             }
         }
