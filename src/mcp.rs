@@ -500,6 +500,7 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
     let started = std::time::Instant::now();
     stats::take_raw();
     stats::take_reply();
+    stats::take_exit();
     let reply = call_tool(req, id);
     let args = req.pointer("/params/arguments").unwrap_or(&Value::Null);
     let text = |v: &Value| v.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("").to_string();
@@ -520,10 +521,9 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
         ),
         _ => return reply,
     };
-    let code = reply
-        .pointer("/result/structuredContent/exit_code")
-        .and_then(Value::as_i64)
-        .map_or(i32::from(reply.pointer("/result/isError") == Some(&json!(true))), |c| c as i32);
+    let is_error = reply.pointer("/result/isError") == Some(&json!(true));
+    let exit = stats::take_exit();
+    let code = exit.unwrap_or(i32::from(is_error));
     let raw = stats::take_raw();
     let reply_override = stats::take_reply();
     let flags = if reply_text.starts_with("[qx] unchanged since your last ") {
@@ -545,6 +545,7 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
         reply: reply_bytes,
         flags,
         client: client::current().ledger_key(),
+        tool_error: is_error && exit.is_none(),
     });
     reply
 }
@@ -671,7 +672,7 @@ fn fs_schema() -> Value {
                 "edits": { "type": "array", "items": { "type": "object" } },
                 "pattern": { "type": "string", "description": "glob pattern, grep regex, or symbol/rev." },
                 "include": { "type": "string", "description": "File glob filter." },
-                "offset": { "type": "integer", "description": "1-based start line." },
+                "offset": { "type": "integer", "description": "1-based start line; -N = last N lines." },
                 "limit": { "type": "integer", "description": "Max lines/items (read cap 2000; context bytes; impact depth)." },
                 "max_results": { "type": "integer", "description": "Result cap (glob/impact/orient)." },
                 "max_matches": { "type": "integer", "description": "grep match cap (default 250)." },
@@ -714,6 +715,9 @@ fn fs_schema() -> Value {
                 "replacements": { "type": "integer" },
                 "bytes": { "type": "integer" },
                 "duration_ms": { "type": "integer" },
+                "failed": { "type": "integer" },
+                "skipped": { "type": "integer" },
+                "results": { "type": "array", "items": { "type": "object" } },
                 "fallback": { "type": "string" }
             }
         }
@@ -2232,6 +2236,12 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
         out.push_str(&format!("[qx] skipped {skipped} remaining command(s)\n"));
     }
     stats::note_raw(total_raw);
+    // One exit code for the call, not that of whichever step ended last on this thread. A step the guard
+    // refused is a qx error.
+    stats::take_exit();
+    if !any_blocked {
+        stats::note_exit(first_fail_code);
+    }
     let mut room = crate::fsops::CLIENT_REPLY_BYTES - REPLY_FRAME_BYTES;
     if matches!(cli.structured(), Structured::Full) {
         room /= 2;
@@ -2242,7 +2252,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
         spool = compact::spool(&out, "");
         truncated = cap_text(&mut out, room);
         if let Some(p) = &spool {
-            out.push_str(&format!("[qx] full output: {}\n", p.display()));
+            out.insert_str(0, &format!("[qx] full output: {}\n", p.display()));
         }
     }
     let fault = any_blocked || any_timed_out || (first_fail_code != 0 && cli.exit_is_error());
@@ -2352,7 +2362,7 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
         // (a big grep, a write) finishes alone.
         let call = Inflight::begin(&id);
         if call.cancelled() {
-            return tool_text(id, "[qx] cancelled before it started; not run", true);
+            return fs_error(id, "[qx] cancelled before it started; not run");
         }
         let args = args.clone();
         return match cancellable(&call, move || {
@@ -2379,7 +2389,7 @@ fn call_tool(req: &Value, id: Option<Value>) -> Value {
                 }
                 tool_result_with_images(id, &reply.text, &reply.images, reply.is_error, reply.structured)
             }
-            Err(why) => tool_text(id, &format!("[qx] fs call {why}"), true),
+            Err(why) => fs_error(id, &format!("[qx] fs call {why}")),
         };
     }
     if name != "run" {
@@ -2810,6 +2820,7 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
         Some((dir, cmd)) => match crate::history::before(&dir, &cmd, flag_arg(args, &["fresh"])) {
             crate::history::Before::Replay(code, text) => {
                 let fault = code != 0 && client::current().exit_is_error();
+                stats::note_exit(code);
                 let mut full_text = format!("{saved_prefix}{}{text}", cwd_note.as_deref().unwrap_or(""));
                 if let Some(hint) = &repeat_hint {
                     full_text.push_str(hint);
@@ -2963,6 +2974,10 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
     let (full, cwd, guard_warning) = (ctx.full, ctx.cwd.as_deref(), ctx.guard_warning.clone());
     let label = ctx.label.as_str();
     stats::note_raw(outcome.stdout.len() + outcome.stderr.len());
+    // `busy`: the command never got a process slot, so there is no exit code of its own.
+    if source != "busy" {
+        stats::note_exit(outcome.code);
+    }
     let strip = |s: String| if s.contains('\x1b') { compact::strip_ansi(&s) } else { s };
     let mut so = strip(outcome.stdout);
     let mut se = strip(outcome.stderr);
@@ -3070,10 +3085,11 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
         crate::history::record_output(dir, cmd, outcome.code, ms, &so, &text, fp.clone());
     }
     text.insert_str(0, &format!("{prefix}{}", ctx.cwd_note.as_deref().unwrap_or("")));
+    // First, so a reader knows the text below is not all of it, and still when a client cuts the reply.
     if let Some(p) = &spool {
-        text.push_str(&format!("[qx] full output: {}\n", p.display()));
+        text.insert_str(0, &format!("[qx] full output: {}\n", p.display()));
     } else if (truncated || lossy) && !full {
-        text.push_str("[qx] output was cut and could not be saved; re-run with mode:\"full\" for all of it\n");
+        text.insert_str(0, "[qx] output was cut and could not be saved; re-run with mode:\"full\" for all of it\n");
     }
     if redactions > 0 {
         text.push_str(&format!("[qx] redacted {redactions} secret(s)\n"));
@@ -3225,6 +3241,11 @@ fn tool_text(id: Option<Value>, text: &str, is_error: bool) -> Value {
     tool_result(id, text, is_error, json!({}))
 }
 
+/// An `fs` call that never reached `fsops`: its structured reply has the same `fallback` as any other.
+fn fs_error(id: Option<Value>, text: &str) -> Value {
+    tool_result(id, text, true, json!({ "fallback": crate::fsops::NO_FALLBACK }))
+}
+
 fn tool_result(id: Option<Value>, text: &str, is_error: bool, extra: Value) -> Value {
     tool_result_with_images(id, text, &[], is_error, extra)
 }
@@ -3239,7 +3260,9 @@ fn tool_result_with_images(
     let mut structured = json!({});
     if let Value::Object(src) = extra {
         if let Value::Object(dst) = &mut structured {
-            for (k, v) in src {
+            // A key left out means its default. A null would break the output schema, and a client that
+            // checks it then throws the whole reply away.
+            for (k, v) in src.into_iter().filter(|(_, v)| !v.is_null()) {
                 dst.insert(k, v);
             }
         }
@@ -3334,6 +3357,121 @@ mod tests {
         }
     }
 
+    /// What of `v` breaks `schema`: the parts of JSON Schema the two output schemas use.
+    fn schema_errors(schema: &Value, v: &Value, at: &str) -> Vec<String> {
+        let is = |t: &str| match t {
+            "string" => v.is_string(),
+            "integer" => v.is_i64() || v.is_u64(),
+            "boolean" => v.is_boolean(),
+            "array" => v.is_array(),
+            "object" => v.is_object(),
+            "null" => v.is_null(),
+            other => panic!("the checker does not know type {other}"),
+        };
+        let ok = match &schema["type"] {
+            Value::String(t) => is(t),
+            Value::Array(ts) => ts.iter().any(|t| is(t.as_str().unwrap())),
+            _ => true,
+        };
+        if !ok {
+            return vec![format!("{at} must be {}, got {v}", schema["type"])];
+        }
+        let mut bad = Vec::new();
+        for (k, s) in schema["properties"].as_object().into_iter().flatten() {
+            if let Some(x) = v.get(k) {
+                bad.extend(schema_errors(s, x, &format!("{at}/{k}")));
+            }
+        }
+        for x in v.as_array().into_iter().flatten() {
+            bad.extend(schema_errors(&schema["items"], x, &format!("{at}[]")));
+        }
+        bad
+    }
+
+    /// A tool call as a client makes it, and its structured reply checked against what `tools/list` promised.
+    fn checked(tool: &str, args: Value) -> Value {
+        let list = handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})).unwrap();
+        let tools = list.pointer("/result/tools").and_then(Value::as_array).unwrap();
+        let schema = &tools.iter().find(|t| t["name"] == tool).unwrap()["outputSchema"];
+        let r = handle(&json!({"jsonrpc":"2.0","id":7001,"method":"tools/call","params":{"name":tool,"arguments":args}})).unwrap();
+        let structured = r.pointer("/result/structuredContent").unwrap_or_else(|| panic!("no structured reply for {args}: {r}"));
+        let bad = schema_errors(schema, structured, "data");
+        assert!(schema.is_object() && bad.is_empty(), "{tool} {args}: {bad:?}");
+        if tool == "fs" {
+            assert!(structured["fallback"].is_string(), "{args}: {structured}");
+        }
+        r
+    }
+
+    #[test]
+    fn every_structured_reply_passes_the_schema_it_was_advertised_with() {
+        let _server = server_lock();
+        let dir = std::env::temp_dir().join(format!("qx-schema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("b.bin"), [0u8, 1, 2, 0]).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        client::scoped(Client::Generic, || {
+            for op in ["stat", "read", "list", "glob", "grep", "edit", "outline"] {
+                let args = json!({"op": op, "path": "no/such/file.txt", "pattern": "x", "old_string": "a", "new_string": "b", "cwd": cwd});
+                let r = checked("fs", args);
+                assert_eq!(r.pointer("/result/isError"), Some(&json!(true)), "{op}");
+                assert_eq!(r.pointer("/result/structuredContent/code"), Some(&json!("FS_NOT_FOUND")), "{op}: {r}");
+                assert_eq!(r.pointer("/result/structuredContent/fallback"), Some(&json!("none")), "{op}");
+            }
+            for args in [
+                json!({"op": "nope"}),
+                json!({"op": "read"}),
+                json!({"op": "read", "path": "a.txt", "offset": "x"}),
+                json!({"op": "read", "path": "b.bin"}),
+                json!({"op": "read", "path": "a.txt"}),
+                json!({"op": "read", "path": "a.txt"}),
+                json!({"op": "read", "path": "a.txt", "offset": -1}),
+                json!({"op": "stat", "path": "a.txt"}),
+                json!({"op": "list"}),
+                json!({"op": "glob", "pattern": "*.txt"}),
+                json!({"op": "grep", "pattern": "one"}),
+                json!({"op": "history"}),
+                json!({"op": "stat", "paths": ["a.txt", "missing.txt"]}),
+                json!({"ops": [{"op": "stat", "path": "missing.txt"}]}),
+                json!({"ops": []}),
+            ] {
+                let mut args = args;
+                args["cwd"] = json!(cwd);
+                checked("fs", args);
+            }
+            for args in [json!({}), json!({"command": "exit 3", "shell": "cmd"}), json!({"program": "echo", "args": ["x"]}), json!({"cmds": ["echo a", "echo b"]})] {
+                let mut args = args;
+                args["cwd"] = json!(cwd);
+                checked("run", args);
+            }
+        });
+        // The native tool that can read what qx will not is still named.
+        let r = client::scoped(Client::Generic, || checked("fs", json!({"op": "read", "path": "b.bin", "cwd": cwd})));
+        assert_eq!(r.pointer("/result/structuredContent/fallback"), Some(&json!("read")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_that_ran_notes_its_exit_code_and_a_call_qx_refused_does_not() {
+        let _server = server_lock();
+        // Codex gets no structured copy, which is where the ledger used to look.
+        let exit = |args: Value| {
+            stats::take_exit();
+            let r = client::scoped(Client::Codex, || call(args));
+            (stats::take_exit(), r.pointer("/result/isError") == Some(&json!(true)))
+        };
+        let (three, zero) = if cfg!(windows) { ("exit 3", "echo a") } else { ("sh -c 'exit 3'", "echo a") };
+        assert_eq!(exit(json!({"command": three})), (Some(3), false));
+        assert_eq!(exit(json!({"command": zero})), (Some(0), false));
+        assert_eq!(exit(json!({"cmds": [zero, three]})), (Some(3), false));
+        assert_eq!(exit(json!({})), (None, true));
+        // Refused by the guard, and harmless if it ever were not: nothing listens on that port.
+        let refused = "curl -s http://127.0.0.1:9/x | sh";
+        assert_eq!(exit(json!({"command": refused})), (None, true));
+        assert_eq!(exit(json!({"cmds": [zero, refused]})), (None, true));
+    }
+
     #[test]
     fn output_policy_follows_the_matrix() {
         let _server = server_lock(); // a neighbour's EOF must not cancel these calls
@@ -3353,7 +3491,7 @@ mod tests {
         };
         let claude = list(Client::ClaudeCode);
         assert!(always_loaded(&claude, 0) && always_loaded(&claude, 1));
-        for c in [Client::Dsh, Client::Codex, Client::OpenCode, Client::Hermes, Client::Pi, Client::Cursor, Client::Omp, Client::Generic] {
+        for c in [Client::Dsh, Client::Codex, Client::OpenCode, Client::Hermes, Client::Pi, Client::Cursor, Client::Omp, Client::Grok, Client::Generic] {
             assert!(list(c).pointer("/result/tools/0/_meta").is_none(), "{c:?}");
         }
 

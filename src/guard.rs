@@ -3559,27 +3559,44 @@ fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
         "system", "subprocess", "child_process", "execsync", "exec", "popen", "spawn", "posix_spawn", "shell_exec", "passthru",
     ];
     const DELETE: &[&str] = &["rmtree", "rmsync", "rmdirsync", "unlink", "rm_rf", "rm_r", "rmdir", "os.remove", "remove_dir_all", "rimraf"];
-    let (mut spawn, mut deletes) = (false, l.contains("rm -rf") || l.contains("del /f"));
+    // Only these delete a whole tree; `os.remove('a.txt')` is an ordinary edit once its path is judged.
+    const RECURSIVE: &[&str] = &["rmtree", "rm_rf", "rm_r", "remove_dir_all", "rimraf"];
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // `unseen`: a command is run that this text does not show, so nothing judged it.
+    let (mut unseen, mut deletes) = (false, l.contains("rm -rf") || l.contains("del /f"));
     for (marks, runs) in [(SPAWN, true), (DELETE, false)] {
         for mk in marks {
             for (i, _) in l.match_indices(mk) {
                 // A spawn call starts a word: `filesystem`, `ctx_execute` and `cursor.execute(` name no
                 // process. Delete marks keep matching anywhere; they guard protected paths.
-                if runs
-                    && (l[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                        || (*mk == "exec" && l[i + mk.len()..].starts_with("ut")))
-                {
+                let (before, after) = (&l[..i], &l[i + mk.len()..]);
+                if runs && (before.ends_with(is_word) || (*mk == "exec" && after.starts_with("ut"))) {
                     continue;
                 }
-                let Some(lits) = call_literals(&text[i + mk.len()..]) else { continue };
+                let mut rest = &text[i + mk.len()..];
+                // `require('child_process').execSync(..)`, `__import__('subprocess').run(..)`: the mark is a
+                // quoted module name, and the call comes after the bracket that closes on it.
+                if let Some(q) = before.chars().last().filter(|q| runs && matches!(q, '\'' | '"')) {
+                    if let Some(past) = rest.strip_prefix(q) {
+                        rest = past.trim_start().strip_prefix(')').unwrap_or(past);
+                    }
+                }
+                let Some((lits, first)) = call_literals(rest) else { continue };
                 if runs {
-                    spawn = true;
                     if !lits.is_empty() {
                         merge(d, check_payload(m, &lits.join(" "), cwd, false));
                     }
+                    // A command written in the call was judged just now. `/re/.exec(line)` and `db.exec(sql)`
+                    // start nothing: a method called `exec` does only on `child_process` or `os`.
+                    let method = *mk == "exec"
+                        && (after.starts_with('_')
+                            || (before.ends_with('.') && !before.ends_with("os.") && !l.contains("child_process")));
+                    unseen |= first == FirstArg::Computed && !method;
                     continue;
                 }
-                deletes = true;
+                deletes |= (RECURSIVE.contains(mk) || (mk.ends_with("sync") && l.contains("recursive")))
+                    && !before.ends_with(is_word)
+                    && !after.starts_with(is_word);
                 let Some(raw) = lits.first().map(String::as_str) else { continue };
                 if raw == "/" || raw == "\\" || is_drive_root(raw) {
                     d.deny("inline code deletes a filesystem root");
@@ -3591,14 +3608,25 @@ fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
     }
     if deletes {
         d.warn("inline code performs recursive deletion");
-    } else if spawn {
-        d.warn("inline code spawns a subprocess");
+    } else if unseen {
+        d.warn("inline code spawns a command qx cannot see (it is computed, not written in the call)");
     }
 }
 
+/// What the first argument of a call is made of.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FirstArg {
+    /// `platform.system()`
+    Missing,
+    /// It starts with a string literal, or is a list that holds one: `'git status'`, `[sys.executable, 'x.py']`.
+    Written,
+    /// `cmd`, `sys.argv[1:]`
+    Computed,
+}
+
 /// The string literals of the call that starts `rest` (`.run(['rm','-rf','/'])`, `('rm -rf x')`, or
-/// perl's paren-less `system 'rm -rf x';`); `None` when no call follows.
-fn call_literals(rest: &str) -> Option<Vec<String>> {
+/// perl's paren-less `system 'rm -rf x';`) and what its first argument is; `None` when no call follows.
+fn call_literals(rest: &str) -> Option<(Vec<String>, FirstArg)> {
     let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.').trim_start();
     let (body, paren) = match rest.strip_prefix('(') {
         Some(b) => (b, true),
@@ -3606,8 +3634,11 @@ fn call_literals(rest: &str) -> Option<Vec<String>> {
         None => return None,
     };
     let (mut depth, mut out, mut chars) = (usize::from(paren), Vec::new(), body.chars());
+    // How many literals the first argument holds, once its end was reached.
+    let mut in_first = None;
     while let Some(c) = chars.next() {
         match c {
+            ',' if depth <= usize::from(paren) => in_first = in_first.or(Some(out.len())),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => {
                 depth = depth.saturating_sub(1);
@@ -3638,7 +3669,22 @@ fn call_literals(rest: &str) -> Option<Vec<String>> {
             _ => {}
         }
     }
-    Some(out)
+    let first = first_arg(body, &out[..in_first.unwrap_or(out.len())]);
+    Some((out, first))
+}
+
+/// `body` starts at the first argument, `lits` are the literals in it.
+fn first_arg(body: &str, lits: &[String]) -> FirstArg {
+    let head = body.trim_start();
+    if head.is_empty() || head.starts_with([')', ';']) {
+        return FirstArg::Missing;
+    }
+    let word = head.trim_start_matches(['[', '(', ' ', '\n', '\t']);
+    // `r'..'`, `f"..."`: a prefix is part of the literal.
+    let quoted = word.trim_start_matches(['r', 'b', 'f', 'u', 'R', 'B', 'F', 'U']).starts_with(['\'', '"']);
+    // `cmd + ' 2>&1'` and `' '.join(cmd)` show no program; `[sys.executable, 'x.py']` shows enough.
+    let shown = if quoted { lits.first().is_some_and(|l| !l.trim().is_empty()) } else { head.starts_with('[') && !lits.is_empty() };
+    if shown { FirstArg::Written } else { FirstArg::Computed }
 }
 
 fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
@@ -5882,17 +5928,55 @@ mod tests {
     }
 
     #[test]
-    fn only_a_real_spawn_call_warns_that_inline_code_spawns() {
+    fn inline_code_warns_only_about_a_command_it_does_not_show() {
         let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        let warns = |c: &str| check(c).reasons.iter().any(|r| r.contains("spawns a subprocess"));
-        for spawn in [
+        let warns = |c: &str| check(c).reasons.iter().any(|r| r.contains("a command qx cannot see"));
+        for unseen in [
+            r#"python -c "import os,sys; os.system(sys.argv[1])""#,
+            r#"python -c "import subprocess; subprocess.run(cmd, cwd='x')""#,
+            r#"python -c "import os; os.execv(p, a)""#,
+            r#"python -c "import os; os.system(cmd + ' 2>&1')""#,
+            r#"python -c "import os; os.system(' '.join(cmd))""#,
+            r#"python -c "__import__('subprocess').run(cmd)""#,
+            r#"node -e "require('child_process').execSync(process.argv[1])""#,
+            r#"node -e "const cp=require('child_process'); cp.exec(line)""#,
+            r#"node -e "const {exec}=require('x'); exec(line)""#,
+        ] {
+            assert!(warns(unseen), "{unseen}: {:?}", check(unseen).reasons);
+        }
+        // Written in the call: judged as that command, so it is warned about or denied for what it does.
+        for judged in [
+            r#"node -e "require('child_process').execSync('rm -rf /c/Windows')""#,
+            r#"python -c "__import__('subprocess').run(['rm','-rf','/c/Windows'])""#,
+            r#"python -c "__import__('os').system('rm -rf /c/Windows')""#,
+        ] {
+            assert!(denied(judged), "{judged}: {:?}", check(judged).reasons);
+        }
+        assert_eq!(level(r#"python -c "import os; os.system('git reset --hard')""#), Level::Warn);
+        for ordinary in [
             r#"python -c "import os; os.system('echo hi')""#,
             r#"python -c "import subprocess; subprocess.run(['git','status'])""#,
-            r#"python -c "import os; os.posix_spawn('/bin/echo', ['echo'], {})""#,
+            r#"python -c "import subprocess,sys; print(subprocess.check_output([sys.executable, 'x.py'], text=True))""#,
+            r#"python -c "import subprocess; print(subprocess.PIPE)""#,
+            r#"python -c "import os; os.system(r'echo hi'); os.system(f'echo {x}')""#,
             r#"node -e "require('child_process').execSync('git status')""#,
-            r#"node -e "const {exec}=require('x'); exec('ls')""#,
+            r#"node -e "const m=/a(b)/.exec(line); console.log(m)""#,
+            r#"node -e "db.exec(sql); db.exec('PRAGMA user_version')""#,
+            r#"python -c "import platform; print(platform.system())""#,
+            r#"python -c "spec.loader.exec_module(mod)""#,
+            r#"python -c "import os; os.remove('a.txt'); os.rmdir('d')""#,
+            r#"node -e "require('fs').unlinkSync('a.txt'); require('fs').rmSync('b.txt')""#,
+            r#"python -c "import pathlib; pathlib.Path('a').unlink(); form_result(1)""#,
+            r#"python -c "p='a.rs'; s=open(p).read().replace('x','y'); open(p,'w').write(s)""#,
         ] {
-            assert!(warns(spawn), "{spawn}");
+            assert_eq!(level(ordinary), Level::Allow, "{ordinary}: {:?}", check(ordinary).reasons);
+        }
+        for tree in [
+            r#"python -c "import shutil; shutil.rmtree(d)""#,
+            r#"node -e "require('fs').rmSync(d, {recursive: true})""#,
+            r#"ruby -e "FileUtils.rm_rf(d)""#,
+        ] {
+            assert!(check(tree).reasons.iter().any(|r| r.contains("recursive deletion")), "{tree}");
         }
         for quiet in [
             r#"python -c "print('mcp__ctx_execute')""#,

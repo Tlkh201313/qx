@@ -60,6 +60,7 @@ to see what would change first.
 | pi | `qx setup pi` | Uses a small bridge extension. |
 | Cursor | `qx setup cursor` | Adds qx to `~\.cursor\mcp.json`. Cursor has no command hook, so its own terminal tool is not redirected: the agent uses qx because of the server instructions. |
 | oh-my-pi (omp) | `qx setup omp` | Adds qx to `~\.omp\agent\mcp.json` (or `PI_CODING_AGENT_DIR`) with a 10-minute timeout; this entry wins over the one omp imports from `~\.claude.json`. Tools show as `mcp__qx_run` and `mcp__qx_fs`. |
+| Grok Build | `qx setup grok` | Adds qx to `~\.grok\config.toml` (or `GROK_HOME`). |
 | Anything that speaks MCP | add `qx mcp` as a stdio server | [Details](#mcp-setup) |
 
 ## Use it from the command line too
@@ -275,7 +276,7 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    Over budget, runs of 8+ lines that differ only in digits (progress counters)
    keep their first and last line plus a count; error lines are never collapsed.
    **Nothing cut is gone for good:** when output is truncated, the full redacted
-   text is saved to `%TEMP%\qx-spool\` (newest 40 kept) and the reply ends with
+   text is saved to `%TEMP%\qx-spool\` (newest 40 kept) and the reply starts with
    `[qx] full output: <path>` (also `full_output` in the structured fields; the
    CLI prints it on stderr), so the agent can grep it instead of re-running the
    command. Noise-only digests (`git status`, grouped path lists) are not spooled.
@@ -339,7 +340,9 @@ prompts, or use `QX_GUARD=strict`, which turns every warning into a block.
 
 **Warn + audit** (still runs): `git reset --hard`, `git clean -f`, branch
 deletion, wildcard deletion, `find -delete` / `-exec rm`, deleting outside the
-workspace, package publish, inline code that spawns or deletes.
+workspace, package publish, inline code that deletes a whole tree or runs a command it computes
+(`subprocess.run(cmd)`). A command written out in the call (`subprocess.run(['git', 'status'])`) is
+judged as that command instead.
 
 **Shell wrappers are inspected recursively** - the payload of `cmd /c`,
 `powershell -Command`, and `bash -c` is analyzed as if typed directly, with the
@@ -432,6 +435,10 @@ $env:QX_STATS = 1; qx <cmd>             # record savings (captured runs)
 qx gain                                 # savings report
 qx gain --by client                     # the same, one row per agent CLI
 ```
+
+`qx gain` counts two kinds of non-zero apart. *qx errors* are calls qx refused or could not do (bad
+arguments, a missing file, the guard); *exit codes* are commands that ran and exited non-zero, which is
+their own result. `--json` has them as `tool_errors` and `nonzero_exits` (`failed` is the sum).
 
 `qx gain` leaves qx's own benchmark traffic out of its totals and its `--line` summary. Every
 ledger row names the client that made the call when qx knows it (`claude-code`, `codex`, `omp`, `pi`,
@@ -551,6 +558,14 @@ Codex the text view alone. The block is edited line by line, so comments and
 every other table in the file survive; a flow-style `mcp_servers = { … }` table,
 or an inline `env = { … }` in the qx table, is refused with a paste-ready block
 instead (`--remove` still works on it).
+
+### Grok Build
+
+`qx setup grok` writes `[mcp_servers.qx]` into `~\.grok\config.toml` (or `%GROK_HOME%\config.toml`)
+with the same line editor as Codex, and `QX_CLIENT = "grok"` in its env table. That variable matters:
+Grok's agent daemon gives the MCP client name `Cursor`, so without it its calls are filed as `unknown`.
+No timeouts are written, Grok's own are long enough. Grok itself cuts an MCP reply at 20,000 bytes;
+`[mcp] max_output_bytes` in the same file raises that.
 
 ### OpenCode
 
@@ -736,6 +751,8 @@ qx writes its messages for the client it is talking to. Detection order is
 | OpenCode | `opencode` | `shell`, `read`, `write` | text + `structuredContent` |
 | Hermes | `QX_CLIENT=hermes` (it reports the SDK default `mcp`) | `terminal`, `read_file`, `write_file`, `patch` | text + metadata, without a second copy of `stdout` |
 | pi | `pi` | `bash`, `read`, `write` | text + `structuredContent` |
+| Cursor | `cursor-vscode`, `QX_CLIENT=cursor` | `run_terminal_cmd`, `read_file`, `edit_file` | text only |
+| Grok Build | `QX_CLIENT=grok`, a name starting with `grok` | `Shell`, `Read`, `Write`, `StrReplace` | text only |
 | generic | anything else | `shell`, `read`, `write` | text + `structuredContent` |
 
 The server instructions name the tools with that client's ids (`mcp__qx__run`, or

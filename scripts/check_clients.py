@@ -39,6 +39,7 @@ def env_path(key: str, default: Path) -> Path:
 DSH_HOME = env_path("DSH_HOME", HOME / ".dsh")
 HERMES_HOME = env_path("HERMES_HOME", LOCAL / "hermes")
 CODEX_HOME = env_path("CODEX_HOME", HOME / ".codex")
+GROK_HOME = env_path("GROK_HOME", HOME / ".grok")
 CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR")
 OMP_DIR = env_path("PI_CODING_AGENT_DIR", HOME / (os.environ.get("PI_CONFIG_DIR") or ".omp") / "agent")
 
@@ -51,7 +52,8 @@ RUN_ID = {
     "pi": r"mcp__qx__run",
     "opencode": r"(?<![\w])qx_run",
     "omp": r"mcp__qx_run",
-    "cursor": r"user-qx",
+    "cursor": r"CallMcpTool.*user-qx",
+    "grok": r"CallDynamicTool.*qx__run",
     "antigravity": r"(?<!the )qx `run`(?! tool)",
 }
 
@@ -160,8 +162,8 @@ def mcp_json(path: Path, client: str, *keys: str) -> Spawn:
     return Spawn(cmd, [str(a) for a in args], {k: str(v) for k, v in env.items()}, where, client)
 
 
-def codex() -> Spawn:
-    path = CODEX_HOME / "config.toml"
+def toml_entry(home: Path, client: str) -> Spawn:
+    path = home / "config.toml"
     try:
         with path.open("rb") as f:
             data = tomllib.load(f)
@@ -176,7 +178,7 @@ def codex() -> Spawn:
     if entry.get("enabled") is False:
         raise Fail(f"{where}: qx entry is disabled")
     return Spawn(
-        entry["command"], [str(a) for a in entry.get("args", [])], {k: str(v) for k, v in (entry.get("env") or {}).items()}, where, "codex"
+        entry["command"], [str(a) for a in entry.get("args", [])], {k: str(v) for k, v in (entry.get("env") or {}).items()}, where, client
     )
 
 
@@ -291,7 +293,8 @@ def pi_extension() -> Spawn:
 CLIENTS = {
     "dsh": dsh,
     "claude-code": lambda: mcp_json(Path(CLAUDE_DIR or HOME) / ".claude.json", "claude-code", "mcpServers", "qx"),
-    "codex": codex,
+    "codex": lambda: toml_entry(CODEX_HOME, "codex"),
+    "grok": lambda: toml_entry(GROK_HOME, "grok"),
     "opencode": None,  # resolved below: which file holds qx
     "hermes": hermes,
     "pi": pi_extension,

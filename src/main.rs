@@ -469,6 +469,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
                         reply: text.len(),
                         flags: "replay",
                         client: ledger_client(),
+                        tool_error: false,
                     });
                     return code;
                 }
@@ -773,6 +774,7 @@ fn record_stat(label: &str, ms: u64, code: i32, bytes_in: usize, bytes_out: usiz
         reply: bytes_out,
         flags: "",
         client: ledger_client(),
+        tool_error: false,
     });
 }
 
@@ -825,8 +827,13 @@ fn parse_gain(rest: &[String]) -> Option<(u64, stats::Format, bool)> {
 /// `qx gain [--since 7d] [--line|--json] [--all] [--by client]`: what the ledger holds, per tool and
 /// command; `--line` is the one-line summary for agent-CLI widgets, `--json` the same figures as an object.
 fn gain(rest: &[String]) -> i32 {
+    const USAGE: &str = "usage: qx gain [--since 7d|12h|30m] [--line|--json] [--all] [--by client]";
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("{USAGE}");
+        return 0;
+    }
     let Some((since, fmt, all)) = parse_gain(rest) else {
-        eprintln!("usage: qx gain [--since 7d|12h|30m] [--line|--json] [--all] [--by client]");
+        eprintln!("{USAGE}");
         return 2;
     };
     stats::report(since, fmt, all)

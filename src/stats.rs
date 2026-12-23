@@ -27,9 +27,13 @@ pub struct Entry {
     pub flags: &'static str,
     /// The client behind the call, from `Client::ledger_key`; `None` when qx cannot tell.
     pub client: Option<&'static str>,
+    /// qx refused the call or could not do it (bad arguments, a missing file, the guard). `code` is then qx's
+    /// own; otherwise it is what the command exited with, which says nothing about qx.
+    pub tool_error: bool,
 }
 
 thread_local! {
+    static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
     static RAW: Cell<usize> = const { Cell::new(0) };
     static REPLY: Cell<usize> = const { Cell::new(0) };
 }
@@ -42,6 +46,17 @@ pub fn note_raw(n: usize) {
 /// Take the byte count noted since the last call on this thread.
 pub fn take_raw() -> usize {
     RAW.with(|r| r.replace(0))
+}
+
+/// The exit code of the command this call ran. A call that notes none ran no command. The reply itself is no
+/// place to look for it: most clients get no structured copy.
+pub fn note_exit(code: i32) {
+    EXIT.with(|e| e.set(Some(code)));
+}
+
+/// Take the exit code noted since the last call on this thread.
+pub fn take_exit() -> Option<i32> {
+    EXIT.with(|e| e.take())
 }
 
 /// Override the reply byte count recorded in the ledger (e.g. estimated vision token bytes for images).
@@ -276,6 +291,9 @@ fn line(e: &Entry) -> String {
     if let Some(c) = e.client {
         v["c"] = serde_json::json!(c);
     }
+    if e.tool_error {
+        v["err"] = serde_json::json!(true);
+    }
     format!("{v}\n")
 }
 
@@ -324,6 +342,7 @@ struct Row {
     reply: u64,
     unchanged: bool,
     client: Option<String>,
+    tool_error: bool,
 }
 
 impl Row {
@@ -333,6 +352,8 @@ impl Row {
         let s = |k: &str, d: &str| v[k].as_str().unwrap_or(d).to_string();
         let (tool, cmd) = (s("tool", "cli"), s("cmd", "?"));
         let reply = n("out");
+        // Rows from before `err` was written: an `fs` call runs no command, so its code is always qx's.
+        let tool_error = v["err"] == true || (tool == "fs" && v["code"].as_i64().unwrap_or(0) != 0);
         Some(Row {
             ts: n("ts"),
             // A `run` row names a program; one called `refs` or `context` is no workspace scan.
@@ -344,6 +365,7 @@ impl Row {
             reply,
             unchanged: v["flags"] == "unchanged",
             client: v["c"].as_str().map(str::to_string),
+            tool_error,
         })
     }
 
@@ -358,7 +380,9 @@ impl Row {
 #[derive(Default, Clone, PartialEq, Debug)]
 struct Totals {
     calls: u64,
+    /// Every non-zero row: `tool_errors` plus the commands that exited non-zero.
     failed: u64,
+    tool_errors: u64,
     raw_bytes: u64,
     reply_bytes: u64,
     cmd_raw_bytes: u64,
@@ -370,6 +394,7 @@ impl Totals {
     fn add(&mut self, r: &Row) {
         self.calls += 1;
         self.failed += u64::from(r.code != 0);
+        self.tool_errors += u64::from(r.code != 0 && r.tool_error);
         self.raw_bytes += r.raw;
         self.reply_bytes += r.reply;
         if r.tool == "run" || r.tool == "cli" {
@@ -382,6 +407,7 @@ impl Totals {
     fn merge(&mut self, o: &Totals) {
         self.calls += o.calls;
         self.failed += o.failed;
+        self.tool_errors += o.tool_errors;
         self.raw_bytes += o.raw_bytes;
         self.reply_bytes += o.reply_bytes;
         self.cmd_raw_bytes += o.cmd_raw_bytes;
@@ -389,9 +415,14 @@ impl Totals {
         self.stub_reads += o.stub_reads;
     }
 
+    /// Commands that ran and exited non-zero: a failing test, a `grep` with no match.
+    fn nonzero_exits(&self) -> u64 {
+        self.failed.saturating_sub(self.tool_errors)
+    }
+
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "calls": self.calls, "failed": self.failed, "raw_bytes": self.raw_bytes, "reply_bytes": self.reply_bytes,
+            "calls": self.calls, "failed": self.failed, "tool_errors": self.tool_errors, "nonzero_exits": self.nonzero_exits(), "raw_bytes": self.raw_bytes, "reply_bytes": self.reply_bytes,
             "cmd_raw_bytes": self.cmd_raw_bytes, "cmd_reply_bytes": self.cmd_reply_bytes, "stub_reads": self.stub_reads,
         })
     }
@@ -401,6 +432,7 @@ impl Totals {
         Some(Totals {
             calls: n("calls")?,
             failed: n("failed")?,
+            tool_errors: n("tool_errors").unwrap_or(0),
             raw_bytes: n("raw_bytes")?,
             reply_bytes: n("reply_bytes")?,
             cmd_raw_bytes: n("cmd_raw_bytes")?,
@@ -507,7 +539,15 @@ fn read_totals(ledger: &std::path::Path) -> Option<Split> {
     if v["v"] != TOTALS_V {
         return None;
     }
-    Split::from_json(&v)
+    let mut t = Split::from_json(&v)?;
+    // A sidecar an older qx wrote has no `tool_errors`. The rows still in the ledger supply them; rebuilding
+    // the whole sidecar instead would lose the all-time figures of the rows rotated away.
+    if v["tool_errors"].is_null() {
+        let kept = scan(&std::fs::read_to_string(ledger).unwrap_or_default(), 0, true).t;
+        t.agents.tool_errors = kept.agents.tool_errors.min(t.agents.failed);
+        t.bench.tool_errors = kept.bench.tool_errors.min(t.bench.failed);
+    }
+    Some(t)
 }
 
 /// Write the sidecar through a temp file and a rename, so a reader never sees half of it. Errors are
@@ -646,10 +686,13 @@ pub fn report(since_secs: u64, fmt: Format, all: bool) -> i32 {
         print!("{}", format_clients(&clients));
         return 0;
     }
-    let Totals { calls, failed, raw_bytes: raw, reply_bytes: reply, stub_reads: unchanged, .. } = t.shown(all);
+    let shown = t.shown(all);
+    let Totals { calls, tool_errors, raw_bytes: raw, reply_bytes: reply, stub_reads: unchanged, .. } = shown;
     let total_ms: u64 = groups.values().map(|g| g.ms.iter().sum::<u64>()).sum();
     println!("qx gain{window}");
-    println!("  calls      : {calls} ({failed} non-zero)");
+    println!("  calls      : {calls}");
+    println!("  qx errors  : {tool_errors} (qx refused the call or could not do it)");
+    println!("  exit codes : {} commands exited non-zero (their own result, not a qx error)", shown.nonzero_exits());
     println!("  exec time  : {:.1}s", total_ms as f64 / 1000.0);
     println!("  output     : {} KiB -> {} KiB ({}% saved)", raw / 1024, reply / 1024, ((raw.saturating_sub(reply)) * 100).checked_div(raw).unwrap_or(0));
     if unchanged > 0 {
@@ -731,7 +774,7 @@ mod tests {
 
     #[test]
     fn a_line_carries_sizes_and_timings_but_nothing_else() {
-        let l = line(&Entry { tool: "run", key: "git".into(), ms: 12, code: 0, raw: 900, reply: 80, flags: "", client: None });
+        let l = line(&Entry { tool: "run", key: "git".into(), ms: 12, code: 0, raw: 900, reply: 80, flags: "", client: None, tool_error: false });
         let v: serde_json::Value = serde_json::from_str(l.trim()).unwrap();
         assert_eq!(v["tool"], "run");
         assert_eq!(v["cmd"], "git");
@@ -883,7 +926,7 @@ mod tests {
     #[test]
     fn a_line_names_the_client_only_when_it_is_known() {
         let row = |client| {
-            let e = Entry { tool: "run", key: "git".into(), ms: 1, code: 0, raw: 9, reply: 3, flags: "", client };
+            let e = Entry { tool: "run", key: "git".into(), ms: 1, code: 0, raw: 9, reply: 3, flags: "", client, tool_error: false };
             serde_json::from_str::<serde_json::Value>(line(&e).trim()).unwrap()
         };
         assert_eq!(row(Some("bench"))["c"], "bench");
@@ -945,6 +988,35 @@ mod tests {
         append(&p, client_row(Some("bench"), "run", 5, 5).as_bytes());
         let t = read_totals(&p).unwrap();
         assert_eq!((t.agents.calls, t.bench.calls), (5, 3));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_qx_error_and_a_commands_exit_code_are_counted_apart() {
+        let row = |tool, code, tool_error| line(&Entry { tool, key: "x".into(), ms: 1, code, raw: 1, reply: 1, flags: "", client: None, tool_error });
+        // The last row is an old one: an `fs` failure with no `err`.
+        let data = row("run", 0, false) + &row("run", 1, false) + &row("cli", 101, false) + &row("run", 1, true) + &row("fs", 1, true)
+            + "{\"ts\":1,\"tool\":\"fs\",\"cmd\":\"read\",\"ms\":1,\"code\":1,\"in\":1,\"out\":1}\n";
+        let t = totals(&data, 0);
+        assert_eq!((t.calls, t.failed, t.tool_errors, t.nonzero_exits()), (6, 5, 3, 2));
+        let v: serde_json::Value = serde_json::from_str(&format_json(&t, 0)).unwrap();
+        assert_eq!((v["tool_errors"].as_u64(), v["nonzero_exits"].as_u64(), v["failed"].as_u64()), (Some(3), Some(2), Some(5)));
+    }
+
+    #[test]
+    fn a_sidecar_without_qx_errors_keeps_its_totals_and_gets_them_from_the_ledger() {
+        let p = temp_ledger("errors");
+        std::fs::write(&p, client_row(None, "fs", 5, 5).replace("\"code\":0", "\"code\":1")).unwrap();
+        append(&p, client_row(None, "run", 5, 5).as_bytes());
+        // What an older qx leaves behind, with calls the ledger no longer holds.
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar(&p)).unwrap()).unwrap();
+        v["calls"] = 999.into();
+        v["failed"] = 40.into();
+        v.as_object_mut().unwrap().remove("tool_errors");
+        std::fs::write(sidecar(&p), v.to_string()).unwrap();
+        append(&p, client_row(None, "run", 5, 5).as_bytes());
+        let t = read_totals(&p).unwrap().agents;
+        assert_eq!((t.calls, t.failed, t.tool_errors), (1000, 40, 1));
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

@@ -64,7 +64,7 @@ fn find_within(cwd: &Path, missing: &str, max: usize, home: Option<&Path>, cap: 
 
 /// `\\?\C:\dir` as `C:\dir`: the form that compares with a path typed by hand. The cwd of `fs` and the paths
 /// of the workspace index come this way.
-fn plain(p: &Path) -> &Path {
+pub(crate) fn plain(p: &Path) -> &Path {
     match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => Path::new(rest),
         _ => p,

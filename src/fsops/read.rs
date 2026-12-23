@@ -127,7 +127,7 @@ pub(super) fn check_result_mem(op: &str, root: &Root, args: &Value, reply: &mut 
                 let secs = now.duration_since(prev.at).as_secs();
                 let age = if secs < 90 { format!("{secs}s") } else { format!("{}m", secs / 60) };
                 reply.text = format!(
-                    "[qx] unchanged since your last {op} ({age} ago, {len}B); fresh=true shows it again"
+                    "[qx] unchanged since your last {op} ({age} ago, {len}B): the text you already have is still current; fresh=true sends it again"
                 );
                 // Replace full structured payload (e.g. `context`'s `text` or symbol arrays) so
                 // `Structured::Full` clients get the same token savings.
@@ -145,6 +145,11 @@ pub(super) fn check_result_mem(op: &str, root: &Root, args: &Value, reply: &mut 
                 return;
             }
         }
+    }
+    // A reply longer than the room left is cut on its way out: the client never gets all of it.
+    if len > ROOM.get() {
+        map.remove(&key);
+        return;
     }
     if map.len() >= RESULT_MEM_MAX && !map.contains_key(&key) {
         map.retain(|_, s| now.duration_since(s.at) < SERVED_IDLE);
@@ -169,9 +174,10 @@ pub(super) fn read_memory_on() -> bool {
 
 /// Whether a repeat may be answered with "unchanged since your last read". Claude Code's subagents share
 /// one server, and a compacted session has lost what it read, so there qx cannot tell who holds the
-/// text: 73 of 92 stubs in two weeks of transcripts went to an agent that had never seen it.
+/// text: 73 of 92 stubs in two weeks of transcripts went to an agent that had never seen it. Grok and
+/// Cursor keep one server for every chat of a window, which is the same problem.
 fn text_stubs_on() -> bool {
-    read_memory_on() && crate::client::current() != crate::client::Client::ClaudeCode
+    read_memory_on() && !crate::client::current().shares_server()
 }
 
 thread_local! {
@@ -334,7 +340,8 @@ fn span_of<'a>(file: &'a str, span: &str, hash: bool) -> Option<(&'a str, usize,
 
 pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let mut raw = req_path(args)?;
-    let mut offset = usize_arg(args, "offset", 1, 1, usize::MAX / 2)?;
+    let tail = tail_arg(args);
+    let mut offset = if tail.is_some() { 1 } else { usize_arg(args, "offset", 1, 1, usize::MAX / 2)? };
     let mut limit = usize_arg(args, "limit", DEFAULT_READ_LINES, 1, MAX_READ_LINES)?;
     let max_line_chars = usize_arg(
         args,
@@ -362,6 +369,12 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     };
     let md = fs::metadata(&path).ok();
     if md.as_ref().is_some_and(|m| m.is_file() && m.len() > MAX_READ_BYTES) {
+        if let Some(n) = tail {
+            return Err(FsError::arg(format!(
+                "a negative `offset` (the last lines) works up to {} MiB and \"{raw}\" is larger: use a 1-based `offset`, or `tail -n {n}` with the run tool",
+                MAX_READ_BYTES >> 20
+            )));
+        }
         return read_large(root, &path, raw, offset, limit, max_line_chars);
     }
     if md.as_ref().is_some_and(|m| m.is_dir()) {
@@ -391,6 +404,9 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let display = root.display(&path);
     // Memory of what this server already sent: an unchanged file and a window the agent holds get a stub.
     let total = count_lines(text.as_bytes());
+    if let Some(n) = tail {
+        offset = total.saturating_sub(n) + 1;
+    }
     if let Some(sym_query) = opt_str(args, "symbol").map(str::trim).filter(|s| !s.is_empty()) {
         return read_symbol(
             &path,
@@ -413,7 +429,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
         remember(&path, version);
         return Ok(Reply {
             text: format!(
-                "[qx] unchanged since your last read (lines {offset}-{want_hi} of {total}); fresh=true sends it again"
+                "[qx] unchanged since your last read (lines {offset}-{want_hi} of {total}): the text you already have is still current; fresh=true sends it again"
             ),
             structured: json!({
                 "op": "read",
@@ -508,7 +524,7 @@ fn read_symbol(
             remember(path, version);
             return Ok(Reply {
                 text: format!(
-                    "[qx] unchanged since your last read (symbol {sym_query}, lines {lo}-{want_hi} of {total}); fresh=true sends it again"
+                    "[qx] unchanged since your last read (symbol {sym_query}, lines {lo}-{want_hi} of {total}): the text you already have is still current; fresh=true sends it again"
                 ),
                 structured: json!({
                     "op": "read",
@@ -1017,6 +1033,52 @@ mod tests {
         fs::write(&f, "one\ntwo\nthree\nFOUR\n").unwrap();
         let changed = invoke(&dir, "read", json!({"path": "a.txt"}));
         assert!(changed.text.contains("FOUR"), "{}", changed.text);
+    }
+
+    #[test]
+    fn a_negative_offset_reads_the_last_lines() {
+        let dir = tmp("read-tail");
+        fs::write(dir.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        for off in [json!(-2), json!("-2"), json!(-2.0)] {
+            let r = invoke(&dir, "read", json!({"path": "a.txt", "offset": off, "fresh": true}));
+            assert!(!r.is_error && r.text.contains("3: three") && r.text.contains("4: four") && !r.text.contains("two"), "{off}: {}", r.text);
+        }
+        // More than there is: the whole file. With `limit`: the first of those last lines.
+        let r = invoke(&dir, "read", json!({"path": "a.txt", "offset": -99, "fresh": true}));
+        assert!(r.text.contains("1: one") && r.text.contains("4: four"), "{}", r.text);
+        let r = invoke(&dir, "read", json!({"path": "a.txt", "offset": -3, "limit": 1, "fresh": true}));
+        assert!(r.text.contains("2: two") && !r.text.contains("three"), "{}", r.text);
+        let r = invoke(&dir, "read", json!({"path": "a.txt", "offset": "last"}));
+        assert!(r.is_error && r.structured["code"] == "FS_BAD_ARG" && r.text.contains("`offset` must be a whole number, 1 or more"), "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reply_that_was_cut_is_never_called_unchanged() {
+        let dir = tmp("cut-no-stub");
+        let body: String = (0..200).map(|i| format!("needle {i:03} {}\n", "x".repeat(1_500))).collect();
+        fs::write(dir.join("a.txt"), body).unwrap();
+        for _ in 0..2 {
+            let r = invoke(&dir, "grep", json!({"pattern": "needle"}));
+            assert!(r.text.contains("[qx] reply cut at"), "{}", &r.text[..200.min(r.text.len())]);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_client_whose_chats_share_one_server_gets_no_stub() {
+        use crate::client::Client;
+        let dir = tmp("shared-no-stub");
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        for c in [Client::Grok, Client::Cursor, Client::ClaudeCode] {
+            for _ in 0..2 {
+                let r = crate::client::scoped(c, || invoke(&dir, "read", json!({"path": "a.txt"})));
+                assert!(r.text.contains("two"), "{c:?}: {}", r.text);
+            }
+        }
+        let again = crate::client::scoped(Client::Generic, || invoke(&dir, "read", json!({"path": "a.txt"})));
+        assert!(again.text.contains("the text you already have is still current; fresh=true sends it again"), "{}", again.text);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
