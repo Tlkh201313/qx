@@ -565,7 +565,7 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 /// A server entry's own `"alwaysLoad": false` still wins.
 fn fit_schema(schema: &mut Value, c: Client) {
     if let Value::Object(m) = schema {
-        if c.structured() == Structured::Off {
+        if c.spec().structured == Structured::Off {
             m.remove("outputSchema");
         }
         if c == Client::ClaudeCode {
@@ -590,7 +590,7 @@ fn run_schema() -> Value {
             "Fast local command runner (replaces {}). `command` is the plain line, e.g. `python tools/x.py in.txt`: ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which and pipes/chains run in-process, anything else in the shell it is written for, so add no `pwsh -Command`/`bash -c`. Inline code: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]. Shortcuts: {}`@verify`/`@verify:fast`/`@test`/`@lint`/`@build`/`@check`/`@fmt`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists, with its `cwd`), `cmds:[..]` (`parallel:true`). Output compacted/redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
             c.native(Native::Shell),
             cd,
-            human(Duration::from_millis(soft_ms()))
+            human(Duration::from_millis(client::current().spec().wait_ms))
         ),
         "inputSchema": {
             "type": "object",
@@ -749,19 +749,6 @@ pub(crate) fn run_label(program: Option<&str>, args: &[String], cmdline: Option<
     l
 }
 
-/// A foreground call waits at most this long: dsh gives up on a tool call at 300 s, and an answer
-/// that arrives after that is lost, so a command still running here becomes a background job.
-const SOFT_MS_DEFAULT: u64 = 270_000;
-/// Claude Code moves an MCP call still running after 120 s into a task that dies with the session:
-/// answer with a job handle before that happens.
-const SOFT_MS_CLAUDE: u64 = 100_000;
-
-fn soft_ms() -> u64 {
-    match client::current() {
-        Client::ClaudeCode => SOFT_MS_CLAUDE,
-        _ => SOFT_MS_DEFAULT,
-    }
-}
 /// A background job is killed after this long, whatever `timeout_ms` said: that only sets how long
 /// the first call waits (`kill_on_timeout` makes it the limit).
 const JOB_MAX_MS: u64 = 3_600_000;
@@ -952,7 +939,7 @@ fn running_reply(id: Option<Value>, rec: &JobRec, headline: &str) -> Value {
     let job = rec.id();
     let mut text = format!(
         "[qx] {headline}\nFollow: {{job:\"{job}\", wait_ms:{}}}; stop: {{job:\"{job}\", kill:true}}\n",
-        soft_ms()
+        client::current().spec().wait_ms
     );
     if !so.is_empty() {
         text.push_str("\n[stdout, newest]\n");
@@ -1015,7 +1002,7 @@ fn job_call(id: Option<Value>, job: &str, wait_ms: u64, kill: bool) -> Value {
         rec.cancel.store(true, Ordering::Relaxed);
         std::time::Instant::now() + Duration::from_secs(5)
     } else {
-        std::time::Instant::now() + Duration::from_millis(wait_ms.min(soft_ms()))
+        std::time::Instant::now() + Duration::from_millis(wait_ms.min(client::current().spec().wait_ms))
     };
     match rec.wait(until, &call, kill) {
         Some(mut res) => {
@@ -2255,7 +2242,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
         stats::note_exit(first_fail_code);
     }
     let mut room = crate::fsops::CLIENT_REPLY_BYTES - REPLY_FRAME_BYTES;
-    if matches!(cli.structured(), Structured::Full) {
+    if matches!(cli.spec().structured, Structured::Full) {
         room /= 2;
     }
     let mut truncated = false;
@@ -2269,7 +2256,7 @@ fn run_cmds_batch(id: Option<Value>, items: &[Value], outer: &Value, dir: &Path,
             out.insert_str(0, &format!("[qx] full output: {}{steps}\n", p.display()));
         }
     }
-    let fault = any_refused || any_timed_out || (first_fail_code != 0 && cli.exit_is_error());
+    let fault = any_refused || any_timed_out || (first_fail_code != 0 && client::exit_is_error());
     let mut extra = json!({
         "batch": true,
         "source": if parallel { "batch-parallel" } else { "batch" },
@@ -2833,7 +2820,7 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
     let history = match history {
         Some((dir, cmd)) => match crate::history::before(&dir, &cmd, flag_arg(args, &["fresh"])) {
             crate::history::Before::Replay(code, text) => {
-                let fault = code != 0 && client::current().exit_is_error();
+                let fault = code != 0 && client::exit_is_error();
                 stats::note_exit(code);
                 let mut full_text = format!("{saved_prefix}{}{text}", cwd_note.as_deref().unwrap_or(""));
                 if let Some(hint) = &repeat_hint {
@@ -2852,7 +2839,7 @@ fn run_call_noting(id: Option<Value>, args: &Value, batch: Option<&BatchCtx>, no
     // The foreground wait never passes dsh's own limit; what is still running then is a job.
     // Batch items never promote to background jobs: timeouts kill them and report exit 124.
     let promote = !inside_batch && std::env::var("QX_PROMOTE").ok().as_deref() != Some("off") && !kill_on_timeout;
-    let window = Duration::from_millis(if promote { timeout_ms.min(soft_ms()) } else { timeout_ms });
+    let window = Duration::from_millis(if promote { timeout_ms.min(client::current().spec().wait_ms) } else { timeout_ms });
     let hard = if promote { Duration::from_millis(JOB_MAX_MS) } else { window };
     // mode "full" promises the untouched text: built-ins must not sample their own output either.
     let mut full_env = user_env;
@@ -3119,7 +3106,7 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
     });
     // Only the full structured copy carries the streams (`tool_result` strips them for `Meta` and drops
     // the lot for `Off`), so only then are they moved in rather than copied for nothing.
-    if matches!(client::current().structured(), Structured::Full) {
+    if matches!(client::current().spec().structured, Structured::Full) {
         meta["stdout"] = Value::String(so);
         if !se.is_empty() {
             meta["stderr"] = Value::String(se);
@@ -3141,7 +3128,7 @@ fn render(id: Option<Value>, outcome: exec::Outcome, source: &str, ctx: &RunCtx,
     }
     // A command that ran is not a tool fault: a failing test or an empty `grep` is a result the model
     // reads (dsh turns `isError` into a thrown error, which sends the model looking for a fallback).
-    let fault = outcome.timed_out || (outcome.code != 0 && client::current().exit_is_error());
+    let fault = outcome.timed_out || (outcome.code != 0 && client::exit_is_error());
     tool_result(id, &text, fault, meta)
 }
 
@@ -3153,7 +3140,7 @@ const REPLY_FRAME_BYTES: usize = 1_500;
 /// also gets the text in `structuredContent` sees it twice, so it gets half.
 fn stream_caps(stdout: usize, stderr: usize) -> (usize, usize) {
     let mut room = crate::fsops::CLIENT_REPLY_BYTES - REPLY_FRAME_BYTES;
-    if matches!(client::current().structured(), Structured::Full) {
+    if matches!(client::current().spec().structured, Structured::Full) {
         room /= 2;
     }
     let half = room / 2;
@@ -3296,7 +3283,7 @@ fn tool_result_with_images(
     });
     // The output policy decides whether the JSON copy exists at all: dsh, Claude Code and Hermes
     // reject a result that has a schema but no `structuredContent`, and Hermes prints both copies.
-    match client::current().structured() {
+    match client::current().spec().structured {
         Structured::Off => {}
         Structured::Meta => {
             if let Value::Object(m) = &mut structured {

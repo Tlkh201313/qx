@@ -231,7 +231,7 @@ fn clients_section() {
             drift += 1;
             "points at another binary"
         };
-        println!("  {:<12} {:<11} {}", status.client.key(), state, file);
+        println!("  {:<12} {:<11} {}", status.client.spec().key, state, file);
         for note in &status.notes {
             println!("               note: {note}");
         }

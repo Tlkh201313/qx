@@ -177,7 +177,7 @@ pub(super) fn read_memory_on() -> bool {
 /// text: 73 of 92 stubs in two weeks of transcripts went to an agent that had never seen it. Grok and
 /// Cursor keep one server for every chat of a window, which is the same problem.
 fn text_stubs_on() -> bool {
-    read_memory_on() && !crate::client::current().shares_server()
+    read_memory_on() && crate::client::current().spec().shared == crate::client::Shared::No
 }
 
 thread_local! {
@@ -718,7 +718,7 @@ fn read_large(root: &Root, path: &Path, raw: &str, offset: usize, limit: usize, 
 /// batch header repeats it): the numbered lines, plus one bracketed line only when the window is
 /// not the whole file from line 1. Other clients keep the OpenCode-shaped frame.
 pub(super) fn lean() -> bool {
-    matches!(crate::client::current(), crate::client::Client::ClaudeCode | crate::client::Client::Codex)
+    crate::client::current().spec().lean_reads
 }
 
 fn lean_read(body: &str, offset: usize, end: usize, total: Option<usize>, more: bool) -> String {

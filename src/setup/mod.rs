@@ -215,7 +215,7 @@ fn plan_with(c: Client, p: &Paths, exe: &Path, a: Action, node: bool) -> Result<
                 edit: edit_json_file(&file, &["mcpServers", "qx"], |existing| antigravity_entry(exe, existing), a),
             }])
         }
-        Client::Generic | Client::Bench => Err(format!("{} is not a client that can be configured", c.key())),
+        Client::Generic | Client::Bench => Err(format!("{} is not a client that can be configured", c.spec().key)),
     }
 }
 
@@ -1214,7 +1214,7 @@ pub fn run(args: &[String]) -> i32 {
             if installed(c, &paths) {
                 clients.push(c);
             } else {
-                println!("{}: skipped: not installed", c.key());
+                println!("{}: skipped: not installed", c.spec().key);
             }
         }
     }
@@ -1246,16 +1246,16 @@ fn configure(clients: Vec<Client>, paths: &Paths, exe: &Path, action: Action, dr
             Ok(changes) => changes,
             Err(e) => {
                 refused = true;
-                println!("{}: refused: {e}", c.key());
+                println!("{}: refused: {e}", c.spec().key);
                 continue;
             }
         };
         if changes.is_empty() {
-            println!("{}: unchanged", c.key());
+            println!("{}: unchanged", c.spec().key);
             continue;
         }
         for change in changes {
-            let key = change.client.key();
+            let key = change.client.spec().key;
             if change.client == Client::Dsh {
                 dsh_seen = true;
                 if matches!(change.edit, Edit::Refuse(_)) {
@@ -1591,7 +1591,7 @@ ew\qx.exe");
         std::fs::write(p.home.join(".claude.json"), "{}").unwrap();
         assert!(installed(Client::Codex, &p) && installed(Client::ClaudeCode, &p));
         for c in [Client::OpenCode, Client::Dsh, Client::Hermes] {
-            assert!(!installed(c, &p), "{}", c.key());
+            assert!(!installed(c, &p), "{}", c.spec().key);
         }
         let _ = std::fs::remove_dir_all(&p.home);
     }

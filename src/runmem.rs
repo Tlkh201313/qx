@@ -30,7 +30,7 @@ fn table() -> &'static Mutex<HashMap<String, Seen>> {
 /// Also off for a client whose chats or subagents share one server: qx cannot tell whether the one that
 /// asks now is the one that got the text.
 pub fn off() -> bool {
-    std::env::var("QX_RUN_MEMORY").ok().as_deref() == Some("off") || crate::client::current().shares_server()
+    std::env::var("QX_RUN_MEMORY").ok().as_deref() == Some("off") || crate::client::current().spec().shared != crate::client::Shared::No
 }
 
 /// The note to send in place of `stdout`/`stderr`, when this command already produced exactly this
