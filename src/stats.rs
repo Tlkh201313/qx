@@ -6,7 +6,6 @@
 //! Writes happen on a background thread, so a call never waits for disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
 
-use std::cell::Cell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -30,43 +29,6 @@ pub struct Entry {
     /// qx refused the call or could not do it (bad arguments, a missing file, the guard). `code` is then qx's
     /// own; otherwise it is what the command exited with, which says nothing about qx.
     pub tool_error: bool,
-}
-
-thread_local! {
-    static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
-    static RAW: Cell<usize> = const { Cell::new(0) };
-    static REPLY: Cell<usize> = const { Cell::new(0) };
-}
-
-/// The bytes a call's reply stands in for. Read back by the call's own thread.
-pub fn note_raw(n: usize) {
-    RAW.with(|r| r.set(n));
-}
-
-/// Take the byte count noted since the last call on this thread.
-pub fn take_raw() -> usize {
-    RAW.with(|r| r.replace(0))
-}
-
-/// The exit code of the command this call ran. A call that notes none ran no command. The reply itself is no
-/// place to look for it: most clients get no structured copy.
-pub fn note_exit(code: i32) {
-    EXIT.with(|e| e.set(Some(code)));
-}
-
-/// Take the exit code noted since the last call on this thread.
-pub fn take_exit() -> Option<i32> {
-    EXIT.with(|e| e.take())
-}
-
-/// Override the reply byte count recorded in the ledger (e.g. estimated vision token bytes for images).
-pub fn note_reply(n: usize) {
-    REPLY.with(|r| r.set(n));
-}
-
-/// Take the reply byte override noted since the last call on this thread (0 means use reply text length).
-pub fn take_reply() -> usize {
-    REPLY.with(|r| r.replace(0))
 }
 
 pub fn enabled() -> bool {
@@ -780,13 +742,6 @@ mod tests {
         assert_eq!(parse_since("2"), Some(2 * 86_400));
         assert_eq!(parse_since("x"), None);
         assert_eq!(parse_since("5w"), None);
-    }
-
-    #[test]
-    fn raw_bytes_noted_on_a_thread_are_taken_once() {
-        note_raw(123);
-        assert_eq!(take_raw(), 123);
-        assert_eq!(take_raw(), 0);
     }
 
     fn ledger_row(tool: &str, raw: u64, reply: u64, flags: &str, ts: u64) -> String {

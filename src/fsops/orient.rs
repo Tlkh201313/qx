@@ -54,7 +54,7 @@ pub(super) fn orient(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let data = collect_orient(root, &target, all, top);
     let text = render_orient(&data);
     let structured = orient_json(&data);
-    Ok(Reply { text, structured, is_error: false, images: Vec::new() })
+    Ok(Reply { text, structured, ..Reply::default() })
 }
 
 /// Fast one-line repo badge (`name [ecosystems] (branch@sha)`) using only manifest and `.git` reads.

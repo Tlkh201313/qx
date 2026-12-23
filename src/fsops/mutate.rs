@@ -508,8 +508,7 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "added": delta.0,
             "removed": delta.1,
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -908,8 +907,7 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "removed": delta.1,
             "bytes": updated.len(),
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 /// The model sees LF-only text (`read` strips the CRs), so `old` and `new` arrive with LF. Try `old`

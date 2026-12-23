@@ -141,7 +141,7 @@ pub(super) fn check_result_mem(op: &str, root: &Root, args: &Value, reply: &mut 
                     }
                 }
                 reply.structured = mini;
-                crate::stats::note_raw(len);
+                reply.raw = len;
                 return;
             }
         }
@@ -447,8 +447,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
                 "start_line": offset,
                 "bytes": bytes.len(),
             }),
-            is_error: false,
-            images: Vec::new(),
+            ..Reply::default()
         });
     }
     let out = render_read(
@@ -474,8 +473,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "truncated": out.truncated,
             "bytes": bytes.len(),
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -544,8 +542,7 @@ fn read_symbol(
                     "unchanged": true,
                     "bytes": raw_bytes,
                 }),
-                is_error: false,
-                images: Vec::new(),
+                ..Reply::default()
             });
         }
         let out = render_read(display, text, lo, span_limit, max_line_chars, ROOM.get());
@@ -574,8 +571,7 @@ fn read_symbol(
                 "truncated": out.truncated,
                 "bytes": raw_bytes,
             }),
-            is_error: false,
-            images: Vec::new(),
+            ..Reply::default()
         });
     }
 
@@ -645,8 +641,7 @@ fn read_symbol(
             "bytes": raw_bytes,
             "symbols": spans_json,
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -709,8 +704,7 @@ fn read_large(root: &Root, path: &Path, raw: &str, offset: usize, limit: usize, 
     Ok(Reply {
         text,
         structured: json!({ "op": "read", "path": display, "lines": shown, "end_line": end_line, "truncated": more, "bytes": size }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -971,8 +965,7 @@ pub(super) fn list(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "shown": shown,
             "truncated": rows.len() > shown,
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -1007,8 +1000,7 @@ pub(super) fn stat(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "size": md.len(),
             "readonly": md.permissions().readonly(),
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 

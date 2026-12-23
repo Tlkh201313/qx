@@ -211,8 +211,7 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
             "scan_capped": scan_capped,
             "scanned": scanned,
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -624,8 +623,7 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "threads": threads,
             "scanned": files.len(),
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
