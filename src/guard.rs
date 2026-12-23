@@ -6,6 +6,7 @@
 
 use serde_json::json;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -3560,6 +3561,7 @@ fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
     ];
     const DELETE: &[&str] = &["rmtree", "rmsync", "rmdirsync", "unlink", "rm_rf", "rm_r", "rmdir", "os.remove", "remove_dir_all", "rimraf"];
     let (mut spawn, mut deletes) = (false, l.contains("rm -rf") || l.contains("del /f"));
+    let written_out = written_out_calls(m, text, cwd, d);
     for (marks, runs) in [(SPAWN, true), (DELETE, false)] {
         for mk in marks {
             for (i, _) in l.match_indices(mk) {
@@ -3573,7 +3575,9 @@ fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
                 }
                 let Some(lits) = call_literals(&text[i + mk.len()..]) else { continue };
                 if runs {
-                    spawn = true;
+                    // `exec_module` loads a Python file; `db.exec(sql)` runs SQL.
+                    let no_process = *mk == "exec" && (l[i + mk.len()..].starts_with("_module(") || is_database(text, &text[..i]));
+                    spawn |= !no_process && !written_out.iter().any(|call| call.contains(&i));
                     if !lits.is_empty() {
                         merge(d, check_payload(m, &lits.join(" "), cwd, false));
                     }
@@ -3594,6 +3598,86 @@ fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
     } else if spawn {
         d.warn("inline code spawns a subprocess");
     }
+}
+
+/// Python calls whose text is the whole command: `subprocess.run(['git', 'status'], text=True)`, `os.system('dir')`.
+/// Each is judged as that command, so it needs no warning of its own. The pattern takes plain literals and options
+/// that cannot change what runs, and nothing else: a name, an f-string, an escape, `+`, `if`, `env=` or `input=`
+/// does not match, and that call is warned about as before. So is one with a `$NAME` that the outer shell fills in.
+fn written_out_calls(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) -> Vec<std::ops::Range<usize>> {
+    use regex::Regex;
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    static EXPANDS: OnceLock<Regex> = OnceLock::new();
+    static REBOUND: OnceLock<Regex> = OnceLock::new();
+    if !text.contains("subprocess.") && !text.contains("os.") {
+        return Vec::new();
+    }
+    // The folder, the search path or the function itself may be another one by the time of the call.
+    let rebound = REBOUND.get_or_init(|| {
+        Regex::new(r"chdir|environ|putenv|[gs]etattr|eval\(|__import__|importlib|\bas\s+(?:subprocess|os|sys)\b|\b(?:subprocess|os|sys)(?:\.\w+)?\s*=[^=]").unwrap()
+    });
+    if rebound.is_match(text) {
+        return Vec::new();
+    }
+    let call = CALL.get_or_init(|| {
+        let s = r#"(?:'(?:[^'\\\n]|\\\\)*'|"(?:[^"\\\n]|\\\\)*"|r'(?:[^'\\\n]|\\[^'\n])*'|r"(?:[^"\\\n]|\\[^"\n])*")"#;
+        let option = format!(
+            r"(?:capture_output|text|check|universal_newlines)\s*=\s*(?:True|False)|shell\s*=\s*(?:(?P<shell>True)|False)|(?:encoding|errors)\s*=\s*{s}|cwd\s*=\s*(?P<cwd>{s})|timeout\s*=\s*[0-9.]+|(?:stdout|stderr)\s*=\s*subprocess\.[A-Z]+"
+        );
+        let words = format!(r"(?P<line>{s})|\[\s*(?P<list>(?:sys\.executable|{s})(?:\s*,\s*{s})*)\s*,?\s*\]");
+        Regex::new(&format!(r"\b(?:subprocess\.(?:run|call|check_call|check_output|Popen)|os\.(?:system|popen))\(\s*(?:{words})(?:\s*,\s*(?:{option}))*\s*,?\s*\)")).unwrap()
+    });
+    let expands = EXPANDS.get_or_init(|| Regex::new(r"[$`]|%\w+%").unwrap());
+    let literals = |s: &str| call_literals(&format!("({s})")).unwrap_or_default();
+    let mut found = Vec::new();
+    for c in call.captures_iter(text) {
+        let at = c.get(0).unwrap().range();
+        // `my.subprocess.run(..)` is somebody else's.
+        if text[..at.start].ends_with('.') || expands.is_match(&text[at.clone()]) {
+            continue;
+        }
+        let dir = c.name("cwd").and_then(|s| literals(s.as_str()).pop()).map(|dir| cwd.unwrap_or(Path::new("")).join(dir));
+        let cwd = dir.as_deref().or(cwd);
+        let list = c.name("list");
+        let mut words = literals(list.or(c.name("line")).unwrap().as_str());
+        if let Some(list) = list {
+            if list.as_str().starts_with("sys.") {
+                words.insert(0, "python".to_string());
+            }
+            merge(d, check_mode(m, &words[0], &words[1..], cwd));
+        }
+        // One string, or a list with `shell=True`: a shell reads the line.
+        if list.is_none() || c.name("shell").is_some() {
+            merge(d, check_payload(m, &words.join(" "), cwd, false));
+        }
+        found.push(at);
+    }
+    found
+}
+
+/// Whether the `exec` that ends `before` belongs to a SQLite handle, so its argument is SQL: apart from calling its
+/// methods, all the text does with the name is `db = new DatabaseSync(..)`, once.
+fn is_database(text: &str, before: &str) -> bool {
+    static MADE: OnceLock<regex::Regex> = OnceLock::new();
+    let made = MADE.get_or_init(|| regex::Regex::new(r"^\s*=\s*new\s+(?:\w+\.)*Database(?:Sync)?\s*\(").unwrap());
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
+    let Some(handle) = before.strip_suffix('.') else { return false };
+    let name = &handle[handle.trim_end_matches(word).len()..];
+    if name.is_empty() {
+        return false;
+    }
+    let mut makers = 0;
+    for (i, _) in text.match_indices(name) {
+        let (left, right) = (&text[..i], &text[i + name.len()..]);
+        if left.ends_with(word) || right.starts_with(word) || (right.starts_with('.') && !left.ends_with('.')) {
+            continue;
+        }
+        if left.ends_with('.') || !made.is_match(right) {
+            return false;
+        }
+        makers += 1;
+    }
+    makers == 1
 }
 
 /// The string literals of the call that starts `rest` (`.run(['rm','-rf','/'])`, `('rm -rf x')`, or
@@ -3822,7 +3906,7 @@ fn allowed_root(path: &Path) -> bool {
 }
 
 fn system_dirs() -> &'static Vec<(String, &'static str)> {
-    static DIRS: std::sync::OnceLock<Vec<(String, &'static str)>> = std::sync::OnceLock::new();
+    static DIRS: OnceLock<Vec<(String, &'static str)>> = OnceLock::new();
     DIRS.get_or_init(|| {
         let mut dirs: Vec<(String, &'static str)> = Vec::new();
         for (var, label) in [
@@ -5886,20 +5970,67 @@ mod tests {
         let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
         let warns = |c: &str| check(c).reasons.iter().any(|r| r.contains("spawns a subprocess"));
         for spawn in [
-            r#"python -c "import os; os.system('echo hi')""#,
-            r#"python -c "import subprocess; subprocess.run(['git','status'])""#,
             r#"python -c "import os; os.posix_spawn('/bin/echo', ['echo'], {})""#,
             r#"node -e "require('child_process').execSync('git status')""#,
             r#"node -e "const {exec}=require('x'); exec('ls')""#,
+            // The text does not show the whole command.
+            r#"python -c "import os; os.system(f'{c}')""#,
+            r#"python -c "import os; os.system(f'''bash -c {c}''')""#,
+            r#"python -c "import os; os.system('''bash''' + c)""#,
+            r#"python -c "import os; os.system('echo hi' if a else c)""#,
+            r#"python -c "import os; os.system('%s' % c)""#,
+            r#"python -c "import os; os.system('$CMD')""#,
+            r#"python -c "import os; os.system('`cat x`')""#,
+            r#"python -c "import os; os.system('%CMD%')""#,
+            r#"python -c "import subprocess; subprocess.run(['git', '$SUB'])""#,
+            r#"python -c "import os; os.system('\x72m -rf x')""#,
+            r#"python -c "import os; os.popen('sh', 'w').write(c)""#,
+            r#"python -c "import subprocess; subprocess.run(c, shell=True)""#,
+            r#"python -c "import subprocess; subprocess.run([e, '-c', 'x'])""#,
+            r#"python -c "import subprocess; subprocess.run(['git', 'log', c])""#,
+            r#"python -c "import subprocess; subprocess.run(['git'] + c)""#,
+            r#"python -c "import subprocess; subprocess.run(['git', 'status'] if ok else ['rm', '-rf', p])""#,
+            r#"python -c "import subprocess; subprocess.run(['git status', c].join(' && '))""#,
+            r#"python -c "import subprocess; subprocess.run(['bash', '-c', 'set -e\ngit reset --hard'])""#,
+            r#"python -c "import subprocess; subprocess.run(['bash'], input=c)""#,
+            r#"python -c "import subprocess; subprocess.run(['git', 'status'], env=e)""#,
+            r#"python -c "import subprocess; subprocess.run(['git', 'status'], executable=e)""#,
+            r#"python -c "import subprocess; subprocess.run(['git', 'status'], cwd=c)""#,
+            r#"python -c "import subprocess; subprocess.run(['git', 'status']); subprocess.run(c)""#,
+            r#"python -c "import subprocess,os; os.chdir(p); subprocess.run(['rm', '-rf', 'x'])""#,
+            r#"python -c "import evil as subprocess; subprocess.run(['git', 'status'])""#,
+            r#"python -c "import subprocess; subprocess.run=f; subprocess.run(['git', 'status'])""#,
+            r#"python -c "sp=__import__('subprocess'); sp.run(c)""#,
+            r#"node -e "require('shelljs').exec(c)""#,
+            r#"node -e "const db=require('shelljs'); db.exec(c)""#,
+            r#"node -e "let db=new DatabaseSync('a'); db=require('shelljs'); db.exec(c)""#,
+            r#"node -e "const db=new DatabaseSync('a'); [sh].forEach(db=>db.exec(c))""#,
+            r#"node -e "const db=require('./sh'); db.exec('PRAGMA user_version'); db.exec(c)""#,
         ] {
             assert!(warns(spawn), "{spawn}");
         }
         for quiet in [
+            r#"python -c "import os; os.system('echo hi')""#,
+            r#"python -c "import subprocess; print(subprocess.run(['git', 'exec', r'a\b', '--format=%h %s'], capture_output=True, text=True, stderr=subprocess.PIPE, cwd='sub').stdout)""#,
+            r#"python -c "import subprocess,sys; subprocess.check_output([sys.executable, 'x.py', '--all',], timeout=5)""#,
+            r#"python -c "import subprocess; subprocess.run('npm root -g', shell=True)""#,
+            r#"python -c "s=u.module_from_spec(p); p.loader.exec_module(s)""#,
+            r#"node -e "const d=new DatabaseSync(':memory:'); d.exec(fs.readFileSync('a.sql','utf8'))""#,
             r#"python -c "print('mcp__ctx_execute')""#,
             r#"python -c "import sqlite3; c=sqlite3.connect('a.db'); c.execute('select 1')""#,
             r#"python -c "print('filesystem', 'ecosystem')""#,
         ] {
             assert!(!warns(quiet), "{quiet}: {:?}", check(quiet).reasons);
+        }
+        // Judged as the command it is, in the folder it runs in.
+        for (code, level) in [
+            (r#"python -c "import os; os.system('git reset --hard')""#, Level::Warn),
+            (r#"python -c "import subprocess; subprocess.run(['bash', '-c', 'cd x; git clean -fdx'])""#, Level::Warn),
+            (r#"python -c "import subprocess; subprocess.run(['rm', '-rf', 'System32'], cwd='C:/Windows')""#, Level::Deny),
+            (r#"python -c "import subprocess; subprocess.run(['echo', 'a&rm', '-rf', 'System32'], shell=True, cwd='C:/Windows')""#, Level::Deny),
+            (r#"python -c "import subprocess,sys; subprocess.run([sys.executable, '-c', 'import shutil; shutil.rmtree(chr(47))'])""#, Level::Warn),
+        ] {
+            assert_eq!(check(code).level, level, "{code}: {:?}", check(code).reasons);
         }
     }
 
