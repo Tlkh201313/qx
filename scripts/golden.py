@@ -253,7 +253,7 @@ ls out""".splitlines()),
     # Bash or PowerShell: loops, conditions, and a script that is only being saved
     {"command": "for i in 1 2; do echo $i; done"}, {"command": "for f in a.txt nope.txt; do\n  if [ -f $f ]; then echo has $f; else echo no $f; fi\ndone"}, {"command": "case a in a) echo one;; *) echo two;; esac"},
     {"command": "@'\n#!/bin/bash\n# don't stop\nfor i in 1 2; do\n  echo ran $i >> leak.txt\ndone\n'@ | Set-Content run.sh"}, {"command": "$s = @'\nit's\nif true; then echo x >> leak.txt; fi\n'@\n$s | Set-Content run2.sh"},
-    {"command": "foreach ($i in 1..2) { \"n $i\" }"}, {"command": "if ($true) { 'yes' } else { 'no' }"}, {"command": "for %i in (1 2) do @echo %i"}, {"command": "for d in /c/Windows; do rm -rf $d; done"}, {"command": "ls leak.txt run.sh run2.sh"},
+    {"command": "foreach ($i in 1..2) { \"n $i\" }"}, {"command": "if ($true) { 'yes' } else { 'no' }"}, {"command": "for %i in (1 2) do @echo %i"}, {"command": "ls leak.txt run.sh run2.sh"},
     # shortcuts
     *({"command": c} for c in ["@status", "@diff", "@log", "@verify", "@verify:fast", "@test", "@build", "@lint", "@fmt", "@check", "@list", "@nope", "@drop:nope", "@hist", "@hist:git", "@show:none", "@test -- extra", "@cd src", "@cd nope"]),
     {"command": "echo saved one", "save": "one"}, {"command": "@one"}, {"command": "@one more words"}, {"command": "echo a | sort", "save": "piped"}, {"command": "@piped"},
@@ -350,7 +350,11 @@ class Server:
         msg = {"jsonrpc": "2.0", "id": self.n, "method": method, **({"params": params} if params is not None else {})}
         self.p.stdin.write((json.dumps(msg) + "\n").encode())
         self.p.stdin.flush()
-        line = self.q.get(timeout=90)
+        try:
+            line = self.q.get(timeout=90)
+        except queue.Empty:
+            self.p.kill()
+            raise SystemExit(f"{self.p.args[0]}: no reply in 90 s to {method} {json.dumps(params)[:300]}") from None
         return json.loads(line) if line else {"closed": True}
 
     def close(self):
@@ -483,7 +487,20 @@ def same(a, b):
     return a == b or (LEDGER_SIZE.sub("", a) == LEDGER_SIZE.sub("", b) and all(abs(x - y) <= 8 for x, y in zip(*sizes)))
 
 
+# Every case runs for real on both builds, and an old guard may only warn where the new one denies. A case names
+# nothing outside its fixture; to compare what the guard says about a system path, use `qx check`.
+OUTSIDE = re.compile(r"""(?i)(?:^|[\s"'=(;|&])(?:(?<!cmd )(?<!dir )/[a-z]\b|[a-z]:[\\/]|~|\.\.)|\$\{?home|userprofile|systemroot|windir""")
+
+
+def stays_inside():
+    lines = [json.dumps(a, ensure_ascii=False).replace("\\n", " ") for a in RUN + SHORT_RUN]
+    lines += [" ".join(a) for a in CLI if a[:1] != ["check"]]
+    if bad := [line for line in lines if OUTSIDE.search(line)]:
+        sys.exit("golden.py: a case names a path outside its fixture, and cases run for real:\n" + "\n".join(bad))
+
+
 def main():
+    stays_inside()
     args = sys.argv[1:]
     take = lambda flag: args.pop(args.index(flag) + 1) if flag in args else None
     only, out_file = take("--only"), take("--out")
