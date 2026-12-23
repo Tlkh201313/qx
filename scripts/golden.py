@@ -413,9 +413,12 @@ def leftovers(root, subs, name):
     for pattern, keep in [("local/qx/stats.jsonl", None), ("local/qx/history/*.log", None), ("local/qx/*macro*", None)]:
         for f in sorted(home_of(root).glob(pattern)):
             lines = [mask(line, subs) for line in f.read_text("utf-8", "replace").splitlines()]
-            # The steps of a parallel batch are logged as they end.
+            kind, seen = pattern.rsplit("/", 1)[-1], {}
+            # The steps of a parallel batch are logged as they end, so a history row goes by its key.
             for n, line in enumerate(sorted(lines) if "history" in pattern else lines):
-                out.append((f"{name} {pattern.rsplit('/', 1)[-1]} line {n}", line))
+                key = line.split(" ", 1)[0] if "history" in pattern else "line"
+                seen[key] = seen.get(key, 0) + 1
+                out.append((f"{name} {kind} {key} {seen[key]}", line))
     return out
 
 
