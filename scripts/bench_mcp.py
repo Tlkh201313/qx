@@ -63,6 +63,7 @@ CASES = [
     ("run ls (builtin)", "run", {"program": "ls", "args": ["src"], "cwd": cwd}),
     ("run git --version (spawn)", "run", {"program": "git", "args": ["--version"], "cwd": cwd}),
     ("run git status (spawn)", "run", {"program": "git", "args": ["status", "--short"], "cwd": cwd}),
+    ("run cat line (picks a shell)", "run", {"command": "cat Cargo.toml", "cwd": cwd}),
     ("run cmd line (a && b)", "run", {"command": "echo a && echo b", "cwd": cwd}),
     ("run powershell line", "run", {"command": "Get-Date | Out-String", "cwd": cwd}),
     ("run bash pipeline", "run", {"command": "git log --oneline -5 | wc -l", "cwd": cwd}),
