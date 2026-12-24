@@ -361,30 +361,22 @@ fn atomic_replace(root: &Root, path: &Path, bytes: &[u8], expected: Version) -> 
     let (pinned, target) = pin_parent(root, path)?;
     let temp = write_temp(&pinned.dir, bytes)?;
 
-    // Re-check immediately before replacing. This is the last point at which a
-    // concurrent writer can be detected; the provider window is one rename.
-    let md = fs::metadata(&target).map_err(|_| {
-        FsError::new(
-            "FS_STALE",
-            format!("cannot modify \"{}\": file disappeared", path.display()),
-        )
-    })?;
-    if md.len() != expected.len || md.modified().ok() != expected.modified {
-        return Err(FsError::new(
-            "FS_STALE",
-            format!(
-                "cannot modify \"{}\": file changed since it was read",
-                path.display()
-            ),
-        ));
-    }
-    // Read-only fails with the same error 5 a brief lock gives; say so instead of retrying for 600 ms.
-    if md.permissions().readonly() {
-        return Err(FsError::new("FS_IO", format!("cannot modify \"{}\": the file is read-only", path.display())));
-    }
+    let refused = |code, why: &str| Err(FsError::new(code, format!("cannot modify \"{}\": {why}", path.display())));
     // An editor, indexer or virus scanner may hold the file for a moment without delete sharing.
     let mut attempt = 0;
     loop {
+        // Looked at before every try: whoever held the file may have written to it. Only a write between
+        // this look and the replace goes unseen.
+        match fs::metadata(&target) {
+            Ok(md) if md.len() != expected.len || md.modified().ok() != expected.modified => {
+                return refused("FS_STALE", "file changed since it was read");
+            }
+            // Read-only fails with the same error 5 a brief lock gives; say so instead of retrying for 600 ms.
+            Ok(md) if md.permissions().readonly() => return refused("FS_IO", "the file is read-only"),
+            Err(_) if attempt == 0 => return refused("FS_STALE", "file disappeared"),
+            // Gone after a try: a replace that failed half way removes it, and the temp file is then the only copy.
+            _ => {}
+        }
         match replace_file(&temp.path, &target) {
             Ok(()) => return Ok(()),
             Err(e) if attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
@@ -990,6 +982,32 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         p.set_readonly(false);
         fs::set_permissions(&f, p).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_another_program_writes_while_the_replace_waits_is_never_lost() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp("held");
+        let f = dir.join("data.csv");
+        for (append, after) in [(true, "head,1\nrow,22\n"), (false, "row,22\n")] {
+            fs::write(&f, "head,1\n").unwrap();
+            // Without delete sharing, as most programs open a file, so the replace fails until it is closed.
+            let mut held = OpenOptions::new().write(true).append(append).share_mode(3).open(&f).unwrap();
+            let r = std::thread::scope(|s| {
+                let edit = s.spawn(|| invoke(&dir, "edit", json!({"path":"data.csv","old_string":"head,1","new_string":"head,2"})));
+                let trying = || fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".qx-tmp-"));
+                while !trying() && !edit.is_finished() {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                held.write_all(b"row,22\n").unwrap();
+                drop(held);
+                edit.join().unwrap()
+            });
+            assert_eq!(fs::read_to_string(&f).unwrap(), after, "{}", r.text);
+            assert!(r.is_error, "{}", r.text);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
