@@ -1,6 +1,6 @@
 //! The PowerShell cmdlets that run in-process: `Test-Path`, `Remove-Item`, `Copy-Item`, `Move-Item`, `Rename-Item`, `New-Item` and `Set-Content`.
 
-use super::files::{copy_rec, dangerous, has_link, into_self, move_across, remove_tree};
+use super::files::{copy_rec, dangerous, has_link, has_readonly, into_self, move_across, remove_tree};
 use super::{fail, ok, path_of, stopped, wildcard};
 use crate::exec::Outcome;
 use std::fs;
@@ -127,6 +127,10 @@ pub(super) fn cmd_remove_item(args: &[String], cwd: Option<&Path>) -> Option<Out
         }
         Err(e) => return Some(fail(format!("Remove-Item: {}: {e}", path.display()))),
     };
+    // PowerShell refuses a read-only file without -Force, and std would delete it.
+    if !force && has_readonly(&path) {
+        return None;
+    }
     let res = if md.file_type().is_symlink() {
         if fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
             fs::remove_dir(&path)

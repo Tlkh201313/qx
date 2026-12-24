@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use files::{cmd_cp, cmd_mkdir, cmd_mv, cmd_rm, cmd_touch};
+use files::{cmd_cp, cmd_mkdir, cmd_mv, cmd_rm, cmd_touch, has_readonly};
 use grep::cmd_grep;
 use ls::cmd_ls;
 use powershell::{cmd_copy_item, cmd_move_item, cmd_new_item, cmd_remove_item, cmd_rename_item, cmd_test_path, cmd_write_content, ps_cmdlet};
@@ -85,6 +85,8 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "grep" => cmd_grep(args, cwd),
         "sed" => cmd_sed(args, cwd),
         "mkdir" => cmd_mkdir(args, cwd),
+        // cmd answers "Access is denied" for a read-only file; GNU `rm` deletes it.
+        "del" | "erase" if args.iter().any(|a| has_readonly(&path_of(cwd, a))) => None,
         "rm" | "del" | "erase" => cmd_rm(args, cwd),
         "cp" | "copy" => cmd_cp(args, cwd),
         "mv" | "move" => cmd_mv(args, cwd),
