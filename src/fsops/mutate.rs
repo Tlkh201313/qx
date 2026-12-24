@@ -1,6 +1,7 @@
 //! Observations, locking, atomic writes, and the `write` and `edit` operations.
 
 use super::*;
+use crate::resolve::wide;
 
 // --------------------------------------------------------------- observation
 
@@ -262,7 +263,6 @@ impl Drop for Temp {
 /// (a download's `Zone.Identifier`), ACLs, attributes and creation time. Where it cannot (some
 /// file systems and shares), a plain replacing move still lands the new content.
 fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
         fn ReplaceFileW(
@@ -273,13 +273,9 @@ fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
             exclude: *mut std::ffi::c_void,
             reserved: *mut std::ffi::c_void,
         ) -> i32;
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
     const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x2;
     const REPLACEFILE_IGNORE_ACL_ERRORS: u32 = 0x4;
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (old, new) = (wide(temp), wide(target));
     let null = std::ptr::null_mut();
     let flags = REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS;
@@ -289,11 +285,7 @@ fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
     }
     // Every failure leaves the replacement under its own name, and the target either as it was or
     // gone; the move puts the new content in place either way.
-    // SAFETY: as above.
-    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    move_file(&old, &new, MOVEFILE_REPLACE_EXISTING)
 }
 
 /// The folder a mutation lands in, held open from its last check until the new file is in place.
@@ -331,7 +323,7 @@ impl Drop for DirHandle {
 }
 
 fn open_dir_final(dir: &Path) -> std::io::Result<Pinned> {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut std::ffi::c_void, disposition: u32, flags: u32, template: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
@@ -341,7 +333,7 @@ fn open_dir_final(dir: &Path) -> std::io::Result<Pinned> {
     const FILE_SHARE_READ_WRITE: u32 = 0x3;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide = wide(dir);
     let null = std::ptr::null_mut();
     // SAFETY: a NUL-terminated path, default security, no template.
     let h = unsafe { CreateFileW(wide.as_ptr(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ_WRITE, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null) };
@@ -407,17 +399,22 @@ fn atomic_replace(root: &Root, path: &Path, bytes: &[u8], expected: Version) -> 
 /// Puts the synced temp file in place under `target` only if nothing is there, in one step: the
 /// new file appears whole or not at all. A move needs no hard-link support (FAT/exFAT have none).
 fn move_noreplace(temp: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+    // Without MOVEFILE_REPLACE_EXISTING an existing target fails with ERROR_ALREADY_EXISTS /
+    // ERROR_FILE_EXISTS (both `AlreadyExists`).
+    move_file(&wide(temp), &wide(target), 0)
+}
+
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+
+/// Moves `old` to `new`, both NUL-terminated, and returns once the move is on disk.
+fn move_file(old: &[u16], new: &[u16], flags: u32) -> std::io::Result<()> {
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (old, new) = (wide(temp), wide(target));
-    // SAFETY: NUL-terminated paths. Without MOVEFILE_REPLACE_EXISTING an existing target fails
-    // with ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS (both `AlreadyExists`).
-    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+    // SAFETY: NUL-terminated paths, from `wide`.
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), flags | MOVEFILE_WRITE_THROUGH) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -1000,7 +997,7 @@ mod tests {
     fn creating_a_file_moves_the_whole_temp_in_and_never_replaces() {
         let dir = tmp("noreplace");
         let f = dir.join("new.txt");
-        let root = Root { cwd: fs::canonicalize(&dir).unwrap() };
+        let root = Root::at(fs::canonicalize(&dir).unwrap());
         create_noreplace(&root, &f, b"first\n").unwrap();
         assert_eq!(fs::read(&f).unwrap(), b"first\n");
         let e = create_noreplace(&root, &f, b"second\n").expect_err("an existing file is never replaced");
@@ -1017,7 +1014,7 @@ mod tests {
         let outside = tmp("junction-race-out");
         fs::create_dir(dir.join("sub")).unwrap();
         fs::write(dir.join("sub").join("a.txt"), "old\n").unwrap();
-        let root = Root { cwd: fs::canonicalize(&dir).unwrap() };
+        let root = Root::at(fs::canonicalize(&dir).unwrap());
         let (new, existed) = root.resolve_for_write("sub/new.txt").unwrap();
         assert!(!existed);
         let (old, existed) = root.resolve_for_write("sub/a.txt").unwrap();

@@ -8,6 +8,7 @@
 //! tool instead.
 
 use crate::client::{current, Native};
+use crate::compact::floor_boundary;
 use crate::reply::{ImageBlock, Reply};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -30,7 +31,7 @@ mod search;
 use mutate::*;
 pub use mutate::patch_cli;
 use orient::*;
-pub use orient::{detect_verb_step, detect_verify_plan, VerifyKind, VerifyPlan, VerifyStep};
+pub(crate) use orient::read_small_text;
 use outline::*;
 pub use outline::{outline_cli, slice_cli};
 use path::*;
@@ -54,6 +55,17 @@ const MAX_GREP_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Past this a file is skipped (and said so); between the two it is streamed.
 const MAX_GREP_STREAM_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_WALK_FILES: usize = 200_000;
+/// What a reply says when a scan thread panicked and its files are missing from it.
+const WORKER_FAILED: &str = "[qx] a scan worker failed; results may be incomplete.\n";
+
+pub(crate) fn is_utf16(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+}
+
+/// A NUL in the first 8 KB of what is not UTF-16.
+fn is_binary(bytes: &[u8]) -> bool {
+    !is_utf16(bytes) && bytes.iter().take(8192).any(|&b| b == 0)
+}
 
 /// The most files one scan visits. Tests lower it for their own thread: 200,000 files take minutes to make.
 fn walk_cap() -> usize {
@@ -418,17 +430,14 @@ pub fn call(args: &Value) -> Reply {
     let mut reply = match batch_items(args, &op) {
         Some(Ok(items)) => run_batch(&items),
         Some(Err(e)) => e.reply("batch"),
-        None => match dispatch(&op, args) {
+        None => match dispatch(&op, args, DEFAULT_READ_BYTES, false) {
             Ok(r) => r,
             Err(e) => e.reply(&op),
         },
     };
     if reply.text.len() > CLIENT_REPLY_BYTES {
         let total = reply.text.len();
-        let mut cut = CLIENT_REPLY_BYTES;
-        while !reply.text.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = floor_boundary(&reply.text, CLIENT_REPLY_BYTES);
         reply.text.truncate(cut);
         reply.text.push_str(&format!("\n[qx] reply cut at {cut} of {total} bytes; narrow the pattern or path, or ask for less per call"));
         if let Value::Object(map) = &mut reply.structured {
@@ -616,15 +625,13 @@ fn run_batch(items: &[Value]) -> Reply {
             continue;
         }
         text.push_str(&format!("== {}/{} {} {} ==\n", i + 1, n, op, what));
-        let _img_guard = image::BatchImageCapGuard::set(images.len() >= MAX_BATCH_IMAGES);
         // The tail keeps space for the headers and notes, and for the names of every op this one may push out.
         let rest: usize = (i + 1..n).map(|j| label(j).len() + 2).sum();
-        let _room = read::ReadRoom::set(CLIENT_REPLY_BYTES.saturating_sub(text.len() + 1_000 + rest));
-        let r = match dispatch(op, item) {
+        let room = CLIENT_REPLY_BYTES.saturating_sub(text.len() + 1_000 + rest);
+        let r = match dispatch(op, item, room, images.len() >= MAX_BATCH_IMAGES) {
             Ok(r) => r,
             Err(e) => e.reply(op),
         };
-        drop(_img_guard);
         raw += if r.raw > 0 { r.raw } else { r.text.len() };
         billed += if r.billed > 0 { r.billed } else { r.text.len() };
         any_billed |= r.billed > 0;
@@ -668,7 +675,8 @@ fn run_batch(items: &[Value]) -> Reply {
     }
 }
 
-fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
+/// `room` and `images_full` are what a batch has left for this op; see `Root`.
+fn dispatch(op: &str, args: &Value, room: usize, images_full: bool) -> Result<Reply, FsError> {
     // The last cwd of "some" session is a fine place to read from, never to create or change files in.
     if matches!(op, "write" | "edit")
         && matches!(args.get("cwd"), None | Some(Value::Null))
@@ -676,7 +684,9 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
     {
         return Err(FsError::arg("write and edit with a relative path need `cwd` (or an absolute path)"));
     }
-    let root = Root::new(args)?;
+    let mut root = Root::new(args)?;
+    root.room = room.min(DEFAULT_READ_BYTES);
+    root.images_full = images_full;
     let mut reply = match op {
         "read" => read(&root, args),
         "image" => image::view(&root, args),
@@ -710,7 +720,7 @@ pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Resu
         None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
     };
     args["cwd"] = json!(base);
-    let mut reply = dispatch(op, &args).map_err(|e| e.text())?;
+    let mut reply = dispatch(op, &args, DEFAULT_READ_BYTES, false).map_err(|e| e.text())?;
     let counted = |out: String| (if reply.raw > 0 { reply.raw } else { out.len() }, out);
     if !as_json {
         return Ok(counted(reply.text));
@@ -730,93 +740,41 @@ pub(crate) fn norm_dir_key(p: &Path) -> String {
     s.to_ascii_lowercase()
 }
 
-fn is_grep_body_line(line: &str) -> bool {
-    let b = line.as_bytes();
-    let mut i = 0;
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == 0 {
-        return false;
-    }
-    // Folded match line numbers: `12,40: ...`.
-    while i < b.len() && b[i] == b',' {
-        i += 1;
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    b[i..].starts_with(b": ") || b[i..].starts_with(b"- ")
+/// The distinct paths a `glob`/`grep` showed, one per line in at most 384 bytes, kept with its history
+/// entry so `@hist` / `@show:<key>` say where matches lived without searching again.
+#[derive(Default)]
+struct PathList {
+    lines: String,
+    full: bool,
 }
 
-fn strip_grep_cap_suffix(line: &str) -> &str {
-    let Some(inner) = line.strip_suffix(')') else { return line };
-    let Some(open) = inner.rfind(" (") else { return line };
-    let tag = &inner[open + 2..];
-    let Some((a, b)) = tag.split_once(" of ") else { return line };
-    if !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()) {
-        &line[..open]
-    } else {
-        line
+impl PathList {
+    fn push(&mut self, path: &str) {
+        const CAP: usize = 384;
+        if self.full || self.lines.lines().any(|l| l == path) {
+            return;
+        }
+        let sep = if self.lines.is_empty() { "" } else { "\n" };
+        if self.lines.len() + sep.len() + path.len() > CAP {
+            self.full = true;
+            if !sep.is_empty() {
+                self.lines.push_str("\n…");
+            }
+            return;
+        }
+        self.lines.push_str(sep);
+        self.lines.push_str(path);
     }
 }
 
-/// Compact unique file-path list (<=384 B) saved with `glob`/`grep` history entries so
-/// `@hist` / `@show:<key>` point agents at where matches lived without re-searching blindly.
-fn compact_search_summary(op: &str, text: &str) -> String {
-    const CAP: usize = 384;
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut out = String::new();
-    for raw in text.lines() {
-        let line = raw.trim_end();
-        if line.is_empty()
-            || line.starts_with("[qx]")
-            || line.starts_with('(')
-            || line.starts_with([' ', '\t'])
-        {
-            continue;
-        }
-        let path = if op == "grep" {
-            if line.starts_with("Found ")
-                || line == "No matches found."
-                || line == "--"
-                || is_grep_body_line(line)
-            {
-                continue;
-            }
-            strip_grep_cap_suffix(line)
-        } else {
-            if line == "No files found." {
-                continue;
-            }
-            line
-        };
-        if path.is_empty() || !seen.insert(path) {
-            continue;
-        }
-        let add = usize::from(!out.is_empty()) + path.len();
-        if out.len() + add > CAP {
-            if !out.is_empty() {
-                out.push_str("\n…");
-            }
-            break;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(path);
-    }
-    out
-}
+/// A `glob` or `grep`, which also collects the paths it shows.
+type Search = fn(&Root, &Value, &mut PathList) -> Result<Reply, FsError>;
 
 /// Runs a `glob`/`grep` and notes it in the repo history (never replayed: the tree may differ next time).
-fn searched(root: &Root, args: &Value, op: &str, run: fn(&Root, &Value) -> Result<Reply, FsError>) -> Result<Reply, FsError> {
+fn searched(root: &Root, args: &Value, op: &str, run: Search) -> Result<Reply, FsError> {
     let started = Instant::now();
-    let reply = run(root, args)?;
+    let mut shown = PathList::default();
+    let reply = run(root, args, &mut shown)?;
     if !reply.is_error {
         let pattern = opt_str(args, "pattern").unwrap_or("");
         let cmd = match path_arg(args).filter(|_| op == "grep") {
@@ -824,8 +782,7 @@ fn searched(root: &Root, args: &Value, op: &str, run: fn(&Root, &Value) -> Resul
             None => format!("{op} {pattern}"),
         };
         let hits = reply.structured["count"].as_u64();
-        let summary = compact_search_summary(op, &reply.text);
-        crate::history::record(&root.cwd, &cmd, crate::history::Kind::Search, 0, started.elapsed().as_millis() as u64, &summary, hits, None);
+        crate::history::record(&root.cwd, &cmd, crate::history::Kind::Search, 0, started.elapsed().as_millis() as u64, &shown.lines, hits, None);
     }
     Ok(reply)
 }
@@ -919,6 +876,21 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[test]
+    fn a_scan_that_loses_a_worker_says_so_and_keeps_the_rest() {
+        if fs_threads() < 2 {
+            return;
+        }
+        let files: Vec<PathBuf> = (0..64).map(|i| PathBuf::from(i.to_string())).collect();
+        let (bytes, hits, failed) = scan_files(&files, |p| {
+            assert!(p != Path::new("0"), "worker lost on purpose");
+            (1, vec![p.to_path_buf()])
+        });
+        assert!(failed);
+        assert!(bytes > 0 && bytes < 64 && hits.len() == bytes);
+        assert_eq!(hits.last(), files.last());
+    }
+
     pub(super) fn tmp(name: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -965,30 +937,34 @@ mod tests {
     }
 
     #[test]
-    fn compact_search_summary_parses_real_grep_and_glob_output() {
+    fn a_search_keeps_the_paths_it_showed_for_its_history_entry() {
         let dir = tmp("search-summary");
         fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("src/a.rs"), "alpha\nneedle one\nneedle one\nbeta\n").unwrap();
+        fs::write(dir.join("src/a.rs"), "alpha\nneedle one\nneedle one\n\nbeta\n").unwrap();
         fs::write(dir.join("src/b.rs"), "gamma\nneedle two\n").unwrap();
 
-        let sorted = |s: String| {
-            let mut v: Vec<String> = s.lines().map(str::to_string).collect();
-            v.sort();
-            v
+        let shown = |run: Search, mut args: Value| {
+            args["cwd"] = json!(dir);
+            let mut paths = PathList::default();
+            run(&Root::new(&args).unwrap(), &args, &mut paths).unwrap();
+            let mut lines: Vec<String> = paths.lines.lines().map(str::to_string).collect();
+            lines.sort();
+            lines
         };
-        let gr = invoke(&dir, "grep", json!({"pattern": "needle", "context": 1}));
-        assert_eq!(sorted(compact_search_summary("grep", &gr.text)), vec!["src/a.rs", "src/b.rs"], "{}", gr.text);
-        assert_eq!(compact_search_summary("grep", "src/x.rs (2 of 5)\n1: foo\n3,4: bar (x2)\n--\n5- ctx: val\nNo matches found.\n"), "src/x.rs");
-        assert_eq!(compact_search_summary("grep", "Found 1 match in 1 file\n\nC:\\repo\\b.rs\n9: baz\n"), "C:\\repo\\b.rs");
+        let both = vec!["src/a.rs", "src/b.rs"];
+        assert_eq!(shown(grep, json!({"pattern": "needle", "context": 1})), both);
+        // A match on an empty line is not a path.
+        assert_eq!(shown(grep, json!({"pattern": "^$"})), vec!["src/a.rs"]);
+        assert_eq!(shown(glob, json!({"pattern": "**/*.rs"})), both);
+        assert!(shown(glob, json!({"pattern": "**/*.nope"})).is_empty());
 
-        let gl = invoke(&dir, "glob", json!({"pattern": "**/*.rs"}));
-        assert_eq!(sorted(compact_search_summary("glob", &gl.text)), vec!["src/a.rs", "src/b.rs"], "{}", gl.text);
-        let gl_empty = invoke(&dir, "glob", json!({"pattern": "**/*.nope"}));
-        assert_eq!(compact_search_summary("glob", &gl_empty.text), "", "{}", gl_empty.text);
-
-        let many: String = (0..100).map(|i| format!("src/long_module_name_{i:03}.rs\n")).collect();
-        let capped = compact_search_summary("glob", &many);
-        assert!(capped.len() <= 390 && capped.ends_with('…'), "{capped}");
+        let mut many = PathList::default();
+        for i in 0..100 {
+            many.push("src/twice.rs");
+            many.push(&format!("src/long_module_name_{i:03}.rs"));
+        }
+        assert!(many.lines.len() <= 390 && many.lines.ends_with('…'), "{}", many.lines);
+        assert_eq!(many.lines.matches("src/twice.rs").count(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1255,6 +1231,13 @@ mod tests {
         let r = call(&json!({"cwd": dir, "ops":[{"op":"read","ops":[]}]}));
         assert!(r.is_error, "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stray_block_comment_end_is_a_line_comment_in_powershell() {
+        let syms = extract_symbols("powershell", "function Get-One {\n    #> { stray\n}\nfunction Get-Two {\n}\n");
+        let spans: Vec<_> = syms.iter().map(|s| (s.name.as_str(), s.start, s.end)).collect();
+        assert_eq!(spans, [("Get-One", 1, 3), ("Get-Two", 4, 5)]);
     }
 
     #[test]
@@ -1767,45 +1750,6 @@ fn test_compute() {
     }
 
     #[test]
-    fn verify_plan_detects_rust_node_python_go_and_respects_fast_flag() {
-        let dir = tmp("verify-plans");
-        let rust_d = dir.join("rs");
-        let node_d = dir.join("nd");
-        let py_d = dir.join("py");
-        let go_d = dir.join("go");
-        for d in [&rust_d, &node_d, &py_d, &go_d] {
-            fs::create_dir_all(d).unwrap();
-        }
-        fs::write(rust_d.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
-        fs::write(node_d.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-        fs::write(
-            node_d.join("package.json"),
-            r#"{"scripts":{"typecheck":"tsc --noEmit","lint":"eslint .","test":"vitest run"}}"#,
-        )
-        .unwrap();
-        fs::write(py_d.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
-        fs::write(py_d.join("uv.lock"), "version = 1\n").unwrap();
-        fs::write(go_d.join("go.mod"), "module example.com/g\n").unwrap();
-
-        let rp = detect_verify_plan(&rust_d, false);
-        assert_eq!(rp.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), vec!["cargo check --all-targets", "cargo test --quiet"]);
-        assert_eq!(detect_verify_plan(&rust_d, true).steps.len(), 1);
-
-        let np = detect_verify_plan(&node_d, false);
-        assert_eq!(np.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), vec!["pnpm run typecheck", "pnpm run lint", "pnpm run test"]);
-        assert_eq!(detect_verify_plan(&node_d, true).steps.len(), 2);
-
-        let pp = detect_verify_plan(&py_d, false);
-        assert_eq!(pp.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), vec!["uv run pytest -q"]);
-
-        let gp = detect_verify_plan(&go_d, false);
-        assert_eq!(gp.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), vec!["go vet ./...", "go test ./..."]);
-        assert_eq!(detect_verify_plan(&go_d, true).steps.len(), 1);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn diff_symbols_maps_modified_hunks_to_exact_symbols_supports_staged_rev_and_blocks_flag_injection() {
         let dir = tmp("diff-syms");
         let run_git = |args: &[&str]| {
@@ -1851,6 +1795,40 @@ fn test_compute() {
         assert!(evil.is_error && evil.structured["code"] == "FS_BAD_ARG", "{}", evil.text);
         assert!(!dir.join("evil.txt").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_scan_that_loses_a_worker_is_marked_incomplete() {
+        if fs_threads() < 2 {
+            return;
+        }
+        let dir = tmp("lost-worker");
+        fs::write(dir.join("a.rs"), "fn shared() {}\nfn user() {\n    shared();\n}\n").unwrap();
+        for i in 0..40 {
+            fs::write(dir.join(format!("other{i}.rs")), "const X: u8 = 1;\n").unwrap();
+        }
+        let asks = [
+            ("symbols", json!({ "pattern": "shared" })),
+            ("refs", json!({ "pattern": "shared" })),
+            ("impact", json!({ "pattern": "shared" })),
+            ("context", json!({ "pattern": "shared" })),
+            ("context", json!({ "pattern": "nobody" })),
+            ("context", json!({ "path": "a.rs", "pattern": "shared" })),
+            ("context", json!({ "limit": 8192 })),
+        ];
+        let note = WORKER_FAILED.trim_end();
+        for lost in [false, true] {
+            if lost {
+                fs::write(dir.join(LOSE_WORKER), "").unwrap();
+            }
+            for (op, args) in &asks {
+                let r = invoke(&dir, op, args.clone());
+                assert!(!r.is_error, "{op} {args}: {}", r.text);
+                assert_eq!(r.structured["truncated"], lost, "{op} {args}: {}", r.text);
+                assert_eq!(r.text.contains(note), lost, "{op} {args}: {}", r.text);
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2052,43 +2030,6 @@ fn test_compute() {
         assert_eq!(r.structured["references"], 3, "{}", r.text);
         assert!(r.text.contains("in one") && r.text.contains("in three") && r.text.contains("in four"), "{}", r.text);
         assert!(!r.text.contains("in two"), "{}", r.text);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn detect_verb_step_infers_build_check_and_fmt() {
-        let dir = tmp("verb-steps");
-        let rs = dir.join("rs");
-        let nd = dir.join("nd");
-        let py = dir.join("py");
-        let go = dir.join("go");
-        for d in [&rs, &nd, &py, &go] {
-            fs::create_dir_all(d).unwrap();
-        }
-        fs::write(rs.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
-        assert_eq!(detect_verb_step(&rs, "build").unwrap().label, "cargo build");
-        assert_eq!(detect_verb_step(&rs, "check").unwrap().label, "cargo check --all-targets");
-        assert_eq!(detect_verb_step(&rs, "fmt").unwrap().label, "cargo fmt --check");
-
-        fs::write(nd.join("package.json"), r#"{"scripts":{"build":"vite build","format:check":"prettier --check ."}}"#).unwrap();
-        fs::write(nd.join("tsconfig.json"), "{}").unwrap();
-        assert_eq!(detect_verb_step(&nd, "build").unwrap().label, "npm run build");
-        assert!(detect_verb_step(&nd, "check").is_none(), "no local tsc: npx would download one");
-        fs::create_dir_all(nd.join("node_modules/.bin")).unwrap();
-        fs::write(nd.join("node_modules/.bin/tsc"), "").unwrap();
-        assert_eq!(detect_verb_step(&nd, "check").unwrap().label, "npx tsc --noEmit");
-        assert_eq!(detect_verb_step(&nd, "fmt").unwrap().label, "npm run format:check");
-
-        fs::write(py.join("pyproject.toml"), "[project]\nname=\"p\"\n[tool.ruff]\nline-length=100\n").unwrap();
-        assert_eq!(detect_verb_step(&py, "check").unwrap().label, "ruff check --no-fix");
-        assert_eq!(detect_verb_step(&py, "fmt").unwrap().label, "ruff format --check");
-        assert!(detect_verb_step(&py, "build").is_none());
-
-        fs::write(go.join("go.mod"), "module ex/g\n").unwrap();
-        assert_eq!(detect_verb_step(&go, "build").unwrap().label, "go build ./...");
-        assert_eq!(detect_verb_step(&go, "check").unwrap().label, "go vet ./...");
-        assert!(detect_verb_step(&go, "fmt").is_none());
-
         let _ = fs::remove_dir_all(&dir);
     }
 }

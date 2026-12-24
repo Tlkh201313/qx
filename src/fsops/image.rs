@@ -43,25 +43,6 @@ struct ImgEntry {
     at: Instant,
 }
 
-thread_local! {
-    static BATCH_IMG_CAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Scoped flag set by `run_batch` once 8 images are queued so an auto-routed `read` on a 9th image
-/// fails/skips cleanly before touching `IMG_MEM`.
-pub(super) struct BatchImageCapGuard(bool);
-impl BatchImageCapGuard {
-    pub(super) fn set(capped: bool) -> Self {
-        let prev = BATCH_IMG_CAPPED.with(|c| c.replace(capped));
-        Self(prev)
-    }
-}
-impl Drop for BatchImageCapGuard {
-    fn drop(&mut self) {
-        BATCH_IMG_CAPPED.with(|c| c.set(self.0));
-    }
-}
-
 fn fnv1a_pixels(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
@@ -380,7 +361,7 @@ pub(super) fn view_single_loaded(
         )
         .fb("read"));
     }
-    if BATCH_IMG_CAPPED.with(std::cell::Cell::get) {
+    if root.images_full {
         return Err(FsError::new(
             "FS_BATCH_IMAGE_CAP",
             format!("skipped \"{raw}\": batch image cap (8) reached; request remaining images in another call"),

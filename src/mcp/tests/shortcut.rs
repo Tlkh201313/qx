@@ -173,7 +173,7 @@ fn smart_run_macros_verbs_and_batch_work_and_enforce_guard() {
     assert!(!is_cmd_at_builtin("verfy"));
 
     // VerifyKind filters work cleanly without re-reading manifests.
-    let plan = crate::fsops::detect_verify_plan(&d, false);
+    let plan = crate::verify::detect_verify_plan(&d, false);
     let lint_steps = filter_verify_steps("lint", &plan).unwrap();
     let test_steps = filter_verify_steps("test", &plan).unwrap();
     let fast_steps = filter_verify_steps("verify:fast", &plan).unwrap();

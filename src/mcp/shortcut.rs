@@ -144,16 +144,16 @@ fn verb_steps(name: &str, dir: &Path) -> Option<Vec<Argv>> {
         return Some(vec![("git".into(), args.iter().map(|a| (*a).to_string()).collect())]);
     }
     let steps = match detected_verb(name) {
-        Some(verb) => crate::fsops::detect_verb_step(dir, verb).into_iter().collect(),
+        Some(verb) => crate::verify::detect_verb_step(dir, verb).into_iter().collect(),
         // Reads the project's manifests, so only for a name that asks for them.
-        None if matches!(name, "verify" | "verify:fast" | "test" | "lint") => filter_verify_steps(name, &crate::fsops::detect_verify_plan(dir, false))?,
+        None if matches!(name, "verify" | "verify:fast" | "test" | "lint") => filter_verify_steps(name, &crate::verify::detect_verify_plan(dir, false))?,
         None => return None,
     };
     Some(steps.into_iter().map(|s| (s.program, s.args)).collect())
 }
 
-pub(super) fn filter_verify_steps(verb: &str, plan: &crate::fsops::VerifyPlan) -> Option<Vec<crate::fsops::VerifyStep>> {
-    use crate::fsops::VerifyKind;
+pub(super) fn filter_verify_steps(verb: &str, plan: &crate::verify::VerifyPlan) -> Option<Vec<crate::verify::VerifyStep>> {
+    use crate::verify::VerifyKind;
     match verb {
         "verify" => Some(plan.steps.clone()),
         "verify:fast" => Some(plan.steps.iter().filter(|s| s.kind != VerifyKind::Test).cloned().collect()),
@@ -164,7 +164,7 @@ pub(super) fn filter_verify_steps(verb: &str, plan: &crate::fsops::VerifyPlan) -
 }
 
 pub(super) fn list_macros_reply(dir: &Path) -> Reply {
-    let plan = crate::fsops::detect_verify_plan(dir, false);
+    let plan = crate::verify::detect_verify_plan(dir, false);
     let mut out = String::from("built-in git verbs: @status, @diff, @log (accept extra args)\n");
     let cd = if crate::fsops::project().is_some() { "" } else { "@cd <dir>, " };
     out.push_str(&format!("session/memory verbs: {cd}@hist, @hist:<query>, @show:<key>\n"));
@@ -187,7 +187,7 @@ pub(super) fn list_macros_reply(dir: &Path) -> Reply {
         if saved.iter().any(|e| e.name == verb) {
             continue;
         }
-        if let Some(st) = crate::fsops::detect_verb_step(dir, verb) {
+        if let Some(st) = crate::verify::detect_verb_step(dir, verb) {
             verbs.push_str(&format!("  @{verb}: {}\n", st.label));
         }
     }

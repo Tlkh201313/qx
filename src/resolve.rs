@@ -339,7 +339,6 @@ fn pick_listed(dir: &Path, name: &str, exts: &[String], entries: &[(String, bool
 /// whether each is a reparse point. `Err` means the listing is not trustworthy (any error but "nothing there").
 fn list_prefix(dir: &Path, name: &str) -> Result<Vec<(String, bool)>, ()> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
 
     #[repr(C)]
     struct FindData {
@@ -368,12 +367,7 @@ fn list_prefix(dir: &Path, name: &str) -> Result<Vec<(String, bool)>, ()> {
     const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
     const ERRORS_FOR_NOTHING_HERE: [i32; 3] = [2, 3, 18]; // FILE_NOT_FOUND, PATH_NOT_FOUND, NO_MORE_FILES
 
-    let pattern: Vec<u16> = dir
-        .join(format!("{name}*"))
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let pattern = wide(&dir.join(format!("{name}*")));
     // SAFETY: `data` is a zeroed repr(C) WIN32_FIND_DATAW (592 bytes) that outlives both calls, `pattern`
     // is NUL-terminated, and the handle is closed exactly once.
     unsafe {
@@ -545,6 +539,12 @@ pub(crate) fn rustup_tool(program: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|t| stem.eq_ignore_ascii_case(t))
+}
+
+/// `p` as the NUL-terminated UTF-16 a Windows call takes.
+pub(crate) fn wide(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// `USERPROFILE` on Windows, `HOME` elsewhere: every home-relative path and guard rule goes through here.

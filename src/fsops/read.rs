@@ -1,6 +1,7 @@
 //! The `read`, `list` and `stat` operations: rendering, decoding and read memory.
 
 use super::*;
+use crate::runmem::{self, Repeats};
 
 /// What `read` already sent for one file: sorted inclusive `(lo, hi, max_line_chars)` ranges of
 /// one exact content. Keeping multiple disjoint windows avoids forgetting lines 1..100 when the
@@ -15,76 +16,26 @@ struct Served {
 const SERVED_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const SERVED_MAX: usize = 256;
 const SERVED_MAX_RANGES: usize = 32;
-const RESULT_MEM_MAX: usize = 256;
-const RESULT_MEM_MIN_BYTES: usize = 256;
 const RESULT_MEM_MAX_KEY: usize = 512;
 
-struct ResultSeen {
-    hash: u64,
-    len: usize,
-    at: std::time::Instant,
-}
-
-fn result_mem() -> &'static Mutex<HashMap<String, ResultSeen>> {
-    static MAP: OnceLock<Mutex<HashMap<String, ResultSeen>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn canonical_json(v: &Value, out: &mut String) {
-    match v {
-        Value::Object(m) => {
-            let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            out.push('{');
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let _ = serde_json::to_string(k).map(|s| out.push_str(&s));
-                out.push(':');
-                canonical_json(&m[*k], out);
-            }
-            out.push('}');
-        }
-        Value::Array(a) => {
-            out.push('[');
-            for (i, x) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canonical_json(x, out);
-            }
-            out.push(']');
-        }
-        other => {
-            if let Ok(s) = serde_json::to_string(other) {
-                out.push_str(&s);
-            }
-        }
-    }
-}
+static RESULTS: Repeats = Repeats::new();
 
 fn result_mem_key(op: &str, cwd: &Path, args: &Value) -> Option<String> {
     let map = args.as_object()?;
     let norm = super::norm_dir_key(cwd);
-    let mut keys: Vec<&str> = map
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !matches!(*k, "fresh" | "cwd" | "op"))
-        .collect();
-    keys.sort_unstable();
     let mut out = String::with_capacity(op.len() + norm.len() + 32);
     out.push_str(op);
     out.push('\0');
     out.push_str(&norm);
     out.push('\0');
-    for k in keys {
-        if map[k].is_null() {
+    // A `Map` iterates, and prints, in key order, so argument order does not change the key.
+    for (k, v) in map {
+        if v.is_null() || matches!(k.as_str(), "fresh" | "cwd" | "op") {
             continue;
         }
         let _ = serde_json::to_string(k).map(|s| out.push_str(&s));
         out.push('=');
-        canonical_json(&map[k], &mut out);
+        out.push_str(&v.to_string());
         out.push(';');
         if out.len() > RESULT_MEM_MAX_KEY {
             return None;
@@ -111,55 +62,40 @@ pub(super) fn check_result_mem(op: &str, root: &Root, args: &Value, reply: &mut 
         return;
     };
     let len = reply.text.len();
-    let mut map = result_mem().lock().unwrap_or_else(|e| e.into_inner());
-    if len < RESULT_MEM_MIN_BYTES {
-        map.remove(&key);
+    if len < runmem::MIN_BYTES {
+        RESULTS.forget(&key);
         return;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     reply.text.hash(&mut h);
     let hash = h.finish();
-    let now = std::time::Instant::now();
-    let fresh = bool_arg(args, "fresh", false);
-    if !fresh {
-        if let Some(prev) = map.get(&key) {
-            if prev.hash == hash && prev.len == len && now.duration_since(prev.at) < SERVED_IDLE {
-                let secs = now.duration_since(prev.at).as_secs();
-                let age = if secs < 90 { format!("{secs}s") } else { format!("{}m", secs / 60) };
-                reply.text = format!(
-                    "[qx] unchanged since your last {op} ({age} ago, {len}B): the text you already have is still current; fresh=true sends it again"
-                );
-                // Replace full structured payload (e.g. `context`'s `text` or symbol arrays) so
-                // `Structured::Full` clients get the same token savings.
-                let mut mini = json!({ "op": op, "unchanged": true, "bytes": len });
-                if let (Value::Object(dst), Value::Object(src)) = (&mut mini, &reply.structured) {
-                    if let Some(p) = src.get("path").filter(|v| v.is_string()) {
-                        dst.insert("path".into(), p.clone());
-                    }
-                    if let Some(c) = src.get("count").filter(|v| v.is_number()) {
-                        dst.insert("count".into(), c.clone());
-                    }
+    if !bool_arg(args, "fresh", false) {
+        if let Some(age) = RESULTS.recall(&key, hash) {
+            reply.text = format!(
+                "[qx] unchanged since your last {op} ({age} ago, {len}B): the text you already have is still current; fresh=true sends it again"
+            );
+            // Replace full structured payload (e.g. `context`'s `text` or symbol arrays) so
+            // `Structured::Full` clients get the same token savings.
+            let mut mini = json!({ "op": op, "unchanged": true, "bytes": len });
+            if let (Value::Object(dst), Value::Object(src)) = (&mut mini, &reply.structured) {
+                if let Some(p) = src.get("path").filter(|v| v.is_string()) {
+                    dst.insert("path".into(), p.clone());
                 }
-                reply.structured = mini;
-                reply.raw = len;
-                return;
+                if let Some(c) = src.get("count").filter(|v| v.is_number()) {
+                    dst.insert("count".into(), c.clone());
+                }
             }
+            reply.structured = mini;
+            reply.raw = len;
+            return;
         }
     }
     // A reply longer than the room left is cut on its way out: the client never gets all of it.
-    if len > ROOM.get() {
-        map.remove(&key);
+    if len > root.room {
+        RESULTS.forget(&key);
         return;
     }
-    if map.len() >= RESULT_MEM_MAX && !map.contains_key(&key) {
-        map.retain(|_, s| now.duration_since(s.at) < SERVED_IDLE);
-        if map.len() >= RESULT_MEM_MAX {
-            if let Some(oldest) = map.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone()) {
-                map.remove(&oldest);
-            }
-        }
-    }
-    map.insert(key, ResultSeen { hash, len, at: now });
+    RESULTS.remember(&key, hash);
 }
 
 fn served() -> &'static Mutex<HashMap<PathBuf, Served>> {
@@ -178,26 +114,6 @@ pub(super) fn read_memory_on() -> bool {
 /// Cursor keep one server for every chat of a window, which is the same problem.
 fn text_stubs_on() -> bool {
     read_memory_on() && crate::client::current().spec().shared == crate::client::Shared::No
-}
-
-thread_local! {
-    /// Bytes of text the next read may return; a batch lowers it to what is left of its reply.
-    static ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(DEFAULT_READ_BYTES) };
-}
-
-/// Holds reads to `bytes` while it lives, so the lines a read says it sent are the lines that arrive.
-pub(super) struct ReadRoom(usize);
-
-impl ReadRoom {
-    pub(super) fn set(bytes: usize) -> Self {
-        Self(ROOM.replace(bytes.min(DEFAULT_READ_BYTES)))
-    }
-}
-
-impl Drop for ReadRoom {
-    fn drop(&mut self) {
-        ROOM.set(self.0);
-    }
 }
 
 /// True when sorted `(a, b, width)` ranges with `width >= need_width` cover every line in `lo..=hi`.
@@ -394,11 +310,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     {
         return super::image::view_single_loaded(root, &path, raw, &bytes, version, args);
     }
-    if bytes
-        .iter()
-        .take(8192)
-        .any(|&b| b == 0 && !(bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])))
-    {
+    if is_binary(&bytes) {
         return Err(FsError::new(
             "FS_BINARY",
             format!("cannot read \"{raw}\" as text: binary data"),
@@ -414,6 +326,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     }
     if let Some(sym_query) = opt_str(args, "symbol").map(str::trim).filter(|s| !s.is_empty()) {
         return read_symbol(
+            root.room,
             &path,
             raw,
             &display,
@@ -456,7 +369,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
         offset,
         limit,
         max_line_chars,
-        ROOM.get(),
+        root.room,
     );
     remember(&path, version);
     if out.lines > 0 {
@@ -479,6 +392,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
 
 #[allow(clippy::too_many_arguments)]
 fn read_symbol(
+    room: usize,
     path: &Path,
     raw: &str,
     display: &str,
@@ -545,7 +459,7 @@ fn read_symbol(
                 ..Reply::default()
             });
         }
-        let out = render_read(display, text, lo, span_limit, max_line_chars, ROOM.get());
+        let out = render_read(display, text, lo, span_limit, max_line_chars, room);
         remember(path, version);
         if out.lines > 0 {
             note_served(path, version, lo, out.end_line, max_line_chars);
@@ -837,7 +751,7 @@ pub(super) fn count_lines(text: &[u8]) -> usize {
 }
 
 pub(super) fn decode_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+    if is_utf16(bytes) {
         return std::borrow::Cow::Owned(crate::exec::decode(bytes));
     }
     let s = String::from_utf8_lossy(bytes);
@@ -1346,7 +1260,7 @@ mod tests {
         fs::write(dir.join("lib.rs"), &body).unwrap();
 
         let r1 = invoke(&dir, "grep", json!({"pattern": "pub fn"}));
-        assert!(!r1.is_error && r1.text.len() >= RESULT_MEM_MIN_BYTES, "{}", r1.text);
+        assert!(!r1.is_error && r1.text.len() >= runmem::MIN_BYTES, "{}", r1.text);
         assert!(r1.structured["unchanged"] != true);
 
         let r2 = invoke(&dir, "grep", json!({"pattern": "pub fn"}));
