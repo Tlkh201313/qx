@@ -1534,9 +1534,13 @@ mod tests {
     }
 
     fn run_in(cmd: &str, dir: &Path) -> Option<(exec::Outcome, &'static str)> {
+        run_with(&[], cmd, dir)
+    }
+
+    fn run_with(envs: &[(String, String)], cmd: &str, dir: &Path) -> Option<(exec::Outcome, &'static str)> {
         let ctx = RunContext {
             shell: "auto",
-            base_envs: &[],
+            base_envs: envs,
             base_cwd: Some(dir),
             hard: Some(Duration::from_secs(300)),
             acquire_slot: None,
@@ -1865,7 +1869,8 @@ mod tests {
             ("cat crlf.txt | grep o | wc -c", "4"),
             ("cat crlf.txt | wc -c", "10"),
         ] {
-            let (o, _) = run_in(line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
+            // In a UTF-8 locale GNU sort and grep do not take these bytes as text.
+            let (o, _) = run_with(&[("LC_ALL".into(), "C".into())], line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
             assert_eq!((o.code, o.stdout.trim()), (0, want), "{line}: {}", o.stderr);
         }
         // Too much for the pipe is an error that shows, also when the line drops stderr.

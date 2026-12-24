@@ -25,18 +25,28 @@ fn a_call_cancelled_before_it_starts_does_not_run() {
 #[test]
 fn cancel_stops_the_running_command() {
     let _server = server_lock();
-    let worker = std::thread::spawn(|| {
-        client::scoped(Client::Dsh, || {
-            call_id(77, json!({"program":"ping","args":["-n","300","127.0.0.1"],"timeout_ms":600000}))
-        })
+    let d = std::env::temp_dir().join(format!("qx-mcp-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cwd, written) = (d.to_string_lossy().to_string(), d.join("ping.txt"));
+    let worker = std::thread::spawn(move || {
+        client::scoped(Client::Dsh, || call_id(77, json!({"command":"ping -n 300 127.0.0.1 > ping.txt","shell":"cmd","cwd":cwd,"timeout_ms":600000})))
     });
-    wait_for_call(77);
-    std::thread::sleep(Duration::from_millis(600));
+    let within = |secs: u64, what: &str, done: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !done() {
+            assert!(t.elapsed() < Duration::from_secs(secs), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    within(60, "ping never started", &|| std::fs::metadata(&written).is_ok_and(|m| m.len() > 0));
     assert!(respond(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77}}"#).is_none());
-    let t = std::time::Instant::now();
+    within(60, "the cancelled call never ended", &|| worker.is_finished());
     let r = worker.join().unwrap();
-    assert!(t.elapsed() < Duration::from_secs(90), "cancel did not stop the ping");
     assert_eq!(r.pointer("/result/structuredContent/timed_out"), Some(&json!(true)));
+    // Windows keeps a file that a program has open, so the ping itself is gone and not only the reply for it.
+    within(30, "the ping is still running", &|| std::fs::remove_file(&written).is_ok());
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
