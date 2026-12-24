@@ -10,8 +10,8 @@ fn is_gnu_escape(ch: char) -> bool {
     )
 }
 
-/// Reject Rust `regex` character-class set operators (`--`, `&&`, `~~`), POSIX bracket classes
-/// (`[:`, `[.`, `[=`), and backslashes inside `[...]` where POSIX/GNU and Rust `regex` diverge.
+/// Reject what POSIX/GNU and Rust `regex` read differently inside `[...]`: set operators (`--`, `&&`,
+/// `~~`), backslashes, and any `[`, which is itself or opens `[:alpha:]` to GNU and a nested class here.
 fn scan_char_class(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     if i < bytes.len() && bytes[i] == b'^' {
@@ -22,10 +22,7 @@ fn scan_char_class(bytes: &[u8], start: usize) -> Option<usize> {
     }
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\\' {
-            return None;
-        }
-        if b == b'[' && matches!(bytes.get(i + 1), Some(b':' | b'.' | b'=')) {
+        if matches!(b, b'\\' | b'[') {
             return None;
         }
         if matches!(b, b'-' | b'&' | b'~') && bytes.get(i + 1) == Some(&b) {
