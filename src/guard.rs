@@ -4980,6 +4980,35 @@ pub fn record(source: &str, command: &str, d: &Decision) {
 mod tests {
     use super::*;
 
+    /// The verdict on a line typed in a project folder.
+    fn judge(line: &str) -> Decision {
+        check_shell_mode(Mode::Safe, line, Some(Path::new(r"C:\work\proj")))
+    }
+
+    #[track_caller]
+    fn all_judged(level: Level, why: &str, lines: &[&str]) {
+        for line in lines {
+            let d = judge(line);
+            assert_eq!(d.level, level, "{line}: {}", d.summary());
+            assert!(d.summary().contains(why), "{line}: {}", d.summary());
+        }
+    }
+
+    #[track_caller]
+    fn all_denied(why: &str, lines: &[&str]) {
+        all_judged(Level::Deny, why, lines);
+    }
+
+    #[track_caller]
+    fn all_warned(why: &str, lines: &[&str]) {
+        all_judged(Level::Warn, why, lines);
+    }
+
+    #[track_caller]
+    fn all_allowed(lines: &[&str]) {
+        all_judged(Level::Allow, "", lines);
+    }
+
     #[test]
     fn launchers_find_and_moves_are_judged_by_their_payload() {
         let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
@@ -5787,8 +5816,7 @@ mod tests {
 
     #[test]
     fn colon_switch_still_names_the_process() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("stopping a critical", &[
             "Stop-Process -Name lsass",
             "Stop-Process -Name:lsass",
             "Stop-Process -Name:lsass.exe",
@@ -5796,19 +5824,13 @@ mod tests {
             "spps -Id 4",
             "Stop-Process -Id:4",
             "Stop-Process -ProcessId:0",
-        ] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("stopping a critical"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "Stop-Process -Name notepad",
             "Stop-Process -Name:notepad",
             "Stop-Process -Id 1000",
             "Stop-Process -Id:1000",
-        ] {
-            let d = judge(c);
-            assert!(d.allowed(), "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
@@ -6999,73 +7021,35 @@ mod tests {
 
     #[test]
     fn an_ownership_help_request_is_not_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [r"takeown /f C:\Windows /r /d y", r"takeown /? /f C:\Windows"] {
-            let d = judge(c);
-            assert!(!d.allowed(), "{c}: {}", d.summary());
-            assert!(d.summary().contains("refusing to take ownership"), "{c}: {}", d.summary());
-        }
-        let file = judge(r"takeown /f C:\work\notes.txt");
-        assert_eq!(file.level, Level::Warn, "{}", file.summary());
-        assert!(file.summary().contains("changing file ownership"), "{}", file.summary());
-        for c in ["takeown /?", "takeown -?"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        all_denied("refusing to take ownership", &[r"takeown /f C:\Windows /r /d y", r"takeown /? /f C:\Windows"]);
+        all_warned("changing file ownership", &[r"takeown /f C:\work\notes.txt"]);
+        all_allowed(&["takeown /?", "takeown -?"]);
     }
 
     #[test]
     fn a_bare_takeown_only_prints_usage() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        let win = judge(r"takeown /f C:\Windows /r /d y");
-        assert!(!win.allowed() && win.summary().contains("refusing to take ownership"), "{}", win.summary());
-        let file = judge(r"takeown /f C:\work\notes.txt");
-        assert_eq!(file.level, Level::Warn, "{}", file.summary());
-        let bare = judge("takeown");
-        assert_eq!(bare.level, Level::Allow, "{}", bare.summary());
+        all_denied("refusing to take ownership", &[r"takeown /f C:\Windows /r /d y"]);
+        all_warned("", &[r"takeown /f C:\work\notes.txt"]);
+        all_allowed(&["takeown"]);
     }
 
     #[test]
     fn an_admin_switch_without_a_file_is_not_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [r"takeown /f C:\Windows /a", r"takeown /a /f C:\Windows /r", r"takeown /F:C:\Windows"] {
-            let d = judge(c);
-            assert!(!d.allowed(), "{c}: {}", d.summary());
-            assert!(d.summary().contains("refusing to take ownership"), "{c}: {}", d.summary());
-        }
-        for c in [r"takeown /f C:\work\notes.txt /a", r"takeown /a /f C:\work\notes.txt", "takeown /f", r"takeown /F:C:\work\notes.txt"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing file ownership"), "{c}: {}", d.summary());
-        }
-        for c in ["takeown /a", "takeown /A", "takeown -a", "takeown /a /r", r"takeown /FC:\work\notes.txt"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        all_denied("refusing to take ownership", &[r"takeown /f C:\Windows /a", r"takeown /a /f C:\Windows /r", r"takeown /F:C:\Windows"]);
+        all_warned("changing file ownership", &[r"takeown /f C:\work\notes.txt /a", r"takeown /a /f C:\work\notes.txt", "takeown /f", r"takeown /F:C:\work\notes.txt"]);
+        all_allowed(&["takeown /a", "takeown /A", "takeown -a", "takeown /a /r", r"takeown /FC:\work\notes.txt"]);
     }
 
     #[test]
     fn a_shutdown_help_request_is_not_a_shutdown() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in ["shutdown /s", "shutdown /s /t 0", "shutdown /r /a", "shutdown /? /s", "shutdown /s /?", "shutdown /a /?"] {
-            let d = judge(c);
-            assert!(!d.allowed(), "{c}: {}", d.summary());
-            assert!(d.summary().contains("system shutdown"), "{c}: {}", d.summary());
-        }
-        for c in ["shutdown /?", "shutdown -?", "shutdown /help", "shutdown", "shutdown /a"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
-        for c in ["restart-computer", "stop-computer"] {
-            let d = judge(c);
-            assert!(!d.allowed(), "{c}: {}", d.summary());
-        }
+        all_denied("system shutdown", &["shutdown /s", "shutdown /s /t 0", "shutdown /r /a", "shutdown /? /s", "shutdown /s /?", "shutdown /a /?"]);
+        all_allowed(&["shutdown /?", "shutdown -?", "shutdown /help", "shutdown", "shutdown /a"]);
+        all_denied("", &["restart-computer", "stop-computer"]);
     }
 
     #[test]
     fn a_hibernate_switch_changes_power() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing the power configuration", &[
             "powercfg /hibernate off",
             "powercfg /h off",
             "powercfg /hibernate on",
@@ -7075,12 +7059,8 @@ mod tests {
             "powercfg /change monitor-timeout-ac 0",
             "powercfg /delete scheme",
             "powercfg /energy",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing the power configuration"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "powercfg /a",
             "powercfg /q",
             "powercfg /list",
@@ -7089,71 +7069,47 @@ mod tests {
             "powercfg",
             "powercfg /aliases",
             "powercfg /availablesleepstates",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_recovery_disable_is_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing Windows recovery", &[
             "reagentc /disable",
             "reagentc /enable",
             "reagentc /boottore",
             r"reagentc /setreimage /path C:\Recovery",
             r"reagentc /setosimage /path C:\Recovery",
             r"reagentc /setbootshelllink /configfile C:\Recovery\menu.xml",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing Windows recovery"), "{c}: {}", d.summary());
-        }
-        for c in ["reagentc /info", "reagentc /?", "reagentc"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["reagentc /info", "reagentc /?", "reagentc"]);
     }
 
     #[test]
     fn an_audit_policy_set_is_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing the audit policy", &[
             "auditpol /set /category:Logon /success:enable",
             r"auditpol /restore /file:C:\work\policy.csv",
             "auditpol /clear",
             "auditpol /remove /user:bob",
             r"auditpol /backup /file:C:\work\policy.csv",
             "auditpol /resourceSACL /type:File /success:enable",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing the audit policy"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "auditpol /get /category:*",
             "auditpol /list /category",
             "auditpol /?",
             "auditpol",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_security_configure_is_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("configuring system security", &[
             r"secedit /configure /db C:\work\a.sdb",
             r"secedit /configure /db C:\work\a.sdb /cfg C:\work\a.inf",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("configuring system security"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             r"secedit /analyze /db C:\work\a.sdb",
             r"secedit /export /cfg C:\work\a.inf",
             r"secedit /import /db C:\work\a.sdb /cfg C:\work\a.inf",
@@ -7161,176 +7117,111 @@ mod tests {
             r"secedit /generaterollback /cfg C:\work\a.inf /rbk C:\work\rbk.inf",
             "secedit /?",
             "secedit",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_boot_record_rewrite_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("rewriting the boot record", &[
             "bootrec /fixmbr",
             "bootrec /fixboot",
             "bootrec /rebuildbcd",
             "bootrec /scanos /fixmbr",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(!d.allowed(), "{c}");
-            assert!(d.summary().contains("rewriting the boot record"), "{c}: {}", d.summary());
-        }
-        for c in ["bootrec /scanos", "bootrec /?", "bootrec"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["bootrec /scanos", "bootrec /?", "bootrec"]);
     }
 
     #[test]
     fn a_boot_file_copy_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("copying critical boot files", &[
             r"bcdboot C:\Windows",
             r"bcdboot c:\windows /s h:",
             r"bcdboot c:\windows /l en-us",
             "bcdboot /bcdclean",
             "bcdboot /bcdclean full",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(!d.allowed(), "{c}");
-            assert!(d.summary().contains("copying critical boot files"), "{c}: {}", d.summary());
-        }
-        for c in ["bcdboot", "bcdboot /?", "bcdboot /v"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["bcdboot", "bcdboot /?", "bcdboot /v"]);
     }
 
     #[test]
     fn a_log_clear_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("clearing an event log", &[
             "wevtutil cl System",
             "wevtutil clear-log Application",
             r"wevtutil cl Application /bu:C:\work\a.evtx",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(!d.allowed(), "{c}");
-            assert!(d.summary().contains("clearing an event log"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "wevtutil cl /?",
             "wevtutil el",
             "wevtutil gli System",
             "wevtutil qe System /c:1",
             "wevtutil /?",
             "wevtutil",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_powershell_log_clear_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("clearing an event log", &[
             "Clear-EventLog -LogName System",
             "Clear-EventLog System",
             "Clear-EventLog -LogName:System",
             "Clear-EventLog -LogName System -WhatIf:$false",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(!d.allowed(), "{c}");
-            assert!(d.summary().contains("clearing an event log"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "Clear-EventLog -LogName System -WhatIf",
             "Clear-EventLog -WhatIf:$true System",
             "Get-EventLog -LogName System -Newest 1",
             "Clear-EventLog",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_log_configuration_change_is_warned() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing an event log", &[
             "wevtutil sl System /rt:false",
             "wevtutil set-log Application /e:false",
             "wevtutil sl /c:config.xml",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing an event log"), "{c}: {}", d.summary());
-        }
-        let cleared = judge("wevtutil cl System");
-        assert_eq!(cleared.level, Level::Deny, "{}", cleared.summary());
-        for c in ["wevtutil sl /?", "wevtutil gl System", "wevtutil el"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_denied("", &["wevtutil cl System"]);
+        all_allowed(&["wevtutil sl /?", "wevtutil gl System", "wevtutil el"]);
     }
 
     #[test]
     fn a_log_size_limit_is_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing an event log", &[
             "Limit-EventLog -LogName System -MaximumSize 1028KB",
             "Limit-EventLog System -OverflowAction DoNotOverwrite",
             "Limit-EventLog -LogName System -RetentionDays 7",
             "Limit-EventLog -MaximumSize:1028KB System",
             "Limit-EventLog -LogName System -MaximumSize 1028KB -WhatIf:$false",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing an event log"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "Limit-EventLog -LogName System -MaximumSize 1028KB -WhatIf",
             "Limit-EventLog -WhatIf:$true -MaximumSize 1028KB System",
             "Limit-EventLog",
             "Get-EventLog -LogName System -Newest 1",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_feature_change_is_warned() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing a Windows feature", &[
             "dism /online /Disable-Feature /FeatureName:TelnetClient",
             "dism /online /Enable-Feature /FeatureName:TelnetClient",
             r"dism /Image:C:\test\offline /Disable-Feature /FeatureName:Calc",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing a Windows feature"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "dism /online /Get-Features",
             "dism /online /Get-FeatureInfo /FeatureName:TelnetClient",
             "dism /?",
             "dism",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_policy_refresh_is_warned() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("refreshing group policy", &[
             "gpupdate /force",
             "gpupdate",
             "gpupdate /target:user",
@@ -7340,86 +7231,58 @@ mod tests {
             "gpupdate /boot",
             "gpupdate /sync",
             "gpupdate /FORCE",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("refreshing group policy"), "{c}: {}", d.summary());
-        }
-        for c in ["gpupdate /?", "gpupdate -?", "gpupdate /help"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["gpupdate /?", "gpupdate -?", "gpupdate /help"]);
     }
 
     #[test]
     fn a_package_change_is_warned() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing an installed package", &[
             r"dism /online /Add-Package /PackagePath:C:\temp\a.cab",
             "dism /online /Remove-Package /PackageName:Package_for_KB1",
             r"dism /Image:C:\test\offline /Add-Package /PackagePath:C:\temp\a.msu",
             "dism /online /REMOVE-PACKAGE /PackageName:Package_for_KB1",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing an installed package"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "dism /online /Get-Packages",
             "dism /online /Get-PackageInfo /PackageName:Package_for_KB1",
             r"dism /online /Add-Package /?",
             "dism /?",
             "dism",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn an_image_cleanup_is_warned() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing the component store", &[
             "dism /online /Cleanup-Image /RestoreHealth",
             r"dism /online /Cleanup-Image /RestoreHealth /Source:C:\test\mount\Windows",
             "dism /online /Cleanup-Image /StartComponentCleanup",
             "dism /online /Cleanup-Image /StartComponentCleanup /ResetBase",
             r"dism /Image:C:\test\offline /Cleanup-Image /RevertPendingActions",
             r"dism /Image:C:\test\offline /Cleanup-Image /SPSuperseded",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing the component store"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "dism /online /Cleanup-Image /ScanHealth",
             "dism /online /Cleanup-Image /CheckHealth",
             "dism /online /Cleanup-Image /AnalyzeComponentStore",
             "dism /online /Cleanup-Image",
             "dism /online /Cleanup-Image /?",
             "dism /online /Get-Packages",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn an_event_manifest_change_is_warned() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing an event manifest", &[
             r"wevtutil im C:\Windows\Temp\events.man",
             r"wevtutil install-manifest C:\Windows\Temp\events.man",
             r#"wevtutil im "C:\Windows\Temp\my manifest.man" /rf:C:\Windows\System32\wevtutil.exe"#,
             "wevtutil IM events.man",
             r"wevtutil um C:\Windows\Temp\events.man",
             r"wevtutil uninstall-manifest C:\Windows\Temp\events.man",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing an event manifest"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "wevtutil im /?",
             "wevtutil im",
             "wevtutil um /?",
@@ -7427,392 +7290,232 @@ mod tests {
             r"wevtutil epl System C:\work\proj\export.evtx",
             "wevtutil gli System",
             "wevtutil el",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn an_exported_log_cannot_land_in_a_protected_path() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("refusing to write into the Windows directory", &[
             r"wevtutil epl System C:\Windows\system.evtx",
             r"wevtutil export-log Security C:\Windows\Temp\security.evtx",
             r"wevtutil epl System C:\Windows\system.evtx /ow:true",
             r"wevtutil epl /lf:true C:\work\proj\in.evtx C:\Windows\out.evtx",
             r"wevtutil epl System ..\..\Windows\system.evtx",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("refusing to write into the Windows directory"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             r"wevtutil epl System C:\work\proj\system.evtx",
             r"wevtutil epl System system.evtx",
             "wevtutil epl /?",
             "wevtutil epl System",
             "wevtutil epl",
             "wevtutil gli System",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn an_archived_log_cannot_land_in_a_protected_path() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("refusing to write into the Windows directory", &[
             r"wevtutil al C:\Windows\system.evtx",
             r"wevtutil archive-log C:\Windows\Temp\security.evtx",
             r"wevtutil al C:\Windows\system.evtx /l:en-US",
             r#"wevtutil al "C:\Windows\system log.evtx""#,
             r"wevtutil al ..\..\Windows\system.evtx",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("refusing to write into the Windows directory"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             r"wevtutil al C:\work\proj\system.evtx",
             r"wevtutil al system.evtx",
             "wevtutil al /?",
             "wevtutil al",
             "wevtutil gli System",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_registry_export_cannot_land_in_a_protected_path() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("refusing to write into the Windows directory", &[
             r"reg export HKLM\Software\Microsoft\Windows\CurrentVersion C:\Windows\backup.reg /y",
             r"reg export HKCU\Software C:\Windows\Temp\app.reg",
             r#"reg export HKCU\Software "C:\Windows\app backup.reg""#,
             r"reg export HKLM\Software ..\..\Windows\backup.reg",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("refusing to write into the Windows directory"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             r"reg export HKCU\Software C:\work\proj\app.reg",
             r"reg export HKCU\Software app.reg",
             "reg export /?",
             "reg export",
             r"reg query HKCU\Software",
             r"reg add HKCU\Software\Vendor\Runtime /v x /d y",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_saved_hive_cannot_land_in_a_protected_path() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("refusing to write into the Windows directory", &[
             r"reg save HKLM\Software C:\Windows\software.hiv",
             r"reg save HKLM\Software C:\Windows\Temp\software.hiv /y",
             r#"reg save HKLM\Software "C:\Windows\software.hiv""#,
             r"reg save HKLM\Software ..\..\Windows\software.hiv",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("refusing to write into the Windows directory"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             r"reg save HKLM\Software C:\work\proj\software.hiv",
             r"reg save HKLM\Software software.hiv",
             "reg save /?",
             "reg save",
             r"reg export HKCU\Software C:\work\proj\app.reg",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_registry_restore_cannot_overwrite_a_key() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("overwriting a registry key", &[
             r"reg restore HKLM\Software\Microsoft\ResKit C:\work\proj\NTRKBkUp.hiv",
             r"reg restore HKCU\Software C:\Windows\a.hiv /reg:64",
             r#"reg restore HKLM\Software "C:\work\proj\app backup.hiv""#,
             r"reg restore HKLM\Software ..\..\backup.hiv",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("overwriting a registry key"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "reg restore /?",
             "reg restore",
             r"reg restore HKLM\Software",
             r"reg save HKLM\Software C:\work\proj\software.hiv",
             r"reg query HKCU\Software",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_registry_load_cannot_mount_a_hive() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("loading a registry hive", &[
             r"reg load HKLM\TempHive C:\work\proj\TempHive.hiv",
             r"reg load HKU\Temp C:\Windows\a.hiv /reg:64",
             r#"reg load HKLM\TempHive "C:\work\proj\app backup.hiv""#,
             r"reg load HKU\Temp ..\..\backup.hiv",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("loading a registry hive"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "reg load /?",
             "reg load",
             r"reg load HKLM\TempHive",
             "reg restore /?",
             r"reg query HKCU\Software",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_registry_unload_cannot_detach_a_hive() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("unloading a registry hive", &[
             r"reg unload HKLM\TempHive",
             r"reg unload HKU\Temp",
             r#"reg unload "HKLM\Temp Hive""#,
             r"reg unload HKLM\TempHive /reg:64",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("unloading a registry hive"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "reg unload /?",
             "reg unload",
             "reg unload /reg:64",
             r"reg load HKLM\TempHive",
             r"reg query HKCU\Software",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_registry_copy_cannot_write_another_key() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("copying a registry key", &[
             r"reg copy HKLM\Software\MyCo HKLM\Software\MyCo2 /s /f",
             r"reg copy HKLM\Software\MyCo\MyApp HKLM\Software\MyCo\SaveMyApp /s",
             r#"reg copy HKLM\Software\MyCo "HKLM\Software\My Co""#,
             r"reg copy \\ZODIAC\HKLM\Software\MyCo HKLM\Software\MyCo1",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("copying a registry key"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "reg copy /?",
             "reg copy",
             r"reg copy HKLM\Software\MyCo",
             "reg unload /?",
             r"reg query HKCU\Software",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_registry_import_cannot_apply_a_file() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("importing a registry file", &[
             r"reg import C:\work\proj\a.reg",
             r"reg import AppBkUp.reg /reg:64",
             r#"reg import "C:\work\proj\app backup.reg""#,
             r"reg import ..\..\Windows\backup.reg",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("importing a registry file"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "reg import /?",
             "reg import",
             "reg import /reg:64",
             r"reg compare HKLM\Software\MyCo HKLM\Software\MyCo2",
             r"reg add HKCU\Software\Vendor\Runtime /v x /d y",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_silent_regedit_import_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("silently importing a registry file", &[
             r"regedit /s C:\work\proj\a.reg",
             r"regedit C:\work\proj\a.reg /s",
             r"regedit /S C:\work\proj\a.reg",
             r#"regedit /s "C:\work\proj\app backup.reg""#,
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("silently importing a registry file"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "regedit",
             "regedit /s",
             r"regedit /e C:\work\proj\out.reg HKCU\Software",
             "reg import /?",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_regedit_file_merge_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("importing a registry file", &[
             r"regedit C:\work\proj\a.reg",
             "regedit AppBkUp.reg",
             r#"regedit "C:\work\proj\app backup.reg""#,
             r"regedit ..\..\backup.reg",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("importing a registry file"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "regedit",
             "regedit /m",
             r"regedit /e C:\work\proj\out.reg HKCU\Software",
             r"regedit /a C:\work\proj\out.reg HKCU\Software",
             "reg import /?",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_regedit_export_cannot_land_in_a_protected_path() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("refusing to write into the Windows directory", &[
             r"regedit /e C:\Windows\out.reg HKCU\Software",
             r"regedit /e C:\Windows\Temp\out.reg",
             r"regedit /a C:\Windows\out.reg HKCU\Software",
             r#"regedit /e "C:\Windows\out file.reg" HKCU\Software"#,
             r"regedit /e ..\..\Windows\out.reg HKCU\Software",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("refusing to write into the Windows directory"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             r"regedit /e C:\work\proj\out.reg HKCU\Software",
             r"regedit /a C:\work\proj\out.reg HKCU\Software",
             "regedit /e",
             "regedit",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
-        let merged = judge(r"regedit C:\work\proj\a.reg");
-        assert_eq!(merged.level, Level::Deny, "{}", merged.summary());
+        ]);
+        all_denied("", &[r"regedit C:\work\proj\a.reg"]);
     }
 
     #[test]
     fn a_registry_flag_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("changing registry flags", &[
             r"reg flags HKLM\Software\MyCo SET DONT_VIRTUALIZE",
             r"reg flags HKLM\Software\MyCo\MyApp SET DONT_VIRTUALIZE /s",
             r"reg flags HKLM\Software\MyCo set DONT_SILENT_FAIL",
             r"reg flags HKLM\Software\MyCo SET",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("changing registry flags"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             r"reg flags HKLM\Software\MyCo QUERY",
             "reg flags /?",
             "reg flags",
             r"reg add HKCU\Software\Vendor\Runtime /v x /d set",
             r"reg query HKCU\Software",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
@@ -7934,93 +7637,52 @@ mod tests {
 
     #[test]
     fn mode_is_the_first_operand() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in ["chmod 777 dir", "chmod -R 0777 dir", "chmod a+rwx file", "chmod 1777 dir"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("world-writable"), "{c}: {}", d.summary());
-        }
-        for c in ["chmod 644 file777", "chmod 755 a+rwx", "chmod 644 file"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        all_warned("world-writable", &["chmod 777 dir", "chmod -R 0777 dir", "chmod a+rwx file", "chmod 1777 dir"]);
+        all_allowed(&["chmod 644 file777", "chmod 755 a+rwx", "chmod 644 file"]);
     }
 
     #[test]
     fn wipe_switch_is_its_own_token() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in ["cipher /w:C:\\temp", "cipher /W:D:\\empty", "cipher /W"] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("wiping free disk space"), "{c}: {}", d.summary());
-        }
-        for c in ["cipher D:/work", "cipher /s:D:/work", "cipher notes/wip.txt", "cipher C:\\folder"] {
-            let d = judge(c);
-            assert!(d.allowed(), "{c}: {}", d.summary());
-        }
+        all_denied("wiping free disk space", &["cipher /w:C:\\temp", "cipher /W:D:\\empty", "cipher /W"]);
+        all_allowed(&["cipher D:/work", "cipher /s:D:/work", "cipher notes/wip.txt", "cipher C:\\folder"]);
     }
 
     #[test]
     fn a_short_file_name_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting a short file name", &[
             r"fsutil file setShortName C:\work\proj\sample.txt testfile",
             "fsutil file setshortname sample.txt short",
             r#"fsutil file setShortName C:\work\proj\sample.txt """#,
             "fsutil file setShortName \"C:\\work\\proj\\a file.txt\" short",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("setting a short file name"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil file setShortName",
             "fsutil file setShortName sample.txt",
             r"fsutil file queryFileID C:\work\proj\sample.txt",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_new_file_of_a_length_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("creating a file", &[
             r"fsutil file createNew C:\work\proj\sample.txt 1000",
             "fsutil file createnew sample.txt 0",
             "fsutil file createNew 1000 sample.txt",
             "fsutil file createNew \"C:\\work\\proj\\a file.txt\" \"1000\"",
             "fsutil file createNew 1000 2000",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("creating a file"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil file createNew",
             "fsutil file createNew sample.txt",
             "fsutil file createNew 1000",
             r"fsutil file queryFileID C:\work\proj\sample.txt",
-            r"fsutil file setShortName C:\work\proj\sample.txt testfile",
-        ] {
-            let d = judge(c);
-            if c.contains("setShortName") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting a short file name"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting a short file name", &[r"fsutil file setShortName C:\work\proj\sample.txt testfile"]);
     }
 
     #[test]
     fn a_case_sensitive_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting case sensitivity", &[
             r"fsutil file setCaseSensitiveInfo C:\work\proj",
             r"fsutil file setCaseSensitiveInfo C:\work\proj enable",
             r"fsutil file setCaseSensitiveInfo C:\work\proj disable",
@@ -8028,380 +7690,228 @@ mod tests {
             "fsutil file setCaseSensitiveInfo \"C:\\work\\proj\\a dir\" enable recursive 2",
             "fsutil file setCaseSensitiveInfo enable",
             "fsutil file setCaseSensitiveInfo /?",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting case sensitivity"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil file setCaseSensitiveInfo",
             r"fsutil file queryCaseSensitiveInfo C:\work\proj",
             r"fsutil file queryCaseSensitiveInfo C:\work\proj recursive",
             r"fsutil file queryFileID C:\work\proj\sample.txt",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_strictly_sequential_file_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("marking a file strictly sequential", &[
             r"fsutil file setStrictlySequential C:\work\proj\sample.txt",
             "fsutil file setstrictlysequential sample.txt",
             "fsutil file setStrictlySequential \"C:\\work\\proj\\a file.txt\"",
             "fsutil file setStrictlySequential /?",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("marking a file strictly sequential"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil file setStrictlySequential",
             r"fsutil file queryFileID C:\work\proj\sample.txt",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
         let kept = judge(r"fsutil file setCaseSensitiveInfo C:\work\proj enable");
         assert!(kept.summary().contains("setting case sensitivity"), "{}", kept.summary());
     }
 
     #[test]
     fn a_metadata_optimize_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("optimizing file metadata", &[
             r"fsutil file optimizeMetadata C:\work\proj\sample.txt",
             "fsutil file optimizemetadata sample.txt",
             "fsutil file optimizeMetadata \"C:\\work\\proj\\a file.txt\"",
             r"fsutil file optimizeMetadata C:\largefragmentedfile.txt",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("optimizing file metadata"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil file optimizeMetadata",
             "fsutil file optimizeMetadata /A",
             "fsutil file optimizeMetadata /?",
             r"fsutil file optimizeMetadata /A C:\work\proj\sample.txt",
             "fsutil file optimizeMetadata sample.txt /a",
             r"fsutil file queryFileID C:\work\proj\sample.txt",
+        ]);
+        all_denied("marking a file strictly sequential", &[
             r"fsutil file setStrictlySequential C:\work\proj\sample.txt",
-        ] {
-            let d = judge(c);
-            if c.contains("setStrictlySequential") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(
-                    d.summary().contains("marking a file strictly sequential"),
-                    "{c}: {}",
-                    d.summary()
-                );
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
     }
 
     #[test]
     fn a_repair_state_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting repair state", &[
             "fsutil repair set C: 0",
             "fsutil repair set C: 1",
             "fsutil repair set C: 9",
             "fsutil repair set C: 0x10",
             "fsutil repair set 0 C:",
             "fsutil repair set \"D:\" \"0x10\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting repair state"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil repair set",
             "fsutil repair set C:",
             "fsutil repair set 0",
             "fsutil repair query C:",
             "fsutil repair state",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_repair_initiate_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("initiating a file repair", &[
             "fsutil repair initiate C: 0x001600000000123D",
             "fsutil repair initiate C: 123",
             "fsutil repair initiate 0x001600000000123D C:",
             "fsutil repair initiate \"D:\" \"0x10\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("initiating a file repair"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil repair initiate",
             "fsutil repair initiate C:",
             "fsutil repair initiate 0x001600000000123D",
             "fsutil repair initiate C: hello",
             "fsutil repair query C:",
-            "fsutil repair set C: 0",
-        ] {
-            let d = judge(c);
-            if c.contains("repair set") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting repair state"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting repair state", &["fsutil repair set C: 0"]);
     }
 
     #[test]
     fn a_corrupt_bugcheck_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting a corrupt-volume bugcheck", &[
             "fsutil behavior set bugcheckOnCorrupt 1",
             "fsutil behavior set bugcheckOnCorrupt 0",
             "fsutil behavior set \"bugcheckOnCorrupt\" \"1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set bugcheckOnCorrupt",
             "fsutil behavior set bugcheckOnCorrupt 2",
             "fsutil behavior set 1 bugcheckOnCorrupt",
             "fsutil behavior query bugcheckOnCorrupt",
             "fsutil repair query C:",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_symlink_evaluation_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting symlink evaluation", &[
             "fsutil behavior set symlinkEvaluation L2L:1",
             "fsutil behavior set symlinkEvaluation L2L:1 L2R:0",
             "fsutil behavior set symlinkEvaluation L2L:0",
             "fsutil behavior set symlinkEvaluation hello",
             "fsutil behavior set symlinkEvaluation L2L:2",
             "fsutil behavior set \"symlinkEvaluation\" \"R2L:1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting symlink evaluation"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set symlinkEvaluation",
             "fsutil behavior set L2L:1",
             "fsutil behavior query symlinkEvaluation",
-            "fsutil behavior set bugcheckOnCorrupt 1",
-        ] {
-            let d = judge(c);
-            if c.contains("bugcheckOnCorrupt") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting a corrupt-volume bugcheck", &["fsutil behavior set bugcheckOnCorrupt 1"]);
     }
 
     #[test]
     fn a_paging_file_encryption_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting paging-file encryption", &[
             "fsutil behavior set encryptPagingFile 1",
             "fsutil behavior set encryptPagingFile 0",
             "fsutil behavior set \"encryptPagingFile\" \"1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting paging-file encryption"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set encryptPagingFile",
             "fsutil behavior set encryptPagingFile 2",
             "fsutil behavior set encryptPagingFile hello",
             "fsutil behavior set 1 encryptPagingFile",
             "fsutil behavior query encryptPagingFile",
-            "fsutil behavior set bugcheckOnCorrupt 1",
-            "fsutil behavior set symlinkEvaluation L2L:1",
-        ] {
-            let d = judge(c);
-            if c.contains("bugcheckOnCorrupt") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
-            } else if c.contains("symlinkEvaluation") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting symlink evaluation"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting a corrupt-volume bugcheck", &["fsutil behavior set bugcheckOnCorrupt 1"]);
+        all_denied("setting symlink evaluation", &["fsutil behavior set symlinkEvaluation L2L:1"]);
     }
 
     #[test]
     fn a_file_encryption_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting file encryption", &[
             "fsutil behavior set disableEncryption 1",
             "fsutil behavior set disableEncryption 0",
             "fsutil behavior set \"disableEncryption\" \"1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting file encryption"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set disableEncryption",
             "fsutil behavior set disableEncryption 2",
             "fsutil behavior set disableEncryption hello",
             "fsutil behavior set 1 disableEncryption",
             "fsutil behavior query disableEncryption",
-            "fsutil behavior set encryptPagingFile 1",
-            "fsutil behavior set bugcheckOnCorrupt 1",
-        ] {
-            let d = judge(c);
-            if c.contains("encryptPagingFile") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting paging-file encryption"), "{c}: {}", d.summary());
-            } else if c.contains("bugcheckOnCorrupt") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting a corrupt-volume bugcheck"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting paging-file encryption", &["fsutil behavior set encryptPagingFile 1"]);
+        all_denied("setting a corrupt-volume bugcheck", &["fsutil behavior set bugcheckOnCorrupt 1"]);
     }
 
     #[test]
     fn a_file_compression_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting file compression", &[
             "fsutil behavior set disableCompression 1",
             "fsutil behavior set disableCompression 0",
             "fsutil behavior set \"disableCompression\" \"1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting file compression"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set disableCompression",
             "fsutil behavior set disableCompression 2",
             "fsutil behavior set disableCompression hello",
             "fsutil behavior set 1 disableCompression",
             "fsutil behavior query disableCompression",
-            "fsutil behavior set disableEncryption 1",
-        ] {
-            let d = judge(c);
-            if c.contains("disableEncryption") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting file encryption"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting file encryption", &["fsutil behavior set disableEncryption 1"]);
     }
 
     #[test]
     fn a_compression_limit_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting the compression limit", &[
             "fsutil behavior set disableCompressionLimit 1",
             "fsutil behavior set disableCompressionLimit 0",
             "fsutil behavior set \"disableCompressionLimit\" \"1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting the compression limit"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set disableCompressionLimit",
             "fsutil behavior set disableCompressionLimit 2",
             "fsutil behavior set disableCompressionLimit hello",
             "fsutil behavior set 1 disableCompressionLimit",
             "fsutil behavior query disableCompressionLimit",
-            "fsutil behavior set disableCompression 1",
-        ] {
-            let d = judge(c);
-            if c.contains("disableCompression ") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting file compression"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting file compression", &["fsutil behavior set disableCompression 1"]);
     }
 
     #[test]
     fn an_extended_short_name_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting extended short names", &[
             "fsutil behavior set allowExtChar 1",
             "fsutil behavior set allowExtChar 0",
             "fsutil behavior set \"allowExtChar\" \"1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting extended short names"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set allowExtChar",
             "fsutil behavior set allowExtChar 2",
             "fsutil behavior set allowExtChar hello",
             "fsutil behavior set 1 allowExtChar",
             "fsutil behavior query allowExtChar",
-            "fsutil behavior set disableCompressionLimit 1",
-        ] {
-            let d = judge(c);
-            if c.contains("disableCompressionLimit") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting the compression limit"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting the compression limit", &["fsutil behavior set disableCompressionLimit 1"]);
     }
 
     #[test]
     fn a_delete_notify_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting delete notification", &[
             "fsutil behavior set disableDeleteNotify 1",
             "fsutil behavior set disableDeleteNotify 0",
             "fsutil behavior set \"disableDeleteNotify\" \"1\"",
             "fsutil behavior set disableDeleteNotify NTFS 1",
             "fsutil behavior set disableDeleteNotify ReFS 0",
             "fsutil behavior set disableDeleteNotify \"NTFS\" \"1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting delete notification"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set disableDeleteNotify",
             "fsutil behavior set disableDeleteNotify 2",
@@ -8412,22 +7922,13 @@ mod tests {
             "fsutil behavior set disableDeleteNotify NTFS 2",
             "fsutil behavior set disableDeleteNotify ReFS",
             "fsutil behavior query disableDeleteNotify",
-            "fsutil behavior set allowExtChar 1",
-        ] {
-            let d = judge(c);
-            if c.contains("allowExtChar") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting extended short names"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting extended short names", &["fsutil behavior set allowExtChar 1"]);
     }
 
     #[test]
     fn a_short_name_creation_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting 8.3 name creation", &[
             "fsutil behavior set disable8dot3 0",
             "fsutil behavior set disable8dot3 1",
             "fsutil behavior set disable8dot3 2",
@@ -8437,12 +7938,8 @@ mod tests {
             "fsutil 8dot3name set 1",
             "fsutil 8dot3name set 3",
             "fsutil 8dot3name set C: 0",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting 8.3 name creation"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set disable8dot3",
             "fsutil behavior set disable8dot3 4",
             "fsutil behavior set disable8dot3 hello",
@@ -8454,22 +7951,13 @@ mod tests {
             "fsutil 8dot3name set 4",
             "fsutil 8dot3name set C:",
             "fsutil 8dot3name query C:",
-            "fsutil behavior set disableDeleteNotify 1",
-        ] {
-            let d = judge(c);
-            if c.contains("disableDeleteNotify") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting delete notification"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting delete notification", &["fsutil behavior set disableDeleteNotify 1"]);
     }
 
     #[test]
     fn a_last_access_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting last access updates", &[
             "fsutil behavior set disableLastAccess 0",
             "fsutil behavior set disableLastAccess 1",
             "fsutil behavior set disableLastAccess 2",
@@ -8477,12 +7965,8 @@ mod tests {
             "fsutil behavior set disableLastAccess 0x0",
             "fsutil behavior set disableLastAccess 0x3",
             "fsutil behavior set \"disableLastAccess\" \"0x1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting last access updates"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set disableLastAccess",
             "fsutil behavior set disableLastAccess 4",
@@ -8490,22 +7974,13 @@ mod tests {
             "fsutil behavior set disableLastAccess hello",
             "fsutil behavior set 1 disableLastAccess",
             "fsutil behavior query disableLastAccess",
-            "fsutil behavior set disable8dot3 1",
-        ] {
-            let d = judge(c);
-            if c.contains("disable8dot3") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting 8.3 name creation"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting 8.3 name creation", &["fsutil behavior set disable8dot3 1"]);
     }
 
     #[test]
     fn a_metadata_optimization_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting file metadata optimization", &[
             "fsutil behavior set disableFileMetadataOptimization 0",
             "fsutil behavior set disableFileMetadataOptimization 1",
             "fsutil behavior set disableFileMetadataOptimization 2",
@@ -8513,16 +7988,8 @@ mod tests {
             "fsutil behavior set disableFileMetadataOptimization 0x0",
             "fsutil behavior set disableFileMetadataOptimization 0x3",
             "fsutil behavior set \"disableFileMetadataOptimization\" \"0x1\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("setting file metadata optimization"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set disableFileMetadataOptimization",
             "fsutil behavior set disableFileMetadataOptimization 4",
@@ -8530,22 +7997,13 @@ mod tests {
             "fsutil behavior set disableFileMetadataOptimization hello",
             "fsutil behavior set 1 disableFileMetadataOptimization",
             "fsutil behavior query disableFileMetadataOptimization",
-            "fsutil behavior set disableLastAccess 1",
-        ] {
-            let d = judge(c);
-            if c.contains("disableLastAccess") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(d.summary().contains("setting last access updates"), "{c}: {}", d.summary());
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting last access updates", &["fsutil behavior set disableLastAccess 1"]);
     }
 
     #[test]
     fn a_spot_corruption_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting spot corruption handling", &[
             "fsutil behavior set disableSpotCorruptionHandling 0",
             "fsutil behavior set disableSpotCorruptionHandling 1",
             "fsutil behavior set disableSpotCorruptionHandling 2",
@@ -8555,16 +8013,8 @@ mod tests {
             "fsutil behavior set disableSpotCorruptionHandling 0x0",
             "fsutil behavior set disableSpotCorruptionHandling 0xf",
             "fsutil behavior set \"disableSpotCorruptionHandling\" \"6\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("setting spot corruption handling"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil behavior set",
             "fsutil behavior set disableSpotCorruptionHandling",
             "fsutil behavior set disableSpotCorruptionHandling 16",
@@ -8572,49 +8022,25 @@ mod tests {
             "fsutil behavior set disableSpotCorruptionHandling hello",
             "fsutil behavior set 1 disableSpotCorruptionHandling",
             "fsutil behavior query disableSpotCorruptionHandling",
-            "fsutil behavior set disableFileMetadataOptimization 1",
-        ] {
-            let d = judge(c);
-            if c.contains("disableFileMetadataOptimization") {
-                assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-                assert!(
-                    d.summary().contains("setting file metadata optimization"),
-                    "{c}: {}",
-                    d.summary()
-                );
-            } else {
-                assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-            }
-        }
+        ]);
+        all_denied("setting file metadata optimization", &["fsutil behavior set disableFileMetadataOptimization 1"]);
     }
 
     #[test]
     fn a_valid_file_length_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting valid file data", &[
             r"fsutil file setValidData C:\work\proj\sample.txt 4096",
             "fsutil file setvaliddata sample.txt 0",
             "fsutil file setValidData 4096 sample.txt",
             "fsutil file setValidData \"C:\\work\\proj\\a file.txt\" \"4096\"",
             "fsutil file setValidData 1000 2000",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("setting valid file data"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil file setValidData",
             "fsutil file setValidData sample.txt",
             "fsutil file setValidData 4096",
             r"fsutil file queryFileID C:\work\proj\sample.txt",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
         let ended = judge(r"fsutil file setEOF C:\work\proj\sample.txt 1000");
         assert!(
             ended.summary().contains("setting a file end"),
@@ -8625,43 +8051,30 @@ mod tests {
 
     #[test]
     fn a_file_end_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("setting a file end", &[
             r"fsutil file setEOF C:\work\proj\sample.txt 1000",
             "fsutil file seteof sample.txt 0",
             "fsutil file setEOF 1000 sample.txt",
             "fsutil file setEOF \"C:\\work\\proj\\a file.txt\" \"4096\"",
             "fsutil file setEOF 1000 2000",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("setting a file end"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil file setEOF",
             "fsutil file setEOF sample.txt",
             "fsutil file setEOF 1000",
             r"fsutil file queryFileID C:\work\proj\sample.txt",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_file_zero_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("zeroing file data", &[
             r"fsutil file setZeroData offset=100 length=150 C:\work\proj\sample.txt",
             r"fsutil file setzerodata offset=0 length=10 sample.txt",
             r"fsutil file setZeroData sample.txt offset=100 length=150",
             "fsutil file setZeroData offset=100 length=150 \"C:\\work\\proj\\a file.txt\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(d.summary().contains("zeroing file data"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil file setZeroData",
             "fsutil file setZeroData offset=100",
             "fsutil file setZeroData offset=100 length=150",
@@ -8670,38 +8083,23 @@ mod tests {
             "fsutil file setZeroData offset=100 sample.txt",
             "fsutil file setZeroData length=150 sample.txt",
             r"fsutil file queryFileID C:\work\proj\sample.txt",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_usn_range_tracking_change_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("changing usn range tracking", &[
             r"fsutil usn enablerangetracking C:",
             r"fsutil usn enableRangeTracking c=16384 s=67108864 C:",
             r"fsutil usn enablerangetracking c=0 s=0 C:",
             "fsutil usn enablerangetracking \"D:\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("changing usn range tracking"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil usn enablerangetracking",
             "fsutil usn enablerangetracking c=16384",
             "fsutil usn enablerangetracking c=0 s=0",
             r"fsutil usn queryjournal C:",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
         let created = judge(r"fsutil usn createjournal C:");
         assert!(
             created.summary().contains("creating a usn journal"),
@@ -8712,123 +8110,71 @@ mod tests {
 
     #[test]
     fn a_usn_journal_create_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("creating a usn journal", &[
             r"fsutil usn createjournal C:",
             r"fsutil usn createJournal C: m=1000",
             r"fsutil usn createjournal C: m=1000 a=100",
             r"fsutil usn createjournal m=1000 a=100 D:",
             "fsutil usn createjournal \"C:\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("creating a usn journal"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil usn createjournal",
             "fsutil usn createjournal m=1000",
             "fsutil usn createjournal a=100",
             "fsutil usn createjournal m=1000 a=100",
             r"fsutil usn queryjournal C:",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_usn_journal_delete_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("deleting a usn journal", &[
             r"fsutil usn deletejournal /D C:",
             r"fsutil usn deletejournal /N C:",
             r"fsutil usn deleteJournal /d /n D:",
             "fsutil usn deletejournal \"/D\" \"C:\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("deleting a usn journal"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "fsutil usn deletejournal",
             "fsutil usn deletejournal /D",
             "fsutil usn deletejournal /N",
             r"fsutil usn queryjournal C:",
             r"fsutil usn readjournal C:",
             "fsutil fsinfo drives",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_shadow_storage_resize_is_denied() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("resizing volume shadow storage", &[
             "vssadmin Resize ShadowStorage /For=C: /On=D: /MaxSize=900MB",
             "vssadmin resize shadowstorage /for=C: /on=C: /maxsize=20%",
             "vssadmin Resize ShadowStorage /For=C: /On=D: /MaxSize=UNBOUNDED",
             "vssadmin Resize ShadowStorage /For=C: /On=D: \"/MaxSize=900MB\"",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Deny, "{c}: {}", d.summary());
-            assert!(
-                d.summary().contains("resizing volume shadow storage"),
-                "{c}: {}",
-                d.summary()
-            );
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "vssadmin Resize ShadowStorage",
             "vssadmin Resize ShadowStorage /For=C: /On=D:",
             "vssadmin list shadows",
             "vssadmin List ShadowStorage",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn shadow_delete_is_its_own_word() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("deleting volume shadow copies", &[
             "vssadmin delete shadows",
             "vssadmin Delete ShadowStorage",
             "vssadmin delete shadows /for=C: /all",
-        ] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("deleting volume shadow copies"), "{c}: {}", d.summary());
-        }
-        for c in ["vssadmin list shadows", r"vssadmin list C:\delete\shadows", r"vssadmin list C:\deleted"] {
-            let d = judge(c);
-            assert!(d.allowed(), "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["vssadmin list shadows", r"vssadmin list C:\delete\shadows", r"vssadmin list C:\deleted"]);
     }
 
     #[test]
     fn share_is_the_subcommand() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [r"net share docs=C:\docs", "net share sharename /delete"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("network share"), "{c}: {}", d.summary());
-        }
-        for c in [r"net use Z: \\server\share", "net user bob", r"net use Z: \\server\share /user:bob"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
-        let d = judge("net user bob /add");
-        assert!(!d.allowed() && d.summary().contains("creating a local account"), "{}", d.summary());
+        all_warned("network share", &[r"net share docs=C:\docs", "net share sharename /delete"]);
+        all_allowed(&[r"net use Z: \\server\share", "net user bob", r"net use Z: \\server\share /user:bob"]);
+        all_denied("creating a local account", &["net user bob /add"]);
         let named = judge("net user share /add");
         assert!(!named.allowed() && named.summary().contains("creating a local account"), "{}", named.summary());
         assert!(!named.summary().contains("network share"), "{}", named.summary());
@@ -8836,8 +8182,7 @@ mod tests {
 
     #[test]
     fn a_share_listing_is_not_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("network share", &[
             r"net share docs=C:\docs",
             "net share sharename /delete",
             r"net share docs /grant:everyone,full",
@@ -8846,54 +8191,32 @@ mod tests {
             "net share docs /remark:\"hi\"",
             "net share docs /cache:manual",
             r"net share sharename \\computer /delete",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("network share"), "{c}: {}", d.summary());
-        }
-        for c in ["net share", "net share /?", "net share C$", "net share Users"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["net share", "net share /?", "net share C$", "net share Users"]);
     }
 
     #[test]
     fn call_create_is_the_verb() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("process creation", &[
             "wmic process call create notepad.exe",
             "wmic process call Create notepad",
             "wmic path Win32_Process call create cmd",
             "wmic call create notepad",
-        ] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("process creation"), "{c}: {}", d.summary());
-        }
-        for c in ["wmic os get call create", "wmic bios get serialnumber"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["wmic os get call create", "wmic bios get serialnumber"]);
     }
 
     #[test]
     fn a_wmic_query_is_not_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in ["wmic process call create notepad.exe", "wmic path Win32_Process call create cmd"] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("process creation"), "{c}: {}", d.summary());
-        }
-        for c in [
+        all_denied("process creation", &["wmic process call create notepad.exe", "wmic path Win32_Process call create cmd"]);
+        all_warned("wmic can modify", &[
             "wmic process call terminate",
             "wmic service where name=\"bits\" call stopservice",
             "wmic process set priority=64",
             "wmic environment create name=\"x\",variablevalue=\"y\"",
             "wmic process delete",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("wmic can modify"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "wmic process get name",
             "wmic process list brief",
             "wmic bios get serialnumber",
@@ -8904,71 +8227,46 @@ mod tests {
             "wmic /?",
             "wmic process",
             "wmic process assoc",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn account_add_is_the_subcommand() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("creating a local account", &[
             "net user bob /add",
             "net user bob /ADD",
             "net localgroup administrators bob /add",
             "net /domain user bob /add",
-        ] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("creating a local account"), "{c}: {}", d.summary());
-        }
-        for c in [r"net use Z: \\server\users /add", "net user bob", "net user bob /active:yes"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&[r"net use Z: \\server\users /add", "net user bob", "net user bob /active:yes"]);
     }
 
     #[test]
     fn firewall_change_is_its_own_word() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("changing the Windows firewall", &[
             "netsh advfirewall set allprofiles state off",
             "netsh advfirewall set currentprofile state off",
             "netsh advfirewall reset",
-        ] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("changing the Windows firewall"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "netsh advfirewall firewall show rule name=Office",
             "netsh advfirewall firewall show rule name=disabled",
             "netsh interface show interface",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_netsh_display_is_not_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in ["netsh advfirewall set allprofiles state off", "netsh advfirewall reset"] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("changing the Windows firewall"), "{c}: {}", d.summary());
-        }
-        for c in [
+        all_denied("changing the Windows firewall", &["netsh advfirewall set allprofiles state off", "netsh advfirewall reset"]);
+        all_warned("netsh changes", &[
             "netsh interface ipv4 set address name=\"Ethernet\" source=dhcp",
             "netsh interface ipv4 add address \"Ethernet\" 10.0.0.2",
             "netsh interface ipv4 delete arpcache",
             r"netsh -f C:\work\script.txt",
             r"netsh exec C:\work\script.txt",
             "netsh winsock reset",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("netsh changes"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "netsh interface show interface",
             "netsh advfirewall show allprofiles",
             "netsh advfirewall firewall show rule name=disabled",
@@ -8977,99 +8275,61 @@ mod tests {
             "netsh interface /?",
             "netsh dump",
             "netsh wlan show profiles",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn defender_disable_follows_the_value() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("disabling Windows Defender", &[
             "Set-MpPreference -DisableRealtimeMonitoring $true",
             "Set-MpPreference -DisableRealtimeMonitoring:$true",
             "Set-MpPreference -DisableIOAVProtection $true",
             "Set-MpPreference -DisableBehaviorMonitoring $true",
             "Set-MpPreference -DisableRealtimeMonitoring",
-        ] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("disabling Windows Defender"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_warned("changing Defender preferences", &[
             "Set-MpPreference -DisableRealtimeMonitoring $false",
             "Set-MpPreference -DisableRealtimeMonitoring:$false",
             "Set-MpPreference -DisableIOAVProtection 0",
             "Set-MpPreference -ScanScheduleDay 0",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing Defender preferences"), "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_restricted_policy_is_not_a_widening() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("widening", &[
             "Set-ExecutionPolicy Bypass",
             "Set-ExecutionPolicy Unrestricted",
             "Set-ExecutionPolicy AllSigned",
             "Set-ExecutionPolicy -ExecutionPolicy RemoteSigned",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("widening"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "Set-ExecutionPolicy Restricted",
             "Set-ExecutionPolicy -ExecutionPolicy Restricted",
             "Set-ExecutionPolicy -ExecutionPolicy:Restricted -Scope Process",
             "Set-ExecutionPolicy -Scope LocalMachine Restricted",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn bucket_delete_is_the_s3_operation() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in ["aws s3 rb s3://bucket --force", "aws --profile dev s3 rb s3://bucket --force"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("deletes an S3 bucket"), "{c}: {}", d.summary());
-        }
-        for c in ["aws s3 cp ./notes s3 rb --force", "aws s3 ls --recursive", "aws s3 rb s3://bucket"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
-        let rm = judge("aws s3 rm s3://bucket/file --recursive");
-        assert_eq!(rm.level, Level::Warn, "{}", rm.summary());
-        assert!(rm.summary().contains("recursively deletes"), "{}", rm.summary());
+        all_warned("deletes an S3 bucket", &["aws s3 rb s3://bucket --force", "aws --profile dev s3 rb s3://bucket --force"]);
+        all_allowed(&["aws s3 cp ./notes s3 rb --force", "aws s3 ls --recursive", "aws s3 rb s3://bucket"]);
+        all_warned("recursively deletes", &["aws s3 rm s3://bucket/file --recursive"]);
     }
 
     #[test]
     fn recursive_delete_is_the_s3_operation() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("recursively deletes", &[
             "aws s3 rm s3://bucket/file --recursive",
             "aws --profile dev s3 rm s3://bucket/file --recursive",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("recursively deletes"), "{c}: {}", d.summary());
-        }
-        for c in ["aws s3 cp ./notes s3 rm --recursive", "aws s3 ls --recursive", "aws s3 rm s3://bucket/file"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["aws s3 cp ./notes s3 rm --recursive", "aws s3 ls --recursive", "aws s3 rm s3://bucket/file"]);
     }
 
     #[test]
     fn a_permission_display_is_not_a_change() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("changing file permissions", &[
             r"icacls C:\work\proj /grant Everyone:F",
             r"icacls C:\work\proj /deny Everyone:F",
             r"icacls C:\work\proj /remove Everyone",
@@ -9079,15 +8339,8 @@ mod tests {
             r"icacls C:\work\proj /setowner Administrators",
             r"icacls C:\work\proj /inheritance:r",
             r"icacls C:\work\proj /setintegritylevel L",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("changing file permissions"), "{c}: {}", d.summary());
-        }
-        for c in [r"icacls C:\work\proj", "icacls /?", r"icacls C:\work\proj /T", r"icacls C:\grant\notes", r"icacls C:\work\proj /verify"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&[r"icacls C:\work\proj", "icacls /?", r"icacls C:\work\proj /T", r"icacls C:\grant\notes", r"icacls C:\work\proj /verify"]);
     }
 
     #[test]
@@ -9120,186 +8373,115 @@ mod tests {
 
     #[test]
     fn a_job_listing_is_not_a_download() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("download/execution", &[
             r"bitsadmin /transfer job http://example/a C:\work\a",
             "bitsadmin /create myjob",
             r"bitsadmin /addfile myjob http://example/a C:\work\a",
             "mshta /?",
             "rundll32 /?",
             "regsvr32 /?",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
-        }
-        for c in ["bitsadmin /list", "bitsadmin /?", "bitsadmin /list /allusers", "bitsadmin /list /verbose"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["bitsadmin /list", "bitsadmin /?", "bitsadmin /list /allusers", "bitsadmin /list /verbose"]);
     }
 
     #[test]
     fn a_job_query_is_not_a_download() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("download/execution", &[
             r"bitsadmin /transfer job http://example/a C:\work\a",
             "bitsadmin /create myjob",
             r"bitsadmin /setnotifycmdline myjob cmd.exe /c calc.exe",
             "bitsadmin /resume myjob",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
-        }
-        for c in ["bitsadmin /info myjob", "bitsadmin /info myjob /verbose", "bitsadmin /listfiles myjob"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["bitsadmin /info myjob", "bitsadmin /info myjob /verbose", "bitsadmin /listfiles myjob"]);
     }
 
     #[test]
     fn a_job_getter_is_not_a_download() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("download/execution", &[
             r"bitsadmin /transfer job http://example/a C:\work\a",
             r"bitsadmin /setnotifycmdline myjob cmd.exe /c calc.exe",
             "bitsadmin /setpriority myjob HIGH",
             "bitsadmin /resume myjob",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
-        }
-        for c in ["bitsadmin /getstate myjob", "bitsadmin /GetErrorCount myjob", "bitsadmin /getnotifycmdline myjob"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
+        all_allowed(&["bitsadmin /getstate myjob", "bitsadmin /GetErrorCount myjob", "bitsadmin /getnotifycmdline myjob"]);
     }
 
     #[test]
     fn a_job_monitor_is_not_a_download() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("download/execution", &[
             r"bitsadmin /transfer job http://example/a C:\work\a",
             "bitsadmin /util /setieproxy myjob AUTODETECT",
             "bitsadmin /util /repairservice",
             "bitsadmin /refresh 15",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "bitsadmin /monitor",
             "bitsadmin /monitor /allusers",
             "bitsadmin /monitor /refresh 15",
             "bitsadmin /util /version",
             "bitsadmin /util /getieproxy",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn a_raw_report_is_not_a_download() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("download/execution", &[
             r"bitsadmin /transfer job http://example/a C:\work\a",
             "bitsadmin /cancel myjob",
             r"bitsadmin /rawreturn /transfer job http://example/a C:\work\a",
             "bitsadmin /rawreturn /cancel myjob",
             "bitsadmin /rawreturn",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("download/execution"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "bitsadmin /rawreturn /list",
             "bitsadmin /nowrap /list",
             "bitsadmin /rawreturn /getstate myjob",
             "bitsadmin /wrap /info myjob",
             "bitsadmin /rawreturn /util /version",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn mirror_switch_is_its_own_token() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [r"robocopy C:\src D:\dst /MIR", r"robocopy C:\src D:\dst /PURGE", r"xcopy C:\src D:\dst /purge"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("deletes files in the destination"), "{c}: {}", d.summary());
-        }
-        for c in [r"robocopy C:\src D:/mirror", r"xcopy C:\a D:/mirror", r"robocopy C:\src D:\dst"] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
-        let d = judge(r"robocopy C:\src C:\Windows /MIR");
-        assert!(!d.allowed() && d.summary().contains("would empty"), "{}", d.summary());
+        all_warned("deletes files in the destination", &[r"robocopy C:\src D:\dst /MIR", r"robocopy C:\src D:\dst /PURGE", r"xcopy C:\src D:\dst /purge"]);
+        all_allowed(&[r"robocopy C:\src D:/mirror", r"xcopy C:\a D:/mirror", r"robocopy C:\src D:\dst"]);
+        all_denied("would empty", &[r"robocopy C:\src C:\Windows /MIR"]);
     }
 
     #[test]
     fn force_switch_is_a_whole_token() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_denied("force-killing", &[
             r"taskkill /F /IM explorer.exe",
             r"taskkill /f /im lsass.exe",
             r#"taskkill /F /FI "IMAGENAME eq svchost.exe""#,
-        ] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("force-killing"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             r#"taskkill /FI "IMAGENAME eq explorer.exe""#,
             r"taskkill /FO TABLE /IM lsass.exe",
             r"taskkill /F /IM notepad.exe",
-        ] {
-            let d = judge(c);
-            assert!(d.allowed(), "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
     fn session_images_are_critical() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [r"taskkill /F /IM wininit.exe", r"taskkill /F /IM smss.exe", r"taskkill /F /IM System"] {
-            let d = judge(c);
-            assert!(!d.allowed() && d.summary().contains("force-killing"), "{c}: {}", d.summary());
-        }
-        for c in [r"taskkill /IM wininit.exe", r"taskkill /F /IM system32.exe", r"taskkill /F /IM notepad.exe"] {
-            let d = judge(c);
-            assert!(d.allowed(), "{c}: {}", d.summary());
-        }
+        all_denied("force-killing", &[r"taskkill /F /IM wininit.exe", r"taskkill /F /IM smss.exe", r"taskkill /F /IM System"]);
+        all_allowed(&[r"taskkill /IM wininit.exe", r"taskkill /F /IM system32.exe", r"taskkill /F /IM notepad.exe"]);
     }
 
     #[test]
     fn removal_words_are_adjacent_subcommands() {
-        let judge = |c| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-        for c in [
+        all_warned("removes containers", &[
             "docker volume rm data",
             "docker volume prune -f",
             "docker system prune",
             "docker rmi app:latest",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Warn, "{c}: {}", d.summary());
-            assert!(d.summary().contains("removes containers"), "{c}: {}", d.summary());
-        }
-        for c in [
+        ]);
+        all_allowed(&[
             "docker run --name myvolume rm",
             "docker run --name myvolume busybox",
             "docker volume ls",
             "docker images",
-        ] {
-            let d = judge(c);
-            assert_eq!(d.level, Level::Allow, "{c}: {}", d.summary());
-        }
+        ]);
     }
 
     #[test]
