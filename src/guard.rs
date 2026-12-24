@@ -1635,23 +1635,33 @@ fn judge_text(m: Mode, command: &str, cwd: Option<&Path>, try_cmd_sq: bool) -> D
             }
         }
     }
-    // Bash loop items and `case` arms only add to the verdict on the line as written. They have their own
-    // allowance and give their readings back, so they cannot make the rest of the line too complex to judge.
-    let shared = BUDGET.with(std::cell::Cell::get);
-    for body in bash_bodies(command) {
-        let fits = LOOP_BYTES.with(|left| left.get().checked_sub(body.len()).map(|rest| left.set(rest)).is_some());
-        if fits {
-            merge(&mut d, check_shell_mode(m, &body, cwd));
-        }
+    // Bash loop items and `case` arms only add to the verdict on the line as written.
+    let (bodies, following) = bash_bodies(command);
+    judge_bodies(m, &bodies, cwd, &mut d);
+    if !following.is_empty() {
+        let _added = Added::enter();
+        judge_bodies(m, &following, cwd, &mut d);
     }
-    BUDGET.with(|b| b.set(shared));
     d
 }
 
-/// `command` without what a shell never runs. An apostrophe in a comment or a heredoc opens no quote, but the
-/// readings of the line as written take it for one and swallow the lines after it.
+/// Loop items and `case` arms have their own allowance and give their readings back, so they cannot make the
+/// rest of the line too complex to judge.
+fn judge_bodies(m: Mode, bodies: &[String], cwd: Option<&Path>, d: &mut Decision) {
+    let shared = BUDGET.with(std::cell::Cell::get);
+    for body in bodies {
+        let fits = LOOP_BYTES.with(|left| left.get().checked_sub(body.len()).map(|rest| left.set(rest)).is_some());
+        if fits {
+            merge(d, check_shell_mode(m, body, cwd));
+        }
+    }
+    BUDGET.with(|b| b.set(shared));
+}
+
+/// `command` without what a shell never runs. An apostrophe in a comment or a heredoc, or an escaped one, opens
+/// no quote, but the readings of the line as written take it for one and swallow the lines after it.
 fn without_unrun_text(command: &str) -> Vec<String> {
-    if !(["#", "<<", "@'", "@\""].iter().any(|t| command.contains(t)) && command.contains(['\'', '"'])) {
+    if !(["#", "<<", "@'", "@\"", "\\'", "`'"].iter().any(|t| command.contains(t)) && command.contains(['\'', '"'])) {
         return Vec::new();
     }
     let text = command.replace("\r\n", "\n");
@@ -1668,7 +1678,7 @@ fn without_unrun_text(command: &str) -> Vec<String> {
     out
 }
 
-/// `text` without its comments and, with `bodies`, without its heredoc and here-string text.
+/// `text` without its comments and escaped apostrophes and, with `bodies`, without its heredoc and here-string text.
 fn uncommented(text: &str, escape: char, bodies: bool) -> String {
     let width = |s: &str| s.chars().next().map_or(0, char::len_utf8);
     let mut out = String::with_capacity(text.len());
@@ -1681,7 +1691,13 @@ fn uncommented(text: &str, escape: char, bodies: bool) -> String {
     while let Some(c) = rest.chars().next() {
         let mut len = c.len_utf8();
         match quote {
-            _ if c == escape && (quote != Some('\'') || ansi) => len += width(&rest[len..]),
+            _ if c == escape && (quote != Some('\'') || ansi) => {
+                if quote != Some('"') && rest[len..].starts_with('\'') {
+                    rest = &rest[len + 1..];
+                    continue;
+                }
+                len += width(&rest[len..]);
+            }
             None | Some('"') if rest.starts_with("$(") => {
                 around.push((quote.take(), parens));
                 parens = 0;
@@ -1878,12 +1894,13 @@ fn carried_for(before: &[(&str, Option<&str>)], uses: &str) -> String {
 /// What Bash runs that the line shows only in parts: the body of `for NAME in ITEMS; do .. done` once per item with
 /// `$NAME` filled in, and each arm of a `case` without its pattern.
 /// Both follow the `cd`s and assignments made before them. Items that a command prints are not listed.
-fn bash_bodies(line: &str) -> Vec<String> {
+/// The second list has the arms that follow something; the first has every arm as it stands.
+fn bash_bodies(line: &str) -> (Vec<String>, Vec<String>) {
     use regex::Regex;
     const MAX_ITEMS: usize = 64;
     static CASE: OnceLock<Regex> = OnceLock::new();
     if !line.contains("done") && !line.contains("esac") {
-        return Vec::new();
+        return Default::default();
     }
     // A list may go on after a `\` at the end of a line.
     let line = &*line.replace("\\\r\n", " ").replace("\\\n", " ");
@@ -1905,7 +1922,6 @@ fn bash_bodies(line: &str) -> Vec<String> {
         let before = carried_for(&carried(line, &shown, &words, head), &format!("{items} {body}"));
         out.extend(tokenize(items).iter().take(MAX_ITEMS).map(|item| format!("{before}{}", used.replace_all(body, regex::NoExpand(item)))));
     }
-    // Every arm as it stands comes before any with what it follows, so that those copies take no arm's allowance.
     let mut following = Vec::new();
     for c in CASE.get_or_init(|| Regex::new(r"(?s)\bcase\b.+?\bin\b(.*?)\besac\b").unwrap()).captures_iter(&shown) {
         let mut at = c.get(1).unwrap().start();
@@ -1922,10 +1938,11 @@ fn bash_bodies(line: &str) -> Vec<String> {
             at += arm.len() + 2;
         }
     }
-    out.append(&mut following);
     let mut seen = std::collections::HashSet::new();
-    out.retain(|body| seen.insert(body.clone()));
-    out
+    for list in [&mut out, &mut following] {
+        list.retain(|body| seen.insert(body.clone()));
+    }
+    (out, following)
 }
 
 /// `s` with its quoted text blanked, byte for byte, so that a pattern finds only what a shell reads as syntax.
@@ -6379,6 +6396,41 @@ mod tests {
             "t=/c/Windows; for d in $t; do rm -rf $d; done",
         ] {
             assert_eq!(level(deny), Level::Deny, "{deny}");
+        }
+    }
+
+    #[test]
+    fn a_case_inside_a_loop_takes_no_item_away() {
+        let list = "target dist build out coverage .cache node_modules tmp logs bench .next .turbo docs/book e2e/out site vendor /c/Windows";
+        let arms = "target) echo \"the next cargo build is a full one\" ;;\n    node_modules) echo \"run npm ci after this\" ;;\n    \
+                    dist|build) echo \"run npm run build after this\" ;;\n    *) echo \"$d\" ;;";
+        for (ahead, last) in [
+            ("cd app", "cp a.txt \"$d\""),
+            ("cd app", "rm -rf \"$d\""),
+            ("cd \"$(git rev-parse --show-toplevel)\"", "cp a.txt \"$d\""),
+        ] {
+            let script = format!("{ahead}\nfor d in {list}; do\n  case \"$d\" in\n    {arms}\n  esac\n  {last}\ndone");
+            assert_eq!(level(&script), Level::Deny, "{script}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_apostrophe_hides_nothing_that_follows_it() {
+        for deny in [
+            "git commit -m 'it'\\''s done'\nrm -rf /c/Windows",
+            "echo it\\'s\nrm -rf /c/Windows",
+            "echo $'it\\'s'\nrm -rf /c/Windows",
+            "sed 's/'\\''//g' a.txt\nrm -rf /c/Windows",
+            "awk -F\\' '{print $2}' a.txt && git push --force",
+        ] {
+            assert_eq!(hook_level(deny, false), Level::Deny, "{deny:?}");
+        }
+        for allow in [
+            "git commit -m 'it'\\''s refused: rm -rf /c/Windows'",
+            "dir 'C:\\Windows\\'\ngit commit -m 'why rm -rf /c/Windows is refused'",
+            "echo \"it\\'s\" 'rm -rf /c/Windows'",
+        ] {
+            assert_eq!(hook_level(allow, false), Level::Allow, "{allow:?}");
         }
     }
 
