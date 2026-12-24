@@ -154,6 +154,8 @@ mod imp {
         dir: Handle,
         port: Handle,
         pending: Box<Pending>,
+        /// A watch request is with the kernel. It ends with exactly one packet, which `drain` or `drop` takes.
+        armed: bool,
         broken: bool,
         /// Cleared once git cannot answer for this root (not a repository, no git): no more asking.
         git_ok: bool,
@@ -165,13 +167,16 @@ mod imp {
     impl Drop for Index {
         fn drop(&mut self) {
             unsafe {
-                CancelIoEx(self.dir, (&mut self.pending.ov as *mut Overlapped).cast());
-                // The request ends with exactly one packet; the buffer stays until the kernel is done with it.
-                let (mut n, mut key, mut pov) = (0u32, 0usize, std::ptr::null_mut());
-                let got = GetQueuedCompletionStatus(self.port, &mut n, &mut key, &mut pov, 2000);
-                if got == 0 && pov.is_null() {
-                    let stuck = std::mem::replace(&mut self.pending, Box::new(Pending { ov: Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() }, buf: Vec::new() }));
-                    Box::leak(stuck);
+                // After an overflow nothing is pending: waiting then would hold the query for the full 2 s.
+                if self.armed {
+                    CancelIoEx(self.dir, (&mut self.pending.ov as *mut Overlapped).cast());
+                    // The buffer stays until the kernel is done with it.
+                    let (mut n, mut key, mut pov) = (0u32, 0usize, std::ptr::null_mut());
+                    let got = GetQueuedCompletionStatus(self.port, &mut n, &mut key, &mut pov, 2000);
+                    if got == 0 && pov.is_null() {
+                        let stuck = std::mem::replace(&mut self.pending, Box::new(Pending { ov: Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() }, buf: Vec::new() }));
+                        Box::leak(stuck);
+                    }
                 }
                 CloseHandle(self.dir);
                 CloseHandle(self.port);
@@ -224,7 +229,7 @@ mod imp {
             let words = self.pending.buf.len();
             let p = &mut *self.pending;
             p.ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() };
-            unsafe {
+            self.armed = unsafe {
                 ReadDirectoryChangesW(
                     self.dir,
                     p.buf.as_mut_ptr() as *mut c_void,
@@ -235,7 +240,8 @@ mod imp {
                     &mut p.ov,
                     std::ptr::null_mut(),
                 ) != 0
-            }
+            };
+            self.armed
         }
 
         /// Apply every change the kernel has queued. Cheap when there is none: one wait with no timeout.
@@ -246,6 +252,7 @@ mod imp {
                 if pov.is_null() {
                     return; // nothing queued
                 }
+                self.armed = false;
                 if !ok || n == 0 {
                     trace(|| format!("drain: ok={ok} n={n}"));
                     // 0 bytes is the kernel's buffer overflow: some changes were lost.
@@ -513,6 +520,7 @@ mod imp {
                 ov: Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() },
                 buf: vec![0u32; BUFFER_WORDS],
             }),
+            armed: false,
             broken: false,
             git_ok: true,
         };
@@ -658,7 +666,7 @@ mod imp {
     }
 
     /// Takes a root off the building list when its build ends, also by a panic: a root left on it would
-    /// never be built again, and every query on it would wait the full 2 s.
+    /// never be built again, and every query on it would wait the full 750 ms.
     struct BuildDone(String);
 
     impl Drop for BuildDone {
@@ -685,6 +693,25 @@ mod imp {
             let left = BUILDING.lock().unwrap_or_else(|e| e.into_inner()).contains(&k);
             assert!(!left, "the root is still on the building list");
             assert!(!wait_for_build(Path::new("C:\\qx-test-panicking-root")));
+        }
+
+        #[test]
+        fn an_index_that_lost_changes_is_dropped_without_waiting() {
+            let dir = std::env::temp_dir().join(format!("qx-index-overflow-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let burst = dir.join("a_folder_whose_long_name_fills_the_change_buffer_sooner_than_a_short_one_would");
+            std::fs::create_dir_all(&burst).unwrap();
+            let mut index = build(&dir).expect("an index was built");
+            // Nobody reads the changes meanwhile, so the kernel's 256 KB run out and it reports 0 bytes.
+            for i in 0..1500 {
+                std::fs::write(burst.join(format!("a_file_whose_name_is_long_for_the_same_reason_{i}.txt")), "").unwrap();
+            }
+            index.drain();
+            assert!(index.broken, "the change buffer did not overflow");
+            let t = std::time::Instant::now();
+            drop(index);
+            assert!(t.elapsed() < std::time::Duration::from_millis(500), "the drop took {:?}", t.elapsed());
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]

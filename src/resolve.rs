@@ -130,6 +130,26 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
     path_dirs().iter().filter(|d| d.is_absolute()).find_map(|dir| find_in_dir(dir, name, &exts))
 }
 
+/// Whether PATH lacks `name`. A miss reads every PATH folder (2.7 ms for 76 of them) and picking a shell asks
+/// about the same few tools on every line, so "missing" is remembered for the life of the process. Only for a
+/// choice where a tool installed later may go unnoticed; anything that starts a program asks `find_on_path`.
+pub fn missing_from_path(name: &str) -> bool {
+    static MISSING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let known = |list: &Vec<String>| list.iter().any(|n| n == name);
+    if MISSING.lock().is_ok_and(|list| known(&list)) {
+        return true;
+    }
+    let missing = find_on_path(name).is_none();
+    if missing {
+        if let Ok(mut list) = MISSING.lock() {
+            if !known(&list) {
+                list.push(name.to_string());
+            }
+        }
+    }
+    missing
+}
+
 /// What cmd.exe also searches: the call's folder, then PATH's relative entries joined onto it.
 /// Tried only after the absolute entries miss, so a file dropped in a project never shadows a real tool.
 fn beside_cwd(program: &str, dirs: &[PathBuf], cwd: Option<&Path>) -> Option<PathBuf> {
