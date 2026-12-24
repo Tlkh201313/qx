@@ -698,3 +698,32 @@ fn add_content_leaves_a_utf16_file_to_powershell() {
     clear_readonly(&f);
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn only_force_and_rm_delete_a_read_only_file() {
+    let d = scratch("ps-keeps-readonly");
+    fs::create_dir_all(d.join("tree/sub")).unwrap();
+    let files = ["ro", "tree/sub/ro", "tree/rw"];
+    for f in files {
+        fs::write(d.join(f), "keep").unwrap();
+    }
+    set_readonly(&d.join("ro"));
+    set_readonly(&d.join("tree/sub/ro"));
+    for (name, args) in [
+        ("remove-item", &["ro"][..]),
+        ("ri", &["-ea", "SilentlyContinue", "ro"]),
+        ("remove-item", &["-Recurse", "tree"]),
+        ("del", &["ro"]),
+        ("erase", &["tree/rw", "ro"]),
+    ] {
+        assert!(run(name, args, &d).is_none(), "{name} {args:?}");
+        for f in files {
+            assert_eq!(fs::read_to_string(d.join(f)).ok().as_deref(), Some("keep"), "{name} {args:?}: {f}");
+        }
+    }
+    // GNU `rm` deletes a read-only file.
+    assert_eq!(run("rm", &["ro"], &d).unwrap().code, 0);
+    assert!(!d.join("ro").exists());
+    clear_readonly(&d.join("tree/sub/ro"));
+    let _ = fs::remove_dir_all(&d);
+}
