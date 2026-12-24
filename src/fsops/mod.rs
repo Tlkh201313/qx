@@ -8,6 +8,7 @@
 //! tool instead.
 
 use crate::client::{current, Native};
+use crate::reply::{ImageBlock, Reply};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -83,19 +84,6 @@ const MAX_GREP_MATCHES: usize = 1_000;
 const DEFAULT_GREP_LINE_CHARS: usize = 2_000;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_GREP_CONTEXT: usize = 60;
-
-#[derive(Clone, Debug)]
-pub struct ImageBlock {
-    pub data: String,
-    pub mime_type: &'static str,
-}
-
-pub struct Reply {
-    pub text: String,
-    pub structured: Value,
-    pub is_error: bool,
-    pub images: Vec<ImageBlock>,
-}
 
 /// `fallback` of a structured reply when no native tool does better than what qx answered.
 pub(crate) const NO_FALLBACK: &str = "none";
@@ -186,7 +174,7 @@ impl FsError {
                 "fallback": if self.native_can_help() { self.fallback } else { NO_FALLBACK },
             }),
             is_error: true,
-            images: Vec::new(),
+            ..Reply::default()
         }
     }
 }
@@ -609,9 +597,7 @@ fn run_batch(items: &[Value]) -> Reply {
         format!("{} {op} {}{}", i + 1, what[..end].replace(['\r', '\n'], " "), if end < what.len() { ".." } else { "" })
     };
     const MAX_BATCH_IMAGES: usize = 8;
-    let mut total_raw = 0usize;
-    let mut total_reply = 0usize;
-    let mut any_reply_override = false;
+    let (mut raw, mut billed, mut any_billed) = (0usize, 0usize, false);
     for (i, item) in items.iter().enumerate() {
         let (op, what) = (names[i].0.as_str(), names[i].1.as_str());
         let mutates = matches!(op, "write" | "edit");
@@ -630,8 +616,6 @@ fn run_batch(items: &[Value]) -> Reply {
             continue;
         }
         text.push_str(&format!("== {}/{} {} {} ==\n", i + 1, n, op, what));
-        crate::stats::take_raw();
-        crate::stats::take_reply();
         let _img_guard = image::BatchImageCapGuard::set(images.len() >= MAX_BATCH_IMAGES);
         // The tail keeps space for the headers and notes, and for the names of every op this one may push out.
         let rest: usize = (i + 1..n).map(|j| label(j).len() + 2).sum();
@@ -641,15 +625,9 @@ fn run_batch(items: &[Value]) -> Reply {
             Err(e) => e.reply(op),
         };
         drop(_img_guard);
-        let item_raw = crate::stats::take_raw();
-        let item_reply = crate::stats::take_reply();
-        total_raw = total_raw.saturating_add(if item_raw > 0 { item_raw } else { r.text.len() });
-        if item_reply > 0 {
-            any_reply_override = true;
-            total_reply = total_reply.saturating_add(item_reply);
-        } else {
-            total_reply = total_reply.saturating_add(r.text.len());
-        }
+        raw += if r.raw > 0 { r.raw } else { r.text.len() };
+        billed += if r.billed > 0 { r.billed } else { r.text.len() };
+        any_billed |= r.billed > 0;
         if r.is_error {
             failed += 1;
             stopped = mutates;
@@ -663,9 +641,9 @@ fn run_batch(items: &[Value]) -> Reply {
         text.push_str(r.text.trim_end());
         text.push_str("\n\n");
     }
-    if any_reply_override {
-        crate::stats::note_raw(total_raw);
-        crate::stats::note_reply(total_reply);
+    // Without an image the batch counts as its own text.
+    if !any_billed {
+        (raw, billed) = (0, 0);
     }
     // First, because the reply may be cut at the client cap and because the model has to act on it.
     let mut head = String::new();
@@ -684,6 +662,9 @@ fn run_batch(items: &[Value]) -> Reply {
         // The call failed only when nothing it ran worked; a skipped op is no failure.
         is_error: failed + skipped.len() == n,
         images,
+        raw,
+        billed,
+        ..Reply::default()
     }
 }
 
@@ -721,7 +702,8 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
     Ok(reply)
 }
 
-pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Result<String, String> {
+/// The text of one op for the command line, and the bytes it stands in for.
+pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Result<(usize, String), String> {
     let started = Instant::now();
     let base = match cwd {
         Some(c) => c.to_path_buf(),
@@ -729,8 +711,9 @@ pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Resu
     };
     args["cwd"] = json!(base);
     let mut reply = dispatch(op, &args).map_err(|e| e.text())?;
+    let counted = |out: String| (if reply.raw > 0 { reply.raw } else { out.len() }, out);
     if !as_json {
-        return Ok(reply.text);
+        return Ok(counted(reply.text));
     }
     let map = reply.structured.as_object_mut().expect("fs ops reply with an object");
     if matches!(op, "symbols" | "refs") {
@@ -738,20 +721,13 @@ pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Resu
         map.remove("bytes");
     }
     map.insert("duration_ms".to_string(), json!(started.elapsed().as_millis() as u64));
-    serde_json::to_string(&reply.structured).map_err(|e| format!("json error: {e}"))
+    serde_json::to_string(&reply.structured).map(counted).map_err(|e| format!("json error: {e}"))
 }
 
 pub(crate) fn norm_dir_key(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
     let s = s.trim_start_matches("//?/").trim_end_matches('/');
-    #[cfg(windows)]
-    {
-        s.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        s.to_string()
-    }
+    s.to_ascii_lowercase()
 }
 
 fn is_grep_body_line(line: &str) -> bool {
@@ -865,7 +841,7 @@ fn history_op(root: &Root, args: &Value) -> Result<Reply, FsError> {
             crate::history::list(&root.cwd, n, grep, bool_arg(args, "searches", false), false)
         }
     };
-    Ok(Reply { text, structured: json!({ "op": "history" }), is_error: false, images: Vec::new() })
+    Ok(Reply { text, structured: json!({ "op": "history" }), ..Reply::default() })
 }
 
 // ---------------------------------------------------------------- arguments
@@ -1117,10 +1093,8 @@ mod tests {
         let s = d.to_str().unwrap();
         let get = |c, env: Option<&str>| project_folder(c, env, Some(&d));
         assert_eq!(get(Client::ClaudeCode, Some(s)), Some(d.clone()));
-        if cfg!(windows) {
-            let other = s.replace('\\', "/").to_uppercase();
-            assert_eq!(get(Client::ClaudeCode, Some(&other)), Some(d.clone()));
-        }
+        let other = s.replace('\\', "/").to_uppercase();
+        assert_eq!(get(Client::ClaudeCode, Some(&other)), Some(d.clone()));
         let (child, parent, gone) = (d.join("sub"), d.parent().unwrap(), d.join("gone"));
         for env in [None, Some(""), Some("sub"), gone.to_str(), parent.to_str(), child.to_str()] {
             assert_eq!(get(Client::ClaudeCode, env), None, "{env:?}");
@@ -1129,17 +1103,15 @@ mod tests {
         // The same folder by another spelling; the answer is the one the server was started in.
         let dotted = format!("{s}{}.", std::path::MAIN_SEPARATOR);
         assert_eq!(get(Client::ClaudeCode, Some(&dotted)), Some(d.clone()));
-        if cfg!(windows) {
-            let link = d.with_extension("link");
+        let link = d.with_extension("link");
+        let _ = fs::remove_dir(&link);
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&d).output();
+        if made.is_ok_and(|o| o.status.success()) {
+            assert_eq!(get(Client::ClaudeCode, link.to_str()), Some(d.clone()));
+            assert_eq!(project_folder(Client::ClaudeCode, Some(s), Some(&link)), Some(link.clone()));
             let _ = fs::remove_dir(&link);
-            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&d).output();
-            if made.is_ok_and(|o| o.status.success()) {
-                assert_eq!(get(Client::ClaudeCode, link.to_str()), Some(d.clone()));
-                assert_eq!(project_folder(Client::ClaudeCode, Some(s), Some(&link)), Some(link.clone()));
-                let _ = fs::remove_dir(&link);
-            } else {
-                println!("skip: cannot create a junction here");
-            }
+        } else {
+            println!("skip: cannot create a junction here");
         }
         assert_eq!(project_folder(Client::ClaudeCode, Some(s), None), None);
         for c in [Client::Codex, Client::Dsh, Client::Generic] {
@@ -2057,7 +2029,7 @@ fn test_compute() {
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("src/lib.rs"), "fn target() {}\nfn uses_it() {\n    target();\n}\n").unwrap();
         for op in ["impact", "context"] {
-            let run = |args: Value| cli(op, Some(dir.as_path()), args, false).unwrap();
+            let run = |args: Value| cli(op, Some(dir.as_path()), args, false).unwrap().1;
             let globbed = run(json!({ "pattern": "target", "include": "src/*.rs" }));
             assert!(globbed.contains("uses_it"), "{op}: {globbed}");
             assert_eq!(run(json!({ "pattern": "target", "include": "  src/*.rs  " })), globbed, "{op}");

@@ -141,7 +141,7 @@ pub(super) fn check_result_mem(op: &str, root: &Root, args: &Value, reply: &mut 
                     }
                 }
                 reply.structured = mini;
-                crate::stats::note_raw(len);
+                reply.raw = len;
                 return;
             }
         }
@@ -177,7 +177,7 @@ pub(super) fn read_memory_on() -> bool {
 /// text: 73 of 92 stubs in two weeks of transcripts went to an agent that had never seen it. Grok and
 /// Cursor keep one server for every chat of a window, which is the same problem.
 fn text_stubs_on() -> bool {
-    read_memory_on() && !crate::client::current().shares_server()
+    read_memory_on() && crate::client::current().spec().shared == crate::client::Shared::No
 }
 
 thread_local! {
@@ -447,8 +447,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
                 "start_line": offset,
                 "bytes": bytes.len(),
             }),
-            is_error: false,
-            images: Vec::new(),
+            ..Reply::default()
         });
     }
     let out = render_read(
@@ -474,8 +473,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "truncated": out.truncated,
             "bytes": bytes.len(),
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -544,8 +542,7 @@ fn read_symbol(
                     "unchanged": true,
                     "bytes": raw_bytes,
                 }),
-                is_error: false,
-                images: Vec::new(),
+                ..Reply::default()
             });
         }
         let out = render_read(display, text, lo, span_limit, max_line_chars, ROOM.get());
@@ -574,8 +571,7 @@ fn read_symbol(
                 "truncated": out.truncated,
                 "bytes": raw_bytes,
             }),
-            is_error: false,
-            images: Vec::new(),
+            ..Reply::default()
         });
     }
 
@@ -645,8 +641,7 @@ fn read_symbol(
             "bytes": raw_bytes,
             "symbols": spans_json,
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -709,8 +704,7 @@ fn read_large(root: &Root, path: &Path, raw: &str, offset: usize, limit: usize, 
     Ok(Reply {
         text,
         structured: json!({ "op": "read", "path": display, "lines": shown, "end_line": end_line, "truncated": more, "bytes": size }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -718,7 +712,7 @@ fn read_large(root: &Root, path: &Path, raw: &str, offset: usize, limit: usize, 
 /// batch header repeats it): the numbered lines, plus one bracketed line only when the window is
 /// not the whole file from line 1. Other clients keep the OpenCode-shaped frame.
 pub(super) fn lean() -> bool {
-    matches!(crate::client::current(), crate::client::Client::ClaudeCode | crate::client::Client::Codex)
+    crate::client::current().spec().lean_reads
 }
 
 fn lean_read(body: &str, offset: usize, end: usize, total: Option<usize>, more: bool) -> String {
@@ -971,8 +965,7 @@ pub(super) fn list(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "shown": shown,
             "truncated": rows.len() > shown,
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -1007,8 +1000,7 @@ pub(super) fn stat(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "size": md.len(),
             "readonly": md.permissions().readonly(),
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -1205,7 +1197,7 @@ mod tests {
         fs::write(dir.join("a.txt#L2"), "hash file\nsecond\n").unwrap();
         let r = invoke(&dir, "read", json!({"path": "a.txt#L2"}));
         assert!(r.text.contains("hash file") && r.text.contains("second"), "{}", r.text);
-        // On Windows this is a stream of `a.txt`, elsewhere a file of its own: either way it opens.
+        // A stream of `a.txt`, not a line range.
         fs::write(dir.join("a.txt:2"), "stream\n").unwrap();
         let r = invoke(&dir, "read", json!({"path": "a.txt:2"}));
         assert!(r.text.contains("stream") && !r.text.contains("two"), "{}", r.text);

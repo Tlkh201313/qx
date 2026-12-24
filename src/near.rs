@@ -127,9 +127,6 @@ fn has_scheme(s: &str) -> bool {
 
 /// Git Bash's `/c/Users/x` as `C:/Users/x`.
 fn msys_drive(s: &str) -> Option<String> {
-    if !cfg!(windows) {
-        return None;
-    }
     let (drive, tail) = s.strip_prefix('/')?.split_once('/').unwrap_or((&s[1..], ""));
     (drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic()).then(|| format!("{}:/{tail}", drive.to_ascii_uppercase()))
 }
@@ -585,7 +582,6 @@ mod tests {
         assert_eq!(sug(&d, r"src\fsops\Raed.RS"), ["src/fsops/read.rs"]);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_git_bash_drive_path_is_read_as_the_windows_path() {
         let d = tree("gitbash");
@@ -635,7 +631,6 @@ mod tests {
         assert!(find(&above, "me/nots.txt", 3, Some(&home)).is_empty());
     }
 
-    #[cfg(windows)]
     #[test]
     fn home_is_home_in_any_letter_case_slash_style_or_trailing_slash() {
         // `--cwd c:/users/user` or `cd c:/users/user && ...` names the same folder as USERPROFILE does.
@@ -714,7 +709,6 @@ mod tests {
         assert!(sug(&d, "build/output.bin").is_empty());
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_verbatim_cwd_and_the_index_s_verbatim_paths_are_read_as_plain_ones() {
         let d = tree("verbatim");
@@ -930,7 +924,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn python_s_doubled_backslashes_are_read_as_single() {
         let d = tmp("pyslash");

@@ -1,5 +1,8 @@
 //! qx — fast local command executor for coding agents.
 
+#[cfg(not(windows))]
+compile_error!("qx runs on Windows only");
+
 mod builtin;
 mod client;
 mod compact;
@@ -20,6 +23,7 @@ mod npm;
 mod npx_cache;
 mod python;
 mod redact;
+mod reply;
 mod resolve;
 mod runmem;
 mod setup;
@@ -136,8 +140,8 @@ fn dispatch(args: &[String]) -> i32 {
 
 /// Whether output streams live to the terminal: an explicit --stream/--capture decides; otherwise
 /// a terminal streams, unless QX_REDACT=1 asks for redaction, which only captured output can get.
-fn streams(tty: bool, explicit: Option<bool>, redact: Option<&str>) -> bool {
-    explicit.unwrap_or(tty && !matches!(redact, Some("1" | "on")))
+fn streams(tty: bool, explicit: Option<bool>, redact: redact::Mode) -> bool {
+    explicit.unwrap_or(tty && redact != redact::Mode::Always)
 }
 
 /// The value after a flag. A missing value, or another `--flag` in its place, is an error: `qx -c --raw`
@@ -428,7 +432,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
         let left = Duration::from_secs(secs_until(d));
         o.timeout = Some(o.timeout.map_or(left, |t| t.min(left)));
     }
-    o.stream = streams(tty, explicit_stream, std::env::var("QX_REDACT").ok().as_deref());
+    o.stream = streams(tty, explicit_stream, redact::mode());
     if shell_cmd.is_some() && i < args.len() {
         eprintln!("qx: unexpected arguments after -c: {} (put them inside the quoted command)", args[i..].join(" "));
         return 2;
@@ -559,7 +563,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
         };
         let rest = &args[i + 1..];
         // The same label the MCP server builds: every flag counts (`-- --nocapture` keeps test output).
-        let label = mcp::run_label(Some(program), rest, None);
+        let label = digest::run_label(Some(program), rest, None);
         if let Some(code) = direct_exec(program, rest, &[], &o, &label) {
             return code;
         }
@@ -586,10 +590,10 @@ fn run_builtin(program: &str, args: &[String], envs: &[(String, String)], o: &Ru
     let b = builtin::try_exec(program, args, o.cwd.as_deref(), envs);
     let stopped = exec::should_stop();
     exec::set_deadline(None);
-    let mut out: exec::Outcome = match b {
-        Some(b) => b.into(),
+    let mut out = match b {
+        Some(out) => out,
         // It gave up because the time ran out: the real tool would start over with a fresh limit.
-        None if stopped => builtin::BuiltinOut { code: 124, stdout: String::new(), stderr: String::new(), elapsed: o.timeout.unwrap_or_default() }.into(),
+        None if stopped => exec::Outcome { code: 124, elapsed: o.timeout.unwrap_or_default(), ..exec::Outcome::default() },
         None => return None,
     };
     // A built-in that finished its work right at the deadline did the work: it is reported done.
@@ -679,9 +683,11 @@ fn emit(out: exec::Outcome, o: &RunOpts, label: &str) -> i32 {
 
     // Secrets never reach the model in captured output. A human at a TTY sees
     // raw output unless QX_REDACT=1; QX_REDACT=off disables it entirely.
-    let setting = std::env::var("QX_REDACT").ok();
-    let setting = setting.as_deref();
-    let do_redact = setting != Some("off") && (matches!(setting, Some("1" | "on")) || !o.stream);
+    let do_redact = match redact::mode() {
+        redact::Mode::Off => false,
+        redact::Mode::Always => true,
+        redact::Mode::Captured => !o.stream,
+    };
     let mut redactions = 0usize;
     if do_redact {
         let (a, n) = redact_text(so);
@@ -1135,7 +1141,7 @@ fn orient_cmd(rest: &[String]) -> i32 {
         Err(code) => return code,
     };
     let args = serde_json::json!({ "path": l.arg(0), "all": l.on("--all") });
-    finish("orient", || fsops::cli("orient", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out)))
+    finish("orient", || fsops::cli("orient", l.cwd(), args, l.on("--json")))
 }
 
 fn symbols_cmd(rest: &[String]) -> i32 {
@@ -1149,7 +1155,7 @@ fn symbols_cmd(rest: &[String]) -> i32 {
     }
     finish("symbols", || {
         let args = serde_json::json!({ "pattern": l.arg(0), "path": l.arg(1), "include": l.text("--include"), "limit": l.num("--limit", 50), "all": l.on("--all") });
-        fsops::cli("symbols", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out))
+        fsops::cli("symbols", l.cwd(), args, l.on("--json"))
     })
 }
 
@@ -1167,7 +1173,7 @@ fn refs_cmd(rest: &[String]) -> i32 {
             return Err("symbol name must be non-empty".to_string());
         }
         let args = serde_json::json!({ "pattern": query, "path": l.arg(1), "include": l.text("--include"), "limit": l.num("--limit", 100), "all": l.on("--all") });
-        fsops::cli("refs", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out))
+        fsops::cli("refs", l.cwd(), args, l.on("--json"))
     })
 }
 
@@ -1434,7 +1440,7 @@ fn diff_symbols_cmd(rest: &[String]) -> i32 {
     };
     let rev = if l.on("--staged") { Some("--staged") } else { l.arg(0) };
     finish("diff-symbols", || {
-        fsops::cli("diff_symbols", l.cwd(), serde_json::json!({ "pattern": rev }), l.on("--json")).map(|out| (stats::take_raw(), out))
+        fsops::cli("diff_symbols", l.cwd(), serde_json::json!({ "pattern": rev }), l.on("--json"))
     })
 }
 
@@ -1447,7 +1453,7 @@ fn context_cmd(rest: &[String]) -> i32 {
     finish("context", || {
         let query = l.arg(0).filter(|s| s.trim() != ".");
         let args = serde_json::json!({ "pattern": query, "include": l.text("--include"), "limit": l.num("--budget", 4_096), "all": l.on("--all") });
-        fsops::cli("context", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out))
+        fsops::cli("context", l.cwd(), args, l.on("--json"))
     })
 }
 
@@ -1474,7 +1480,7 @@ fn impact_cmd(rest: &[String]) -> i32 {
         }
         let (depth, limit) = (l.num("--depth", 2), l.num("--limit", 60));
         let args = serde_json::json!({ "pattern": target, "include": l.text("--include"), "limit": depth, "max_results": limit, "all": l.on("--all") });
-        fsops::cli("impact", l.cwd(), args, l.on("--json")).map(|out| (out.len(), out))
+        fsops::cli("impact", l.cwd(), args, l.on("--json"))
     })
 }
 
@@ -1496,7 +1502,7 @@ fn squeeze_reply<'a>(label: &str, text: &'a str, ratio: u64, code: i32, cwd: Opt
 
 /// Secrets redacted and colour stripped, as for a run.
 fn clean_text(text: String) -> String {
-    let (mut text, _) = if std::env::var("QX_REDACT").ok().as_deref() == Some("off") { (text, 0) } else { redact_text(text) };
+    let (mut text, _) = if redact::mode() == redact::Mode::Off { (text, 0) } else { redact_text(text) };
     if text.contains('\x1b') {
         text = compact::strip_ansi(&text);
     }
@@ -1744,12 +1750,12 @@ mod tests {
     #[test]
     fn an_explicit_redact_request_captures_instead_of_streaming() {
         // At a terminal, QX_REDACT=1 can only be honoured on captured output.
-        assert!(!streams(true, None, Some("1")));
-        assert!(!streams(true, None, Some("on")));
-        assert!(streams(true, None, None));
-        assert!(streams(true, None, Some("off")));
-        assert!(streams(true, Some(true), Some("1")), "an explicit --stream wins");
-        assert!(!streams(false, None, None));
+        assert!(!streams(true, None, redact::Mode::parse(Some("1"))));
+        assert!(!streams(true, None, redact::Mode::parse(Some("on"))));
+        assert!(streams(true, None, redact::Mode::parse(None)));
+        assert!(streams(true, None, redact::Mode::parse(Some("off"))));
+        assert!(streams(true, Some(true), redact::Mode::parse(Some("1"))), "an explicit --stream wins");
+        assert!(!streams(false, None, redact::Mode::parse(None)));
     }
 
     #[test]

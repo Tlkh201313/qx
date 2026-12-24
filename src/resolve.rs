@@ -56,7 +56,6 @@ pub fn git_cmd(cwd: &Path) -> std::process::Command {
         .arg(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null());
-    #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
     c
 }
@@ -230,7 +229,7 @@ fn msys_exe(name: &str) -> Option<PathBuf> {
 /// The program Git Bash starts for a bare `name` it ships itself: its PATH begins with `mingw64\bin`
 /// (Windows programs: `git`, `curl`) and `usr\bin` (MSYS programs: `tar`, `find`).
 pub fn git_tool(name: &str) -> Option<PathBuf> {
-    if !cfg!(windows) || name.contains(['/', '\\', ':']) {
+    if name.contains(['/', '\\', ':']) {
         return None;
     }
     let root = git_root_dir()?;
@@ -271,20 +270,17 @@ fn bash_in(root: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// One PATH directory. On Windows a single listing answers every PATHEXT candidate at once (a miss would
+/// One PATH directory. A single listing answers every PATHEXT candidate at once (a miss would
 /// otherwise cost one stat per extension per directory); anything it cannot answer falls back to stats.
 fn find_in_dir(dir: &Path, name: &str, exts: &[String]) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        // Only plain names: the listing pattern is a DOS wildcard, and NTFS case folding / 8.3 aliases
-        // are wider than ASCII.
-        let plain = !name.is_empty()
-            && !name.ends_with('.')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-        if plain {
-            if let Ok(entries) = list_prefix(dir, name) {
-                return pick_listed(dir, name, exts, &entries);
-            }
+    // Only plain names: the listing pattern is a DOS wildcard, and NTFS case folding / 8.3 aliases
+    // are wider than ASCII.
+    let plain = !name.is_empty()
+        && !name.ends_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if plain {
+        if let Ok(entries) = list_prefix(dir, name) {
+            return pick_listed(dir, name, exts, &entries);
         }
     }
     stat_dir(dir, name, exts)
@@ -317,7 +313,6 @@ fn runnable_bare(p: &Path, exts: &[String]) -> bool {
         || (matches!(ext.as_str(), "cmd" | "bat") && exts.iter().any(|e| e.trim_start_matches('.') == ext))
 }
 
-#[cfg(windows)]
 fn pick_listed(dir: &Path, name: &str, exts: &[String], entries: &[(String, bool)]) -> Option<PathBuf> {
     // A reparse point (symlink, app-execution alias) is only a file if it resolves to one: ask, as is_file did.
     let listed = |file: &str, candidate: &Path| {
@@ -342,7 +337,6 @@ fn pick_listed(dir: &Path, name: &str, exts: &[String], entries: &[(String, bool
 
 /// Files in `dir` whose name starts with `name`, from one `FindFirstFileExW` listing: lowercased names, and
 /// whether each is a reparse point. `Err` means the listing is not trustworthy (any error but "nothing there").
-#[cfg(windows)]
 fn list_prefix(dir: &Path, name: &str) -> Result<Vec<(String, bool)>, ()> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
@@ -1016,7 +1010,6 @@ mod tests {
         p
     }
 
-    #[cfg(windows)]
     #[test]
     fn directory_listing_finds_what_per_extension_stats_find() {
         let exts = pathext();

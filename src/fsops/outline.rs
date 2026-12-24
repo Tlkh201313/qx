@@ -50,7 +50,6 @@ pub(super) fn outline(root: &Root, args: &Value) -> Result<Reply, FsError> {
         return Ok(outline_dir(root, &target, filter, limit, max_files, all));
     }
     let fo = outline_single_file(root, &target, raw, filter, limit)?;
-    crate::stats::note_raw(fo.raw_bytes);
     let text = render_file_outline(&fo);
     let structured = json!({
         "op": "outline",
@@ -63,7 +62,7 @@ pub(super) fn outline(root: &Root, args: &Value) -> Result<Reply, FsError> {
         "bytes": fo.raw_bytes,
         "symbols": symbols_json(&fo.shown),
     });
-    Ok(Reply { text, structured, is_error: false, images: Vec::new() })
+    Ok(Reply { text, structured, raw: fo.raw_bytes, ..Reply::default() })
 }
 
 fn outline_dir(
@@ -106,7 +105,6 @@ fn outline_dir(
             "symbols": symbols_json(&fo.shown),
         }));
     }
-    crate::stats::note_raw(total_bytes);
     if out.is_empty() {
         out = match filter {
             Some(f) => format!("no outline symbols matching \"{f}\" under {}", root.display(dir)),
@@ -126,8 +124,8 @@ fn outline_dir(
             "bytes": total_bytes,
             "items": file_objs,
         }),
-        is_error: false,
-        images: Vec::new(),
+        raw: total_bytes,
+        ..Reply::default()
     }
 }
 
@@ -533,7 +531,7 @@ pub(super) fn symbols(root: &Root, args: &Value) -> Result<Reply, FsError> {
         "bytes": res.raw_bytes,
         "symbols": symbols_hits_json(&res.shown),
     });
-    Ok(Reply { text, structured, is_error: false, images: Vec::new() })
+    Ok(Reply { text, structured, ..Reply::default() })
 }
 
 fn collect_symbols(
@@ -838,7 +836,7 @@ pub(super) fn refs(root: &Root, args: &Value) -> Result<Reply, FsError> {
         "bytes": res.raw_bytes,
         "items": refs_hits_json(&res.shown),
     });
-    Ok(Reply { text, structured, is_error: false, images: Vec::new() })
+    Ok(Reply { text, structured, ..Reply::default() })
 }
 
 fn is_code_ref_lang(lang: &str) -> bool {
@@ -1346,10 +1344,9 @@ pub(super) fn diff_symbols(root: &Root, args: &Value) -> Result<Reply, FsError> 
     }
     let scope = path_arg(args).map(str::trim).filter(|s| !s.is_empty() && *s != ".");
     let res = collect_diff_symbols(&root.cwd, rev, scope)?;
-    crate::stats::note_raw(res.raw_diff_bytes);
     let text = render_diff_symbols(&res);
     let structured = diff_symbols_json(&res);
-    Ok(Reply { text, structured, is_error: false, images: Vec::new() })
+    Ok(Reply { text, structured, raw: res.raw_diff_bytes, ..Reply::default() })
 }
 
 fn run_git_capture(cwd: &Path, args: &[&str]) -> Result<String, FsError> {
@@ -1777,8 +1774,7 @@ pub(super) fn context(root: &Root, args: &Value) -> Result<Reply, FsError> {
     Ok(Reply {
         text: res.text,
         structured,
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -2215,7 +2211,7 @@ pub(super) fn impact(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let depth = usize_arg(args, "limit", DEFAULT_IMPACT_DEPTH, 1, MAX_IMPACT_DEPTH)?;
     let max_nodes = usize_arg(args, "max_results", DEFAULT_IMPACT_LIMIT, 1, MAX_IMPACT_LIMIT)?;
     let res = collect_impact(root, target, scope, include, depth, max_nodes, bool_arg(args, "all", false))?;
-    Ok(Reply { text: render_impact(&res), structured: impact_json(&res), is_error: false, images: Vec::new() })
+    Ok(Reply { text: render_impact(&res), structured: impact_json(&res), ..Reply::default() })
 }
 
 fn is_test_path(path: &str) -> bool {

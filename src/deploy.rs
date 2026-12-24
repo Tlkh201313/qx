@@ -264,10 +264,7 @@ mod tests {
         let (src, real, link) = (dir.join("src.exe"), dir.join("real.exe"), dir.join("qx.exe"));
         std::fs::write(&src, "B").unwrap();
         std::fs::write(&real, "A").unwrap();
-        #[cfg(windows)]
         let made = std::os::windows::fs::symlink_file(&real, &link);
-        #[cfg(not(windows))]
-        let made = std::os::unix::fs::symlink(&real, &link);
         // Creating a symlink on Windows needs developer mode or admin rights.
         if made.is_err() {
             let _ = std::fs::remove_dir_all(&dir);
@@ -326,7 +323,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn install_replaces_a_running_exe() {
         let sys = Path::new(r"C:\Windows\System32");

@@ -390,7 +390,7 @@ pub(super) fn view_single_loaded(
     let explicit_crop = parse_crop(args)?;
     let diff_crop = bool_arg(args, "diff_crop", false) || detail_diff;
     // Grok and Cursor keep one server for every chat of a window: the image may have gone to another one.
-    let shared = matches!(crate::client::current(), crate::client::Client::Grok | crate::client::Client::Cursor);
+    let shared = crate::client::current().spec().shared == crate::client::Shared::Chats;
     let fresh = bool_arg(args, "fresh", false) || shared;
     let mem_on = super::read::read_memory_on();
     let display = root.display(path);
@@ -406,13 +406,12 @@ pub(super) fn view_single_loaded(
                 && prev.sent_max_edge >= max_edge
             {
                 let raw_tok = est_tokens(prev.orig_w, prev.orig_h);
-                crate::stats::note_raw((raw_tok as usize) * 4);
                 let text = format!(
                     "[qx] unchanged since your last read: {display} ({}x{}, 0 vision tok vs ~{raw_tok} raw; pass fresh=true to re-view)",
                     prev.orig_w, prev.orig_h
                 );
-                crate::stats::note_reply(text.len());
                 return Ok(Reply {
+                    billed: text.len(),
                     text,
                     structured: json!({
                         "op": "image",
@@ -423,8 +422,8 @@ pub(super) fn view_single_loaded(
                         "raw_tokens": raw_tok,
                         "sent_tokens": 0,
                     }),
-                    is_error: false,
-                    images: Vec::new(),
+                    raw: (raw_tok as usize) * 4,
+                    ..Reply::default()
                 });
             }
         }
@@ -467,12 +466,11 @@ pub(super) fn view_single_loaded(
                         at: Instant::now(),
                     },
                 );
-                crate::stats::note_raw((raw_tok as usize) * 4);
                 let text = format!(
                     "[qx] unchanged since your last read: {display} (re-saved on disk, 0.0% pixels changed, {orig_w}x{orig_h}, 0 vision tok vs ~{raw_tok} raw; pass fresh=true to re-view)"
                 );
-                crate::stats::note_reply(text.len());
                 return Ok(Reply {
+                    billed: text.len(),
                     text,
                     structured: json!({
                         "op": "image",
@@ -484,8 +482,8 @@ pub(super) fn view_single_loaded(
                         "raw_tokens": raw_tok,
                         "sent_tokens": 0,
                     }),
-                    is_error: false,
-                    images: Vec::new(),
+                    raw: (raw_tok as usize) * 4,
+                    ..Reply::default()
                 });
             }
         }
@@ -588,8 +586,6 @@ pub(super) fn view_single_loaded(
         "{display}: {orig_w}x{orig_h} -> {tw}x{th} (~{sent_tok} vision tok vs ~{raw_tok} raw, {delta}, {} KB){note_str}",
         encoded.len().div_ceil(1024)
     );
-    crate::stats::note_raw((raw_tok as usize) * 4);
-    crate::stats::note_reply((sent_tok as usize) * 4);
 
     let mut structured = json!({
         "op": "image",
@@ -613,8 +609,10 @@ pub(super) fn view_single_loaded(
     Ok(Reply {
         text,
         structured,
-        is_error: false,
         images: vec![ImageBlock { data: b64, mime_type }],
+        raw: (raw_tok as usize) * 4,
+        billed: (sent_tok as usize) * 4,
+        ..Reply::default()
     })
 }
 
@@ -778,14 +776,13 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
     }
 
     if tiles.is_empty() {
-        crate::stats::note_raw((total_raw_tok as usize) * 4);
         let text = format!(
             "[qx] unchanged since your last read: all {} images unchanged (0 vision tok vs ~{total_raw_tok} separate; pass fresh=true to re-view)\n{}",
             raw_paths.len(),
             skipped_lines.join("\n")
         );
-        crate::stats::note_reply(text.len());
         return Ok(Reply {
+            billed: text.len(),
             text,
             structured: json!({
                 "op": "image",
@@ -794,8 +791,8 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
                 "raw_tokens": total_raw_tok,
                 "sent_tokens": 0,
             }),
-            is_error: false,
-            images: Vec::new(),
+            raw: (total_raw_tok as usize) * 4,
+            ..Reply::default()
         });
     }
 
@@ -916,8 +913,6 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
         encoded.len().div_ceil(1024),
         legend.join("\n")
     );
-    crate::stats::note_raw((total_raw_tok as usize) * 4);
-    crate::stats::note_reply((sent_tok as usize) * 4);
 
     Ok(Reply {
         text,
@@ -933,8 +928,10 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
             "bytes": encoded.len(),
             "mime_type": mime_type,
         }),
-        is_error: false,
         images: vec![ImageBlock { data: b64, mime_type }],
+        raw: (total_raw_tok as usize) * 4,
+        billed: (sent_tok as usize) * 4,
+        ..Reply::default()
     })
 }
 

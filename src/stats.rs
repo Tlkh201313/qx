@@ -6,7 +6,6 @@
 //! Writes happen on a background thread, so a call never waits for disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
 
-use std::cell::Cell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -32,43 +31,6 @@ pub struct Entry {
     pub tool_error: bool,
 }
 
-thread_local! {
-    static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
-    static RAW: Cell<usize> = const { Cell::new(0) };
-    static REPLY: Cell<usize> = const { Cell::new(0) };
-}
-
-/// The bytes a call's reply stands in for. Read back by the call's own thread.
-pub fn note_raw(n: usize) {
-    RAW.with(|r| r.set(n));
-}
-
-/// Take the byte count noted since the last call on this thread.
-pub fn take_raw() -> usize {
-    RAW.with(|r| r.replace(0))
-}
-
-/// The exit code of the command this call ran. A call that notes none ran no command. The reply itself is no
-/// place to look for it: most clients get no structured copy.
-pub fn note_exit(code: i32) {
-    EXIT.with(|e| e.set(Some(code)));
-}
-
-/// Take the exit code noted since the last call on this thread.
-pub fn take_exit() -> Option<i32> {
-    EXIT.with(|e| e.take())
-}
-
-/// Override the reply byte count recorded in the ledger (e.g. estimated vision token bytes for images).
-pub fn note_reply(n: usize) {
-    REPLY.with(|r| r.set(n));
-}
-
-/// Take the reply byte override noted since the last call on this thread (0 means use reply text length).
-pub fn take_reply() -> usize {
-    REPLY.with(|r| r.replace(0))
-}
-
 pub fn enabled() -> bool {
     // The test suite calls the server hundreds of times: it must not write into the user's real ledger.
     !cfg!(test)
@@ -78,17 +40,6 @@ pub fn enabled() -> bool {
 pub(crate) fn data_dir() -> Option<PathBuf> {
     if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(base).join("qx"));
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_absolute())
-        {
-            return Some(PathBuf::from(xdg).join("qx"));
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(home).join(".local").join("share").join("qx"));
-        }
     }
     None
 }
@@ -216,6 +167,24 @@ fn sender() -> &'static Mutex<Option<SyncSender<String>>> {
     })
 }
 
+/// Open for read+write, denying other writers, so one process never compacts a stale copy over a line
+/// another one has just appended. The ledger and the history logs share it.
+pub(crate) fn open_locked(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    // FILE_SHARE_READ: readers can still read while a writer holds the file.
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
+    for _ in 0..200 {
+        match opts.open(path) {
+            Ok(f) => return Some(f),
+            // ERROR_SHARING_VIOLATION: another qx process is appending; it holds the file for moments.
+            Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Append `text`, first keeping only the newest half (from a line boundary) once the file passes
 /// `ROTATE_AT`. The file is held without write sharing for the whole step, so one qx process never
 /// rotates a stale copy over lines another one has just appended.
@@ -227,24 +196,8 @@ fn append(path: &std::path::Path, text: &[u8]) {
 /// ledger handle is held, which is what makes the read-modify-write of the sidecar safe across processes.
 fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
     use std::io::{Read, Seek, SeekFrom};
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create(true);
-    // FILE_SHARE_READ: `qx gain` can still read while a writer holds the file.
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
-    let mut held = None;
-    for _ in 0..200 {
-        match opts.open(path) {
-            Ok(f) => {
-                held = Some(f);
-                break;
-            }
-            // ERROR_SHARING_VIOLATION: another qx process is appending; it holds the file for moments.
-            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
-            Err(_) => return,
-        }
-    }
-    let Some(mut f) = held else { return };
+    // `qx gain` can still read while this holds the file.
+    let Some(mut f) = open_locked(path) else { return };
     let mut totals = read_totals(path);
     let rotate = f.metadata().is_ok_and(|m| m.len() >= rotate_at);
     // The ledger is read whole only when it must be: to cut it, or to seed missing totals from it.
@@ -794,13 +747,6 @@ mod tests {
         assert_eq!(parse_since("5w"), None);
     }
 
-    #[test]
-    fn raw_bytes_noted_on_a_thread_are_taken_once() {
-        note_raw(123);
-        assert_eq!(take_raw(), 123);
-        assert_eq!(take_raw(), 0);
-    }
-
     fn ledger_row(tool: &str, raw: u64, reply: u64, flags: &str, ts: u64) -> String {
         format!("{{\"ts\":{ts},\"tool\":\"{tool}\",\"cmd\":\"x\",\"ms\":1,\"code\":0,\"in\":{raw},\"out\":{reply},\"flags\":\"{flags}\"}}\n")
     }
@@ -1026,7 +972,6 @@ mod tests {
         assert_eq!(median(&mut [4, 1, 9, 2]), 4);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_rotation_waits_for_another_writer_and_keeps_its_line() {
         use std::io::{Seek, SeekFrom};

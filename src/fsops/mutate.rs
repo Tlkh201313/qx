@@ -90,7 +90,6 @@ fn mutation_lock() -> &'static Mutex<()> {
 /// without it rather than hang.
 struct MutationGuard {
     _local: std::sync::MutexGuard<'static, ()>,
-    #[cfg(windows)]
     held: bool,
 }
 
@@ -100,21 +99,18 @@ fn lock_mutation() -> MutationGuard {
     let local = mutation_lock().lock().unwrap_or_else(|e| e.into_inner());
     MutationGuard {
         _local: local,
-        #[cfg(windows)]
         held: os_mutex::acquire(MUTATION_WAIT_MS),
     }
 }
 
 impl Drop for MutationGuard {
     fn drop(&mut self) {
-        #[cfg(windows)]
         if self.held {
             os_mutex::release();
         }
     }
 }
 
-#[cfg(windows)]
 mod os_mutex {
     use std::ffi::c_void;
     use std::sync::OnceLock;
@@ -265,7 +261,6 @@ impl Drop for Temp {
 /// `ReplaceFileW` keeps what belongs to the file rather than its bytes: alternate data streams
 /// (a download's `Zone.Identifier`), ACLs, attributes and creation time. Where it cannot (some
 /// file systems and shares), a plain replacing move still lands the new content.
-#[cfg(windows)]
 fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
@@ -301,11 +296,6 @@ fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    fs::rename(temp, target)
-}
-
 /// The folder a mutation lands in, held open from its last check until the new file is in place.
 /// The path was checked by name, and a folder on it can be swapped for a junction to anywhere before
 /// the write; so the write goes through the folder's final path, checked against the root again, and
@@ -313,7 +303,6 @@ fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
 /// also refuses to rename a folder with an open handle below it, so the folders above stay put too.
 struct Pinned {
     dir: PathBuf,
-    #[cfg(windows)]
     _handle: DirHandle,
 }
 
@@ -328,10 +317,8 @@ fn pin_parent(root: &Root, path: &Path) -> Result<(Pinned, PathBuf), FsError> {
     Ok((pinned, target))
 }
 
-#[cfg(windows)]
 struct DirHandle(*mut std::ffi::c_void);
 
-#[cfg(windows)]
 impl Drop for DirHandle {
     fn drop(&mut self) {
         #[link(name = "kernel32")]
@@ -343,7 +330,6 @@ impl Drop for DirHandle {
     }
 }
 
-#[cfg(windows)]
 fn open_dir_final(dir: &Path) -> std::io::Result<Pinned> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     #[link(name = "kernel32")]
@@ -377,12 +363,6 @@ fn open_dir_final(dir: &Path) -> std::io::Result<Pinned> {
         buf.resize(n, 0);
     }
     Ok(Pinned { dir: PathBuf::from(std::ffi::OsString::from_wide(&buf)), _handle: handle })
-}
-
-// shortcut: no handle is held off Windows, so a swap between this check and the rename still escapes.
-#[cfg(not(windows))]
-fn open_dir_final(dir: &Path) -> std::io::Result<Pinned> {
-    Ok(Pinned { dir: fs::canonicalize(dir)? })
 }
 
 fn atomic_replace(root: &Root, path: &Path, bytes: &[u8], expected: Version) -> Result<(), FsError> {
@@ -426,7 +406,6 @@ fn atomic_replace(root: &Root, path: &Path, bytes: &[u8], expected: Version) -> 
 
 /// Puts the synced temp file in place under `target` only if nothing is there, in one step: the
 /// new file appears whole or not at all. A move needs no hard-link support (FAT/exFAT have none).
-#[cfg(windows)]
 fn move_noreplace(temp: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
@@ -442,21 +421,6 @@ fn move_noreplace(temp: &Path, target: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn move_noreplace(temp: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::hard_link(temp, target) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            // No hard links (FAT mounts): a rename still lands the content whole; only a file
-            // created in the moment between the check and the rename could be replaced.
-            if fs::symlink_metadata(target).is_ok() {
-                return Err(std::io::ErrorKind::AlreadyExists.into());
-            }
-            fs::rename(temp, target)
-        }
-        r => r,
-    }
 }
 
 fn create_noreplace(root: &Root, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
@@ -544,8 +508,7 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "added": delta.0,
             "removed": delta.1,
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -944,8 +907,7 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "removed": delta.1,
             "bytes": updated.len(),
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 /// The model sees LF-only text (`read` strips the CRs), so `old` and `new` arrive with LF. Try `old`
@@ -1042,7 +1004,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_parent_swapped_for_a_junction_after_the_check_is_refused() {
         let dir = tmp("junction-race");
@@ -1216,7 +1177,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn edit_and_write_keep_alternate_data_streams() {
         let dir = tmp("ads");
@@ -1233,7 +1193,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn the_mutation_lock_holds_other_processes_out_too() {
         let guard = lock_mutation();
