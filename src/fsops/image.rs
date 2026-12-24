@@ -719,7 +719,8 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
                     skipped_lines.push(format!("#{} {display} ({orig_w}x{orig_h}) [0.0% diff, skipped]", i + 1));
                     continue;
                 }
-                (false, " [unchanged]".to_string(), prev_edge)
+                // A crop sent one part, so no view of the whole counts as sent yet.
+                (false, " [unchanged]".to_string(), if prev_crop.is_none() { prev_edge } else { 0 })
             }
             Some((ref d, _, _)) => {
                 let bb = d.bbox.map_or(String::new(), |[x, y, w, h]| format!(" bbox=[{x},{y},{w},{h}]"));
@@ -1085,6 +1086,23 @@ mod tests {
         assert!(r2.images.is_empty(), "{}", r2.text);
         assert_eq!(r2.structured["unchanged"], true);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_view_after_a_crop_and_a_sheet_sends_the_picture() {
+        let dir = tmp("img-crop-sheet-full");
+        for name in ["a.png", "b.png"] {
+            write_test_png(&dir.join(name), 1920, 1080, [20, 40, 60], None);
+        }
+        for args in [json!({ "path": "a.png", "crop": [0, 0, 100, 100] }), json!({ "paths": ["a.png", "b.png"] }), json!({ "path": "a.png", "detail": "full" })] {
+            let r = invoke(&dir, "image", args);
+            assert!(!r.is_error && r.images.len() == 1, "{}", r.text);
+        }
+        // Seen whole, it stays seen through another sheet.
+        invoke(&dir, "image", json!({ "paths": ["a.png", "b.png"] }));
+        let r = invoke(&dir, "image", json!({ "path": "a.png", "detail": "full" }));
+        assert!(r.images.is_empty(), "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
     }
 
