@@ -1,18 +1,34 @@
 //! Windows administration: disks, boot, accounts, services, Defender, the firewall, tasks and processes.
 
-use super::{Call, Decision, op, op_word};
+use super::{Call, Decision, Level, op, op_word, says};
 
-/// A powercfg switch that changes a scheme, hibernation, wake, or writes a power report.
-/// A list, a query, and help do not.
-pub(super) fn powercfg_changes(args: &[String]) -> bool {
-    const CHANGE: &[&str] = &[
-        "change", "x", "changename", "duplicatescheme", "delete", "d", "deletesetting", "setactive", "s",
-        "setacvalueindex", "setdcvalueindex", "import", "export", "setsecuritydescriptor", "hibernate", "h",
-        "deviceenablewake", "devicedisablewake", "requestsoverride", "energy", "batteryreport", "sleepstudy",
-        "srumutil", "systemsleepdiagnostics", "systempowerreport", "powerthrottling", "provisioningxml", "pxml",
-    ];
-    args.iter().any(|a| CHANGE.iter().any(|c| op(a) == *c))
-}
+/// Programs that change something when one of these words, bare or as a switch, is among their arguments: how bad
+/// that is and what it changes. The first row that fits speaks.
+const CHANGES: &[(&str, &[&str], Level, &str)] = &[
+    ("reagentc", &["disable", "enable", "boottore", "setreimage", "setosimage", "setbootshelllink"], Level::Warn, "changing Windows recovery"),
+    ("auditpol", &["set", "backup", "restore", "clear", "remove", "resourcesacl"], Level::Warn, "changing the audit policy"),
+    ("secedit", &["configure"], Level::Warn, "configuring system security"),
+    ("bootrec", &["fixmbr", "fixboot", "rebuildbcd"], Level::Deny, "rewriting the boot record"),
+    ("dism", &["disable-feature", "enable-feature"], Level::Warn, "changing a Windows feature"),
+    ("dism", &["add-package", "remove-package"], Level::Warn, "changing an installed package"),
+    (
+        "dism",
+        &["revertpendingactions", "spsuperseded", "startcomponentcleanup", "resetbase", "restorehealth"],
+        Level::Warn,
+        "changing the component store",
+    ),
+    (
+        "powercfg",
+        &[
+            "change", "x", "changename", "duplicatescheme", "delete", "d", "deletesetting", "setactive", "s",
+            "setacvalueindex", "setdcvalueindex", "import", "export", "setsecuritydescriptor", "hibernate", "h",
+            "deviceenablewake", "devicedisablewake", "requestsoverride", "energy", "batteryreport", "sleepstudy",
+            "srumutil", "systemsleepdiagnostics", "systempowerreport", "powerthrottling", "provisioningxml", "pxml",
+        ],
+        Level::Warn,
+        "changing the power configuration",
+    ),
+];
 
 /// Index of the wmic verb. Leading switches, the alias, and a where clause are not the verb.
 /// `path` and `class` take the next word as the class name.
@@ -90,24 +106,20 @@ pub(super) fn named_execution_policy(args: &[String]) -> Option<String> {
 
 pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
     let Call { name, args, .. } = *call;
+    let row = CHANGES.iter().find(|(program, words, ..)| *program == name && says(args, words));
+    // `dism /online /add-package /?` prints the help of `/add-package`.
+    if let Some(&(.., level, change)) = row.filter(|_| name != "dism" || !says(args, &["?", "help"])) {
+        d.add(level, change.to_string());
+    }
     match name {
-        "format"
-        | "diskpart"
-        | "mkfs"
-        | "fdisk"
-        | "parted"
-        | "clear-disk"
-        | "format-volume"
-        | "initialize-disk"
-        | "remove-partition" => {
+        "format" | "diskpart" | "mkfs" | "fdisk" | "parted" | "clear-disk" | "format-volume" | "initialize-disk" | "remove-partition" => {
             d.deny(format!("{name} can destroy disks or boot configuration"));
         }
         // No argument, `/enum` and `/v` only list the boot entries.
         "bcdedit" if !args.iter().all(|a| matches!(a.to_ascii_lowercase().as_str(), "/enum" | "/v" | "all" | "active" | "/?")) => {
             d.deny("bcdedit can destroy disks or boot configuration");
         }
-        "new-localuser" | "remove-localuser" | "add-localgroupmember" | "enable-psremoting"
-        | "winrm" => {
+        "new-localuser" | "remove-localuser" | "add-localgroupmember" | "enable-psremoting" | "winrm" => {
             d.deny(format!("{name} changes local accounts or remote access"));
         }
         "set-mppreference" => {
@@ -142,108 +154,23 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
         "set-executionpolicy" if named_execution_policy(args).as_deref() != Some("restricted") => {
             d.warn("widening the PowerShell execution policy");
         }
-        "stop-service" | "set-service" | "restart-service" => {
-            d.warn("changing a Windows service")
-        }
+        "stop-service" | "set-service" | "restart-service" => d.warn("changing a Windows service"),
         "netsh" => {
-            let firewall = args.iter().any(|a| a.eq_ignore_ascii_case("advfirewall"));
-            let word = |name: &str| args.iter().any(|a| a.eq_ignore_ascii_case(name));
-            if firewall && ["set", "off", "disable", "reset"].iter().any(|w| word(w)) {
+            let word = |names: &[&str]| args.iter().any(|a| names.contains(&a.to_ascii_lowercase().as_str()));
+            let script = args.iter().any(|a| matches!(a.to_ascii_lowercase().split(':').next(), Some("-f" | "/f")));
+            let changes = word(&["set", "add", "delete", "reset", "enable", "disable", "off", "install", "uninstall", "exec", "start", "stop"]);
+            let display = word(&["show", "dump"]) || says(args, &["?", "help"]);
+            if word(&["advfirewall"]) && word(&["set", "off", "disable", "reset"]) {
                 d.deny("changing the Windows firewall");
-            } else {
-                let changes = [
-                    "set", "add", "delete", "reset", "enable", "disable", "off", "install", "uninstall", "exec", "start", "stop",
-                ]
-                .iter()
-                .any(|w| word(w));
-                let script = args.iter().any(|a| {
-                    let l = a.to_ascii_lowercase();
-                    l == "-f" || l == "/f" || l.starts_with("-f:") || l.starts_with("/f:")
-                });
-                let display = args.iter().any(|a| {
-                    a.eq_ignore_ascii_case("show") || a.eq_ignore_ascii_case("dump") || matches!(op(a).as_str(), "?" | "help")
-                });
-                if !display || changes || script {
-                    d.warn("netsh changes network/system configuration");
-                }
+            } else if !display || changes || script {
+                d.warn("netsh changes network/system configuration");
             }
         }
-        "powercfg" if powercfg_changes(args) => {
-            d.warn("changing the power configuration");
-        }
-        "reagentc"
-            if args.iter().any(|a| {
-                matches!(
-                    op(a).as_str(),
-                    "disable" | "enable" | "boottore" | "setreimage" | "setosimage" | "setbootshelllink"
-                )
-            }) =>
-        {
-            d.warn("changing Windows recovery");
-        }
-        "auditpol"
-            if args.iter().any(|a| {
-                matches!(
-                    op(a).as_str(),
-                    "set" | "backup" | "restore" | "clear" | "remove" | "resourcesacl"
-                )
-            }) =>
-        {
-            d.warn("changing the audit policy");
-        }
-        "secedit" if args.iter().any(|a| op(a) == "configure") => {
-            d.warn("configuring system security");
-        }
-        "bootrec"
-            if args.iter().any(|a| matches!(op(a).as_str(), "fixmbr" | "fixboot" | "rebuildbcd")) =>
-        {
-            d.deny("rewriting the boot record");
-        }
-        "bcdboot"
-            if args.iter().any(|a| {
-                let raw = a.trim_matches('"');
-                !raw.starts_with(['/', '-']) || op(a) == "bcdclean"
-            }) =>
-        {
+        "bcdboot" if args.iter().any(|a| !a.trim_matches('"').starts_with(['/', '-']) || op(a) == "bcdclean") => {
             d.deny("copying critical boot files");
         }
-        "dism"
-            if args
-                .iter()
-                .any(|a| matches!(op(a).as_str(), "disable-feature" | "enable-feature")) =>
-        {
-            d.warn("changing a Windows feature");
-        }
-        "gpupdate"
-            if args.is_empty()
-                || args.iter().any(|a| {
-                    let body = op(a);
-                    body != "?" && body != "help"
-                }) =>
-        {
+        "gpupdate" if args.is_empty() || args.iter().any(|a| !matches!(op(a).as_str(), "?" | "help")) => {
             d.warn("refreshing group policy");
-        }
-        "dism"
-            if args
-                .iter()
-                .any(|a| matches!(op(a).as_str(), "add-package" | "remove-package"))
-                && !args.iter().any(|a| matches!(op(a).as_str(), "?" | "help")) =>
-        {
-            d.warn("changing an installed package");
-        }
-        "dism"
-            if args.iter().any(|a| {
-                matches!(
-                    op(a).as_str(),
-                    "revertpendingactions"
-                        | "spsuperseded"
-                        | "startcomponentcleanup"
-                        | "resetbase"
-                        | "restorehealth"
-                )
-            }) && !args.iter().any(|a| matches!(op(a).as_str(), "?" | "help")) =>
-        {
-            d.warn("changing the component store");
         }
         // `shutdown /a` aborts one; `/a` next to `/s /r ..` (or inside a `/c` comment) is still a shutdown.
         // No arguments, or only `/?`, displays help. The tool says those are the same.
@@ -260,33 +187,19 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
                 d.deny("scheduled-task persistence");
             }
         }
-        "sc" => {
-            let w = op_word(args);
-            if matches!(w.as_deref(), Some("create") | Some("delete") | Some("config")) {
-                d.deny("service create/delete/config");
-            }
+        "sc" if matches!(op_word(args).as_deref(), Some("create" | "delete" | "config")) => {
+            d.deny("service create/delete/config");
         }
         "vssadmin" if args.iter().any(|a| a.eq_ignore_ascii_case("delete")) => {
             d.deny("deleting volume shadow copies");
         }
         "vssadmin" if args.iter().any(|a| a.eq_ignore_ascii_case("resize")) => {
-            let named = |key: &str| {
-                args.iter().any(|a| {
-                    let trimmed = a.trim_matches('"');
-                    let body = trimmed.strip_prefix(['/', '-']).unwrap_or(trimmed);
-                    body.split('=').next().unwrap_or(body).eq_ignore_ascii_case(key)
-                })
-            };
+            let named = |key: &str| args.iter().any(|a| op(a.trim_matches('"')).split('=').next() == Some(key));
             if named("for") && named("on") && named("maxsize") {
                 d.deny("resizing volume shadow storage");
             }
         }
-        "cipher"
-            if args.iter().any(|a| {
-                let l = a.to_ascii_lowercase();
-                l == "/w" || l.starts_with("/w:")
-            }) =>
-        {
+        "cipher" if args.iter().any(|a| a.to_ascii_lowercase().split(':').next() == Some("/w")) => {
             d.deny("wiping free disk space");
         }
         // `at 10:00 x.exe` schedules a task like `schtasks /create`; a bare `at` only lists jobs, `at /?` prints help.
@@ -308,20 +221,13 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             if adds && sub.is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "user" | "localgroup")) {
                 d.deny("creating a local account or elevating one");
             }
-            if sub.is_some_and(|a| a.eq_ignore_ascii_case("share"))
-                && args.iter().any(|a| {
-                    let l = a.to_ascii_lowercase();
-                    l.contains('=')
-                        || l.strip_prefix(['/', '-']).is_some_and(|b| {
-                            b == "delete"
-                                || b.starts_with("grant")
-                                || b.starts_with("users")
-                                || b.starts_with("unlimited")
-                                || b.starts_with("remark")
-                                || b.starts_with("cache")
-                        })
-                })
-            {
+            const SHARE: &[&str] = &["grant", "users", "unlimited", "remark", "cache"];
+            let changes_share = |a: &String| {
+                let l = a.to_ascii_lowercase();
+                let switch = l.strip_prefix(['/', '-']);
+                l.contains('=') || switch.is_some_and(|b| b == "delete" || SHARE.iter().any(|s| b.starts_with(s)))
+            };
+            if sub.is_some_and(|a| a.eq_ignore_ascii_case("share")) && args.iter().any(changes_share) {
                 d.warn("creating or removing a network share");
             }
         }

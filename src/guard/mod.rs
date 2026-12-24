@@ -463,3 +463,20 @@ fn op(a: &str) -> String {
 fn op_word(args: &[String]) -> Option<String> {
     args.iter().find(|a| !a.starts_with(r"\\")).map(|a| op(a))
 }
+
+/// Whether an argument, bare or as a switch, is one of `words`.
+fn says(args: &[String], words: &[&str]) -> bool {
+    args.iter().any(|a| words.contains(&op(a).as_str()))
+}
+
+/// What a command line hands to the first of `verbs`: the words after it that are no switches, without their quotes.
+fn operands_after<'a>(args: &'a [String], verbs: &[&str]) -> Vec<&'a str> {
+    let after = args.iter().skip_while(|a| !verbs.contains(&op(a).as_str())).skip(1);
+    after.map(|a| a.trim_matches('"')).filter(|a| !a.starts_with(['/', '-'])).collect()
+}
+
+/// `-WhatIf` only reports what a cmdlet would do; `-WhatIf:$false` and a `-WhatIf` path after `--` do not.
+fn only_reports(args: &[String]) -> bool {
+    let mut switches = args.iter().take_while(|a| *a != "--");
+    switches.any(|a| a.eq_ignore_ascii_case("-whatif") || a.eq_ignore_ascii_case("-whatif:$true"))
+}

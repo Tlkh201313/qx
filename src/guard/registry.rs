@@ -1,7 +1,16 @@
 //! The registry.
 
 use super::path::deny_if_protected;
-use super::{Call, Decision, op, op_word};
+use super::{Call, Decision, op_word, operands_after, says};
+
+/// `reg <verb> ..`: how many operands make the verb a change, and what it changes.
+const REG: &[(&str, usize, &str)] = &[
+    ("restore", 2, "overwriting a registry key"),
+    ("load", 2, "loading a registry hive"),
+    ("unload", 1, "unloading a registry hive"),
+    ("copy", 2, "copying a registry key"),
+    ("import", 1, "importing a registry file"),
+];
 
 /// PowerShell registry drives: `Remove-Item HKLM:\SOFTWARE\x` deletes registry keys.
 pub(super) fn is_reg_hive(raw: &str) -> bool {
@@ -9,140 +18,51 @@ pub(super) fn is_reg_hive(raw: &str) -> bool {
     ["hklm:", "hkcu:", "hkcr:", "hku:", "hkcc:", "registry::"].iter().any(|h| l.starts_with(h))
 }
 
+/// Whether a key's path has a `Run` or `RunOnce` in it: a whole component, so not `\Runtime`.
+fn autostarts(key: &str, separators: &[char]) -> bool {
+    key.split(separators).any(|c| c.eq_ignore_ascii_case("run") || c.eq_ignore_ascii_case("runonce"))
+}
+
 pub(super) fn registry_rules(call: &Call, d: &mut Decision) {
     let Call { name, args, cwd, .. } = *call;
     match name {
         "reg" => {
-            let w = op_word(args);
-            // `reg delete /?` prints the help of `delete`.
-            if w.as_deref() == Some("delete") && !(args.len() == 2 && args[1] == "/?") {
-                d.deny("deleting registry keys");
+            match op_word(args).as_deref() {
+                // `reg delete /?` prints the help of `delete`.
+                Some("delete") if !(args.len() == 2 && args[1] == "/?") => d.deny("deleting registry keys"),
+                Some("add") if args.iter().any(|a| autostarts(a, &['\\'])) => d.deny("registry autostart persistence"),
+                _ => {}
             }
-            // Whole path components: `\Runtime` is not `\Run`.
-            if w.as_deref() == Some("add")
-                && args.iter().any(|a| a.to_ascii_lowercase().split('\\').any(|c| c == "run" || c == "runonce"))
-            {
-                d.deny("registry autostart persistence");
-            }
-            if args.iter().any(|a| op(a) == "export") {
-                let file = args
-                    .iter()
-                    .skip_while(|a| op(a) != "export")
-                    .skip(1)
-                    .filter(|a| !a.starts_with(['/', '-']))
-                    .nth(1);
-                if let Some(file) = file {
-                    deny_if_protected(file.trim_matches('"'), cwd, d);
+            for verb in ["export", "save"] {
+                if let Some(file) = operands_after(args, &[verb]).get(1) {
+                    deny_if_protected(file, cwd, d);
                 }
             }
-            if args.iter().any(|a| op(a) == "save") {
-                let file = args
-                    .iter()
-                    .skip_while(|a| op(a) != "save")
-                    .skip(1)
-                    .filter(|a| !a.starts_with(['/', '-']))
-                    .nth(1);
-                if let Some(file) = file {
-                    deny_if_protected(file.trim_matches('"'), cwd, d);
+            for &(verb, operands, change) in REG {
+                if operands_after(args, &[verb]).len() >= operands {
+                    d.deny(change);
                 }
             }
-            if args.iter().any(|a| op(a) == "restore")
-                && args
-                    .iter()
-                    .skip_while(|a| op(a) != "restore")
-                    .skip(1)
-                    .filter(|a| !a.starts_with(['/', '-']))
-                    .nth(1)
-                    .is_some()
-            {
-                d.deny("overwriting a registry key");
-            }
-            if args.iter().any(|a| op(a) == "load")
-                && args
-                    .iter()
-                    .skip_while(|a| op(a) != "load")
-                    .skip(1)
-                    .filter(|a| !a.starts_with(['/', '-']))
-                    .nth(1)
-                    .is_some()
-            {
-                d.deny("loading a registry hive");
-            }
-            if args.iter().any(|a| op(a) == "unload")
-                && args
-                    .iter()
-                    .skip_while(|a| op(a) != "unload")
-                    .skip(1)
-                    .any(|a| !a.starts_with(['/', '-']))
-            {
-                d.deny("unloading a registry hive");
-            }
-            if args.iter().any(|a| op(a) == "copy")
-                && args
-                    .iter()
-                    .skip_while(|a| op(a) != "copy")
-                    .skip(1)
-                    .filter(|a| !a.starts_with(['/', '-']))
-                    .nth(1)
-                    .is_some()
-            {
-                d.deny("copying a registry key");
-            }
-            if args.iter().any(|a| op(a) == "import")
-                && args
-                    .iter()
-                    .skip_while(|a| op(a) != "import")
-                    .skip(1)
-                    .any(|a| !a.starts_with(['/', '-']))
-            {
-                d.deny("importing a registry file");
-            }
-            if args.iter().any(|a| op(a) == "flags") && args.iter().any(|a| op(a) == "set") {
+            if says(args, &["flags"]) && says(args, &["set"]) {
                 d.deny("changing registry flags");
             }
         }
-        "regedit"
-            if args.iter().any(|a| {
-                let t = a.trim_matches('"');
-                (t.starts_with('/') || t.starts_with('-')) && op(a) == "s"
-            }) && args.iter().any(|a| {
-                let t = a.trim_matches('"');
-                !t.starts_with(['/', '-'])
-            }) =>
-        {
-            d.deny("silently importing a registry file");
-        }
-        "regedit"
-            if args.iter().any(|a| {
-                let t = a.trim_matches('"');
-                !t.starts_with(['/', '-'])
-            }) && !args.iter().any(|a| matches!(op(a).as_str(), "e" | "a" | "d")) =>
-        {
-            d.deny("importing a registry file");
-        }
-        "regedit"
-            if args.iter().any(|a| {
-                let t = a.trim_matches('"');
-                (t.starts_with('/') || t.starts_with('-')) && matches!(op(a).as_str(), "e" | "a")
-            }) =>
-        {
-            let file = args.iter().find(|a| {
-                let t = a.trim_matches('"');
-                !t.starts_with(['/', '-'])
-            });
-            if let Some(file) = file {
-                deny_if_protected(file.trim_matches('"'), cwd, d);
+        "regedit" => {
+            let operand = args.iter().map(|a| a.trim_matches('"')).find(|a| !a.starts_with(['/', '-']));
+            let silent = args.iter().any(|a| matches!(a.trim_matches('"'), "/s" | "/S" | "-s" | "-S"));
+            match operand {
+                None => {}
+                Some(_) if silent => d.deny("silently importing a registry file"),
+                Some(file) if says(args, &["e", "a"]) => deny_if_protected(file, cwd, d),
+                Some(_) if says(args, &["d"]) => {}
+                Some(_) => d.deny("importing a registry file"),
             }
         }
         // `Set-ItemProperty HKCU:\...\Run -Name x -Value calc.exe` is `reg add` with PowerShell's syntax.
-        "set-itemproperty" | "new-itemproperty" | "sp" => {
-            let autostart = |a: &String| {
-                let l = a.to_ascii_lowercase();
-                l.contains(['\\', '/']) && l.split(['\\', '/']).any(|c| c == "run" || c == "runonce")
-            };
-            if args.iter().any(autostart) {
-                d.deny("registry autostart persistence");
-            }
+        "set-itemproperty" | "new-itemproperty" | "sp"
+            if args.iter().any(|a| a.contains(['\\', '/']) && autostarts(a, &['\\', '/'])) =>
+        {
+            d.deny("registry autostart persistence");
         }
         _ => {}
     }
