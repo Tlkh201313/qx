@@ -5,7 +5,8 @@ it would beat [client] and change the reply shape being timed.
 QX_BENCH_MAX_INPROC_MS=<ms>: exit 1 when an in-process median is over it and the miss
 is at least the spread (p90 - median), or the median is twice the cap. CI sets 10.
 """
-import json, math, os, statistics, subprocess, sys, time
+import json, math, os, statistics, subprocess, sys, tempfile, time
+from pathlib import Path
 
 
 def inproc_too_slow(median, p90, limit):
@@ -58,6 +59,9 @@ _, init_ms = call("initialize", {"protocolVersion": "2025-06-18", "capabilities"
 first_ms = (time.perf_counter() - t_spawn) * 1000
 call("notifications/initialized", notify=True)
 
+long_file = Path(tempfile.mkdtemp(prefix="qxbench")) / "long.rs"
+long_file.write_text("".join(f"    let value_{i:04} = compute(input, {i}) + offset; // step {i}\n" for i in range(2000)))
+
 CASES = [
     ("run echo (builtin)", "run", {"program": "echo", "args": ["hi"], "cwd": cwd}),
     ("run ls (builtin)", "run", {"program": "ls", "args": ["src"], "cwd": cwd}),
@@ -71,7 +75,7 @@ CASES = [
     ("run node -e 1", "run", {"program": "node", "args": ["-e", "1"], "cwd": cwd}),
     ("run python -c pass", "run", {"program": "python", "args": ["-c", "pass"], "cwd": cwd}),
     ("fs read Cargo.toml", "fs", {"op": "read", "path": "Cargo.toml", "cwd": cwd}),
-    ("fs read src/guard.rs (2000 lines)", "fs", {"op": "read", "path": "src/guard.rs", "cwd": cwd}),
+    ("fs read (2000 lines)", "fs", {"op": "read", "path": str(long_file), "cwd": cwd}),
     ("fs stat", "fs", {"op": "stat", "path": "Cargo.toml", "cwd": cwd}),
     ("fs list src", "fs", {"op": "list", "path": "src", "cwd": cwd}),
     ("fs glob src/**/*.rs", "fs", {"op": "glob", "pattern": "src/**/*.rs", "cwd": cwd}),
