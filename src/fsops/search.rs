@@ -61,9 +61,9 @@ pub(crate) fn prime(dir: &Path) {
 
 // --------------------------------------------------------------------- glob
 
-pub(super) fn glob(root: &Root, args: &Value) -> Result<Reply, FsError> {
+pub(super) fn glob(root: &Root, args: &Value, paths: &mut PathList) -> Result<Reply, FsError> {
     let pattern = req_str(args, "pattern")?;
-    let reply = glob_once(root, args, pattern);
+    let reply = glob_once(root, args, pattern, paths);
     // `app/[id]/*.tsx` and `pages/[id].tsx` name a folder or file called `[id]`, which as a pattern is a
     // one-letter class. When that finds nothing, every bracket is tried as a plain character.
     let nothing = match &reply {
@@ -71,14 +71,14 @@ pub(super) fn glob(root: &Root, args: &Value) -> Result<Reply, FsError> {
         Err(e) => e.code == SCAN_CAPPED,
     };
     if nothing && pattern.contains('[') {
-        if let Some(retry) = glob_once(root, args, &pattern.replace('[', "[[]")).ok().filter(|r| r.structured["count"] != 0) {
+        if let Some(retry) = glob_once(root, args, &pattern.replace('[', "[[]"), paths).ok().filter(|r| r.structured["count"] != 0) {
             return Ok(retry);
         }
     }
     reply
 }
 
-fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError> {
+fn glob_once(root: &Root, args: &Value, pattern: &str, paths: &mut PathList) -> Result<Reply, FsError> {
     if pattern.starts_with('!') {
         return Err(FsError::new("FS_UNSUPPORTED", "negated glob patterns are not supported by qx").fb("glob"));
     }
@@ -177,7 +177,9 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
         out.push_str(&capped_note(root, &root_path, scanned));
     }
     for (_, p) in hits.iter().take(shown) {
-        out.push_str(&root.display(p));
+        let path = root.display(p);
+        paths.push(&path);
+        out.push_str(&path);
         out.push('\n');
     }
     if count == 0 {
@@ -286,7 +288,7 @@ fn matches_any(globs: &[Glob], rel: &str, base: &str, scratch: &mut GlobScratch)
 /// case-folding rule serve both.
 pub(super) type Matcher = regex::Regex;
 
-pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
+pub(super) fn grep(root: &Root, args: &Value, paths: &mut PathList) -> Result<Reply, FsError> {
     let needle = req_str(args, "pattern")?;
     let raw_path = path_arg(args).unwrap_or(".");
     let root_path = root.resolve_read(raw_path).map_err(|e| e.fb("grep"))?;
@@ -476,7 +478,9 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
             continue;
         }
         out.push('\n');
-        out.push_str(&root.display(&sf.path));
+        let path = root.display(&sf.path);
+        paths.push(&path);
+        out.push_str(&path);
         if cap < sf.total {
             out.push_str(&format!(" ({cap} of {})", sf.total));
         }
