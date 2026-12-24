@@ -178,11 +178,11 @@ fn review_bypasses_are_closed() {
 }
 
 fn denied(cmd: &str) -> bool {
-    !check_shell_mode(Mode::Safe, cmd, Some(Path::new(r"C:\work\proj"))).allowed()
+    !judge(cmd).allowed()
 }
 
 fn level(cmd: &str) -> Level {
-    check_shell_mode(Mode::Safe, cmd, Some(Path::new(r"C:\work\proj"))).level
+    judge(cmd).level
 }
 
 #[test]

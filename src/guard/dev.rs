@@ -55,7 +55,7 @@ fn first_word(args: &[String]) -> Option<String> {
 }
 
 /// A short-option group such as `-f`, `-uf` or `-df` that contains `c`.
-pub(super) fn short_flag(a: &str, c: char) -> bool {
+fn short_flag(a: &str, c: char) -> bool {
     a.starts_with('-') && !a.starts_with("--") && a.contains(c)
 }
 

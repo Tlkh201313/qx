@@ -1,11 +1,11 @@
 //! Programs that delete, move, link, write or change the rights of files.
 
 use super::lex::braces;
-use super::line::unresolved_var;
-use super::path::{absolutize, allowed_root, deny_if_protected, is_drive_root, norm, peel, protected, write_protected};
+use super::path::{absolutize, allowed_root, deny_hardlink, deny_if_protected, deny_move, is_drive_root, norm, peel, protected, under};
 use super::ps::{ps_items, ps_paths, ps_values};
 use super::registry::is_reg_hive;
-use super::{Call, Decision, POWERSHELL, base_name, only_reports, origin};
+use super::vars::unresolved_var;
+use super::{Call, Decision, Shell, base_name, only_reports, origin, shell};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -112,10 +112,176 @@ fn check_find(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     }
 }
 
+fn check_ln(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
+    let (dirs, ops) = gnu_operands("ln", args);
+    for dir in &dirs {
+        deny_if_protected(dir, cwd, d);
+    }
+    if dirs.is_empty() {
+        if ops.len() >= 2 {
+            deny_if_protected(ops[ops.len() - 1], cwd, d);
+        } else if ops.len() == 1 {
+            deny_if_protected(".", cwd, d);
+        }
+    }
+    let symbolic = args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+        if a == "--symbolic" {
+            return true;
+        }
+        let Some(c) = a.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+            return false;
+        };
+        let flags = match c.find(['t', 'S']) {
+            Some(i) => &c[..i],
+            None => c,
+        };
+        flags.contains('s')
+    });
+    if !symbolic {
+        let srcs = if !dirs.is_empty() || ops.len() == 1 {
+            &ops[..]
+        } else {
+            ops.split_last().map_or(&[][..], |(_, s)| s)
+        };
+        for s in srcs {
+            deny_hardlink(s, cwd, d);
+        }
+    }
+}
+
+fn check_mklink(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
+    let hardlink = args.iter().any(|a| a.trim_matches('"').eq_ignore_ascii_case("/h"));
+    let pos: Vec<&str> = args
+        .iter()
+        .map(|a| a.trim_matches('"'))
+        .filter(|a| !matches!(a.to_ascii_lowercase().as_str(), "/d" | "/h" | "/j"))
+        .collect();
+    if let Some(link) = pos.first() {
+        deny_if_protected(link, cwd, d);
+    }
+    if hardlink {
+        if let Some(target) = pos.get(1) {
+            deny_hardlink(target, cwd, d);
+        }
+    }
+}
+
+fn check_new_item(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
+    let (mut paths, mut names, mut targets, mut hardlink) = (Vec::new(), Vec::new(), Vec::new(), false);
+    let known = &["path", "literalpath", "lp", "pspath", "name", "itemtype", "type", "value", "target"];
+    for (name, value) in ps_values(args, known).filter(|(_, value)| !value.is_empty()) {
+        match name {
+            "" => paths.push(value),
+            "name" => names.push(value),
+            "itemtype" | "type" => hardlink |= value.eq_ignore_ascii_case("hardlink"),
+            "value" | "target" => targets.push(value),
+            _ => paths.push(value),
+        }
+    }
+    if paths.is_empty() {
+        for n in &names {
+            deny_if_protected(n, cwd, d);
+        }
+    } else {
+        for p in paths.iter().flat_map(|p| p.split(',')) {
+            deny_if_protected(p, cwd, d);
+            if !names.is_empty() {
+                let base = absolutize(p, cwd);
+                for n in &names {
+                    deny_if_protected(n, Some(&base), d);
+                }
+            }
+        }
+    }
+    if hardlink {
+        for v in &targets {
+            deny_hardlink(v, cwd, d);
+        }
+    }
+}
+
+fn check_takeown(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
+    let mut named = false;
+    let mut blocked = false;
+    for (i, a) in args.iter().enumerate() {
+        let raw = a.trim_matches('"');
+        let body = raw.strip_prefix(['/', '-']).unwrap_or(raw);
+        let (key, inline) = match body.split_once(':') {
+            Some((k, v)) => (k, Some(v.trim_matches('"'))),
+            None => (body, None),
+        };
+        if !key.eq_ignore_ascii_case("f") {
+            continue;
+        }
+        named = true;
+        let file = match inline {
+            Some(v) if !v.is_empty() => Some(v),
+            Some(_) => None,
+            None => args.get(i + 1).map(|s| s.trim_matches('"')),
+        };
+        if let Some(r) = file.and_then(|t| protected(&absolutize(t, cwd), cwd)) {
+            d.deny(format!("refusing to take ownership of {r}"));
+            blocked = true;
+        }
+    }
+    if named && !blocked {
+        d.warn("changing file ownership");
+    }
+}
+
+fn check_icacls(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
+    fn icacls_switch(a: &str) -> Option<String> {
+        let s = a.trim_matches('"');
+        let body = s.strip_prefix('/').or_else(|| s.strip_prefix('-'))?;
+        let key = body.split(':').next().unwrap_or(body);
+        (!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic() || b == b'?'))
+            .then(|| key.to_ascii_lowercase())
+    }
+    let (mut target, mut changes, mut i) = (None, false, 0);
+    while i < args.len() {
+        if let Some(sw) = icacls_switch(&args[i]) {
+            if sw == "save" {
+                if let Some(out) = args.get(i + 1) {
+                    deny_if_protected(out.trim_matches('"'), cwd, d);
+                    i += 2;
+                    continue;
+                }
+            } else if matches!(
+                sw.as_str(),
+                "grant"
+                    | "deny"
+                    | "remove"
+                    | "setowner"
+                    | "reset"
+                    | "restore"
+                    | "inheritance"
+                    | "setintegritylevel"
+                    | "substitute"
+            ) {
+                changes = true;
+            }
+        } else if target.is_none() {
+            target = Some(args[i].trim_matches('"'));
+        }
+        i += 1;
+    }
+    if changes {
+        d.warn("changing file permissions");
+        if let Some(t) = target {
+            let s = norm(&absolutize(t, cwd));
+            if (s.len() == 2 && s.ends_with(':')) || t == "/" || t == "\\" {
+                d.deny("refusing to change permissions on a filesystem root");
+            } else {
+                deny_if_protected(t, cwd, d);
+            }
+        }
+    }
+}
+
 pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     // PowerShell reads `a,b` as a list of paths, and runs `rm`/`del`/`rd`/`rmdir`/`erase` as Remove-Item.
     let cmdlet = matches!(name, "remove-item" | "ri");
-    let ps = cmdlet || POWERSHELL.with(|p| p.get());
+    let ps = cmdlet || shell() == Shell::PowerShell;
     // cmd-style switches (/s /q /f) are not paths.
     let switches = matches!(name, "del" | "erase" | "rd" | "rmdir");
     let is_path = |a: &Cow<str>| !(switches && a.starts_with('/'));
@@ -202,17 +368,17 @@ pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &m
         if let Some(c) = cwd {
             let ps = norm(&path);
             let cs = norm(c);
-            let inside = ps == cs || ps.starts_with(&(cs.clone() + "\\")) || ps.starts_with(&(cs.clone() + "/"));
             let tmp = norm(&std::env::temp_dir());
             let in_temp = ps.starts_with(&(tmp.trim_end_matches('\\').to_string() + "\\"));
-            if !inside && !in_temp && !allowed_root(&path) {
+            if !under(&ps, &cs) && !in_temp && !allowed_root(&path) {
                 d.warn(format!("deleting outside the workspace: {}", path.display()));
             }
         }
     }
 }
 
-/// Programs whose operands keep the `LITERAL_DOLLAR` mark.
+/// The programs that delete what they are given: `file_rules` sends them to `destructive`, their operands keep the
+/// `LITERAL_DOLLAR` mark, and after a `cd` qx cannot resolve they may not empty the directory.
 pub(super) const DELETES: &[&str] = &["rm", "del", "erase", "rd", "rmdir", "remove-item", "ri"];
 
 pub(super) fn file_rules(call: &Call, d: &mut Decision) {
@@ -244,9 +410,7 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 // A rename's new name is a bare name: judge every operand.
                 let srcs = if rename || !dirs.is_empty() { &pos[..] } else { pos.split_last().map_or(&[][..], |(_, s)| s) };
                 for s in srcs {
-                    if let Some(r) = protected(&absolutize(s, cwd), cwd) {
-                        d.deny(format!("refusing to move {r}: {s}"));
-                    }
+                    deny_move(s, cwd, d);
                 }
             }
         }
@@ -258,70 +422,12 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
             }
             if !matches!(name, "copy-item" | "cpi") {
                 for s in srcs.into_iter().flat_map(ps_items) {
-                    if let Some(r) = protected(&absolutize(&s, cwd), cwd) {
-                        d.deny(format!("refusing to move {r}: {s}"));
-                    }
+                    deny_move(&s, cwd, d);
                 }
             }
         }
-        "ln" => {
-            let (dirs, ops) = gnu_operands(name, args);
-            for dir in &dirs {
-                deny_if_protected(dir, cwd, d);
-            }
-            if dirs.is_empty() {
-                if ops.len() >= 2 {
-                    deny_if_protected(ops[ops.len() - 1], cwd, d);
-                } else if ops.len() == 1 {
-                    deny_if_protected(".", cwd, d);
-                }
-            }
-            let symbolic = args.iter().take_while(|a| a.as_str() != "--").any(|a| {
-                if a == "--symbolic" {
-                    return true;
-                }
-                let Some(c) = a.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
-                    return false;
-                };
-                let flags = match c.find(['t', 'S']) {
-                    Some(i) => &c[..i],
-                    None => c,
-                };
-                flags.contains('s')
-            });
-            if !symbolic {
-                let srcs = if !dirs.is_empty() || ops.len() == 1 {
-                    &ops[..]
-                } else {
-                    ops.split_last().map_or(&[][..], |(_, s)| s)
-                };
-                for s in srcs {
-                    if let Some(r) = write_protected(&norm(&absolutize(s, cwd))) {
-                        d.deny(format!("refusing to hardlink {r}: {s}"));
-                    }
-                }
-            }
-        }
-        "mklink"
-            if !args.iter().any(|a| a.trim_matches('"') == "/?") =>
-        {
-            let hardlink = args.iter().any(|a| a.trim_matches('"').eq_ignore_ascii_case("/h"));
-            let pos: Vec<&str> = args
-                .iter()
-                .map(|a| a.trim_matches('"'))
-                .filter(|a| !matches!(a.to_ascii_lowercase().as_str(), "/d" | "/h" | "/j"))
-                .collect();
-            if let Some(link) = pos.first() {
-                deny_if_protected(link, cwd, d);
-            }
-            if hardlink {
-                if let Some(target) = pos.get(1) {
-                    if let Some(r) = write_protected(&norm(&absolutize(target, cwd))) {
-                        d.deny(format!("refusing to hardlink {r}: {target}"));
-                    }
-                }
-            }
-        }
+        "ln" => check_ln(args, cwd, d),
+        "mklink" if !args.iter().any(|a| a.trim_matches('"') == "/?") => check_mklink(args, cwd, d),
         "set-content" | "add-content" | "ac" | "out-file" | "tee" | "tee-object" | "set-acl" | "clear-content" | "clc" => {
             match name {
                 "set-acl" => d.warn("changing file permissions"),
@@ -333,41 +439,7 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 deny_if_protected(&path, cwd, d);
             }
         }
-        "new-item" | "ni" => {
-            let (mut paths, mut names, mut targets, mut hardlink) = (Vec::new(), Vec::new(), Vec::new(), false);
-            let known = &["path", "literalpath", "lp", "pspath", "name", "itemtype", "type", "value", "target"];
-            for (name, value) in ps_values(args, known).filter(|(_, value)| !value.is_empty()) {
-                match name {
-                    "" => paths.push(value),
-                    "name" => names.push(value),
-                    "itemtype" | "type" => hardlink |= value.eq_ignore_ascii_case("hardlink"),
-                    "value" | "target" => targets.push(value),
-                    _ => paths.push(value),
-                }
-            }
-            if paths.is_empty() {
-                for n in &names {
-                    deny_if_protected(n, cwd, d);
-                }
-            } else {
-                for p in paths.iter().flat_map(|p| p.split(',')) {
-                    deny_if_protected(p, cwd, d);
-                    if !names.is_empty() {
-                        let base = absolutize(p, cwd);
-                        for n in &names {
-                            deny_if_protected(n, Some(&base), d);
-                        }
-                    }
-                }
-            }
-            if hardlink {
-                for v in &targets {
-                    if let Some(r) = write_protected(&norm(&absolutize(v, cwd))) {
-                        d.deny(format!("refusing to hardlink {r}: {v}"));
-                    }
-                }
-            }
-        }
+        "new-item" | "ni" => check_new_item(args, cwd, d),
         "xcopy" | "robocopy" => {
             let paths: Vec<&String> = args
                 .iter()
@@ -392,34 +464,7 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 }
             }
         }
-        "takeown" => {
-            let mut named = false;
-            let mut blocked = false;
-            for (i, a) in args.iter().enumerate() {
-                let raw = a.trim_matches('"');
-                let body = raw.strip_prefix(['/', '-']).unwrap_or(raw);
-                let (key, inline) = match body.split_once(':') {
-                    Some((k, v)) => (k, Some(v.trim_matches('"'))),
-                    None => (body, None),
-                };
-                if !key.eq_ignore_ascii_case("f") {
-                    continue;
-                }
-                named = true;
-                let file = match inline {
-                    Some(v) if !v.is_empty() => Some(v),
-                    Some(_) => None,
-                    None => args.get(i + 1).map(|s| s.trim_matches('"')),
-                };
-                if let Some(r) = file.and_then(|t| protected(&absolutize(t, cwd), cwd)) {
-                    d.deny(format!("refusing to take ownership of {r}"));
-                    blocked = true;
-                }
-            }
-            if named && !blocked {
-                d.warn("changing file ownership");
-            }
-        }
+        "takeown" => check_takeown(args, cwd, d),
         // `dd of=\\.\PhysicalDrive0` overwrites a disk; `of=` a system file overwrites it.
         "dd" => {
             for v in args.iter().filter_map(|a| a.strip_prefix("of=")) {
@@ -437,54 +482,7 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 _ => d.warn("rsync --delete removes files from the destination"),
             }
         }
-        "icacls" => {
-            fn icacls_switch(a: &str) -> Option<String> {
-                let s = a.trim_matches('"');
-                let body = s.strip_prefix('/').or_else(|| s.strip_prefix('-'))?;
-                let key = body.split(':').next().unwrap_or(body);
-                (!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic() || b == b'?'))
-                    .then(|| key.to_ascii_lowercase())
-            }
-            let (mut target, mut changes, mut i) = (None, false, 0);
-            while i < args.len() {
-                if let Some(sw) = icacls_switch(&args[i]) {
-                    if sw == "save" {
-                        if let Some(out) = args.get(i + 1) {
-                            deny_if_protected(out.trim_matches('"'), cwd, d);
-                            i += 2;
-                            continue;
-                        }
-                    } else if matches!(
-                        sw.as_str(),
-                        "grant"
-                            | "deny"
-                            | "remove"
-                            | "setowner"
-                            | "reset"
-                            | "restore"
-                            | "inheritance"
-                            | "setintegritylevel"
-                            | "substitute"
-                    ) {
-                        changes = true;
-                    }
-                } else if target.is_none() {
-                    target = Some(args[i].trim_matches('"'));
-                }
-                i += 1;
-            }
-            if changes {
-                d.warn("changing file permissions");
-                if let Some(t) = target {
-                    let s = norm(&absolutize(t, cwd));
-                    if (s.len() == 2 && s.ends_with(':')) || t == "/" || t == "\\" {
-                        d.deny("refusing to change permissions on a filesystem root");
-                    } else {
-                        deny_if_protected(t, cwd, d);
-                    }
-                }
-            }
-        }
+        "icacls" => check_icacls(args, cwd, d),
         _ => {}
     }
 }

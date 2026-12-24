@@ -2,7 +2,7 @@
 
 use super::launch::env_parse;
 use super::lex::QUOTED_DASH;
-use super::line::var_name_ok;
+use super::vars::var_name_ok;
 use super::{Decision, finalize, mode};
 
 /// `QX_GUARD`, `QX_REDACT` and `QX_ALLOW_*` are the owner's switches; assigning one is escaping the gate.

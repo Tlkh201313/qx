@@ -59,7 +59,8 @@ _, init_ms = call("initialize", {"protocolVersion": "2025-06-18", "capabilities"
 first_ms = (time.perf_counter() - t_spawn) * 1000
 call("notifications/initialized", notify=True)
 
-long_file = Path(tempfile.mkdtemp(prefix="qxbench")) / "long.rs"
+scratch = tempfile.TemporaryDirectory(prefix="qxbench", ignore_cleanup_errors=True)
+long_file = Path(scratch.name) / "long.rs"
 long_file.write_text("".join(f"    let value_{i:04} = compute(input, {i}) + offset; // step {i}\n" for i in range(2000)))
 
 CASES = [
@@ -111,5 +112,6 @@ for name, tool, args in CASES:
         slow.append(f"{name} median {med:.1f} ms > {limit} ms (p90 {p90:.1f})")
 p.stdin.close()
 p.wait(timeout=10)
+scratch.cleanup()
 if slow:
     sys.exit("too slow: " + "; ".join(slow))

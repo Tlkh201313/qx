@@ -240,9 +240,7 @@ fn a_delete_alias_under_powershell_takes_a_comma_list() {
 
 #[test]
 fn ln_and_mklink_deny_protected_links_and_hardlink_sources_and_allow_safe_forms() {
-    let cwd = Path::new(r"C:\work\proj");
-    let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(cwd));
-    for bad in [
+    all_denied("refusing to write into", &[
         r"ln -s ./src C:\Windows\System32\x.dll",
         r"ln -sf ./src ~/.ssh/authorized_keys",
         r"ln -sf ./src .git/hooks/pre-commit",
@@ -258,15 +256,8 @@ fn ln_and_mklink_deny_protected_links_and_hardlink_sources_and_allow_safe_forms(
         r#"mklink "C:\Users\USER\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\evil.bat" C:\tmp\evil.bat"#,
         r"cp evil.sh .git/hooks",
         r"Copy-Item evil.sh -Destination .git\hooks",
-    ] {
-        let d = check(bad);
-        assert!(
-            !d.allowed() && d.summary().contains("refusing to write into"),
-            "{bad}: {}",
-            d.summary()
-        );
-    }
-    for bad in [
+    ]);
+    all_denied("refusing to hardlink", &[
         r"ln C:\Windows\System32\drivers\etc\hosts ./hosts",
         r"ln -f ~/.ssh/id_rsa ./key",
         r"ln -t ./out .git/hooks/pre-commit",
@@ -276,15 +267,8 @@ fn ln_and_mklink_deny_protected_links_and_hardlink_sources_and_allow_safe_forms(
         r"mklink /H ./hosts C:\Windows\System32\drivers\etc\hosts",
         r"mklink /H ./key ~/.ssh/id_rsa",
         r"mklink /H ./hook .git\hooks\pre-commit",
-    ] {
-        let d = check(bad);
-        assert!(
-            !d.allowed() && d.summary().contains("refusing to hardlink"),
-            "{bad}: {}",
-            d.summary()
-        );
-    }
-    for good in [
+    ]);
+    all_allowed(&[
         r"ln --help",
         r"ln -s ./a ./b",
         r#"ln -sf "C:\Program Files\Python312\python.exe" ./.venv/python.exe"#,
@@ -296,17 +280,12 @@ fn ln_and_mklink_deny_protected_links_and_hardlink_sources_and_allow_safe_forms(
         r#"mklink /D ./py "C:\Program Files\Python312""#,
         r"mklink /J ./junc ./target_dir",
         r"mklink /H ./copy.txt ./orig.txt",
-    ] {
-        let d = check(good);
-        assert_eq!(d.level, Level::Allow, "{good}: {}", d.summary());
-    }
+    ]);
 }
 
 #[test]
 fn new_item_split_path_name_and_hardlink_are_denied_and_safe_values_allowed() {
-    let cwd = Path::new(r"C:\work\proj");
-    let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(cwd));
-    for bad in [
+    all_denied("refusing to write into", &[
         r"New-Item -Path C:\ -Name Windows\System32\evil.dll",
         r"New-Item -Name:C:\Windows\System32\evil.dll",
         r"New-Item -Path .git -Name hooks\pre-commit",
@@ -317,34 +296,17 @@ fn new_item_split_path_name_and_hardlink_are_denied_and_safe_values_allowed() {
         r#"New-Item -Path "C:\Users\USER\AppData\Roaming\Microsoft\Windows\Start Menu\Programs" -Name Startup\evil.bat"#,
         r"New-Item -Path ~ -Name .ssh\authorized_keys",
         r"New-Item -Path a,C:\Windows\x.txt",
-    ] {
-        let d = check(bad);
-        assert!(
-            !d.allowed() && d.summary().contains("refusing to write into"),
-            "{bad}: {}",
-            d.summary()
-        );
-    }
-    for bad in [
+    ]);
+    all_denied("refusing to hardlink", &[
         r"New-Item -ItemType HardLink -Path ./hosts -Value C:\Windows\System32\drivers\etc\hosts",
         r"New-Item -ItemType HardLink -Path ./hosts -Value:C:\Windows\System32\drivers\etc\hosts",
         r"ni -Type:HardLink -Path ./key -Target:~/.ssh/id_rsa",
         r"New-Item -ItemType HardLink -Path ./hook -Value .git\hooks\pre-commit",
-    ] {
-        let d = check(bad);
-        assert!(
-            !d.allowed() && d.summary().contains("refusing to hardlink"),
-            "{bad}: {}",
-            d.summary()
-        );
-    }
-    for good in [
+    ]);
+    all_allowed(&[
         r"New-Item -Path src -Name foo.rs -ItemType File",
         r#"New-Item -Path ./note.txt -Value "see C:\Windows\System32""#,
         r#"New-Item -ItemType SymbolicLink -Path ./py -Value "C:\Program Files\Python312\python.exe""#,
         r"New-Item -ItemType HardLink -Path ./copy.txt -Value ./orig.txt",
-    ] {
-        let d = check(good);
-        assert_eq!(d.level, Level::Allow, "{good}: {}", d.summary());
-    }
+    ]);
 }

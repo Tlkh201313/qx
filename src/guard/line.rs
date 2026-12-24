@@ -5,13 +5,14 @@ use super::file::{DELETES, destructive};
 use super::launch::{TOO_DEEP, cmd_reads_stdin, innermost, is_shell, reads_code, reads_stdin};
 use super::lex::{ESCAPED_QUOTE, LITERAL_DOLLAR, QUOTED_DASH, drop_substitutions, paren_aware, split_blocks, split_parens, split_segments, strip_escapes, substitutions, tokenize, tokenize_with};
 use super::network::{check_ps_exfil, has_secret_ref, is_download, is_network_program, is_url};
-use super::path::{absolutize, deny_if_protected, peel, replace_var_ci};
+use super::path::{absolutize, deny_if_protected, peel};
 use super::script::{FOR_VALUE, bash_bodies, bind_loop_var, for_loops, function_calls};
-use super::{Added, BUDGET, DEPTH, Decision, LOOP_BYTES, Mode, abs_cwd, base_name, check_mode, check_payload, check_shell_mode, gave_up, merge, spend, too_deep};
+use super::vars::{record_assignment, substitute_assigned};
+use super::{Added, BUDGET, DEPTH, Decision, LOOP_BYTES, Mode, Shell, abs_cwd, base_name, check_mode, check_payload, check_shell_mode, gave_up, merge, shell, spend, too_deep};
 use std::path::{Path, PathBuf};
 
 /// Every reading of one text of a line.
-pub(super) fn judge_text(m: Mode, command: &str, cwd: Option<&Path>, try_cmd_sq: bool) -> Decision {
+pub(super) fn judge_text(m: Mode, command: &str, cwd: Option<&Path>) -> Decision {
     let mut d = judge_line(m, command, cwd, true);
     // Bash, and the argument parser of any program, take `\"` inside quotes for a quote: the script in
     // `bash -c "rm -rf \"$HOME\""` is one word. Above, that word ends at the first `\"`.
@@ -21,7 +22,7 @@ pub(super) fn judge_text(m: Mode, command: &str, cwd: Option<&Path>, try_cmd_sq:
     // cmd.exe has no single quotes: `echo it's & rd /s /q C:\Windows` runs both commands, while a
     // POSIX or PowerShell parse sees one quoted string. Judge the line both ways when cmd.exe may
     // run it; deny wins. The same reading takes `&>` for a command separator.
-    if try_cmd_sq && (command.contains('\'') || command.contains("&>")) {
+    if shell() == Shell::Cmd && (command.contains('\'') || command.contains("&>")) {
         merge(&mut d, judge_line(m, command, cwd, false));
     }
     // ... and the escapes cmd (`r^d`, a trailing `^`) and PowerShell (`` Remo`ve ``, a trailing
@@ -390,90 +391,6 @@ fn empties_cwd(name: &str, args: &[String]) -> bool {
         && args.iter().filter(|a| !a.starts_with('-')).any(|a| matches!(peel(a).trim_end_matches(['*', '/', '\\']), "" | "." | ".."))
 }
 
-pub(super) fn var_name_ok(n: &str) -> bool {
-    !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// A command that only assigns variables: `d=/` or `a=/ b=x` (POSIX), `export d=/` (and `local`,
-/// `declare`, `readonly`, `typeset`), `$p = 'x'` or `$p='x'` (PowerShell), `set T=x` (cmd).
-/// Records each (name lowercased) with the variables assigned before it already substituted, so
-/// `a=/; b=$a` gives `b` the value `/`; anything else is left alone.
-fn record_assignment(w: &[String], assigned: &mut Vec<(String, String)>) {
-    let mut put = |k: &str, v: &str| {
-        let v = substitute_assigned(v, assigned);
-        let k = k.to_ascii_lowercase();
-        assigned.retain(|(n, _)| *n != k);
-        assigned.push((k, v));
-    };
-    match w {
-        [kw, rest @ ..] if matches!(kw.as_str(), "export" | "local" | "declare" | "readonly" | "typeset") => {
-            // Flags (`-x`, `-r`) and bare names carry no value.
-            for kv in rest.iter().filter(|t| crate::exec::assignment_word(t)) {
-                let (k, v) = kv.split_once('=').unwrap_or_default();
-                put(k, v);
-            }
-        }
-        _ if !w.is_empty() && w.iter().all(|t| crate::exec::assignment_word(t)) => {
-            for kv in w {
-                let (k, v) = kv.split_once('=').unwrap_or_default();
-                put(k, v);
-            }
-        }
-        // cmd names may start with a digit.
-        [set, kv] if set.eq_ignore_ascii_case("set") && kv.split_once('=').is_some_and(|(k, _)| var_name_ok(k)) => {
-            let (k, v) = kv.split_once('=').unwrap_or_default();
-            put(k, v);
-        }
-        [var, eq, v] if eq == "=" && var.strip_prefix('$').is_some_and(var_name_ok) => put(&var[1..], v),
-        [one] if one.starts_with('$') => {
-            if let Some((k, v)) = one[1..].split_once('=').filter(|(k, _)| var_name_ok(k)) {
-                put(k, v);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// `$name`, `${name}` and cmd's forms of `name` replaced by values assigned earlier on the line.
-fn substitute_assigned(word: &str, assigned: &[(String, String)]) -> String {
-    if assigned.is_empty() || !word.contains(['$', '%', '!']) {
-        return word.to_string();
-    }
-    let mut out = word.to_string();
-    for (name, value) in assigned {
-        out = replace_ci(&out, &format!("${{{name}}}"), value);
-        out = replace_var_ci(&out, name, value);
-        out = replace_cmd_var(&out, name, value);
-    }
-    out
-}
-
-/// cmd's `%name%`, `!name!`, and `%name:~0,3%` / `%name:a=b%`, which take a part of the value
-/// and are judged as the whole of it.
-pub(super) fn replace_cmd_var(s: &str, name: &str, value: &str) -> String {
-    let mut out = replace_ci(&replace_ci(s, &format!("%{name}%"), value), &format!("!{name}!"), value);
-    let edit = format!("%{name}:");
-    let mut from = 0;
-    while let Some(at) = out.to_ascii_lowercase()[from..].find(&edit).map(|r| from + r) {
-        let Some(len) = out[at + 1..].find('%') else { break };
-        out.replace_range(at..at + len + 2, value);
-        from = at + value.len();
-    }
-    out
-}
-
-pub(super) fn replace_ci(s: &str, needle: &str, value: &str) -> String {
-    let low = s.to_ascii_lowercase();
-    let (mut out, mut i) = (String::with_capacity(s.len()), 0usize);
-    while let Some(rel) = low[i..].find(needle) {
-        out.push_str(&s[i..i + rel]);
-        out.push_str(value);
-        i += rel + needle.len();
-    }
-    out.push_str(&s[i..]);
-    out
-}
-
 /// `[IO.Directory]::Delete(x, $true)`, `[System.IO.File]::Delete(x)`, `(Get-Item x).Delete()`:
 /// .NET deletes that no command word announces, judged like `rm` of their target.
 fn check_dotnet_delete(command: &str, cwd: Option<&Path>, d: &mut Decision) {
@@ -510,17 +427,6 @@ fn check_dotnet_delete(command: &str, cwd: Option<&Path>, d: &mut Decision) {
             destructive("rm", std::slice::from_ref(&target), cwd, d);
         }
     }
-}
-
-/// A delete target that still names a variable after every expansion: its value is unknown here.
-/// `%NAME:~0,3%` names NAME too.
-pub(super) fn unresolved_var(s: &str) -> bool {
-    let b = s.as_bytes();
-    (0..b.len()).any(|i| {
-        let pct = |j: usize| var_name_ok(s[i + 1..i + 1 + j].split(':').next().unwrap_or(""));
-        (b[i] == b'$' && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'{')))
-            || (b[i] == b'%' && s[i + 1..].find('%').is_some_and(pct))
-    })
 }
 
 fn check_redirection(command: &str, cwd: Option<&Path>, d: &mut Decision) {

@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn a_bash_loop_is_judged_per_item_and_a_case_per_arm() {
-    let level = |c: &str| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj"))).level;
     for deny in [
         "for d in /c/Windows; do rm -rf $d; done",
         "for d in build /c/Windows\ndo\n  rm -rf \"${d}\"\ndone",

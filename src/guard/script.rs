@@ -230,7 +230,7 @@ fn subshells(shown: &str) -> Vec<(usize, usize)> {
 
 /// The `cd`s and assignments that are commands of their own before `at`, each with the name it assigns: a loop
 /// body read alone still runs after them.
-pub(super) fn carried<'a>(line: &'a str, shown: &str, words: &[(usize, &'a str, bool)], at: usize) -> Vec<(&'a str, Option<&'a str>)> {
+fn carried<'a>(line: &'a str, shown: &str, words: &[(usize, &'a str, bool)], at: usize) -> Vec<(&'a str, Option<&'a str>)> {
     const SEPARATORS: [char; 6] = [';', '\n', '&', '|', '(', ')'];
     let mut out = Vec::new();
     let groups = subshells(shown);

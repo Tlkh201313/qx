@@ -54,8 +54,7 @@ fn inline_code_is_judged_by_the_paths_and_commands_it_names() {
 
 #[test]
 fn only_a_real_spawn_call_warns_that_inline_code_spawns() {
-    let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-    let warns = |c: &str| check(c).reasons.iter().any(|r| r.contains("spawns a subprocess"));
+    let warns = |c: &str| judge(c).reasons.iter().any(|r| r.contains("spawns a subprocess"));
     for spawn in [
         r#"python -c "import os; os.posix_spawn('/bin/echo', ['echo'], {})""#,
         r#"node -e "require('child_process').execSync('git status')""#,
@@ -153,7 +152,7 @@ fn only_a_real_spawn_call_warns_that_inline_code_spawns() {
         r#"python -c "import sqlite3; c=sqlite3.connect('a.db'); c.execute('select 1')""#,
         r#"python -c "print('filesystem', 'ecosystem')""#,
     ] {
-        assert!(!warns(quiet), "{quiet}: {:?}", check(quiet).reasons);
+        assert!(!warns(quiet), "{quiet}: {:?}", judge(quiet).reasons);
     }
     // Judged as the command it is, in the folder it runs in.
     for (code, level) in [
@@ -165,7 +164,7 @@ fn only_a_real_spawn_call_warns_that_inline_code_spawns() {
         // SQL written into `db.exec` warns as before; it is not a deny.
         (r#"node -e "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync('a'); db.exec('DROP TABLE users')""#, Level::Warn),
     ] {
-        assert_eq!(check(code).level, level, "{code}: {:?}", check(code).reasons);
+        assert_eq!(judge(code).level, level, "{code}: {:?}", judge(code).reasons);
     }
 }
 
@@ -175,8 +174,7 @@ fn inline_code_that_hides_what_it_runs_is_warned() {
         let code = format!("const {{DatabaseSync}}=require('node:sqlite'); const db=new DatabaseSync('a'); db.exec({sql})");
         check_mode(Mode::Safe, "node", &["-e".to_string(), code], Some(Path::new(r"C:\work\proj"))).level
     };
-    let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
-    let warns = |c: &str| check(c).reasons.iter().any(|r| r.contains("spawns a subprocess"));
+    let warns = |c: &str| judge(c).reasons.iter().any(|r| r.contains("spawns a subprocess"));
     // An apostrophe in an SQL comment opens no string.
     for sql in ["`-- don't need these\nDROP TABLE old_users`", "`/* it's */ DELETE FROM t`", "prefix + `-- don't\nDROP TABLE t`"] {
         assert_eq!(node(sql), Level::Warn, "{sql}");
@@ -195,6 +193,6 @@ fn inline_code_that_hides_what_it_runs_is_warned() {
         r#"python -c "import subprocess; subprocess.run(['bash','-c','cat install.sh | wc -l'])""#,
         r#"python -c "import subprocess; subprocess.run(['C:/Program Files/Git/bin/bash.exe', 'x.sh'], shell=True)""#,
     ] {
-        assert!(!warns(quiet), "{quiet}: {:?}", check(quiet).reasons);
+        assert!(!warns(quiet), "{quiet}: {:?}", judge(quiet).reasons);
     }
 }

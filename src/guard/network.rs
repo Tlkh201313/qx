@@ -95,26 +95,7 @@ fn bitsadmin_reports(args: &[String]) -> bool {
 }
 
 pub(super) fn is_network_program(name: &str) -> bool {
-    matches!(
-        name,
-        "curl"
-            | "wget"
-            | "http"
-            | "https"
-            | "invoke-webrequest"
-            | "invoke-restmethod"
-            | "iwr"
-            | "irm"
-            | "nc"
-            | "ncat"
-            | "netcat"
-            | "socat"
-            | "telnet"
-            | "ssh"
-            | "scp"
-            | "sftp"
-            | "ftp"
-    )
+    is_download(name) || matches!(name, "nc" | "ncat" | "netcat" | "socat" | "telnet" | "ssh" | "scp" | "sftp" | "ftp")
 }
 
 pub(super) fn is_url(s: &str) -> bool {

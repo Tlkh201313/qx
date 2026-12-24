@@ -1,10 +1,11 @@
 //! Programs that run another program or a line of text, and finding what they run.
 
 use super::lex::{split_segments, tokenize};
-use super::line::{redirect_len, replace_ci, strip_control, strip_leading_redirects, strip_sigils};
+use super::line::{redirect_len, strip_control, strip_leading_redirects, strip_sigils};
 use super::network::check_ps_exfil;
 use super::ps::ps_values;
-use super::{Call, Decision, Depth, MAX_DEPTH, base_name, check_nested, check_payload, merge, op};
+use super::vars::replace_ci;
+use super::{Call, Decision, Depth, MAX_DEPTH, Shell, base_name, check_nested, check_payload, merge, op};
 
 /// Programs and switches that raise a Windows UAC prompt. `-Verb RunAs` as two words counts
 /// anywhere, so a script block (`ForEach-Object { Start-Process x -Verb RunAs }`) is caught
@@ -194,6 +195,14 @@ pub(super) fn env_parse(args: &[String]) -> ParsedEnv {
     ParsedEnv { envs, unsets, prog }
 }
 
+/// The index of the first word from `i` on that is no switch of cmd's `start` (`/b`, `/wait`, `/d DIR`).
+pub(super) fn after_start_switches(args: &[String], mut i: usize) -> usize {
+    while args.get(i).is_some_and(|a| a.starts_with('/') && a.len() <= 8) {
+        i += if args[i].eq_ignore_ascii_case("/d") { 2 } else { 1 };
+    }
+    i
+}
+
 /// Peel transparent launchers so `env rm -rf /` is judged as `rm -rf /`.
 pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec<String>)> {
     match name {
@@ -205,10 +214,7 @@ pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec
         ),
         // cmd: `start [/b] [/wait] [/d dir] prog args` and `call prog args`.
         "start" | "call" => {
-            let mut i = 0;
-            while args.get(i).is_some_and(|a| a.starts_with('/') && a.len() <= 8) {
-                i += if args[i].eq_ignore_ascii_case("/d") { 2 } else { 1 };
-            }
+            let i = after_start_switches(args, 0);
             let prog = args.get(i)?.clone();
             Some((prog, args[i + 1..].to_vec()))
         }
@@ -365,12 +371,12 @@ pub(super) fn launch_rules(call: &Call, d: &mut Decision) {
         }
         "cmd" => {
             if let Some(payload) = shell_payload(args) {
-                merge(d, check_nested(m, &payload, cwd, false, true));
+                merge(d, check_nested(m, &payload, cwd, Shell::Cmd));
             }
         }
         _ if POSIX_SHELLS.contains(&name) => {
             if let Some(payload) = shell_payload(args) {
-                merge(d, check_nested(m, &payload, cwd, false, false));
+                merge(d, check_nested(m, &payload, cwd, Shell::Posix));
             }
         }
         "eval" => merge(d, check_payload(m, &args.join(" "), cwd, false)),

@@ -22,6 +22,7 @@ mod registry;
 mod script;
 #[cfg(test)]
 mod tests;
+mod vars;
 
 use admin::admin_rules;
 use code::code_rules;
@@ -29,14 +30,15 @@ use dev::dev_rules;
 use env::check_env_command;
 use file::file_rules;
 use fsutil::fsutil_rules;
-use launch::{elevates, launch_rules, unwrap_wrapper};
+use launch::{after_start_switches, elevates, launch_rules, unwrap_wrapper};
 use line::judge_text;
 use log::log_rules;
 use network::{is_network_program, network_rules, uploads_secret};
-use path::{clean, expand_dollar_env, expand_env};
+use path::clean;
 use ps::ps_alias;
 use registry::registry_rules;
 use script::without_unrun_text;
+use vars::{expand_dollar_env, expand_env};
 use std::path::{Path, PathBuf};
 pub use audit::record;
 pub use env::check_env;
@@ -114,27 +116,28 @@ pub fn check(program: &str, args: &[String], cwd: Option<&Path>) -> Decision {
 /// `shell` is the caller's shell choice (`auto`, `cmd`, `bash`, `powershell`, or a name models use).
 pub fn check_shell(command: &str, shell: &str, cwd: Option<&Path>) -> Decision {
     let chosen = crate::exec::shell_for(crate::exec::peel_env(command).1, shell);
-    let (ps, try_cmd_sq) = match chosen {
-        "powershell" => (true, false),
-        "bash" => (false, false),
-        _ => (false, true),
+    let kind = match chosen {
+        "powershell" => Shell::PowerShell,
+        "bash" => Shell::Posix,
+        _ => Shell::Cmd,
     };
-    check_payload_kind(mode(), command, cwd, ps, try_cmd_sq)
+    check_payload_kind(mode(), command, cwd, kind)
 }
 
 /// Like `check_shell_mode`, for a caller that explicitly knows the host tool is PowerShell or
 /// Bash (e.g. `qx hook claude`). Both quote `'...'` and neither splits `&>` like cmd.exe, so the
 /// cmd.exe single-quote reading is skipped (avoiding false denies on `sed 's|at ...|...|'`).
 pub fn check_shell_mode_for(m: Mode, command: &str, powershell: bool, cwd: Option<&Path>) -> Decision {
-    check_payload_kind(m, command, cwd, powershell, false)
+    check_payload_kind(m, command, cwd, if powershell { Shell::PowerShell } else { Shell::Posix })
 }
 
 /// How many launchers, `$(..)` and `-c` payloads deep the guard follows before it gives up and
 /// refuses: each level recurses, and a hostile line must not be able to overflow the server's stack.
 const MAX_DEPTH: usize = 24;
 
-/// How many line readings one top-level check may spend. Each level is judged under up to three
-/// readings and recurses into its `$(..)` and `-c` payloads, so without a shared budget the work
+/// How many line readings one top-level check may spend. Each level is judged under up to four
+/// readings (and again without its comments and heredocs, which have an allowance of their own) and
+/// recurses into its `$(..)` and `-c` payloads, so without a shared budget the work
 /// doubles per nesting level even though the depth stays under `MAX_DEPTH`.
 const MAX_WORK: usize = 2_000;
 
@@ -148,11 +151,8 @@ thread_local! {
     /// The directory the top-level call runs in. A `cd` later in the line moves the shell, not the
     /// workspace: deleting this directory or a parent of it stays refused wherever the shell went.
     static ORIGIN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-    /// The line being judged runs under PowerShell: there `rm`, `del`, `rd`, `rmdir` and `erase`
-    /// are Remove-Item, which reads `a,b` as a list of paths.
-    static POWERSHELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether cmd.exe's quote-less reading (`'` is literal, `&>` splits) should also be judged.
-    static TRY_CMD_SQ: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The shell that parses the line being judged.
+    static SHELL: std::cell::Cell<Shell> = const { std::cell::Cell::new(Shell::Cmd) };
     /// The line being judged is one without its comments or heredocs, read after the line as written.
     static ADDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `BUDGET` and `LOOP_BYTES` of whichever of the two is waiting: those readings have their own, so they
@@ -242,42 +242,52 @@ impl Drop for Depth {
     }
 }
 
-/// Which shell parses the line, for as long as it lives; the outer one comes back after.
-struct Shell(bool, bool);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shell {
+    /// `rm`, `del`, `rd`, `rmdir` and `erase` are Remove-Item there, which reads `a,b` as a list of paths.
+    PowerShell,
+    /// bash or sh.
+    Posix,
+    /// cmd.exe, or a shell qx does not know: cmd's quote-less reading (`'` is literal, `&>` splits) is judged too.
+    Cmd,
+}
 
-impl Shell {
-    fn enter(powershell: bool, try_cmd_sq: bool) -> Shell {
-        Shell(
-            POWERSHELL.with(|p| p.replace(powershell)),
-            TRY_CMD_SQ.with(|c| c.replace(try_cmd_sq)),
-        )
+fn shell() -> Shell {
+    SHELL.with(std::cell::Cell::get)
+}
+
+/// Judging under one shell, for as long as it lives; the outer one comes back after.
+struct Under(Shell);
+
+impl Under {
+    fn enter(shell: Shell) -> Under {
+        Under(SHELL.with(|s| s.replace(shell)))
     }
 }
 
-impl Drop for Shell {
+impl Drop for Under {
     fn drop(&mut self) {
-        POWERSHELL.with(|p| p.set(self.0));
-        TRY_CMD_SQ.with(|c| c.set(self.1));
+        SHELL.with(|s| s.set(self.0));
     }
 }
 
-fn check_payload_kind(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool, try_cmd_sq: bool) -> Decision {
-    let _shell = Shell::enter(powershell, try_cmd_sq);
-    check_shell_mode_with_cmd(m, line, cwd, try_cmd_sq)
+fn check_payload_kind(m: Mode, line: &str, cwd: Option<&Path>, shell: Shell) -> Decision {
+    let _under = Under::enter(shell);
+    check_shell_mode(m, line, cwd)
 }
 
 /// Judge `line` as text for PowerShell (`powershell`) or for another/unknown shell.
 /// Non-PowerShell nested payloads (e.g. `cmd /c ...`) keep cmd.exe dual-reading enabled.
 fn check_payload(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool) -> Decision {
-    check_nested(m, line, cwd, powershell, !powershell)
+    check_nested(m, line, cwd, if powershell { Shell::PowerShell } else { Shell::Cmd })
 }
 
 /// Judge the script one shell hands to another. Written as `-c "… \$HOME …"`, the outer shell takes
 /// the `\` away and the inner one expands `$HOME`: judge both readings, deny wins.
-fn check_nested(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool, try_cmd_sq: bool) -> Decision {
-    let mut d = check_payload_kind(m, line, cwd, powershell, try_cmd_sq);
+fn check_nested(m: Mode, line: &str, cwd: Option<&Path>, shell: Shell) -> Decision {
+    let mut d = check_payload_kind(m, line, cwd, shell);
     if line.contains("\\$") {
-        let unescaped = check_payload_kind(m, &line.replace("\\$", "$"), cwd, powershell, try_cmd_sq);
+        let unescaped = check_payload_kind(m, &line.replace("\\$", "$"), cwd, shell);
         // Its reasons only when they decide: the same finding worded for two readings is noise.
         if unescaped.level > d.level {
             merge(&mut d, unescaped);
@@ -350,18 +360,12 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             return finalize(m, d);
         }
         // Under PowerShell it is Start-Process.
-        if POWERSHELL.with(std::cell::Cell::get) {
+        if shell() == Shell::PowerShell {
             merge(&mut d, check_mode(m, "start-process", args, cwd));
         }
         // Switches may come before and after the title: `start "x" /b cmd ..`.
-        let skip = |mut i: usize| {
-            while args.get(i).is_some_and(|a| a.starts_with('/') && a.len() <= 8) {
-                i += if args[i].eq_ignore_ascii_case("/d") { 2 } else { 1 };
-            }
-            i
-        };
-        let i = skip(0);
-        for k in [i, skip(i + 1)] {
+        let i = after_start_switches(args, 0);
+        for k in [i, after_start_switches(args, i + 1)] {
             if let Some(p) = args.get(k) {
                 merge(&mut d, check_mode(m, p, &args[k + 1..], cwd));
             }
@@ -378,7 +382,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
 
     let call = Call { m, name: &name, args, cwd };
     // Under PowerShell `cp` is Copy-Item: judge both, `cp.exe` may be meant.
-    let cmdlet = ps_alias(&name).filter(|_| POWERSHELL.with(std::cell::Cell::get));
+    let cmdlet = ps_alias(&name).filter(|_| shell() == Shell::PowerShell);
     for call in std::iter::once(call).chain(cmdlet.map(|name| Call { name, ..call })) {
         for rules in [
             launch_rules,
@@ -406,23 +410,19 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
 }
 
 pub fn check_shell_mode(m: Mode, command: &str, cwd: Option<&Path>) -> Decision {
-    check_shell_mode_with_cmd(m, command, cwd, TRY_CMD_SQ.with(std::cell::Cell::get))
-}
-
-fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd_sq: bool) -> Decision {
     if m == Mode::Off {
         return Decision::allow();
     }
     let Some(_level) = Depth::enter(cwd) else {
         return finalize(m, too_deep());
     };
-    let mut d = judge_text(m, command, cwd, try_cmd_sq);
+    let mut d = judge_text(m, command, cwd);
     // These readings only add to the verdict on the line as written.
     let texts = without_unrun_text(command);
     if !texts.is_empty() {
         let _added = Added::enter();
         for text in texts {
-            merge(&mut d, judge_text(m, &text, cwd, try_cmd_sq));
+            merge(&mut d, judge_text(m, &text, cwd));
         }
     }
     finalize(m, d)
