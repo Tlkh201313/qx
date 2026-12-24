@@ -122,6 +122,36 @@ thread_local! {
     static POWERSHELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether cmd.exe's quote-less reading (`'` is literal, `&>` splits) should also be judged.
     static TRY_CMD_SQ: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The line being judged is one without its comments or heredocs, read after the line as written.
+    static ADDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `BUDGET` and `LOOP_BYTES` of whichever of the two is waiting: those readings have their own, so they
+    /// take nothing from the line as written.
+    static SPARE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((MAX_WORK, MAX_LOOP_BYTES)) };
+}
+
+/// The added readings, for as long as it lives. One inside another spends what the outer one spends.
+struct Added;
+
+impl Added {
+    fn enter() -> Option<Added> {
+        (!ADDED.with(|a| a.replace(true))).then(|| {
+            swap_allowance();
+            Added
+        })
+    }
+}
+
+impl Drop for Added {
+    fn drop(&mut self) {
+        swap_allowance();
+        ADDED.with(|a| a.set(false));
+    }
+}
+
+fn swap_allowance() {
+    let (work, bytes) = SPARE.with(std::cell::Cell::get);
+    let other = (BUDGET.with(|b| b.replace(work)), LOOP_BYTES.with(|b| b.replace(bytes)));
+    SPARE.with(|s| s.set(other));
 }
 
 /// The call's directory as an absolute, cleaned path. A relative `cwd` (a client sending ".") is
@@ -165,6 +195,7 @@ impl Depth {
                     // a new top-level check
                     BUDGET.with(|b| b.set(MAX_WORK));
                     LOOP_BYTES.with(|b| b.set(MAX_LOOP_BYTES));
+                    SPARE.with(|s| s.set((MAX_WORK, MAX_LOOP_BYTES)));
                     ORIGIN.with(|o| *o.borrow_mut() = abs_cwd(cwd));
                 }
                 d.set(d.get() + 1);
@@ -225,8 +256,16 @@ fn check_nested(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool, try_c
 }
 
 fn too_deep() -> Decision {
+    gave_up("nested too deeply to judge safely")
+}
+
+/// The refusal of a line qx cannot judge to the end. An added reading that gets there says nothing: the line
+/// as written is judged without it.
+fn gave_up(reason: &str) -> Decision {
     let mut d = Decision::allow();
-    d.deny("nested too deeply to judge safely");
+    if !ADDED.with(std::cell::Cell::get) {
+        d.deny(reason);
+    }
     d
 }
 
@@ -268,7 +307,8 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     // program. Judge both readings; deny wins.
     if name == "start" {
         if !spend() {
-            return finalize(m, too_deep());
+            merge(&mut d, too_deep());
+            return finalize(m, d);
         }
         // Switches may come before and after the title: `start "x" /b cmd ..`.
         let skip = |mut i: usize| {
@@ -1535,8 +1575,12 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
     };
     let mut d = judge_text(m, command, cwd, try_cmd_sq);
     // These readings only add to the verdict on the line as written.
-    for text in without_unrun_text(command) {
-        merge(&mut d, judge_text(m, &text, cwd, try_cmd_sq));
+    let texts = without_unrun_text(command);
+    if !texts.is_empty() {
+        let _added = Added::enter();
+        for text in texts {
+            merge(&mut d, judge_text(m, &text, cwd, try_cmd_sq));
+        }
     }
     finalize(m, d)
 }
@@ -1631,15 +1675,25 @@ fn uncommented(text: &str, escape: char, bodies: bool) -> String {
     let mut rest = text;
     // `ansi`: bash's `$'..'`, where the escape works inside single quotes too.
     let (mut quote, mut ansi) = (None, false);
+    // In `$(..)`, also inside double quotes, quotes start afresh: what stands around each open one, and its `(`s.
+    let (mut around, mut parens) = (Vec::new(), 0usize);
     let mut heredocs: Vec<(&str, bool)> = Vec::new(); // opened on this line: the end word, and whether `<<-`
     while let Some(c) = rest.chars().next() {
         let mut len = c.len_utf8();
         match quote {
             _ if c == escape && (quote != Some('\'') || ansi) => len += width(&rest[len..]),
+            None | Some('"') if rest.starts_with("$(") => {
+                around.push((quote.take(), parens));
+                parens = 0;
+                len = 2;
+            }
             Some(q) if c == q => (quote, ansi) = (None, false),
             Some(_) => {}
             None => match c {
                 '\'' | '"' => (quote, ansi) = (Some(c), c == '\'' && out.ends_with('$')),
+                '(' => parens += 1,
+                ')' if parens > 0 => parens -= 1,
+                ')' => (quote, parens) = around.pop().unwrap_or((None, 0)),
                 '#' if out.chars().next_back().is_none_or(|p| p.is_whitespace() || ";&|()".contains(p) || (p == '{' && !out.ends_with("${"))) => {
                     rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
                     continue;
@@ -1654,8 +1708,13 @@ fn uncommented(text: &str, escape: char, bodies: bool) -> String {
                 '<' if bodies && rest.starts_with("<<") && !rest.starts_with("<<<") && !out.ends_with('<') => {
                     let (word, dash) = rest[2..].strip_prefix('-').map_or((&rest[2..], false), |w| (w, true));
                     // The whole word, not `heredoc_word`'s: `END-OF` and `\EOF` end a heredoc too.
-                    let word = word.trim_start_matches([' ', '\t']).split(|c: char| c.is_whitespace() || ";&|<>()".contains(c)).next();
-                    let end = word.unwrap_or_default().trim_matches(['\'', '"', '\\']);
+                    let word = word.trim_start_matches([' ', '\t']);
+                    // `<<'END OF FILE'`: a quoted word goes to its closing quote.
+                    let end = match word.chars().next() {
+                        Some(q @ ('\'' | '"')) => word[1..].split(q).next(),
+                        _ => word.split(|c: char| c.is_whitespace() || ";&|<>()".contains(c)).next().map(|w| w.trim_matches(['\'', '"', '\\'])),
+                    };
+                    let end = end.unwrap_or_default();
                     if !end.is_empty() {
                         heredocs.push((end, dash));
                     }
@@ -1767,17 +1826,18 @@ fn subshells(shown: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// The `cd`s and assignments that are commands of their own before `at`: a loop body read alone still runs after them.
-fn carried(line: &str, shown: &str, words: &[(usize, &str, bool)], at: usize) -> String {
+/// The `cd`s and assignments that are commands of their own before `at`, each with the name it assigns: a loop
+/// body read alone still runs after them.
+fn carried<'a>(line: &'a str, shown: &str, words: &[(usize, &'a str, bool)], at: usize) -> Vec<(&'a str, Option<&'a str>)> {
     const SEPARATORS: [char; 6] = [';', '\n', '&', '|', '(', ')'];
-    let mut out = String::new();
+    let mut out = Vec::new();
     let groups = subshells(shown);
     for (i, &(start, word, command)) in words.iter().enumerate().take_while(|(_, w)| w.0 < at) {
         // A subshell that has ended takes its `cd` and assignments with it.
         if groups.iter().any(|&(open, close)| open < start && start < close && close < at) {
             continue;
         }
-        let mut end = start + word.len();
+        let (mut end, mut name) = (start + word.len(), None);
         if command && word == "cd" {
             for &(next, operand, _) in &words[i + 1..] {
                 if shown[end..next].contains(SEPARATORS) {
@@ -1793,11 +1853,26 @@ fn carried(line: &str, shown: &str, words: &[(usize, &str, bool)], at: usize) ->
             if !(command && crate::exec::assignment_word(word) && alone()) {
                 continue;
             }
+            name = word.split_once('=').map(|(name, _)| name);
         }
-        out.push_str(&line[start..end]);
-        out.push_str("; ");
+        out.push((&line[start..end], name));
     }
     out
+}
+
+/// What of `before` a text `uses`, written out to run ahead of it: every `cd`, and each assignment whose name
+/// stands as `$NAME` or `${NAME` in the text or in something later that is kept.
+fn carried_for(before: &[(&str, Option<&str>)], uses: &str) -> String {
+    let mut used = uses.to_ascii_lowercase();
+    let mut kept = Vec::new();
+    for &(command, name) in before.iter().rev() {
+        let wanted = name.map(str::to_ascii_lowercase);
+        if wanted.is_none_or(|n| used.contains(&format!("${n}")) || used.contains(&format!("${{{n}"))) {
+            used.push_str(&command.to_ascii_lowercase());
+            kept.push(command);
+        }
+    }
+    kept.iter().rev().map(|command| format!("{command}; ")).collect()
 }
 
 /// What Bash runs that the line shows only in parts: the body of `for NAME in ITEMS; do .. done` once per item with
@@ -1827,19 +1902,27 @@ fn bash_bodies(line: &str) -> Vec<String> {
         if !used.is_match(body) {
             continue;
         }
-        let before = carried(line, &shown, &words, head);
+        let before = carried_for(&carried(line, &shown, &words, head), &format!("{items} {body}"));
         out.extend(tokenize(items).iter().take(MAX_ITEMS).map(|item| format!("{before}{}", used.replace_all(body, regex::NoExpand(item)))));
     }
+    // Every arm as it stands comes before any with what it follows, so that those copies take no arm's allowance.
+    let mut following = Vec::new();
     for c in CASE.get_or_init(|| Regex::new(r"(?s)\bcase\b.+?\bin\b(.*?)\besac\b").unwrap()).captures_iter(&shown) {
         let mut at = c.get(1).unwrap().start();
         let before = carried(line, &shown, &words, c.get(0).unwrap().start());
         for arm in c[1].split(";;") {
             if let Some(end) = arm.find(')') {
-                out.push(format!("{before}{}", &line[at + end + 1..at + arm.len()]));
+                let body = &line[at + end + 1..at + arm.len()];
+                out.push(body.to_string());
+                let ahead = carried_for(&before, body);
+                if !ahead.is_empty() {
+                    following.push(format!("{ahead}{body}"));
+                }
             }
             at += arm.len() + 2;
         }
     }
+    out.append(&mut following);
     let mut seen = std::collections::HashSet::new();
     out.retain(|body| seen.insert(body.clone()));
     out
@@ -2102,11 +2185,10 @@ fn strip_escapes(s: &str) -> String {
 
 /// One pass over a command line with a fixed idea of whether `'` quotes.
 fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision {
-    let mut d = Decision::allow();
     if !spend() {
-        d.deny("too complex to judge safely");
-        return d;
+        return gave_up("too complex to judge safely");
     }
+    let mut d = Decision::allow();
     let base = abs_cwd(cwd);
     let cwd = base.as_deref();
 
@@ -6260,6 +6342,81 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(level(&script), Level::Allow);
         assert!(start.elapsed().as_secs_f64() < 1.0, "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn what_stands_before_a_case_takes_no_arm_away() {
+        let long = format!(
+            "T='{}'\ncase $1 in a0) echo 0;; a1) echo 1;; a2) echo 2;; a3) echo 3;; clean) rm -rf /c/Windows;; esac",
+            "x".repeat(1700)
+        );
+        assert_eq!(level(&long), Level::Deny);
+        let sets: String = (0..25).map(|i| format!("v{i}=value{i}\n")).collect();
+        let arms: String = (0..9).map(|i| format!("a{i}) echo $v{i};; ")).collect();
+        assert_eq!(level(&format!("{sets}case $1 in {arms}clean) rm -rf /c/Windows;; esac")), Level::Deny);
+        // Only what the arm can use is carried, and that goes through other assignments and `cd`s.
+        for deny in [
+            "a=/c; b=$a/Windows; case x in x) rm -rf $b;; esac",
+            "d=/c; cd $d; case x in x) rm -rf Windows;; esac",
+            "d=/c; d=${d}/Windows; for x in 1; do rm -rf $d$x/..; done",
+            "t=/c/Windows; for d in $t; do rm -rf $d; done",
+        ] {
+            assert_eq!(level(deny), Level::Deny, "{deny}");
+        }
+    }
+
+    #[test]
+    fn the_readings_without_comments_take_nothing_from_the_line_as_written() {
+        const DELETE: &str = "for d in /c/Windows; do rm -rf \"$d\"; done";
+        // Sized to fit the allowance once per reading of the line as written, and not once more.
+        let words: String = (0..30).map(|i| format!("w{i:02} ")).collect();
+        let in_substitution = format!("n=$(\n# it's the same list\nfor f in {words}; do echo $f{}; done\n)\n{DELETE}", " pad".repeat(20));
+        assert_eq!(hook_level(&in_substitution, false), Level::Deny);
+        let called = format!("f() {{\n# it's a loop\nfor x in 0 1 2 3 4 5 6 7 8 9 10 11; do echo $x{}; done\n}}\nf\nf\nf\n{DELETE}", " pad".repeat(25));
+        assert_eq!(hook_level(&called, false), Level::Deny);
+    }
+
+    #[test]
+    fn a_long_markdown_body_is_not_too_complex() {
+        for line in [
+            "- say \"it's {i}\" then `alpha{i}` and `beta{i}` # note",
+            "- a 6\" pipe # it's `alpha{i}` `beta{i}`",
+            "- `alpha{i}` is 6\" and `beta{i}` # done",
+        ] {
+            for lines in [86, 300] {
+                let body: Vec<String> = (0..lines).map(|i| line.replace("{i}", &i.to_string())).collect();
+                let command = format!("gh pr create --title t --body \"$(cat <<'EOF'\n{}\nEOF\n)\"", body.join("\n"));
+                let start = std::time::Instant::now();
+                assert_eq!(hook_level(&command, false), Level::Allow, "{lines} of {line}");
+                assert!(start.elapsed().as_secs_f64() < 2.0, "{lines} of {line}: took {:?}", start.elapsed());
+            }
+        }
+    }
+
+    #[test]
+    fn a_heredoc_in_a_substitution_in_quotes_hides_nothing_that_follows_it() {
+        for deny in [
+            "git commit -m \"$(cat <<'EOF'\nfix: say \"can't open\"\nEOF\n)\" && git push --force",
+            "git commit -m \"$(cat <<'EOF'\nfix: say \"can't open\" (again\nEOF\n)\"\nrm -rf /c/Windows",
+            "x=\"$( (ls) # don't\n)\"\nrm -rf /c/Windows",
+            "cat <<'END OF FILE'\nit's\nEND OF FILE\nrm -rf /c/Windows",
+            "cat <<\"END OF FILE\" > a\nit's\nEND OF FILE\nrm -rf /c/Windows",
+        ] {
+            assert_eq!(hook_level(deny, false), Level::Deny, "{deny:?}");
+        }
+    }
+
+    #[test]
+    fn a_commit_message_from_a_heredoc_is_not_warned() {
+        let message = |body: &str| format!("git commit -m \"$(cat <<'EOF'\n{body}\nEOF\n)\"");
+        for body in [
+            "fix: it's done",
+            "fix: say \"can't open\" and `run` (twice)\n\n## Why\n\nIt's $(not) run \"# here\" either.\n\n# Verification\n- don't",
+            "guard: it's refused\n\nrm -rf /c/Windows was allowed",
+            "guard: refuse it\n\nit's about `rm -rf /c/Windows` here\nrm -rf /c/Windows was allowed",
+        ] {
+            assert_eq!(hook_level(&message(body), false), Level::Allow, "{body:?}");
+        }
     }
 
     #[test]
