@@ -88,9 +88,13 @@ pub(super) fn cmd_cat(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
             Ok((text, _cut)) => {
                 if number {
                     // Each line keeps its own terminator: CRLF stays CRLF, a missing final newline stays missing.
+                    // A line a file left open runs on into the next one and is numbered once.
                     for line in text.split_inclusive('\n') {
-                        n += 1;
-                        let _ = write!(out, "{n:>6}\t{line}");
+                        if out.is_empty() || out.ends_with('\n') {
+                            n += 1;
+                            let _ = write!(out, "{n:>6}\t");
+                        }
+                        out.push_str(line);
                     }
                 } else if out.is_empty() {
                     out = text; // the common case: one file, no second copy
