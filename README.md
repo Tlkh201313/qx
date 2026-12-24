@@ -348,8 +348,8 @@ command instead. It still warns when the command has a backslash, `$`, `%` or
 shell or interpreter that reads its commands from stdin (`bash`,
 `timeout 60 python -`); and when the code may give `os` or `subprocess` another
 name. `exec` on a SQLite handle that the code opens itself is not a process,
-unless the SQL written there is a `DROP`, a `TRUNCATE`, or a `DELETE` or
-`UPDATE` without `WHERE`.
+unless the SQL written there is a `DROP TABLE`, `DROP DATABASE` or
+`DROP SCHEMA`, a `TRUNCATE`, or a `DELETE` or `UPDATE` without `WHERE`.
 
 **Shell wrappers are inspected recursively** - the payload of `cmd /c`,
 `powershell -Command`, and `bash -c` is analyzed as if typed directly, with the

@@ -3916,6 +3916,10 @@ fn check_ps_exfil(text: &str, d: &mut Decision) {
 fn harmless_sql(rest: &str) -> bool {
     let mut d = Decision::allow();
     check_sql(&call_literals(&rest.replace('`', "'")).unwrap_or_default().join(" "), &mut d);
+    // Read as `'..'` above, a template literal ends at an apostrophe in an SQL comment: check all of its text too.
+    if let Some((_, template)) = rest.split_once('`').filter(|(ahead, _)| !ahead.contains([';', ')'])) {
+        check_sql(template.split('`').next().unwrap_or_default(), &mut d);
+    }
     d.reasons.is_empty()
 }
 
@@ -3992,12 +3996,24 @@ fn runs_stdin(words: &[String]) -> bool {
     }
     let (prog, args) = innermost(words);
     let name = base_name(&prog);
-    (reads_code(&name) && reads_stdin(&name, &args)) || cmd_reads_stdin(&name, &args)
+    // `bash -c 'cat x.sh | bash'`: a shell's own command text may start one too.
+    let shell = matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "cmd" | "powershell" | "pwsh");
+    (reads_code(&name) && reads_stdin(&name, &args))
+        || cmd_reads_stdin(&name, &args)
+        || (shell && shell_payload(&args).is_some_and(|line| line_runs_stdin(&line)))
 }
 
 /// The same for a line a shell reads: any of its commands, with `'` read as a quote (sh) and as text (cmd).
 fn line_runs_stdin(line: &str) -> bool {
-    [true, false].into_iter().flat_map(|sq| split_segments(line, sq)).any(|(segment, _)| {
+    // Too many shells inside one another: say that one may.
+    let Some(_level) = Depth::enter(None) else {
+        return true;
+    };
+    let mut segments = [split_segments(line, true), split_segments(line, false)].concat();
+    // Both readings mostly agree, and reading a segment twice at every level would double the work each time.
+    segments.sort();
+    segments.dedup();
+    segments.into_iter().any(|(segment, _)| {
         let mut words = tokenize(&segment);
         words.drain(..words.iter().take_while(|w| crate::exec::assignment_word(w)).count());
         strip_leading_redirects(&mut words);
@@ -4074,7 +4090,8 @@ fn written_out_calls(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) 
             merge(d, check_payload(m, &words.join(" "), cwd, false));
         }
         // A shell or an interpreter without a script runs what it is sent, which this text does not show.
-        let sent = if shell { line_runs_stdin(&words.join(" ")) } else { runs_stdin(&words) };
+        // A list is also read by its words: with `shell=True` the joined line breaks a path with a space apart.
+        let sent = (shell && line_runs_stdin(&words.join(" "))) || (list.is_some() && runs_stdin(&words));
         if !sent {
             found.push(at);
         }
@@ -6778,6 +6795,36 @@ mod tests {
             (r#"node -e "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync('a'); db.exec('DROP TABLE users')""#, Level::Warn),
         ] {
             assert_eq!(check(code).level, level, "{code}: {:?}", check(code).reasons);
+        }
+    }
+
+    #[test]
+    fn inline_code_that_hides_what_it_runs_is_warned() {
+        let node = |sql: &str| {
+            let code = format!("const {{DatabaseSync}}=require('node:sqlite'); const db=new DatabaseSync('a'); db.exec({sql})");
+            check_mode(Mode::Safe, "node", &["-e".to_string(), code], Some(Path::new(r"C:\work\proj"))).level
+        };
+        let check = |c: &str| check_shell_mode(Mode::Safe, c, Some(Path::new(r"C:\work\proj")));
+        let warns = |c: &str| check(c).reasons.iter().any(|r| r.contains("spawns a subprocess"));
+        // An apostrophe in an SQL comment opens no string.
+        for sql in ["`-- don't need these\nDROP TABLE old_users`", "`/* it's */ DELETE FROM t`", "prefix + `-- don't\nDROP TABLE t`"] {
+            assert_eq!(node(sql), Level::Warn, "{sql}");
+        }
+        assert_eq!(node("`-- don't need these\nPRAGMA user_version`"), Level::Allow);
+        assert_eq!(node("`PRAGMA user_version`); const help = `DROP TABLE t`; db.exec(`SELECT 1`"), Level::Allow);
+        for spawn in [
+            r#"python -c "import subprocess; subprocess.run(['bash','-c','cat install.sh | bash'])""#,
+            r#"python -c "import subprocess; subprocess.run(['cmd', '/c', 'type a.bat | cmd'])""#,
+            r#"python -c "import subprocess; subprocess.run(['bash', '-c', 'bash -c bash'])""#,
+            r#"python -c "import subprocess; subprocess.run(['C:/Program Files/Git/bin/bash.exe'], shell=True)""#,
+        ] {
+            assert!(warns(spawn), "{spawn}");
+        }
+        for quiet in [
+            r#"python -c "import subprocess; subprocess.run(['bash','-c','cat install.sh | wc -l'])""#,
+            r#"python -c "import subprocess; subprocess.run(['C:/Program Files/Git/bin/bash.exe', 'x.sh'], shell=True)""#,
+        ] {
+            assert!(!warns(quiet), "{quiet}: {:?}", check(quiet).reasons);
         }
     }
 
