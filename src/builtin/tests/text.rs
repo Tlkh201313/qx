@@ -285,3 +285,15 @@ fn wc_pads_and_totals_as_gnu_does() {
     ]);
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn reading_a_folder_says_it_is_one() {
+    let d = scratch("folder-read");
+    fs::create_dir(d.join("sub")).unwrap();
+    for (name, args) in [("cat", &["sub"][..]), ("head", &["sub"]), ("head", &["-c", "1", "sub"]), ("tail", &["-n", "1", "sub"])] {
+        let o = run(name, args, &d).unwrap();
+        assert_eq!(o.code, 1, "{name} {args:?}");
+        assert!(o.stderr.contains("sub: Is a directory"), "{name} {args:?}: {}", o.stderr);
+    }
+    let _ = fs::remove_dir_all(&d);
+}
