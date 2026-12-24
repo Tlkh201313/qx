@@ -283,9 +283,11 @@ fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
     if unsafe { ReplaceFileW(new.as_ptr(), old.as_ptr(), std::ptr::null(), flags, null, null) } != 0 {
         return Ok(());
     }
+    let first = std::io::Error::last_os_error();
     // Every failure leaves the replacement under its own name, and the target either as it was or
-    // gone; the move puts the new content in place either way.
-    move_file(&old, &new, MOVEFILE_REPLACE_EXISTING)
+    // gone; the move puts the new content in place either way. On a file another program holds it
+    // says "access denied", where the first error says "in use".
+    move_file(&old, &new, MOVEFILE_REPLACE_EXISTING).map_err(|e| if first.raw_os_error() == Some(32) { first } else { e })
 }
 
 /// The folder a mutation lands in, held open from its last check until the new file is in place.
@@ -462,13 +464,7 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
         // `read` showed lossy, LF-only text: writing it back must not re-encode or flatten the file.
         match carry_over_encoding(&bytes, content) {
             Ok(text) => written = text,
-            Err(()) => {
-                return Err(FsError::new(
-                    "FS_ENCODING",
-                    format!("\"{raw}\" is not plain UTF-8 text (UTF-16, a legacy code page or NUL bytes); qx write would corrupt it"),
-                )
-                .fb("write"));
-            }
+            Err(()) => return Err(encoding_refused(raw, &bytes, "write")),
         }
         // The same bytes need no replacing: a rewrite would only wake file watchers and move the clock.
         if written.as_bytes() != bytes {
@@ -601,6 +597,9 @@ fn apply_edit(text: &str, path: &Path, raw: &str, e: &Value, label: &str) -> Res
     }
     let replace_all = bool_arg(e, "replace_all", false);
     let (old, new) = match_line_endings(text, old, new);
+    if old == new {
+        return Err(FsError::arg(format!("{label}old_string and new_string differ only in line endings, and qx keeps those of the file")));
+    }
     // One pass finds the matches and builds the result; a second hit without `replace_all` is an
     // error, so the scan stops there and the total is counted only for the message.
     let mut updated = String::with_capacity(text.len() + new.len().saturating_sub(old.len()));
@@ -852,11 +851,7 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
     // Strict: a lossy decode would rewrite UTF-16/Latin-1 files as UTF-8 and drop NULs on save.
     // The UTF-16 BOMs are never valid UTF-8, so this one check covers them too.
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Err(FsError::new(
-            "FS_ENCODING",
-            format!("\"{raw}\" is not valid UTF-8 (UTF-16 or a legacy code page); qx edit would corrupt it"),
-        )
-        .fb("edit"));
+        return Err(encoding_refused(raw, &bytes, "edit"));
     };
     // `steps` is the lines each edit of a batch changed, added up: exact for edits in different places,
     // too high when a later edit rewrites lines an earlier one touched. The whole-file figure below is
@@ -941,6 +936,16 @@ fn match_line_endings(text: &str, old: &str, new: &str) -> (String, String) {
     (old, new)
 }
 
+/// `op` would save `raw` as UTF-8 and lose text. The native tools of Claude Code keep UTF-16 and refuse the rest.
+fn encoding_refused(raw: &str, bytes: &[u8], op: &'static str) -> FsError {
+    let (what, fallback) = if is_utf16(bytes) {
+        ("is UTF-16", op)
+    } else {
+        ("is not plain UTF-8 text (a legacy code page or NUL bytes); change it with a script that keeps its encoding", NO_FALLBACK)
+    };
+    FsError::new("FS_ENCODING", format!("qx {op} would corrupt \"{raw}\": it {what}")).fb(fallback)
+}
+
 /// What `write` must keep of the file it replaces: the model read LF-only text without the BOM.
 fn carry_over_encoding<'a>(before: &[u8], content: &'a str) -> Result<std::borrow::Cow<'a, str>, ()> {
     use std::borrow::Cow;
@@ -1019,6 +1024,39 @@ mod tests {
             });
             assert_eq!(fs::read_to_string(&f).unwrap(), after, "{}", r.text);
             assert!(r.is_error, "{}", r.text);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_another_program_holds_is_reported_as_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp("in-use");
+        let (new, f) = (dir.join("new"), dir.join("a.txt"));
+        fs::write(&new, "new").unwrap();
+        fs::write(&f, "old").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(3).open(&f).unwrap();
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        assert_eq!(replace_file(&new, &f).unwrap_err().raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        drop(held);
+        replace_file(&new, &f).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_of_line_endings_alone_is_refused_not_called_done() {
+        let dir = tmp("edit-endings");
+        for (before, old, new) in [("a\r\nb\r\n", "\r\n", "\n"), ("a\nb\n", "\n", "\r\n")] {
+            fs::write(dir.join("a.sh"), before).unwrap();
+            for args in [
+                json!({"path": "a.sh", "old_string": old, "new_string": new, "replace_all": true}),
+                json!({"path": "a.sh", "edits": [{"old_string": "a", "new_string": "A"}, {"old_string": old, "new_string": new, "replace_all": true}]}),
+            ] {
+                let r = invoke(&dir, "edit", args);
+                assert!(r.is_error && r.text.contains("line endings"), "{}", r.text);
+                assert_eq!(fs::read_to_string(dir.join("a.sh")).unwrap(), before);
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1164,13 +1202,14 @@ mod tests {
         let dir = tmp("edit-encoding");
         let latin1: &[u8] = b"caf\xe9 line1\nline2\n";
         let utf16: &[u8] = b"\xff\xfeh\0i\0\n\0x\0\n\0";
-        for (name, bytes) in [("l1.txt", latin1), ("u16.txt", utf16)] {
+        for (name, bytes, fallback) in [("l1.txt", latin1, "none"), ("u16.txt", utf16, "edit")] {
             fs::write(dir.join(name), bytes).unwrap();
             let r = invoke(&dir, "read", json!({"path":name}));
             assert!(!r.is_error, "{}", r.text);
             let r = invoke(&dir, "edit", json!({"path":name,"old_string":"line2","new_string":"x"}));
             assert!(r.is_error, "{}", r.text);
             assert_eq!(r.structured["code"], "FS_ENCODING", "{name}: {}", r.text);
+            assert_eq!(r.structured["fallback"], fallback, "{name}: {}", r.text);
             assert_eq!(fs::read(dir.join(name)).unwrap(), bytes, "{name} must stay byte-identical");
         }
         fs::write(dir.join("n.txt"), b"a\0b\nline2\n").unwrap();
@@ -1267,12 +1306,13 @@ mod tests {
         // `read` refuses a NUL in the first 8 KiB only; past it, text made from what read showed
         // would drop the NUL.
         let nul = [b"x\n".repeat(5000), b"a\0b\n".to_vec()].concat();
-        for (name, bytes) in [("l1.txt", latin1), ("u16.txt", utf16), ("zeros.txt", &nul[..])] {
+        for (name, bytes, fallback) in [("l1.txt", latin1, "none"), ("u16.txt", utf16, "write"), ("zeros.txt", &nul[..], "none")] {
             fs::write(dir.join(name), bytes).unwrap();
             assert!(!invoke(&dir, "read", json!({"path":name})).is_error);
             let r = invoke(&dir, "write", json!({"path":name,"content":"replacement\n"}));
             assert!(r.is_error, "{name}: {}", r.text);
             assert_eq!(r.structured["code"], "FS_ENCODING", "{name}: {}", r.text);
+            assert_eq!(r.structured["fallback"], fallback, "{name}: {}", r.text);
             assert_eq!(fs::read(dir.join(name)).unwrap(), bytes, "{name} was rewritten");
         }
         // The model never saw the CRs or the BOM; the file must not lose them.
