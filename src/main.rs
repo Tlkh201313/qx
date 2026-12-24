@@ -29,6 +29,7 @@ mod runmem;
 mod setup;
 mod shell_plan;
 mod stats;
+mod verify;
 #[cfg_attr(test, allow(dead_code))] // `mcp::serve` starts it outside tests only
 mod warmup;
 
@@ -1250,7 +1251,7 @@ fn verify_cmd(rest: &[String]) -> i32 {
         eprintln!("qx verify: not a directory: {}", target.display());
         return 2;
     }
-    let plan = fsops::detect_verify_plan(&target, fast);
+    let plan = verify::detect_verify_plan(&target, fast);
     if plan.steps.is_empty() {
         eprintln!("qx verify: no supported project manifests found in {}", target.display());
         return 2;
