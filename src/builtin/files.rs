@@ -361,7 +361,8 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     if paths.len() < 2 {
         return None;
     }
-    let dst = path_of(cwd, paths[paths.len() - 1]);
+    let last = paths[paths.len() - 1];
+    let dst = path_of(cwd, last);
     let srcs = &paths[..paths.len() - 1];
     if srcs.len() > 1 && !dst.is_dir() {
         return Some(fail("mv: target must be a directory for multiple sources".into()));
@@ -375,6 +376,15 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
         } else {
             dst.clone()
         };
+        // A trailing slash asks for a folder; Windows would rename a file onto the bare name.
+        if last.ends_with(['/', '\\']) && !dst.is_dir() && !src.is_dir() {
+            err.push_str(&format!("mv: {} -> {}: not a directory\n", src.display(), target.display()));
+            continue;
+        }
+        if src.is_dir() && target.is_file() {
+            err.push_str(&format!("mv: cannot overwrite non-directory '{}' with directory '{}'\n", target.display(), src.display()));
+            continue;
+        }
         if into_self(&src, &target, true) {
             err.push_str(&format!(
                 "mv: {} -> {}: cannot move a directory into itself\n",
