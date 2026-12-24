@@ -152,7 +152,7 @@ A pull request is ready when:
 | `src/exec.rs`, `src/resolve.rs` | Starting programs: shell choice, finding the real binary |
 | `src/builtin/` | Commands that run inside qx without a new process (`ls`, `cat`, `grep`, ...), a file per subject |
 | `src/guard/`, `src/redact.rs` | The safety gate (a file of rules per subject) and secret redaction |
-| `src/compact.rs`, `src/digest.rs` | Cutting long output down without losing errors |
+| `src/compact.rs`, `src/digest/` | Cutting long output down without losing errors (in `digest/`, a file per kind of output) |
 | `src/fsops/` | The `fs` operations: read, search, edit, outline, orient |
 | `src/hook.rs` | The Claude Code hook |
 | `src/setup/` | `qx setup`: editors for each agent's config file |
