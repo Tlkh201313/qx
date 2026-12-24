@@ -717,6 +717,8 @@ fn apply_symbol_edit(
         )
         .fb("edit"));
     };
+    // `read` finds the symbol in the text after the BOM, and the first line of a definition is not the BOM's.
+    let (bom, text) = text.split_at(text.len() - text.trim_start_matches('\u{feff}').len());
     let (matches, hints) = resolve_symbol_spans(lang, text, sym_query);
     if matches.is_empty() {
         let hint = if hints.is_empty() {
@@ -766,7 +768,7 @@ fn apply_symbol_edit(
         )));
     }
     let cap = MAX_WRITE_BYTES.max(text.len().saturating_mul(2));
-    let next_len = text.len() - (byte_end - byte_start) + new_norm.len();
+    let next_len = bom.len() + text.len() - (byte_end - byte_start) + new_norm.len();
     if next_len > cap {
         return Err(FsError::new(
             "FS_TOO_LARGE",
@@ -775,6 +777,7 @@ fn apply_symbol_edit(
         .fb("edit"));
     }
     let mut updated = String::with_capacity(next_len);
+    updated.push_str(bom);
     updated.push_str(&text[..byte_start]);
     updated.push_str(&new_norm);
     updated.push_str(&text[byte_end..]);
@@ -1308,6 +1311,21 @@ mod tests {
         let r = invoke(&dir, "edit", json!({"path":"c.txt","old_string":"p\nq","new_string":"p\nr"}));
         assert!(!r.is_error, "{}", r.text);
         assert_eq!(fs::read(dir.join("c.txt")).unwrap(), b"p\r\nr\r\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_definition_after_a_bom_is_found_and_the_bom_stays() {
+        let dir = tmp("edit-bom");
+        for (name, symbol, before, new, after) in [
+            ("a.py", "one", "def one():\n    return 1\n\ndef two():\n    return 2\n", "def one():\n    return 11", "def one():\n    return 11\n\ndef two():\n    return 2\n"),
+            ("a.ps1", "Get-One", "function Get-One {\r\n  1\r\n}\r\n", "function Get-One {\n  11\n}", "function Get-One {\r\n  11\r\n}\r\n"),
+        ] {
+            fs::write(dir.join(name), format!("\u{feff}{before}")).unwrap();
+            let r = invoke(&dir, "edit", json!({"path": name, "symbol": symbol, "new_string": new}));
+            assert!(!r.is_error, "{}", r.text);
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), format!("\u{feff}{after}"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
