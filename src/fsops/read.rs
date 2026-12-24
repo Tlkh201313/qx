@@ -91,7 +91,7 @@ pub(super) fn check_result_mem(op: &str, root: &Root, args: &Value, reply: &mut 
         }
     }
     // A reply longer than the room left is cut on its way out: the client never gets all of it.
-    if len > ROOM.get() {
+    if len > root.room {
         RESULTS.forget(&key);
         return;
     }
@@ -114,26 +114,6 @@ pub(super) fn read_memory_on() -> bool {
 /// Cursor keep one server for every chat of a window, which is the same problem.
 fn text_stubs_on() -> bool {
     read_memory_on() && crate::client::current().spec().shared == crate::client::Shared::No
-}
-
-thread_local! {
-    /// Bytes of text the next read may return; a batch lowers it to what is left of its reply.
-    static ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(DEFAULT_READ_BYTES) };
-}
-
-/// Holds reads to `bytes` while it lives, so the lines a read says it sent are the lines that arrive.
-pub(super) struct ReadRoom(usize);
-
-impl ReadRoom {
-    pub(super) fn set(bytes: usize) -> Self {
-        Self(ROOM.replace(bytes.min(DEFAULT_READ_BYTES)))
-    }
-}
-
-impl Drop for ReadRoom {
-    fn drop(&mut self) {
-        ROOM.set(self.0);
-    }
 }
 
 /// True when sorted `(a, b, width)` ranges with `width >= need_width` cover every line in `lo..=hi`.
@@ -350,6 +330,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     }
     if let Some(sym_query) = opt_str(args, "symbol").map(str::trim).filter(|s| !s.is_empty()) {
         return read_symbol(
+            root.room,
             &path,
             raw,
             &display,
@@ -392,7 +373,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
         offset,
         limit,
         max_line_chars,
-        ROOM.get(),
+        root.room,
     );
     remember(&path, version);
     if out.lines > 0 {
@@ -415,6 +396,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
 
 #[allow(clippy::too_many_arguments)]
 fn read_symbol(
+    room: usize,
     path: &Path,
     raw: &str,
     display: &str,
@@ -481,7 +463,7 @@ fn read_symbol(
                 ..Reply::default()
             });
         }
-        let out = render_read(display, text, lo, span_limit, max_line_chars, ROOM.get());
+        let out = render_read(display, text, lo, span_limit, max_line_chars, room);
         remember(path, version);
         if out.lines > 0 {
             note_served(path, version, lo, out.end_line, max_line_chars);

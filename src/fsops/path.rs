@@ -47,11 +47,21 @@ fn canonical_cwd(p: &Path) -> Result<PathBuf, FsError> {
     Ok(cwd)
 }
 
+/// What one op works with: its folder, and the limits a batch narrows.
 pub(super) struct Root {
     pub(super) cwd: PathBuf,
+    /// Bytes of text a read may return; a batch lowers it to what is left of its reply.
+    pub(super) room: usize,
+    /// The batch already holds as many images as it may.
+    pub(super) images_full: bool,
 }
 
 impl Root {
+    /// `cwd` with the limits of a call of its own.
+    pub(super) fn at(cwd: PathBuf) -> Self {
+        Self { cwd, room: DEFAULT_READ_BYTES, images_full: false }
+    }
+
     pub(super) fn new(args: &Value) -> Result<Self, FsError> {
         // Without `cwd`: see `default_cwd`. Every fs call would otherwise fail on a field the
         // model has no reason to know.
@@ -83,7 +93,7 @@ impl Root {
         if matches!(args.get("cwd"), Some(Value::String(_))) {
             note_cwd(&p);
         }
-        Ok(Self { cwd })
+        Ok(Self::at(cwd))
     }
 
     fn candidate(&self, raw: &str) -> PathBuf {
@@ -483,7 +493,7 @@ mod tests {
         assert!(r.is_error && r.structured["code"] == "FS_PROTECTED", "{}", r.text);
         assert_eq!(fs::read_to_string(dir.join(".ssh/known")).unwrap(), "old\n");
         // The protected-path rules themselves, without touching a real system folder.
-        let root = Root { cwd: dir.clone() };
+        let root = Root::at(dir.clone());
         let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
         let e = root.check_mutable(&Path::new(&sys).join("System32").join("x.dll")).unwrap_err();
         assert_eq!(e.code, "FS_PROTECTED");

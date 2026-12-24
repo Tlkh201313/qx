@@ -424,7 +424,7 @@ pub fn call(args: &Value) -> Reply {
     let mut reply = match batch_items(args, &op) {
         Some(Ok(items)) => run_batch(&items),
         Some(Err(e)) => e.reply("batch"),
-        None => match dispatch(&op, args) {
+        None => match dispatch(&op, args, DEFAULT_READ_BYTES, false) {
             Ok(r) => r,
             Err(e) => e.reply(&op),
         },
@@ -622,15 +622,13 @@ fn run_batch(items: &[Value]) -> Reply {
             continue;
         }
         text.push_str(&format!("== {}/{} {} {} ==\n", i + 1, n, op, what));
-        let _img_guard = image::BatchImageCapGuard::set(images.len() >= MAX_BATCH_IMAGES);
         // The tail keeps space for the headers and notes, and for the names of every op this one may push out.
         let rest: usize = (i + 1..n).map(|j| label(j).len() + 2).sum();
-        let _room = read::ReadRoom::set(CLIENT_REPLY_BYTES.saturating_sub(text.len() + 1_000 + rest));
-        let r = match dispatch(op, item) {
+        let room = CLIENT_REPLY_BYTES.saturating_sub(text.len() + 1_000 + rest);
+        let r = match dispatch(op, item, room, images.len() >= MAX_BATCH_IMAGES) {
             Ok(r) => r,
             Err(e) => e.reply(op),
         };
-        drop(_img_guard);
         raw += if r.raw > 0 { r.raw } else { r.text.len() };
         billed += if r.billed > 0 { r.billed } else { r.text.len() };
         any_billed |= r.billed > 0;
@@ -674,7 +672,8 @@ fn run_batch(items: &[Value]) -> Reply {
     }
 }
 
-fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
+/// `room` and `images_full` are what a batch has left for this op; see `Root`.
+fn dispatch(op: &str, args: &Value, room: usize, images_full: bool) -> Result<Reply, FsError> {
     // The last cwd of "some" session is a fine place to read from, never to create or change files in.
     if matches!(op, "write" | "edit")
         && matches!(args.get("cwd"), None | Some(Value::Null))
@@ -682,7 +681,9 @@ fn dispatch(op: &str, args: &Value) -> Result<Reply, FsError> {
     {
         return Err(FsError::arg("write and edit with a relative path need `cwd` (or an absolute path)"));
     }
-    let root = Root::new(args)?;
+    let mut root = Root::new(args)?;
+    root.room = room.min(DEFAULT_READ_BYTES);
+    root.images_full = images_full;
     let mut reply = match op {
         "read" => read(&root, args),
         "image" => image::view(&root, args),
@@ -716,7 +717,7 @@ pub fn cli(op: &str, cwd: Option<&Path>, mut args: Value, as_json: bool) -> Resu
         None => std::env::current_dir().map_err(|e| format!("cannot resolve cwd: {e}"))?,
     };
     args["cwd"] = json!(base);
-    let mut reply = dispatch(op, &args).map_err(|e| e.text())?;
+    let mut reply = dispatch(op, &args, DEFAULT_READ_BYTES, false).map_err(|e| e.text())?;
     let counted = |out: String| (if reply.raw > 0 { reply.raw } else { out.len() }, out);
     if !as_json {
         return Ok(counted(reply.text));

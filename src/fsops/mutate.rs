@@ -1000,7 +1000,7 @@ mod tests {
     fn creating_a_file_moves_the_whole_temp_in_and_never_replaces() {
         let dir = tmp("noreplace");
         let f = dir.join("new.txt");
-        let root = Root { cwd: fs::canonicalize(&dir).unwrap() };
+        let root = Root::at(fs::canonicalize(&dir).unwrap());
         create_noreplace(&root, &f, b"first\n").unwrap();
         assert_eq!(fs::read(&f).unwrap(), b"first\n");
         let e = create_noreplace(&root, &f, b"second\n").expect_err("an existing file is never replaced");
@@ -1017,7 +1017,7 @@ mod tests {
         let outside = tmp("junction-race-out");
         fs::create_dir(dir.join("sub")).unwrap();
         fs::write(dir.join("sub").join("a.txt"), "old\n").unwrap();
-        let root = Root { cwd: fs::canonicalize(&dir).unwrap() };
+        let root = Root::at(fs::canonicalize(&dir).unwrap());
         let (new, existed) = root.resolve_for_write("sub/new.txt").unwrap();
         assert!(!existed);
         let (old, existed) = root.resolve_for_write("sub/a.txt").unwrap();
