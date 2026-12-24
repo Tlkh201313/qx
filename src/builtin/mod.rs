@@ -33,7 +33,7 @@ pub(crate) use ls::format_time;
 pub use text::head_line_limit;
 
 /// A `NAME=value` prefix on the command line (`QX_LS_FULL=1 ls`) reaches built-ins like it reaches a child.
-fn env_of(envs: &[(String, String)], key: &str) -> Option<String> {
+pub(crate) fn env_of(envs: &[(String, String)], key: &str) -> Option<String> {
     let mine = envs.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key));
     mine.map(|(_, v)| v.clone()).or_else(|| std::env::var(key).ok())
 }
