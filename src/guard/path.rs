@@ -316,8 +316,9 @@ pub(super) fn expand_dollar_env(s: &str) -> String {
         let end = body.find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).unwrap_or(body.len());
         let name = &body[..end];
         let closed = !braced || body[end..].starts_with('}');
-        // `$PWD` is the shell's own, not qx's.
-        let ok = closed && name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_') && !matches!(name, "PWD" | "OLDPWD");
+        // `$PWD` is the shell's own, not qx's. `$_` is the item of a PowerShell pipeline; Git Bash leaves a `_` in the
+        // environment of whatever it starts.
+        let ok = closed && name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_') && !matches!(name, "PWD" | "OLDPWD" | "_");
         match std::env::var(name).ok().filter(|_| ok) {
             Some(val) => {
                 out.replace_range(pos..pos + 1 + usize::from(braced) * 2 + end, &val);

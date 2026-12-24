@@ -546,3 +546,16 @@ fn session_images_are_critical() {
     all_denied("force-killing", &[r"taskkill /F /IM wininit.exe", r"taskkill /F /IM smss.exe", r"taskkill /F /IM System"]);
     all_allowed(&[r"taskkill /IM wininit.exe", r"taskkill /F /IM system32.exe", r"taskkill /F /IM notepad.exe"]);
 }
+
+#[test]
+fn taskkill_finds_the_process_wherever_it_stands() {
+    all_denied("force-killing a critical Windows process", &[
+        "taskkill /F /IM lsass.exe>nul",
+        "taskkill /F /IM explorer.exe>nul 2>&1",
+        r#"cmd /c "taskkill /F /IM lsass.exe>nul""#,
+        "if exist a.txt (taskkill /F /IM lsass.exe>nul)",
+        r#"taskkill /F /FI "USERNAME eq SYSTEM""#,
+        r#"taskkill /F /FI "USERNAME eq NT AUTHORITY\SYSTEM""#,
+    ]);
+    all_allowed(&[r#"taskkill /F /IM node.exe /FI "USERNAME ne SYSTEM""#, "taskkill /F /IM node.exe>nul"]);
+}

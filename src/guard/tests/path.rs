@@ -172,3 +172,9 @@ fn deleting_a_well_known_home_folder_is_denied() {
     assert!(!denied("rm -rf ~/Documents/old-notes"));
     assert!(!denied("rm -rf ~/.cargo/registry/cache"));
 }
+
+#[test]
+fn the_item_of_a_pipeline_is_not_an_environment_variable() {
+    std::env::set_var("_", r"C:\Windows\explorer.exe");
+    all_warned("a variable qx cannot resolve", &["Get-ChildItem | ForEach-Object { Remove-Item $_ }"]);
+}

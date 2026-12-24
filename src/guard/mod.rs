@@ -113,10 +113,6 @@ pub fn check(program: &str, args: &[String], cwd: Option<&Path>) -> Decision {
 
 /// `shell` is the caller's shell choice (`auto`, `cmd`, `bash`, `powershell`, or a name models use).
 pub fn check_shell(command: &str, shell: &str, cwd: Option<&Path>) -> Decision {
-    // Only `,`, `'` and `&>` read differently across PowerShell / Bash / cmd, so other lines skip picking the shell.
-    if !command.contains(',') && !command.contains('\'') && !command.contains("&>") {
-        return check_payload_kind(mode(), command, cwd, false, true);
-    }
     let chosen = crate::exec::shell_for(crate::exec::peel_env(command).1, shell);
     let (ps, try_cmd_sq) = match chosen {
         "powershell" => (true, false),
@@ -352,6 +348,10 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         if !spend() {
             merge(&mut d, too_deep());
             return finalize(m, d);
+        }
+        // Under PowerShell it is Start-Process.
+        if POWERSHELL.with(std::cell::Cell::get) {
+            merge(&mut d, check_mode(m, "start-process", args, cwd));
         }
         // Switches may come before and after the title: `start "x" /b cmd ..`.
         let skip = |mut i: usize| {

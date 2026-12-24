@@ -204,7 +204,10 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
         if !piped {
             (net, secret, download) = (false, false, false);
         }
-        let (prog, args) = innermost(words);
+        // `cmd /q >nul` reads its commands from the pipe too, and in `copy x.bat C:\Windows >nul` the last word is not
+        // the destination.
+        let plain = Some(without_redirects(words)).filter(|plain| !plain.is_empty() && plain.len() < words.len());
+        let (prog, args) = innermost(plain.as_ref().unwrap_or(words));
         let name = base_name(&prog);
         // `echo "rm -rf C:\" | sh`, `'Remove-Item ..' | powershell`: the text fed to a shell is a command line.
         if *piped && i > 0 && is_shell(&name) && reads_stdin(&name, &args) {
@@ -234,11 +237,14 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
             d.deny("command can upload credentials to the network");
         }
         merge(&mut d, check_mode(m, &words[0], &words[1..], here.as_deref()));
+        if let Some(plain) = &plain {
+            merge(&mut d, check_mode(m, &plain[0], &plain[1..], here.as_deref()));
+        }
         if lost && empties_cwd(&name, &args) {
             d.deny("deleting everything after a cd to a directory qx cannot resolve; pass an explicit path");
         }
         // Later segments run where `cd C:\` left the shell, so `cd C:\ ; rm -rf *` is judged at C:\.
-        match cd_target(words, here.as_deref()) {
+        match cd_target(plain.as_ref().unwrap_or(words), here.as_deref()) {
             Some(Some(dir)) => (here, lost) = (Some(dir), false),
             Some(None) => lost = true, // `cd $D`, `cd $(..)`: the shell moved somewhere unknown
             None => {}
@@ -259,17 +265,38 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
     d
 }
 
-/// Leading redirections (`>nul`, `2>nul`, `< in`, `>> log`) are not the command: `>nul rd /s /q C:\x`
-/// runs `rd`. A bare operator takes the next word as its target; `>nul` and `2>&1` carry theirs.
-pub(super) fn strip_leading_redirects(w: &mut Vec<String>) {
-    while let Some(first) = w.first() {
-        let op = first.trim_start_matches(|c: char| c.is_ascii_digit());
-        if !(op.starts_with('>') || op.starts_with('<')) {
-            return;
-        }
-        let bare = op.chars().all(|c| c == '>' || c == '<');
-        w.drain(..if bare { 2 } else { 1 }.min(w.len()));
+/// How many words a redirect that starts at `word` takes: a bare operator has its target in the next word, `>nul` and
+/// `2>&1` carry theirs. 0 for any other word.
+pub(super) fn redirect_len(word: &str) -> usize {
+    let op = word.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '&' | '*'));
+    match op.trim_start_matches(['>', '<']) {
+        target if target.len() == op.len() => 0,
+        "" => 2,
+        _ => 1,
     }
+}
+
+/// Leading redirections (`>nul`, `2>nul`, `< in`, `>> log`) are not the command: `>nul rd /s /q C:\x`
+/// runs `rd`.
+pub(super) fn strip_leading_redirects(w: &mut Vec<String>) {
+    while let Some(n) = w.first().map(|first| redirect_len(first)).filter(|n| *n > 0) {
+        w.drain(..n.min(w.len()));
+    }
+}
+
+/// A command without its redirections, wherever they stand.
+fn without_redirects(words: &[String]) -> Vec<String> {
+    let mut words = words.iter();
+    std::iter::from_fn(|| {
+        loop {
+            let word = words.next()?;
+            match redirect_len(word) {
+                0 => return Some(word.clone()),
+                n => words.by_ref().take(n - 1).for_each(drop),
+            }
+        }
+    })
+    .collect()
 }
 
 /// cmd's echo-off `@` and a grouping `(` glued to the command word.
@@ -349,25 +376,7 @@ fn cd_target(words: &[String], here: Option<&Path>) -> Option<Option<PathBuf>> {
     if words[1..].iter().any(|a| a == "-") {
         return Some(None); // `cd -` returns to a directory qx never saw
     }
-    // Skip flags and redirections (`cd 2>/dev/null C:\`) so a redirect cannot hide the target dir.
-    let mut arg: Option<&str> = None;
-    let mut i = 1usize;
-    while i < words.len() {
-        let a = words[i].as_str();
-        let op = a.trim_start_matches(|c: char| c.is_ascii_digit());
-        if op.starts_with('>') || op.starts_with('<') {
-            let bare = op.chars().all(|c| c == '>' || c == '<');
-            i += if bare { 2 } else { 1 };
-            continue;
-        }
-        if a.starts_with('-') || a.eq_ignore_ascii_case("/d") {
-            i += 1;
-            continue;
-        }
-        arg = Some(a);
-        break;
-    }
-    let Some(arg) = arg else {
+    let Some(arg) = words[1..].iter().find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d")) else {
         // A bare `cd` goes home in a POSIX shell; PowerShell 5.1 stays put, so read it as home to be safe.
         return matches!(name.as_str(), "cd" | "chdir").then(|| Some(absolutize("~", here)));
     };

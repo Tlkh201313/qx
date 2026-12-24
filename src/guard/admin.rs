@@ -1,6 +1,6 @@
 //! Windows administration: disks, boot, accounts, services, Defender, the firewall, tasks and processes.
 
-use super::ps::ps_values;
+use super::ps::{ps_items, ps_values};
 use super::{Call, Decision, Level, op, op_word, says};
 
 /// Programs that change something when one of these words, bare or as a switch, is among their arguments: how bad
@@ -83,7 +83,7 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             const PROTECTIONS: &[&str] = &["disablerealtimemonitoring", "disableioavprotection", "disablebehaviormonitoring"];
             // `$false` and `0` leave protection on. Any other value, or none, is treated as turning it off.
             let keeps = |v: &str| matches!(v.trim_matches(['"', '\'', '$']).to_ascii_lowercase().as_str(), "false" | "0");
-            if ps_values(args, PROTECTIONS).any(|(name, value)| !name.is_empty() && !keeps(value)) {
+            if ps_values(args, PROTECTIONS).any(|(name, value)| !name.is_empty() && !keeps(&value)) {
                 d.deny("disabling Windows Defender protection");
             } else {
                 d.warn("changing Defender preferences");
@@ -173,8 +173,8 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             }
         }
         "stop-process" | "spps" => {
-            let mut values = ps_values(args, &["name", "processname", "id", "processid"]).flat_map(|(_, value)| value.split(','));
-            let critical = |v: &str| {
+            let mut values = ps_values(args, &["name", "processname", "id", "processid"]).flat_map(|(_, value)| ps_items(value));
+            let critical = |v: String| {
                 let v = v.trim_matches('"').to_ascii_lowercase();
                 // System, Idle and the kernel's own pids: stopping them takes the machine down.
                 CRITICAL.contains(&v.trim_end_matches(".exe")) || v.parse::<u32>().is_ok_and(|pid| pid <= 4)
@@ -184,9 +184,9 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             }
         }
         "taskkill" if says(args, &["f"]) => {
-            // The name may stand inside a filter: `/FI "IMAGENAME eq svchost.exe"`.
-            let line = args.join(" ").to_ascii_lowercase();
-            let mut words = line.split(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '"'));
+            // The name may stand inside a filter: `/FI "IMAGENAME eq svchost.exe"`. `USERNAME ne SYSTEM` spares it.
+            let line = args.join(" ").to_ascii_lowercase().replace(" ne system", "");
+            let mut words = line.split(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '"' | '\\' | '>'));
             if words.any(|w| w == "system" || w.strip_suffix(".exe").is_some_and(|name| CRITICAL.contains(&name))) {
                 d.deny("force-killing a critical Windows process");
             }

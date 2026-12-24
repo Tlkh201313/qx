@@ -323,8 +323,9 @@ pub(super) const QUOTED_DASH: char = '\u{E001}';
 /// Stands for a `\"`, so that it splits no word; the words themselves get their `"` back.
 pub(super) const ESCAPED_QUOTE: &str = "\u{E002}";
 
-/// Words of a command; `sq` says whether `'` quotes (it does not in cmd.exe). With `marks`, a quoted
-/// leading `-` becomes `QUOTED_DASH`, and with `literal` each single-quoted `$` becomes `LITERAL_DOLLAR`.
+/// Words of a command; `sq` says whether `'` quotes (it does not in cmd.exe). With `marks`, a redirect starts a word
+/// of its own (`x>nul`), a quoted leading `-` becomes `QUOTED_DASH`, and with `literal` each single-quoted `$`
+/// becomes `LITERAL_DOLLAR`.
 pub(super) fn tokenize_with(s: &str, sq: bool, marks: bool, literal: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -358,6 +359,15 @@ pub(super) fn tokenize_with(s: &str, sq: bool, marks: bool, literal: bool) -> Ve
                         out.push(std::mem::take(&mut cur));
                     }
                     saw_quote = false;
+                }
+                // `2>x`, `(2>x`, `&>x` and `>>x` are whole; the `&` of `x&>y` belongs to the redirect.
+                '>' | '<' if marks && !cur.trim_start_matches(['(', '@', '{']).bytes().all(|b| b.is_ascii_digit()) && !cur.ends_with(['>', '<']) => {
+                    let start = if cur.ends_with('&') { cur.len() - 1 } else { cur.len() };
+                    let redirect = cur.split_off(start) + c.encode_utf8(&mut [0; 4]);
+                    if !cur.is_empty() || saw_quote {
+                        out.push(cur);
+                    }
+                    (cur, saw_quote) = (redirect, false);
                 }
                 _ => cur.push(c),
             },

@@ -1,7 +1,7 @@
 //! Programs that run another program or a line of text, and finding what they run.
 
 use super::lex::{split_segments, tokenize};
-use super::line::{replace_ci, strip_control, strip_leading_redirects, strip_sigils};
+use super::line::{redirect_len, replace_ci, strip_control, strip_leading_redirects, strip_sigils};
 use super::network::check_ps_exfil;
 use super::ps::ps_values;
 use super::{Call, Decision, Depth, MAX_DEPTH, base_name, check_nested, check_payload, merge, op};
@@ -215,8 +215,9 @@ pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec
         // PowerShell: `Start-Process cmd -ArgumentList '/c','..'` runs `cmd /c ..`.
         "start-process" | "saps" => {
             // `-ArgumentList '/c','rd ..'` is a comma list; `-ArgumentList "/c rd .."` is one string
-            // the program splits itself.
+            // the program splits itself. `@('/c','rd ..')` is the same list.
             let split = |v: &str| {
+                let v = v.strip_prefix("@(").map_or(v, |list| list.strip_suffix(')').unwrap_or(list));
                 let parts = v.split(',').map(|s| s.trim().trim_matches(['\'', '"']).to_string()).collect::<Vec<_>>();
                 match parts.as_slice() {
                     [one] if one.contains(char::is_whitespace) => tokenize(one),
@@ -231,9 +232,9 @@ pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec
             for (name, value) in ps_values(args, NAMES).filter(|(_, value)| !value.is_empty()) {
                 match name {
                     "filepath" => prog = Some(value.to_string()),
-                    "argumentlist" | "args" => list = split(value),
+                    "argumentlist" | "args" => list = split(&value),
                     "" if prog.is_none() => prog = Some(value.to_string()),
-                    "" if list.is_empty() => list = split(value),
+                    "" if list.is_empty() => list = split(&value),
                     _ => {}
                 }
             }
@@ -310,8 +311,7 @@ pub(super) fn line_runs_stdin(line: &str) -> bool {
         strip_control(&mut words);
         strip_sigils(&mut words);
         // `bash 2>&1`, `bash <<< ls`: a redirection and what follows it are not a script to run.
-        let redirect = |w: &String| w.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&').starts_with(['<', '>']);
-        if let Some(i) = words.iter().position(redirect) {
+        if let Some(i) = words.iter().position(|w| redirect_len(w) > 0) {
             words.truncate(i);
         }
         runs_stdin(&words)

@@ -3,9 +3,10 @@
 use super::lex::braces;
 use super::line::unresolved_var;
 use super::path::{absolutize, allowed_root, deny_if_protected, is_drive_root, norm, peel, protected, write_protected};
-use super::ps::{ps_paths, ps_values};
+use super::ps::{ps_items, ps_paths, ps_values};
 use super::registry::is_reg_hive;
 use super::{Call, Decision, POWERSHELL, base_name, only_reports, origin};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// A cmd.exe switch such as `/Y`, `/-Y` or `/Nu`: a slash and one or two letters, optionally after a `-`.
@@ -53,9 +54,14 @@ fn gnu_operands<'a>(name: &str, args: &'a [String]) -> (Vec<&'a str>, Vec<&'a St
 }
 
 /// Sources and destinations of PowerShell `Copy-Item`, `Move-Item` and `Rename-Item` calls.
-fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<&str>, Vec<&str>) {
+fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<Cow<'_, str>>, Vec<Cow<'_, str>>) {
     let (mut srcs, mut dsts, mut pos) = (Vec::new(), Vec::new(), Vec::new());
-    let names = &["path", "literalpath", "lp", "pspath", "destination", "newname"];
+    // `-d` is a path only where there is a `-Destination`: to Rename-Item it is `-Debug`.
+    let names: &[&str] = if rename {
+        &["path", "literalpath", "lp", "pspath", "newname"]
+    } else {
+        &["path", "literalpath", "lp", "pspath", "destination"]
+    };
     for (name, value) in ps_values(args, names).filter(|(_, value)| !value.is_empty()) {
         match name {
             "" => pos.push(value),
@@ -108,20 +114,27 @@ fn check_find(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
 
 pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     // PowerShell reads `a,b` as a list of paths, and runs `rm`/`del`/`rd`/`rmdir`/`erase` as Remove-Item.
-    let ps = matches!(name, "remove-item" | "ri") || POWERSHELL.with(|p| p.get());
-    let words: Vec<&str> = if ps {
-        ps_paths(args).collect()
-    } else {
-        args.iter().filter(|a| !a.starts_with('-')).map(String::as_str).collect()
-    };
+    let cmdlet = matches!(name, "remove-item" | "ri");
+    let ps = cmdlet || POWERSHELL.with(|p| p.get());
     // cmd-style switches (/s /q /f) are not paths.
     let switches = matches!(name, "del" | "erase" | "rd" | "rmdir");
-    let targets: Vec<&str> = words.into_iter().filter(|a| !(switches && a.starts_with('/'))).collect();
+    let is_path = |a: &Cow<str>| !(switches && a.starts_with('/'));
+    let words = args.iter().filter(|a| !a.starts_with('-')).map(|a| Cow::from(a.as_str())).filter(is_path);
+    let mut targets: Vec<Cow<str>> = if ps { ps_paths(args).filter(is_path).collect() } else { words.clone().collect() };
 
     // `... | xargs rm -rf` or `... | Remove-Item`: the paths come from a pipe, so none can be checked.
-    if targets.is_empty() || targets.contains(&"{}") {
+    if targets.is_empty() || targets.iter().any(|t| t == "{}") {
         d.deny("delete takes its targets from a pipe; qx cannot check them, pass explicit paths");
         return;
+    }
+    if ps && !cmdlet {
+        // `rm.exe` may be meant, whose flags take no value.
+        targets.extend(words);
+    }
+    if ps {
+        for (_, pattern) in ps_values(args, &["filter", "include"]).filter(|(name, value)| !name.is_empty() && value.contains(['*', '?'])) {
+            d.warn(format!("wildcard deletion: {pattern}"));
+        }
     }
 
     let targets: Vec<String> = targets
@@ -241,12 +254,11 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
             let rename = matches!(name, "rename-item" | "rni");
             let (srcs, dsts) = ps_copy_move_operands(args, rename);
             for dst in dsts {
-                deny_if_protected(dst, cwd, d);
+                deny_if_protected(&dst, cwd, d);
             }
             if !matches!(name, "copy-item" | "cpi") {
-                // `a.txt, b.txt` is one list in two words, and the first ends in a comma.
-                for s in srcs.iter().flat_map(|s| s.split(',')).filter(|s| !s.is_empty()) {
-                    if let Some(r) = protected(&absolutize(s, cwd), cwd) {
+                for s in srcs.into_iter().flat_map(ps_items) {
+                    if let Some(r) = protected(&absolutize(&s, cwd), cwd) {
                         d.deny(format!("refusing to move {r}: {s}"));
                     }
                 }
@@ -317,8 +329,8 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 "clear-content" | "clc" => d.warn("Clear-Content empties files"),
                 _ => {}
             }
-            for path in ps_paths(args) {
-                deny_if_protected(path, cwd, d);
+            for path in ps_paths(args).flat_map(ps_items) {
+                deny_if_protected(&path, cwd, d);
             }
         }
         "new-item" | "ni" => {
