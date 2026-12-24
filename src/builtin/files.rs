@@ -181,7 +181,7 @@ pub(super) fn cmd_rm(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     Some(done(String::new(), err))
 }
 
-pub(super) fn copy_rec(src: &Path, dst: &Path, depth: usize, force: bool) -> std::io::Result<()> {
+pub(super) fn copy_rec(src: &Path, dst: &Path, depth: usize, force: bool, stamp: bool) -> std::io::Result<()> {
     if crate::exec::should_stop() {
         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped (cancelled or timed out)"));
     }
@@ -211,7 +211,7 @@ pub(super) fn copy_rec(src: &Path, dst: &Path, depth: usize, force: bool) -> std
         }
         for e in fs::read_dir(src)? {
             let e = e?;
-            copy_rec(&e.path(), &dst.join(e.file_name()), depth + 1, force)?;
+            copy_rec(&e.path(), &dst.join(e.file_name()), depth + 1, force, stamp)?;
         }
         Ok(())
     } else {
@@ -219,9 +219,12 @@ pub(super) fn copy_rec(src: &Path, dst: &Path, depth: usize, force: bool) -> std
             clear_readonly(dst);
         }
         fs::copy(src, dst)?;
-        // CopyFileExW keeps the source's old write time; GNU `cp` stamps now, and make/cargo rely on that.
-        if let Ok(f) = fs::OpenOptions::new().write(true).open(dst) {
-            let _ = f.set_modified(std::time::SystemTime::now());
+        // CopyFileExW keeps the source's write time, as Copy-Item, `copy` and a move do. GNU `cp` stamps
+        // now, and make and cargo rely on that.
+        if stamp {
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(dst) {
+                let _ = f.set_modified(SystemTime::now());
+            }
         }
         Ok(())
     }
@@ -264,7 +267,8 @@ pub(super) fn into_self(src: &Path, target: &Path, allow_same: bool) -> bool {
     }
 }
 
-pub(super) fn cmd_cp(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
+/// `cp`, and with `stamp` off cmd's `copy`, which keeps each file's time.
+pub(super) fn cmd_cp(args: &[String], cwd: Option<&Path>, stamp: bool) -> Option<Outcome> {
     let mut recursive = false;
     let mut paths: Vec<&str> = Vec::new();
     for a in args {
@@ -318,7 +322,7 @@ pub(super) fn cmd_cp(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
             ));
             continue;
         }
-        if let Err(e) = copy_rec(&src, &target, 0, false) {
+        if let Err(e) = copy_rec(&src, &target, 0, false, stamp) {
             err.push_str(&format!("cp: {} -> {}: {e}\n", src.display(), target.display()));
         }
     }
@@ -349,7 +353,7 @@ pub(super) fn move_across(src: &Path, target: &Path) -> std::io::Result<()> {
     let cleanup = |t: &Path| {
         let _ = if src_dir { fs::remove_dir_all(t) } else { fs::remove_file(t) };
     };
-    if let Err(e) = copy_rec(src, &temp, 0, false) {
+    if let Err(e) = copy_rec(src, &temp, 0, false, false) {
         cleanup(&temp);
         return Err(e);
     }

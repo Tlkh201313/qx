@@ -288,7 +288,7 @@ pub(super) fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<Outco
             target.display()
         )));
     }
-    match copy_rec(&src, &target, 0, p.force) {
+    match copy_rec(&src, &target, 0, p.force, false) {
         Ok(()) => Some(ok(String::new())),
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Some(stopped()),
         Err(_) if p.ignore_missing => None,
