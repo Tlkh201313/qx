@@ -32,6 +32,12 @@ fn scratch(tag: &str) -> PathBuf {
     d
 }
 
+fn set_readonly(p: &Path) {
+    let mut perms = fs::metadata(p).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(p, perms).unwrap();
+}
+
 fn run(name: &str, args: &[&str], cwd: &Path) -> Option<Outcome> {
     let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     try_exec(name, &a, Some(cwd), &[])
