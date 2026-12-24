@@ -5,6 +5,8 @@
 //! `<key:16 hex> <json>`. Only a passing slow test/lint run (`cargo test`, `pytest`, ...) is answered
 //! from the file (`before`), and only when the tree is unchanged since that run started; `list`/`show`
 //! let an agent find what it already ran.
+//! A thread of its own files the commands (see `writer`): masking the secrets in a reply and finding its repo
+//! take longer than many a command, and no call waits for them. Whoever reads a log waits for that thread first.
 //! `QX_HISTORY=off` turns record and replay off. Outside a git repo the folder itself stands in for the repo
 //! root: its commands are kept and listed the same way, but never replayed (there is no tree to compare).
 //!
@@ -15,26 +17,12 @@
 //! runs and a pattern for `fs grep`/`fs glob`, so the two do not share keys in practice.
 
 use crate::compact::floor_boundary;
+use crate::writer::Writer;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Run,
-    Search,
-}
-
-impl Kind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Kind::Run => "run",
-            Kind::Search => "search",
-        }
-    }
-}
 
 const REPLY_CAP: usize = 4096;
 /// A replay is only offered while the stored run is younger than this.
@@ -52,16 +40,35 @@ struct Caps {
 
 const CAPS: Caps = Caps { repo: 4 << 20, kept: 2 << 20, total: 64 << 20 };
 
-struct Rec<'a> {
-    cmd: &'a str,
-    kind: Kind,
+struct Rec {
+    cmd: String,
     code: i32,
     ms: u64,
-    reply: &'a str,
+    reply: String,
+    /// What a search found; `None` for any other command.
     hits: Option<u64>,
     /// Tree fingerprint; `None` for commands that must never replay.
-    fp: Option<&'a str>,
+    fp: Option<String>,
     ts: u64,
+}
+
+/// Finished commands, each with the folder it ran in.
+static LOG: Writer<(PathBuf, Rec)> = Writer::new("qx-history", |done| file_away(&dir(), &done, &CAPS));
+
+/// One write per repo: each opens the log, and waits a second when another program holds it.
+fn file_away(store: &Path, done: &[(PathBuf, Rec)], caps: &Caps) {
+    let mut repos: Vec<(PathBuf, String)> = Vec::new();
+    for (cwd, rec) in done {
+        let Some((root, rel)) = place(cwd) else { continue };
+        let line = encode(&rel, rec);
+        match repos.iter_mut().find(|(repo, _)| *repo == root) {
+            Some((_, lines)) => lines.push_str(&line),
+            None => repos.push((root, line)),
+        }
+    }
+    for (root, lines) in repos {
+        append_lines(store, &root, &lines, caps);
+    }
 }
 
 #[derive(Default)]
@@ -80,7 +87,7 @@ struct Query<'a> {
 pub enum Before {
     /// Answer from memory: stored exit code and reply.
     Replay(i32, String),
-    /// Run it for real; carries the tree fingerprint taken before the run, to hand back to `record`.
+    /// Run it for real; carries the tree fingerprint taken before the run, to hand back to `record_output`.
     Run(Option<String>),
 }
 
@@ -94,6 +101,7 @@ pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
     let Some((root, rel)) = locate(cwd) else { return Before::Run(None) };
     let fp = fingerprint(&root);
     if !fresh && fp.is_some() {
+        LOG.settle();
         if let Some((code, text)) = replay_in(&dir(), &root, &rel, cmd, now(), fp.as_deref(), &CAPS) {
             return Before::Replay(code, text);
         }
@@ -101,26 +109,27 @@ pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
     Before::Run(fp)
 }
 
-/// Note a finished run. `fp` is the fingerprint `before` took before it started.
-#[allow(clippy::too_many_arguments)]
-pub fn record(cwd: &Path, cmd: &str, kind: Kind, code: i32, ms: u64, reply: &str, hits: Option<u64>, fp: Option<String>) {
-    if !enabled() {
-        return;
-    }
-    let Some((root, rel)) = place(cwd) else { return };
-    let rec = Rec { cmd, kind, code, ms, reply, hits, fp: fp.as_deref(), ts: now() };
-    record_in(&dir(), &root, &rel, &rec, &CAPS);
+/// Note a finished command. `fp` is the fingerprint `before` took before it started. A search (`grep`, `rg`,
+/// `find`, `fd`) counts its hits: the non-empty `stdout` lines not starting with `[qx]`.
+pub fn record_output(cwd: &Path, cmd: &str, code: i32, ms: u64, stdout: &str, reply: &str, fp: Option<String>) {
+    let hits = search_cmd(cmd).then(|| stdout.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("[qx]")).count() as u64);
+    record(cwd, Rec { cmd: cmd.into(), code, ms, reply: reply.into(), hits, fp, ts: now() });
 }
 
-/// `record` for a captured command: a search (`grep`, `rg`, `find`, `fd`) counts its hits, which are the
-/// non-empty `stdout` lines not starting with `[qx]`; anything else is a plain run.
-pub fn record_output(dir: &Path, cmd: &str, code: i32, ms: u64, stdout: &str, reply: &str, fp: Option<String>) {
-    if search_cmd(cmd) {
-        let hits = stdout.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("[qx]")).count() as u64;
-        record(dir, cmd, Kind::Search, code, ms, reply, Some(hits), fp);
-    } else {
-        record(dir, cmd, Kind::Run, code, ms, reply, None, fp);
+/// Note a finished `fs` `glob` or `grep`: the paths it showed and how many matches it counted.
+pub fn record_search(cwd: &Path, cmd: String, ms: u64, paths: String, hits: u64) {
+    record(cwd, Rec { cmd, code: 0, ms, reply: paths, hits: Some(hits), fp: None, ts: now() });
+}
+
+fn record(cwd: &Path, rec: Rec) {
+    if enabled() {
+        LOG.send((cwd.to_path_buf(), rec));
     }
+}
+
+/// Write what is queued. Call once when the process ends; a later command is not kept.
+pub fn flush() {
+    LOG.close();
 }
 
 /// Whether a command line is a text or file search: its record counts hits, not just an exit code.
@@ -131,6 +140,7 @@ fn search_cmd(cmd: &str) -> bool {
 }
 
 pub fn list(cwd: &Path, n: usize, grep: Option<&str>, searches: bool, brief: bool) -> String {
+    LOG.settle();
     list_at(&dir(), cwd, now(), &Query { n, grep, searches, brief, off: switched_off() })
 }
 
@@ -147,6 +157,7 @@ fn list_at(store: &Path, cwd: &Path, now: u64, q: &Query) -> String {
 }
 
 pub fn show(cwd: &Path, key: &str) -> Option<String> {
+    LOG.settle();
     let (root, _) = place(cwd)?;
     show_in(&log_file(&dir(), &root), key, now())
 }
@@ -387,16 +398,16 @@ fn cut(s: String) -> String {
 }
 
 fn encode(rel: &str, rec: &Rec) -> String {
-    let (reply, _) = crate::redact::redact(rec.reply);
+    let (reply, _) = crate::redact::redact(&rec.reply);
     // The key hashes the command as typed; only the stored copy is masked.
-    let (cmd, _) = crate::redact::redact(rec.cmd);
+    let (cmd, _) = crate::redact::redact(&rec.cmd);
     // A reply that gets cut would replay as a different text than the run gave: it never replays.
-    let fp = if reply.len() > REPLY_CAP { "" } else { rec.fp.unwrap_or("") };
+    let fp = if reply.len() > REPLY_CAP { "" } else { rec.fp.as_deref().unwrap_or("") };
     let mut v = json!({
         "ts": rec.ts,
         "cwd": rel,
         "cmd": cmd,
-        "kind": rec.kind.as_str(),
+        "kind": if rec.hits.is_some() { "search" } else { "run" },
         "code": rec.code,
         "ms": rec.ms,
         "fp": fp,
@@ -406,21 +417,17 @@ fn encode(rel: &str, rec: &Rec) -> String {
     if let (Some(h), Some(o)) = (rec.hits, v.as_object_mut()) {
         o.insert("hits".into(), h.into());
     }
-    format!("{} {v}\n", key_of(rel, rec.cmd))
+    format!("{} {v}\n", key_of(rel, &rec.cmd))
 }
 
-fn record_in(dir: &Path, root: &Path, rel: &str, rec: &Rec, caps: &Caps) {
-    append_line(dir, root, &encode(rel, rec), caps);
-}
-
-fn append_line(dir: &Path, root: &Path, line: &str, caps: &Caps) {
+fn append_lines(dir: &Path, root: &Path, lines: &str, caps: &Caps) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
     let file = log_file(dir, root);
     // A new repo file adds to the total just as a compaction does: check the cap for both.
     let created = !file.exists();
-    if append_locked(&file, line.as_bytes(), caps) || created {
+    if append_locked(&file, lines.as_bytes(), caps) || created {
         enforce_total(dir, &file, caps.total);
     }
 }
@@ -553,7 +560,7 @@ fn replay_in(dir: &Path, root: &Path, rel: &str, cmd: &str, now: u64, fp_now: Op
         o.insert("replayed".into(), true.into());
         o.insert("n".into(), 0.into());
     }
-    append_line(dir, root, &format!("{key} {v}\n"), caps);
+    append_lines(dir, root, &format!("{key} {v}\n"), caps);
     // The reply always comes along: another session, a subagent or a compacted context never saw it.
     let head = format!(
         "[qx] unchanged since {} ago (same tree): exit {code}; run it again to force a real run",
@@ -647,6 +654,10 @@ fn show_in(file: &Path, key: &str, now: u64) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn record_in(dir: &Path, root: &Path, rel: &str, rec: &Rec, caps: &Caps) {
+        append_lines(dir, root, &encode(rel, rec), caps);
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("qx-history-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -660,8 +671,7 @@ mod tests {
         assert!(locate(&work).is_none(), "the temp folder must not be in a repo");
         let q = |brief| Query { n: 20, brief, ..Query::default() };
         let (root, rel) = place(&work).unwrap();
-        let rec = Rec { cmd: "echo hi", kind: Kind::Run, code: 3, ms: 1, reply: "hi", hits: None, fp: None, ts: 100 };
-        record_in(&store, &root, &rel, &rec, &CAPS);
+        record_in(&store, &root, &rel, &rec("echo hi", "hi", None, 100), &CAPS);
         let out = list_at(&store, &work, 110, &q(false));
         let first = out.lines().next().unwrap();
         assert!(first.starts_with("[qx] not a git repo: the commands run in ") && first.contains(&*store.to_string_lossy()), "{out}");
@@ -688,8 +698,29 @@ mod tests {
         git(repo, &args).unwrap();
     }
 
-    fn rec<'a>(cmd: &'a str, reply: &'a str, fp: Option<&'a str>, ts: u64) -> Rec<'a> {
-        Rec { cmd, kind: Kind::Run, code: 3, ms: 7, reply, hits: None, fp, ts }
+    #[test]
+    fn a_batch_goes_to_the_log_of_each_repo_in_order() {
+        let dir = tmp("batch");
+        let (a, b, store) = (dir.join("a"), dir.join("b"), dir.join("store"));
+        for repo in [&a, &b] {
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::create_dir_all(repo.join("src")).unwrap();
+        }
+        let done = [(a.clone(), "one"), (b.clone(), "two"), (a.join("src"), "three"), (a.clone(), "four")];
+        file_away(&store, &done.map(|(cwd, cmd)| (cwd, rec(cmd, "", None, 100))), &CAPS);
+        let kept = |repo: &Path| -> Vec<(String, String)> {
+            let log = std::fs::read_to_string(log_file(&store, repo)).unwrap();
+            let rows = log.lines().map(|l| serde_json::from_str::<Value>(&l[17..]).unwrap());
+            rows.map(|v| (v["cwd"].as_str().unwrap().into(), v["cmd"].as_str().unwrap().into())).collect()
+        };
+        let row = |cwd: &str, cmd: &str| (cwd.to_string(), cmd.to_string());
+        assert_eq!(kept(&a), [row(".", "one"), row("src", "three"), row(".", "four")]);
+        assert_eq!(kept(&b), [row(".", "two")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rec(cmd: &str, reply: &str, fp: Option<&str>, ts: u64) -> Rec {
+        Rec { cmd: cmd.into(), code: 3, ms: 7, reply: reply.into(), hits: None, fp: fp.map(String::from), ts }
     }
 
     const FP: &str = "aaaaaaaaaaaaaaaa";
@@ -889,7 +920,7 @@ mod tests {
         }
     }
 
-    fn pass<'a>(cmd: &'a str, reply: &'a str, fp: Option<&'a str>, ts: u64) -> Rec<'a> {
+    fn pass(cmd: &str, reply: &str, fp: Option<&str>, ts: u64) -> Rec {
         Rec { code: 0, ..rec(cmd, reply, fp, ts) }
     }
 
@@ -961,7 +992,7 @@ mod tests {
         let root = dir.join("repo");
         let file = log_file(&dir, &root);
         record_in(&dir, &root, ".", &rec("cargo test", "ok\nall passed", Some(FP), 100), &CAPS);
-        let search = Rec { cmd: "fn main", kind: Kind::Search, code: 0, ms: 2, reply: "src/main.rs", hits: Some(4), fp: None, ts: 160 };
+        let search = Rec { hits: Some(4), ..pass("fn main", "src/main.rs", None, 160) };
         record_in(&dir, &root, "src", &search, &CAPS);
 
         let all = list_in(&file, 220, &Query { n: 20, ..Query::default() });

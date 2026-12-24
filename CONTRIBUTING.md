@@ -156,7 +156,7 @@ A pull request is ready when:
 | `src/fsops/` | The `fs` operations: read, search, edit, outline, orient |
 | `src/hook.rs` | The Claude Code hook |
 | `src/setup/` | `qx setup`: editors for each agent's config file |
-| `src/stats.rs` | The savings ledger behind `qx gain` |
+| `src/stats.rs`, `src/history.rs`, `src/writer.rs` | The ledger behind `qx gain`, the log behind `qx history`, and the thread that writes each |
 | `src/fuzz.rs` | Randomized tests for compaction, redaction and the gate |
 | `integrations/` | The pi bridge, the oh-my-pi extension and the status line script |
 | `scripts/` | Benchmarks and audits (`bench_mcp.py`, `audit_lever.py`, ...) |

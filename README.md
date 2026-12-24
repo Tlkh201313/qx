@@ -893,11 +893,12 @@ would change, and `qx doctor` says whether cargo reads the block.
 - npm/npx acceleration is deliberately fail-closed: if the package shape or
   arguments are not fully understood, qx runs real npm/npx instead of guessing.
 - Stats are on by default and stay on this PC, in `%LOCALAPPDATA%\qx\stats.jsonl`: the first word of each
-  command, its time, exit code, output sizes and the client's name, never its arguments. The server writes them
-  from a thread of their own. `QX_STATS=off` turns them off.
+  command, its time, exit code, output sizes and the client's name, never its arguments. `QX_STATS=off` turns
+  them off.
 - `qx history` keeps each command with its exit code, time and the first 4 KB of its reply, secrets masked, in
   `%LOCALAPPDATA%\qx\history` (one file per repo, 64 MB in all). `QX_HISTORY=off` turns it off, and with it the
   replay of an unchanged test run.
+- Threads of their own write both logs, so a reply of the MCP server never waits for the disk.
 
 ## Tests, forks and contributing
 
