@@ -293,10 +293,14 @@ pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &m
         d.deny("delete takes its targets from a pipe; qx cannot check them, pass explicit paths");
         return;
     }
-    // `-Exclude (gc keep.txt)`: the rest of an expression looks like a target, and the real ones may come from a pipe.
+    // `-Exclude a,(gc keep.txt)`: the rest of an expression looks like a target, and the real ones may come from a pipe.
     let cut = |a: &String| {
-        let value = if a.starts_with('-') { a.split_once(':').map_or("", |(_, value)| value) } else { a };
-        value.trim_start_matches(['$', '@']).starts_with('(') && value.matches('(').count() > value.matches(')').count()
+        let open = a.chars().fold(0usize, |open, c| match c {
+            '(' | '[' => open + 1,
+            ')' | ']' => open.saturating_sub(1),
+            _ => open,
+        });
+        open > 0
     };
     if ps && args.iter().any(cut) {
         d.deny(EXPRESSION);
@@ -447,8 +451,8 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
             // Only the path may be a list, named or else the first word: in `a.csv 'x,C:\y'` the second one is text.
             let mut values: Vec<_> = ps_paths(args).collect();
             values.sort_by_key(|(name, _)| name.is_empty());
-            let mut values = values.into_iter().map(|(_, value)| value);
-            for path in values.next().into_iter().flat_map(ps_items).chain(values) {
+            let list = values.first().into_iter().flat_map(|(_, value)| ps_items(value));
+            for path in list.chain(values.iter().map(|(_, value)| *value)) {
                 deny_if_protected(path, cwd, d);
             }
             // The program of that name has no parameters: `tee -- -infa FILE` writes FILE.

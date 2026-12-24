@@ -31,6 +31,7 @@ use env::check_env_command;
 use file::file_rules;
 use fsutil::fsutil_rules;
 use launch::{after_start_switches, elevates, launch_rules, unwrap_wrapper};
+use lex::QUOTED_DASH;
 use line::judge_text;
 use log::log_rules;
 use network::{is_network_program, network_rules, uploads_secret};
@@ -90,6 +91,7 @@ impl Decision {
     }
 
     fn add(&mut self, level: Level, reason: String) {
+        let reason = reason.replace(QUOTED_DASH, "-");
         if level == Level::Deny {
             self.level = Level::Deny;
         } else if self.level != Level::Deny {

@@ -9,10 +9,13 @@ const OTHER: &[&str] = &[
     "stream", "tosession", "value", "variable", "width",
 ];
 
-/// The name in a word PowerShell takes for a parameter. A quoted `-c rd ..` and the list `-c,rd` are values: no name
-/// has a space or a comma.
+/// The name in a word PowerShell takes for a parameter. A quoted `-c rd ..`, the list `-c,rd` and `-1` are values: no
+/// name has a space or a comma, or starts with a digit.
 fn parameter(word: &str) -> Option<&str> {
-    word.strip_prefix('-').filter(|flag| !flag.split(':').next().unwrap_or("").contains(|c: char| c == ',' || c.is_whitespace()))
+    word.strip_prefix('-').filter(|flag| {
+        let name = flag.split(':').next().unwrap_or("");
+        !name.starts_with(|c: char| c.is_ascii_digit()) && !name.contains(|c: char| c == ',' || c.is_whitespace())
+    })
 }
 
 /// Each value in `args` with its parameter: one of `names`, or "" for a positional one. The start of a name will do,
@@ -73,6 +76,11 @@ pub(super) fn ps_items(value: &str) -> impl Iterator<Item = &str> {
 pub(super) fn ps_paths(args: &[String]) -> impl Iterator<Item = (&'static str, &str)> {
     // `Remove-Item -Path (Join-Path ..)` is cut at the parenthesis: a path that is not here is no path.
     ps_values(args, &["path", "literalpath", "lp", "pspath", "filepath"]).filter(|(name, value)| name.is_empty() || !value.is_empty())
+}
+
+/// Whether PowerShell may run a cmdlet by this name: `Verb-Noun`, or a short name the rules know.
+pub(super) fn is_cmdlet(name: &str) -> bool {
+    name.contains('-') || ps_alias(name).is_some() || matches!(name, "ac" | "clc" | "cpi" | "mi" | "ni" | "rni" | "saps" | "spps" | "start" | "tee")
 }
 
 /// The cmdlet behind a short name that is a program of its own outside PowerShell.

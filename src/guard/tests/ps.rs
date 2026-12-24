@@ -67,6 +67,11 @@ fn the_rest_of_an_expression_is_no_target() {
         r"Get-ChildItem C:\Windows | ri -Filter $(gc a.txt)",
         r"Get-ChildItem C:\Windows | ri -Include @(gc a.txt)",
         r"Get-ChildItem C:\Windows | ri -Credential:(New-Object A 'b c')",
+        r"Get-ChildItem C:\Windows | Remove-Item -Recurse -Exclude 'a',(gc keep.txt)",
+        r"Get-ChildItem C:\Windows | Remove-Item -Exclude $keep,(gc keep.txt)",
+        r"Get-ChildItem C:\Windows | Remove-Item -Exclude a.txt,$(gc keep.txt)",
+        r"Get-ChildItem C:\Windows | Remove-Item -Exclude 'x)',(gc keep.txt)",
+        r"Get-ChildItem C:\Windows | Remove-Item -Exclude $keep[ 'a' ]",
     ]);
     all_allowed(&[r"Remove-Item build -Recurse -Exclude @('a.txt','b.txt')", r"Remove-Item build -Recurse -Confirm:($false)"]);
 }
@@ -136,9 +141,24 @@ fn a_quoted_comma_or_a_switch_with_a_value_hides_no_target() {
         r"Out-File -InputObject 'a,' C:\Windows\x.txt",
         r"Copy-Item 'a,' C:\Windows\x.txt",
         r"Set-Content a.txt,C:\Windows\x.txt hi",
+        r"Set-Content 'C:\a,b\..\..\Windows\x.txt' hi",
     ]);
     all_denied("Windows Defender", &["Set-MpPreference -ExclusionPath 'a,' -DisableRealtimeMonitoring $true"]);
     all_denied("your own data", &[r"Move-Item -PassThru: $true $HOME\Documents, a.txt", r"Move-Item -Force: $true $HOME\Documents"]);
+}
+
+#[test]
+fn a_quoted_word_with_a_dash_is_a_value() {
+    all_denied("the Windows directory", &[
+        r"Copy-Item -LiteralPath '-x' C:\Windows\b.txt",
+        r"cpi -Path '-draft.txt' C:\Windows\b.txt",
+        r"Copy-Item -Path -1 C:\Windows\b.txt",
+        r"$x = '-x'; Copy-Item -Path $x C:\Windows\b.txt",
+        r"Add-Content -Value '-ea' C:\Windows\b.txt",
+        r"New-Item -Name '-ea' C:\Windows",
+    ]);
+    all_denied("your own data", &[r"Move-Item -Destination '-out' ~\Documents", r"Rename-Item -NewName '-out' ~\Documents"]);
+    all_allowed(&[r"Copy-Item '-Recurse' a.txt b.txt", r"Add-Content -Path vm.options -Value '-ea'"]);
 }
 
 #[test]
