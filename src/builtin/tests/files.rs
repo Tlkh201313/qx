@@ -1,19 +1,22 @@
 use super::*;
 
 #[test]
-fn cp_stamps_the_copy_with_the_current_time() {
-    let root = std::env::temp_dir().join(format!("qx-cpmtime-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    let (a, b) = (root.join("a.txt"), root.join("b.txt"));
-    fs::write(&a, "x").unwrap();
-    let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
-    fs::OpenOptions::new().write(true).open(&a).unwrap().set_modified(old).unwrap();
-    let o = try_exec("cp", &["a.txt".into(), "b.txt".into()], Some(&root), &[]).unwrap();
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let age = std::time::SystemTime::now().duration_since(fs::metadata(&b).unwrap().modified().unwrap()).unwrap();
-    assert!(age < Duration::from_secs(3_600), "copy kept the source time: {age:?}");
-    let _ = fs::remove_dir_all(&root);
+fn only_cp_stamps_a_copy_with_the_current_time() {
+    let d = scratch("mtime");
+    fs::write(d.join("a"), "x").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(86_400);
+    fs::OpenOptions::new().write(true).open(d.join("a")).unwrap().set_modified(old).unwrap();
+    let time = |f: &str| fs::metadata(d.join(f)).unwrap().modified().unwrap();
+    assert_eq!(run("cp", &["a", "cp"], &d).unwrap().code, 0);
+    assert!(time("cp").duration_since(old).unwrap() > Duration::from_secs(82_800), "cp kept the source time");
+    // cmd's `copy`, Copy-Item and a move to another drive keep the file's own time.
+    assert_eq!(run("copy", &["a", "copy"], &d).unwrap().code, 0);
+    assert_eq!(run("copy-item", &["a", "item"], &d).unwrap().code, 0);
+    move_across(&d.join("a"), &d.join("moved")).unwrap();
+    for f in ["copy", "item", "moved"] {
+        assert_eq!(time(f), time("a"), "{f}");
+    }
+    let _ = fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -32,7 +35,7 @@ fn cp_and_mv_refuse_to_nest_a_dir_in_itself() {
     assert!(!into_self(&d, &root.join("d2"), false));
     assert!(!into_self(&root.join("missing"), &d, false));
 
-    let out = cmd_cp(&["-r".into(), s(d.clone()), s(d.join("sub"))], None).unwrap();
+    let out = cmd_cp(&["-r".into(), s(d.clone()), s(d.join("sub"))], None, true).unwrap();
     assert_eq!(out.code, 1);
     assert!(!d.join("sub/d").exists());
     let out = cmd_mv(&[s(d.clone()), s(d.join("sub"))], None).unwrap();
@@ -49,7 +52,7 @@ fn mkdir_cp_mv_rm_roundtrip() {
 
     fs::write(d.join("a/b/x.txt"), "x").unwrap();
     let cp = vec!["-r".to_string(), "a/b".to_string(), "c".to_string()];
-    assert_eq!(cmd_cp(&cp, Some(&d)).unwrap().code, 0);
+    assert_eq!(cmd_cp(&cp, Some(&d), true).unwrap().code, 0);
     assert!(d.join("c/x.txt").exists());
 
     let mv = vec!["c".to_string(), "moved".to_string()];
