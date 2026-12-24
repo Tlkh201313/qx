@@ -2,7 +2,7 @@
 
 use super::grep::{grep_body, parse_grep_args};
 use super::sed::{apply_sed_subst, parse_sed_range, parse_sed_subst};
-use super::text::{Window, count_arg, parse_head_args};
+use super::text::{Window, count, count_arg, parse_head_args, parse_wc, wc_row};
 use super::{env_of, ok};
 use crate::exec::Outcome;
 use std::fmt::Write as _;
@@ -100,58 +100,17 @@ fn filter_grep(args: &[String], stdin: &str) -> Option<Outcome> {
 }
 
 fn filter_wc(args: &[String], stdin: &str) -> Option<Outcome> {
-    let (mut lines_f, mut words_f, mut bytes_f) = (false, false, false);
-    for a in args {
-        if a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'l' => lines_f = true,
-                    'w' => words_f = true,
-                    'c' => bytes_f = true,
-                    _ => return None,
-                }
-            }
-        } else {
-            return None;
-        }
-    }
-    let bytes = stdin.as_bytes();
-    let any = lines_f || words_f || bytes_f;
-    if !bytes.is_ascii() && (words_f || !any) {
+    let (want, files) = parse_wc(args)?;
+    if !files.is_empty() {
         return None;
     }
-    let mut lines = 0usize;
-    let mut words = 0usize;
-    let mut in_word = false;
-    for &b in bytes {
-        if b == b'\n' {
-            lines += 1;
-        }
-        if b.is_ascii_whitespace() || b == 0x0B {
-            in_word = false;
-        } else if !in_word {
-            in_word = true;
-            words += 1;
-        }
+    let (counts, ascii) = count(stdin.as_bytes()).ok()?;
+    if !ascii && want[1] {
+        return None;
     }
-    let count = usize::from(lines_f) + usize::from(words_f) + usize::from(bytes_f);
-    let out = if count == 1 {
-        let v = if lines_f { lines } else if words_f { words } else { bytes.len() };
-        format!("{v}\n")
-    } else {
-        let mut cols = Vec::new();
-        if lines_f || !any {
-            cols.push(format!("{lines:>7}"));
-        }
-        if words_f || !any {
-            cols.push(format!("{words:>7}"));
-        }
-        if bytes_f || !any {
-            cols.push(format!("{:>7}", bytes.len()));
-        }
-        format!("{}\n", cols.join(" "))
-    };
-    Some(ok(out))
+    // A pipe has no size to measure: GNU pads several counts to 7.
+    let width = if want.iter().filter(|w| **w).count() == 1 { 1 } else { 7 };
+    Some(ok(wc_row(counts, want, width, "")))
 }
 
 fn filter_sed(args: &[String], stdin: &str) -> Option<Outcome> {

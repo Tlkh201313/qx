@@ -173,7 +173,7 @@ fn beside_cwd(program: &str, dirs: &[PathBuf], cwd: Option<&Path>) -> Option<Pat
 }
 
 /// The coreutils Git for Windows ships in `usr\bin`. A built-in that declines its
-/// arguments (e.g. `wc` with two files) then still has somewhere to go, and a POSIX
+/// arguments (e.g. `wc -L`) then still has somewhere to go, and a POSIX
 /// line qx routed to cmd (`grep -rn x src`) runs instead of "command not found".
 /// Deliberately absent: names that would surprise from cmd - `kill`, `ln`, `mount`,
 /// `ps`, `ssh`, `bash`, editors.
