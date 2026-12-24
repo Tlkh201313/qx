@@ -88,7 +88,7 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         // cmd answers "Access is denied" for a read-only file; GNU `rm` deletes it.
         "del" | "erase" if args.iter().any(|a| has_readonly(&path_of(cwd, a))) => None,
         "rm" | "del" | "erase" => cmd_rm(args, cwd),
-        "cp" | "copy" => cmd_cp(args, cwd),
+        "cp" | "copy" => cmd_cp(args, cwd, name == "cp"),
         "mv" | "move" => cmd_mv(args, cwd),
         "touch" => cmd_touch(args, cwd),
         "which" => cmd_which(args),
