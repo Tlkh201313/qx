@@ -281,7 +281,7 @@ fn check_icacls(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
 pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     // PowerShell reads `a,b` as a list of paths, and runs `rm`/`del`/`rd`/`rmdir`/`erase` as Remove-Item.
     let cmdlet = matches!(name, "remove-item" | "ri");
-    let ps = cmdlet || shell() == Shell::PowerShell;
+    let ps = cmdlet || shell() == Shell::Ps;
     // cmd-style switches (/s /q /f) are not paths.
     let switches = matches!(name, "del" | "erase" | "rd" | "rmdir");
     let is_path = |a: &Cow<str>| !(switches && a.starts_with('/'));

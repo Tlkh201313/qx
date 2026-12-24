@@ -117,7 +117,7 @@ pub fn check(program: &str, args: &[String], cwd: Option<&Path>) -> Decision {
 pub fn check_shell(command: &str, shell: &str, cwd: Option<&Path>) -> Decision {
     let chosen = crate::exec::shell_for(crate::exec::peel_env(command).1, shell);
     let kind = match chosen {
-        "powershell" => Shell::PowerShell,
+        "powershell" => Shell::Ps,
         "bash" => Shell::Posix,
         _ => Shell::Cmd,
     };
@@ -128,7 +128,7 @@ pub fn check_shell(command: &str, shell: &str, cwd: Option<&Path>) -> Decision {
 /// Bash (e.g. `qx hook claude`). Both quote `'...'` and neither splits `&>` like cmd.exe, so the
 /// cmd.exe single-quote reading is skipped (avoiding false denies on `sed 's|at ...|...|'`).
 pub fn check_shell_mode_for(m: Mode, command: &str, powershell: bool, cwd: Option<&Path>) -> Decision {
-    check_payload_kind(m, command, cwd, if powershell { Shell::PowerShell } else { Shell::Posix })
+    check_payload_kind(m, command, cwd, if powershell { Shell::Ps } else { Shell::Posix })
 }
 
 /// How many launchers, `$(..)` and `-c` payloads deep the guard follows before it gives up and
@@ -244,8 +244,8 @@ impl Drop for Depth {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shell {
-    /// `rm`, `del`, `rd`, `rmdir` and `erase` are Remove-Item there, which reads `a,b` as a list of paths.
-    PowerShell,
+    /// PowerShell: `rm`, `del`, `rd`, `rmdir` and `erase` are Remove-Item there, which reads `a,b` as a list of paths.
+    Ps,
     /// bash or sh.
     Posix,
     /// cmd.exe, or a shell qx does not know: cmd's quote-less reading (`'` is literal, `&>` splits) is judged too.
@@ -279,7 +279,7 @@ fn check_payload_kind(m: Mode, line: &str, cwd: Option<&Path>, shell: Shell) -> 
 /// Judge `line` as text for PowerShell (`powershell`) or for another/unknown shell.
 /// Non-PowerShell nested payloads (e.g. `cmd /c ...`) keep cmd.exe dual-reading enabled.
 fn check_payload(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool) -> Decision {
-    check_nested(m, line, cwd, if powershell { Shell::PowerShell } else { Shell::Cmd })
+    check_nested(m, line, cwd, if powershell { Shell::Ps } else { Shell::Cmd })
 }
 
 /// Judge the script one shell hands to another. Written as `-c "… \$HOME …"`, the outer shell takes
@@ -360,7 +360,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
             return finalize(m, d);
         }
         // Under PowerShell it is Start-Process.
-        if shell() == Shell::PowerShell {
+        if shell() == Shell::Ps {
             merge(&mut d, check_mode(m, "start-process", args, cwd));
         }
         // Switches may come before and after the title: `start "x" /b cmd ..`.
@@ -382,7 +382,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
 
     let call = Call { m, name: &name, args, cwd };
     // Under PowerShell `cp` is Copy-Item: judge both, `cp.exe` may be meant.
-    let cmdlet = ps_alias(&name).filter(|_| shell() == Shell::PowerShell);
+    let cmdlet = ps_alias(&name).filter(|_| shell() == Shell::Ps);
     for call in std::iter::once(call).chain(cmdlet.map(|name| Call { name, ..call })) {
         for rules in [
             launch_rules,
