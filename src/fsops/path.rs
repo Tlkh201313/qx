@@ -183,13 +183,14 @@ impl Root {
     pub(super) fn resolve_for_write(&self, raw: &str) -> Result<(PathBuf, bool), FsError> {
         // Relative paths are joined onto a verbatim `\\?\` cwd, which skips Win32 name rules: `nul`
         // or `name.` would become real, undeletable files and `a.txt:x` an alternate data stream.
-        if let Some(bad) = Path::new(raw).components().find_map(|c| match c {
+        let named = unquoted(raw);
+        if let Some(bad) = Path::new(named).components().find_map(|c| match c {
             Component::Normal(s) => win_name_problem(&s.to_string_lossy()),
             _ => None,
         }) {
             return Err(FsError::arg(format!("\"{raw}\": {bad}")).fb("write"));
         }
-        if raw.ends_with(['/', '\\']) {
+        if named.ends_with(['/', '\\']) {
             return Err(FsError::arg(format!("\"{raw}\" ends with a separator: it names a directory, not a file")).fb("write"));
         }
         let candidate = self.candidate(raw);
@@ -393,16 +394,18 @@ mod tests {
     #[test]
     fn write_refuses_names_windows_cannot_handle() {
         let dir = tmp("win-names");
-        for bad in ["nul", "log-12:30.txt", "notes.md.", "x.txt ", "sub/aux.rs", "COM1.log"] {
+        for bad in ["nul", "log-12:30.txt", "notes.md.", "sub/aux.rs", "COM1.log", "\"nul\"", " \"nul\"", "'notes.md.'", "\"x.txt \"", "\"newdir/\""] {
             let r = invoke(&dir, "write", json!({"path":bad,"content":"x"}));
             assert!(r.is_error, "{bad:?} was written");
             assert_eq!(r.structured["code"], "FS_BAD_ARG", "{bad:?}");
         }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         // `a:b/...` is drive-relative on Windows (drive A:): refused, whatever the code.
         assert!(invoke(&dir, "write", json!({"path":"a:b/c.txt","content":"x"})).is_error);
         assert!(!dir.join("log-12").exists() && !dir.join("sub").exists() && !dir.join("a").exists());
         // (`NUL.txt` is NUL too, per Windows naming rules, but `null` and `con-notes` are not.)
-        for ok in ["con-notes.md", "console.log", "null/x.txt.bak"] {
+        // The space is outside the name, as in a read.
+        for ok in ["con-notes.md", "console.log", "null/x.txt.bak", "x.txt "] {
             let r = invoke(&dir, "write", json!({"path":ok,"content":"x"}));
             assert!(!r.is_error, "{ok:?}: {}", r.text);
         }
