@@ -814,6 +814,11 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
+/// Whether an option says anything: clients fill the ones they do not use with `null`, `""` or `[]`.
+fn filled(args: &Value, key: &str) -> bool {
+    args.get(key).is_some_and(|v| !v.is_null() && v != "" && v.as_array().is_none_or(|a| !a.is_empty()))
+}
+
 /// Native read/write/edit call the target `file_path`; qx's unified tool
 /// calls it `path`. Accept both so a model switching tools does not need a
 /// different argument shape.
