@@ -189,12 +189,6 @@ pub(super) fn read_file(path: &Path, fallback: &'static str) -> Result<(Vec<u8>,
     Ok((bytes, version))
 }
 
-fn version_after(path: &Path, bytes: &[u8]) -> Result<Version, FsError> {
-    let md = fs::metadata(path)
-        .map_err(|e| FsError::io(format!("cannot stat \"{}\"", path.display()), e))?;
-    Ok(Version::of(bytes, md.modified().ok()))
-}
-
 /// A killed write leaves its `.qx-tmp-*` beside the target. The first write into a folder (per process)
 /// removes those older than an hour.
 fn sweep_stale_temps(parent: &Path) {
@@ -475,8 +469,7 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
         create_noreplace(root, &path, content.as_bytes()).map_err(|e| e.fb("write"))?;
     }
     let content = written.as_ref();
-    let version = version_after(&path, content.as_bytes()).map_err(|e| e.fb("write"))?;
-    remember(&path, version);
+    remember(&path, Version::of(content.as_bytes(), None));
     // Only the reply is left to do, and the line count is not part of the change: not under the lock.
     drop(guard);
     let delta = line_delta(&before, content.as_bytes());
@@ -809,8 +802,6 @@ pub fn patch_cli(
     let display = root.display(&path);
     if !dry_run && updated.as_bytes() != bytes {
         atomic_replace(&root, &path, updated.as_bytes(), current).map_err(|e| e.text())?;
-        let version = version_after(&path, updated.as_bytes()).map_err(|e| e.text())?;
-        remember(&path, version);
     }
     drop(guard);
     let verb = if dry_run { "[dry-run] Would patch" } else { "Patched" };
@@ -847,6 +838,7 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let (bytes, current) = read_file(&path, "edit")?;
     // No prior read is required: `old_string` must match the current text exactly once, which is a
     // stronger check than "was read", and `atomic_replace` still refuses a file that changed meanwhile.
+    // Nor does it count as one: a `write` replaces lines this edit never showed.
 
     // Strict: a lossy decode would rewrite UTF-16/Latin-1 files as UTF-8 and drop NULs on save.
     // The UTF-16 BOMs are never valid UTF-8, so this one check covers them too.
@@ -879,8 +871,6 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
     if updated.as_bytes() != bytes {
         atomic_replace(root, &path, updated.as_bytes(), current).map_err(|e| e.fb("edit"))?;
     }
-    let version = version_after(&path, updated.as_bytes()).map_err(|e| e.fb("edit"))?;
-    remember(&path, version);
     // Only the reply is left to do, and the line count is not part of the change: not under the lock.
     drop(guard);
     let mut delta = line_delta(&bytes, updated.as_bytes());
@@ -1222,6 +1212,23 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_does_not_stand_in_for_the_read_a_write_needs() {
+        let dir = tmp("edit-no-read");
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let edit = |old: &str, new: &str| assert!(!invoke(&dir, "edit", json!({"path":"a.txt","old_string":old,"new_string":new})).is_error);
+        let write = || invoke(&dir, "write", json!({"path":"a.txt","content":"ONE\ntwo\n"}));
+        edit("one", "1");
+        assert_eq!(write().structured["code"], "FS_NOT_OBSERVED");
+        assert!(!invoke(&dir, "read", json!({"path":"a.txt"})).is_error);
+        edit("two", "2");
+        assert_eq!(write().structured["code"], "FS_STALE");
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "1\n2\n");
+        assert!(!invoke(&dir, "read", json!({"path":"a.txt"})).is_error);
+        assert!(!write().is_error);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn stale_read_is_refused() {
         let dir = tmp("stale");
         fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -1259,6 +1266,7 @@ mod tests {
         assert!(!invoke(&dir, "read", json!({"path":"x.txt"})).is_error);
         let r = invoke(&dir, "edit", json!({"path":"x.txt","old_string":"main","new_string":"new"}));
         assert!(!r.is_error, "{}", r.text);
+        assert!(!invoke(&dir, "read", json!({"path":"x.txt"})).is_error);
         let r = invoke(&dir, "write", json!({"path":"x.txt","content":"replaced\n"}));
         assert!(!r.is_error, "{}", r.text);
         assert_eq!(fs::read_to_string(dir.join("x.txt")).unwrap(), "replaced\n");
