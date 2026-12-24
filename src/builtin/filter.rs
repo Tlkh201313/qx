@@ -371,19 +371,7 @@ fn filter_sort(args: &[String], stdin: &str) -> Option<Outcome> {
         keyed.sort_by(|(na, a), (nb, b)| {
             // GNU sort -u disables the last-resort full-line comparison and keeps the first
             // input line for each equal key (Rust's `sort_by` is stable, preserving input order).
-            let ord = if unique {
-                na.total_cmp(nb)
-            } else {
-                na.total_cmp(nb).then_with(|| {
-                    if fold {
-                        a.to_ascii_lowercase()
-                            .cmp(&b.to_ascii_lowercase())
-                            .then_with(|| a.cmp(b))
-                    } else {
-                        a.cmp(b)
-                    }
-                })
-            };
+            let ord = if unique { na.total_cmp(nb) } else { na.total_cmp(nb).then_with(|| a.cmp(b)) };
             if reverse { ord.reverse() } else { ord }
         });
         if unique {
@@ -398,7 +386,7 @@ fn filter_sort(args: &[String], stdin: &str) -> Option<Outcome> {
     }
     lines.sort_by(|a, b| {
         let ord = if fold {
-            let base = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+            let base = a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase());
             if unique { base } else { base.then_with(|| a.cmp(b)) }
         } else {
             a.cmp(b)

@@ -65,7 +65,8 @@ pub(super) fn cmd_test_path(args: &[String], cwd: Option<&Path>) -> Option<Outco
         }
     }
     let path = path?;
-    if wildcard(&path) || path.contains('[') {
+    // PowerShell refuses an empty path; joined to the folder it would name the folder.
+    if path.is_empty() || wildcard(&path) || path.contains('[') {
         return None;
     }
     let p = path_of(cwd, &path);
