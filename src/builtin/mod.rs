@@ -244,18 +244,14 @@ fn cmd_which(args: &[String]) -> Option<Outcome> {
     if args.is_empty() || args.iter().any(|a| a.starts_with('-') || a.contains(['\\', '/'])) {
         return None;
     }
-    let mut out = String::new();
-    let mut code = 0;
+    let (mut out, mut err) = (String::new(), String::new());
     for name in args {
         match resolve::find_on_path(name) {
             Some(p) => out.push_str(&format!("{}\n", p.display())),
-            None => {
-                out.push_str(&format!("{name}: not found\n"));
-                code = 1;
-            }
+            None => err.push_str(&format!("{name}: not found\n")),
         }
     }
-    Some(Outcome { code, stdout: out, ..Outcome::default() })
+    Some(done(out, err))
 }
 
 fn cmd_basename(args: &[String]) -> Option<Outcome> {
