@@ -278,7 +278,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
             let Some((file, first, last)) = line_span(raw) else {
                 return Err(e.fb("read"));
             };
-            if ["offset", "limit", "symbol"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null() && v != "")) {
+            if ["offset", "limit", "symbol"].iter().any(|k| filled(args, k)) {
                 return Err(FsError::arg(format!(
                     "\"{raw}\" already names the lines: drop `offset`, `limit` and `symbol`, or the range"
                 ))

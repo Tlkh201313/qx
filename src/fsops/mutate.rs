@@ -574,6 +574,9 @@ fn line_delta(old: &[u8], new: &[u8]) -> (usize, usize) {
 /// One `{old_string, new_string, replace_all?}` or `{symbol, new_string}` replacement in memory.
 fn apply_edit(text: &str, path: &Path, raw: &str, e: &Value, label: &str) -> Result<(String, usize), FsError> {
     if let Some(sym_query) = opt_str(e, "symbol").map(str::trim).filter(|s| !s.is_empty()) {
+        if filled(e, "old_string") {
+            return Err(FsError::arg(format!("{label}give `symbol`, which replaces the whole definition, or `old_string`, not both")));
+        }
         return apply_symbol_edit(text, path, raw, sym_query, e, label).map(|(u, _)| (u, 1));
     }
     let old = match e.get("old_string").and_then(Value::as_str) {
@@ -825,6 +828,9 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
     }
     if batch.is_some_and(|b| b.iter().any(|e| path_arg(e).is_some())) {
         return Err(FsError::arg("edits all apply to the one outer path; for several files use ops: [{op:\"edit\", path, ...}, ...]"));
+    }
+    if batch.is_some() && ["old_string", "symbol"].iter().any(|k| filled(args, k)) {
+        return Err(FsError::arg("put every change in `edits`, or send one `old_string` or `symbol` without `edits`"));
     }
     if batch.is_some_and(|b| b.len() > 64) {
         return Err(FsError::arg("edits is capped at 64 per call"));
@@ -1338,6 +1344,32 @@ mod tests {
         // Changes in two places: the lines between them count as replaced, so these are upper bounds (exact: 2 and 2).
         assert_eq!(line_delta(b"a\nb\nc\nd\ne\n", b"a\nB\nc\nD\ne\n"), (3, 3));
     }
+    #[test]
+    fn an_edit_that_names_two_things_to_replace_changes_nothing() {
+        let dir = tmp("edit-two");
+        let code = "fn small() {\n    1;\n}\n\nfn big() {\n    let a = 1;\n    let b = 2;\n    a + b;\n}\n";
+        fs::write(dir.join("s.rs"), code).unwrap();
+        let edits = json!([{"old_string": "let b = 2;", "new_string": "let b = 20;"}]);
+        for args in [
+            json!({"path": "s.rs", "symbol": "big", "old_string": "let b = 2;", "new_string": "let b = 20;"}),
+            json!({"path": "s.rs", "edits": [{"symbol": "big", "old_string": "let b = 2;", "new_string": "let b = 20;"}]}),
+            json!({"path": "s.rs", "old_string": "    1;", "new_string": "    3;", "edits": edits}),
+            json!({"path": "s.rs", "symbol": "small", "new_string": "fn small() {}", "edits": edits}),
+        ] {
+            let r = invoke(&dir, "edit", args);
+            assert!(r.is_error && r.structured["code"] == "FS_BAD_ARG", "{}", r.text);
+            assert_eq!(fs::read_to_string(dir.join("s.rs")).unwrap(), code);
+        }
+        // Clients fill the fields they do not use with "".
+        let r = invoke(&dir, "edit", json!({"path": "s.rs", "symbol": "", "old_string": "", "new_string": "", "edits": edits}));
+        assert!(!r.is_error, "{}", r.text);
+        let r = invoke(&dir, "edit", json!({"path": "s.rs", "symbol": "small", "old_string": "", "new_string": "fn small() {}"}));
+        assert!(!r.is_error, "{}", r.text);
+        let after = code.replace("b = 2;", "b = 20;").replace("fn small() {\n    1;\n}", "fn small() {}");
+        assert_eq!(fs::read_to_string(dir.join("s.rs")).unwrap(), after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_path_inside_edits_is_refused_instead_of_editing_the_outer_file() {
         let dir = tmp("edits-path");
