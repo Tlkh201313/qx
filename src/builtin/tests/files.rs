@@ -1,0 +1,238 @@
+use super::*;
+
+#[test]
+fn cp_stamps_the_copy_with_the_current_time() {
+    let root = std::env::temp_dir().join(format!("qx-cpmtime-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+    fs::write(&a, "x").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    fs::OpenOptions::new().write(true).open(&a).unwrap().set_modified(old).unwrap();
+    let o = try_exec("cp", &["a.txt".into(), "b.txt".into()], Some(&root), &[]).unwrap();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let age = std::time::SystemTime::now().duration_since(fs::metadata(&b).unwrap().modified().unwrap()).unwrap();
+    assert!(age < Duration::from_secs(3_600), "copy kept the source time: {age:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cp_and_mv_refuse_to_nest_a_dir_in_itself() {
+    let root = std::env::temp_dir().join(format!("qx-nest-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("d/sub")).unwrap();
+    fs::write(root.join("d/f.txt"), "x").unwrap();
+    let d = root.join("d");
+    let s = |p: PathBuf| p.to_string_lossy().into_owned();
+
+    assert!(into_self(&d, &d.join("sub"), false));
+    assert!(into_self(&d, &d.join("sub/new"), false));
+    assert!(into_self(&d, &d, false));
+    assert!(!into_self(&d, &d, true));
+    assert!(!into_self(&d, &root.join("d2"), false));
+    assert!(!into_self(&root.join("missing"), &d, false));
+
+    let out = cmd_cp(&["-r".into(), s(d.clone()), s(d.join("sub"))], None).unwrap();
+    assert_eq!(out.code, 1);
+    assert!(!d.join("sub/d").exists());
+    let out = cmd_mv(&[s(d.clone()), s(d.join("sub"))], None).unwrap();
+    assert_eq!(out.code, 1);
+    assert!(d.join("f.txt").exists() && !d.join("sub/d").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn mkdir_cp_mv_rm_roundtrip() {
+    let d = tmp("mut");
+    let mk = vec!["-p".to_string(), "a/b".to_string()];
+    assert_eq!(cmd_mkdir(&mk, Some(&d)).unwrap().code, 0);
+
+    fs::write(d.join("a/b/x.txt"), "x").unwrap();
+    let cp = vec!["-r".to_string(), "a/b".to_string(), "c".to_string()];
+    assert_eq!(cmd_cp(&cp, Some(&d)).unwrap().code, 0);
+    assert!(d.join("c/x.txt").exists());
+
+    let mv = vec!["c".to_string(), "moved".to_string()];
+    assert_eq!(cmd_mv(&mv, Some(&d)).unwrap().code, 0);
+    assert!(d.join("moved/x.txt").exists());
+
+    let rm = vec!["-rf".to_string(), "a".to_string(), "moved".to_string()];
+    assert_eq!(cmd_rm(&rm, Some(&d)).unwrap().code, 0);
+    assert!(!d.join("a").exists());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn mkdir_of_an_existing_folder_fails_with_a_backslash_path_too() {
+    let d = tmp("mkdir-exists");
+    fs::create_dir_all(d.join("sub")).unwrap();
+    for p in ["sub", r".\sub"] {
+        let r = cmd_mkdir(&[p.to_string()], Some(&d)).unwrap();
+        assert_eq!(r.code, 1, "{p}: {}", r.stderr);
+    }
+    // A new nested path with a backslash: cmd's mkdir makes the parents and GNU's refuses, so the real one decides.
+    assert!(cmd_mkdir(&[r"p\q".to_string()], Some(&d)).is_none());
+    assert!(!d.join("p").exists());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rm_refuses_dangerous_paths() {
+    let d = tmp("danger");
+    assert!(dangerous(Path::new("C:\\"), None));
+    assert!(dangerous(Path::new("."), None));
+    assert!(!dangerous(&d, None));
+    // the directory the call runs in, which is not the process cwd
+    assert!(dangerous(&d, Some(&d)));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_move_across_volumes_never_merges_into_or_half_fills_a_target() {
+    let root = tmp("mvacross");
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    fs::create_dir_all(src.join("a")).unwrap();
+    fs::write(src.join("a").join("f.txt"), "new").unwrap();
+    // A non-empty target directory: GNU mv refuses; nothing may be overwritten.
+    fs::create_dir_all(dst.join("a")).unwrap();
+    fs::write(dst.join("a").join("f.txt"), "old").unwrap();
+    fs::write(dst.join("a").join("g.txt"), "keep").unwrap();
+    assert!(move_across(&src.join("a"), &dst.join("a")).is_err());
+    assert_eq!(fs::read_to_string(dst.join("a").join("f.txt")).unwrap(), "old");
+    assert!(fs::read_dir(&dst).unwrap().count() == 1, "no temp left behind");
+    // An empty target directory is replaced, as GNU mv does.
+    fs::remove_dir_all(dst.join("a")).unwrap();
+    fs::create_dir(dst.join("a")).unwrap();
+    move_across(&src.join("a"), &dst.join("a")).unwrap();
+    assert_eq!(fs::read_to_string(dst.join("a").join("f.txt")).unwrap(), "new");
+    // A directory never replaces a file, and a file never replaces a directory.
+    fs::write(dst.join("file"), "x").unwrap();
+    assert!(move_across(&src.join("a"), &dst.join("file")).is_err());
+    assert!(move_across(&src.join("a").join("f.txt"), &dst.join("a")).is_err());
+    // A file replaces a file.
+    fs::write(src.join("one.txt"), "1").unwrap();
+    move_across(&src.join("one.txt"), &dst.join("file")).unwrap();
+    assert_eq!(fs::read_to_string(dst.join("file")).unwrap(), "1");
+    assert!(fs::read_dir(&dst).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("qx-mv")));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rm_refuses_the_call_cwd_and_dot_operands() {
+    let root = tmp("rmcwd");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(root.join("f"), "x").unwrap();
+    fs::write(sub.join("g"), "x").unwrap();
+    let sep = std::path::MAIN_SEPARATOR;
+    for operand in [
+        ".".to_string(),
+        format!("{}{sep}.", sub.display()),
+        sub.to_string_lossy().into_owned(),
+        "..".to_string(),
+        // A trailing separator is still `.`/`..` (a failure here only deletes this temp tree).
+        "../".to_string(),
+        "..\\".to_string(),
+        "./".to_string(),
+    ] {
+        let out = cmd_rm(&["-rf".into(), operand.clone()], Some(&sub)).unwrap();
+        assert_eq!(out.code, 1, "{operand}: {}", out.stderr);
+        assert!(root.join("f").exists() && sub.join("g").exists(), "{operand} removed files");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cp_r_dot_merges_the_contents_into_an_existing_dir() {
+    let d = scratch("cpdot");
+    fs::create_dir_all(d.join("src")).unwrap();
+    fs::create_dir_all(d.join("dst")).unwrap();
+    fs::write(d.join("src").join("a.txt"), "a").unwrap();
+    let out = run("cp", &["-r", "src/.", "dst"], &d).unwrap();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(d.join("dst").join("a.txt").exists(), "contents not merged");
+    assert!(!d.join("dst").join("src").exists(), "nested one level too deep");
+    // a plain directory operand still nests under the destination
+    let out = run("cp", &["-r", "src", "dst"], &d).unwrap();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(d.join("dst").join("src").join("a.txt").exists());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rm_double_dash_ends_options() {
+    let d = scratch("rm-dashdash");
+    fs::create_dir_all(d.join("victim")).unwrap();
+    fs::write(d.join("victim/keep.txt"), "x").unwrap();
+    let o = run("rm", &["--", "-r", "victim"], &d).unwrap();
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(d.join("victim/keep.txt").is_file());
+    fs::write(d.join("-r"), "x").unwrap();
+    assert_eq!(run("rm", &["--", "-r"], &d).unwrap().code, 0);
+    assert!(!d.join("-r").exists());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn mkdir_touch_and_cp_match_the_tools_they_stand_in_for() {
+    let d = scratch("mkdir-touch-cp");
+    // cmd's mkdir makes the parents of a `\` path and GNU's does not: the real one decides.
+    assert!(run("mkdir", &[r"p\q\r"], &d).is_none());
+    assert_eq!(run("mkdir", &["-p", "p/q/r"], &d).unwrap().code, 0);
+    assert!(d.join("p/q/r").is_dir());
+    assert_eq!(run("mkdir", &["x/y"], &d).unwrap().code, 1); // GNU without -p does not
+    assert!(run("touch", &["p"], &d).is_none()); // a folder goes to the real touch
+    fs::write(d.join("f1"), "x").unwrap();
+    let o = run("cp", &["-r", "p", "f1"], &d).unwrap();
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("cannot overwrite non-directory"), "{}", o.stderr);
+    assert_eq!(fs::read_to_string(d.join("f1")).unwrap(), "x");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn missing_targets_are_errors_not_invented() {
+    let d = scratch("missing");
+    fs::write(d.join("f.txt"), "x").unwrap();
+    let ls = run("ls", &["-R", "nope"], &d).unwrap();
+    assert_eq!(ls.code, 1, "{}", ls.stderr);
+    let cp = run("cp", &["f.txt", "nodir/x"], &d).unwrap();
+    assert_eq!(cp.code, 1);
+    assert!(!d.join("nodir").exists());
+    fs::create_dir_all(d.join("t")).unwrap();
+    assert_eq!(run("cp", &["f.txt", "t"], &d).unwrap().code, 0);
+    assert!(d.join("t/f.txt").is_file());
+    assert_eq!(run("cp", &["-r", "t", "t2"], &d).unwrap().code, 0);
+    assert!(d.join("t2/f.txt").is_file());
+    assert_eq!(run("cp", &["-r", "t", "no/t3"], &d).unwrap().code, 1);
+}
+
+#[test]
+fn rm_f_removes_a_dangling_link_and_cp_r_leaves_linked_trees_alone() {
+    let d = scratch("links");
+    fs::create_dir_all(d.join("tree/sub")).unwrap();
+    fs::write(d.join("target.txt"), "x").unwrap();
+    use std::os::windows::fs::symlink_file;
+    if symlink_file(d.join("target.txt"), d.join("link.txt")).is_ok() {
+        fs::remove_file(d.join("target.txt")).unwrap();
+        assert_eq!(run("rm", &["-f", "link.txt"], &d).unwrap().code, 0);
+        assert!(fs::symlink_metadata(d.join("link.txt")).is_err());
+    }
+    assert!(!has_link(&d.join("tree"), 0));
+    // A file link is copied as a link by GNU `cp -r` and listed as one by `ls -l`; the builtins
+    // would show or copy its target, so both leave it to the real tool.
+    fs::create_dir_all(d.join("ftree")).unwrap();
+    fs::write(d.join("ftree/real.txt"), "x").unwrap();
+    if std::os::windows::fs::symlink_file(d.join("ftree/real.txt"), d.join("ftree/link.txt")).is_ok() {
+        assert!(has_link(&d.join("ftree"), 0));
+        assert!(run("cp", &["-r", "ftree", "ftree2"], &d).is_none());
+        assert!(!d.join("ftree2").exists());
+        assert!(run("ls", &["-l", "ftree"], &d).is_none());
+        assert!(run("ls", &["-l", "ftree/link.txt"], &d).is_none());
+        assert!(run("ls", &["ftree"], &d).is_some());
+    }
+    if std::os::windows::fs::symlink_dir(d.join("tree/sub"), d.join("tree/jump")).is_ok() {
+        assert!(has_link(&d.join("tree"), 0));
+        assert!(run("cp", &["-r", "tree", "tree2"], &d).is_none());
+    }
+}
