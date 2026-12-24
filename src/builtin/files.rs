@@ -110,7 +110,8 @@ pub(super) fn dangerous(path: &Path, call_cwd: Option<&Path>) -> bool {
     false
 }
 
-pub(super) fn cmd_rm(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
+/// `rm`, and with `keep_readonly` cmd's `del`, which refuses a read-only file.
+pub(super) fn cmd_rm(args: &[String], cwd: Option<&Path>, keep_readonly: bool) -> Option<Outcome> {
     let mut force = false;
     let mut recursive = false;
     let mut paths: Vec<&str> = Vec::new();
@@ -139,6 +140,10 @@ pub(super) fn cmd_rm(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
         }
     }
     if paths.is_empty() {
+        return None;
+    }
+    // Judged before anything is removed. A folder is walked only with `-r`: without it the refusal stands.
+    if keep_readonly && paths.iter().map(|p| path_of(cwd, p)).any(|p| (recursive || !p.is_dir()) && has_readonly(&p)) {
         return None;
     }
 
