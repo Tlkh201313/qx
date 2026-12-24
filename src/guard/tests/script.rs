@@ -100,9 +100,7 @@ fn a_long_loop_is_judged_quickly() {
         format!("for i in {}; do echo $i; done\n{lines}", words(60)),
         format!("for i in {}; do\n{body}done", words(60)),
     ] {
-        let start = std::time::Instant::now();
-        assert_eq!(level(&script), Level::Allow);
-        assert!(start.elapsed().as_secs_f64() < 2.0, "took {:?}", start.elapsed());
+        assert_eq!(within(Duration::from_secs(2), || level(&script)), Level::Allow);
     }
 }
 
@@ -164,9 +162,7 @@ fn text_that_only_looks_like_a_comment_or_heredoc_is_not_warned() {
 #[test]
 fn many_commented_lines_are_judged_quickly() {
     let script: String = (0..300).map(|i| format!("echo \"x\" # it's line {i}\n")).collect();
-    let start = std::time::Instant::now();
-    assert_eq!(level(&script), Level::Allow);
-    assert!(start.elapsed().as_secs_f64() < 1.0, "took {:?}", start.elapsed());
+    assert_eq!(within(Duration::from_secs(1), || level(&script)), Level::Allow);
 }
 
 #[test]
@@ -253,9 +249,7 @@ fn heredocs_without_an_end_do_not_stall_the_check() {
     let many = format!("echo $(x \\\"\\\"^x'' #\nx {}{}\n)", "<<a".repeat(5000), "\n".repeat(15001));
     let lines = format!("# it's\n{}", "cat <<a\n".repeat(4000));
     for text in [many, lines] {
-        let start = std::time::Instant::now();
-        hook_level(&text, false);
-        assert!(start.elapsed().as_secs_f64() < 2.0, "took {:?}", start.elapsed());
+        within(Duration::from_secs(2), || hook_level(&text, false));
     }
 }
 
@@ -280,9 +274,8 @@ fn a_long_markdown_body_is_not_too_complex() {
         for lines in [86, 300] {
             let body: Vec<String> = (0..lines).map(|i| line.replace("{i}", &i.to_string())).collect();
             let command = format!("gh pr create --title t --body \"$(cat <<'EOF'\n{}\nEOF\n)\"", body.join("\n"));
-            let start = std::time::Instant::now();
-            assert_eq!(hook_level(&command, false), Level::Allow, "{lines} of {line}");
-            assert!(start.elapsed().as_secs_f64() < 2.0, "{lines} of {line}: took {:?}", start.elapsed());
+            let verdict = within(Duration::from_secs(2), || hook_level(&command, false));
+            assert_eq!(verdict, Level::Allow, "{lines} of {line}");
         }
     }
 }

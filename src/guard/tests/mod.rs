@@ -5,6 +5,7 @@ use super::lex::*;
 use super::network::*;
 use super::path::*;
 use super::ps::*;
+use std::time::Duration;
 
 mod admin;
 mod code;
@@ -48,6 +49,32 @@ fn all_warned(why: &str, lines: &[&str]) {
 #[track_caller]
 fn all_allowed(lines: &[&str]) {
     all_judged(Level::Allow, "", lines);
+}
+
+/// What `judge` returns, once it is shown to take this thread less than `limit` of CPU time. A clock would also count
+/// what a busy PC gives to other programs.
+#[track_caller]
+fn within<T>(limit: Duration, judge: impl FnOnce() -> T) -> T {
+    let before = cpu_time();
+    let verdict = judge();
+    let took = cpu_time() - before;
+    assert!(took < limit, "took {took:?} of CPU time");
+    verdict
+}
+
+/// The CPU time this thread has used.
+fn cpu_time() -> Duration {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetThreadTimes(thread: *mut c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+    // SAFETY: the current thread, and four places to write a FILETIME to.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    assert_ne!(ok, 0);
+    Duration::from_nanos((kernel + user) * 100)
 }
 
 fn c(args: &[&str]) -> Vec<String> {

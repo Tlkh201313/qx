@@ -117,10 +117,8 @@ fn powershell_spellings_are_judged() {
 fn alternate_readings_do_not_multiply_the_work_per_nesting_level() {
     // Each level is judged under up to three readings and recurses into its `$(..)`: without a
     // shared work budget that is 2^depth (18 levels took seconds, 24 would take hours).
-    let t = std::time::Instant::now();
     let nested = "echo $(".repeat(18) + "echo 'a'" + &")".repeat(18);
-    let _ = check_shell_mode(Mode::Safe, &nested, None);
-    assert!(t.elapsed() < std::time::Duration::from_millis(500), "took {:?}", t.elapsed());
+    within(Duration::from_millis(500), || check_shell_mode(Mode::Safe, &nested, None));
 }
 
 #[test]
