@@ -561,6 +561,14 @@ pub(super) fn cmd_write_content(args: &[String], cwd: Option<&Path>, append: boo
             if md.file_type().is_symlink() || md.is_dir() {
                 return None;
             }
+            // PowerShell appends in the file's own encoding.
+            if append {
+                let mut bom = [0u8; 2];
+                let got = fs::File::open(&target).and_then(|mut f| std::io::Read::read(&mut f, &mut bom)).ok()?;
+                if crate::fsops::is_utf16(&bom[..got]) {
+                    return None;
+                }
+            }
             let ro = md.permissions().readonly();
             if ro && force {
                 clear_readonly(&target);
