@@ -32,6 +32,7 @@ mod stats;
 mod verify;
 #[cfg_attr(test, allow(dead_code))] // `mcp::serve` starts it outside tests only
 mod warmup;
+mod writer;
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
@@ -87,7 +88,21 @@ impl Default for RunOpts {
 fn main() {
     exec::seal_std_handles();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    std::process::exit(dispatch(&args));
+    let code = {
+        let _logs = Logs;
+        dispatch(&args)
+    };
+    std::process::exit(code);
+}
+
+/// Dropped when the command is done, also by a panic (`println!` into a closed pipe): writes what is still queued.
+struct Logs;
+
+impl Drop for Logs {
+    fn drop(&mut self) {
+        history::flush();
+        stats::flush();
+    }
 }
 
 /// The first words `dispatch` takes as qx's own commands: `qx which git` is not `which git`.
@@ -474,7 +489,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
                     if !text.ends_with('\n') {
                         write_out("\n", "");
                     }
-                    stats::record_now(stats::Entry {
+                    stats::record(stats::Entry {
                         tool: "cli",
                         key: stats::first_word(&guard_command),
                         ms: 0,
@@ -786,7 +801,7 @@ fn claude_shows_whole(bytes: usize) -> bool {
 
 /// One CLI run into the ledger. Only the command's first word is kept, never its arguments.
 fn record_stat(label: &str, ms: u64, code: i32, bytes_in: usize, bytes_out: usize) {
-    stats::record_now(stats::Entry {
+    stats::record(stats::Entry {
         tool: "cli",
         key: stats::first_word(label),
         ms,

@@ -3,15 +3,22 @@
 //!
 //! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes,
 //! and the name of the client that called (`c`, absent when unknown). Never arguments, paths or output.
-//! Writes happen on a background thread, so a call never waits for disk.
+//! A thread of its own writes the lines (see `writer`), so a call never waits for the disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
 
+use crate::writer::Writer;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Mutex, OnceLock};
 
 const ROTATE_AT: u64 = 8 * 1024 * 1024;
+
+static LEDGER: Writer<String> = Writer::new("qx-stats", |lines| {
+    let Some(path) = path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    append(&path, lines.concat().as_bytes());
+});
 
 pub struct Entry {
     /// `run` or `fs` for the server, `cli` for `qx <cmd>`.
@@ -114,59 +121,6 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
     Some(i)
 }
 
-static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The writer thread, kept so `flush` can wait for it.
-fn writer() -> &'static Mutex<Option<std::thread::JoinHandle<()>>> {
-    static H: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
-    &H
-}
-
-/// Write what is queued and stop the writer. Call once when the server ends; a later `record` is dropped.
-pub fn flush() {
-    // Nothing was ever recorded: do not start a writer just to stop it.
-    if !STARTED.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    if let Some(tx) = sender().lock().unwrap_or_else(|p| p.into_inner()).take() {
-        drop(tx);
-    }
-    if let Some(h) = writer().lock().unwrap_or_else(|p| p.into_inner()).take() {
-        let _ = h.join();
-    }
-}
-
-/// Lines waiting for the writer. A full queue (storage stalled) drops new lines instead of growing.
-const QUEUE: usize = 1024;
-
-fn sender() -> &'static Mutex<Option<SyncSender<String>>> {
-    static TX: OnceLock<Mutex<Option<SyncSender<String>>>> = OnceLock::new();
-    TX.get_or_init(|| {
-        STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (tx, rx) = sync_channel::<String>(QUEUE);
-        let spawned = std::thread::Builder::new().name("qx-stats".into()).spawn(move || {
-            let Some(path) = path() else { return };
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            while let Ok(first) = rx.recv() {
-                let mut batch = first;
-                while let Ok(more) = rx.try_recv() {
-                    batch.push_str(&more);
-                }
-                append(&path, batch.as_bytes());
-            }
-        });
-        match spawned {
-            Ok(h) => {
-                *writer().lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
-                Mutex::new(Some(tx))
-            }
-            Err(_) => Mutex::new(None),
-        }
-    })
-}
-
 /// Open for read+write, denying other writers, so one process never compacts a stale copy over a line
 /// another one has just appended. The ledger and the history logs share it.
 pub(crate) fn open_locked(path: &std::path::Path) -> Option<std::fs::File> {
@@ -250,26 +204,16 @@ fn line(e: &Entry) -> String {
     format!("{v}\n")
 }
 
-/// Queue one entry. Cheap: a non-blocking send. A closed, missing or full writer drops the entry.
+/// Queue one entry. Never waits.
 pub fn record(e: Entry) {
-    if !enabled() {
-        return;
-    }
-    if let Some(tx) = sender().lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-        let _ = tx.try_send(line(&e));
+    if enabled() {
+        LEDGER.send(line(&e));
     }
 }
 
-/// Write one entry now, for a process that exits right after (the CLI): no thread to flush.
-pub fn record_now(e: Entry) {
-    if !enabled() {
-        return;
-    }
-    let Some(path) = path() else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    append(&path, line(&e).as_bytes());
+/// Write what is queued. Call once when the process ends; a later `record` is dropped.
+pub fn flush() {
+    LEDGER.close();
 }
 
 /// One tool's row of the `qx gain` report.
