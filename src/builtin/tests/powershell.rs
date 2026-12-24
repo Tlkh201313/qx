@@ -715,12 +715,15 @@ fn only_force_and_rm_delete_a_read_only_file() {
         ("remove-item", &["-Recurse", "tree"]),
         ("del", &["ro"]),
         ("erase", &["tree/rw", "ro"]),
+        ("del", &["-r", "tree"]),
     ] {
         assert!(run(name, args, &d).is_none(), "{name} {args:?}");
         for f in files {
             assert_eq!(fs::read_to_string(d.join(f)).ok().as_deref(), Some("keep"), "{name} {args:?}: {f}");
         }
     }
+    // A folder without `-r` is refused as before, not handed to cmd's `del`.
+    assert_eq!(run("del", &["tree"], &d).unwrap().code, 1);
     // GNU `rm` deletes a read-only file.
     assert_eq!(run("rm", &["ro"], &d).unwrap().code, 0);
     assert!(!d.join("ro").exists());
