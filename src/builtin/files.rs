@@ -8,8 +8,8 @@ use std::path::Path;
 use std::time::SystemTime;
 
 /// `remove_dir_all`, one top-level entry at a time so a cancel or timeout stops it between entries.
-/// Each entry still goes through std's own removal, which never follows a link and clears read-only
-/// when `force` is set.
+/// Each entry still goes through std's own removal, which never follows a link. std may delete a
+/// read-only file whatever `force` says: a caller that must keep one asks `has_readonly` first.
 pub(super) fn remove_tree(path: &Path, force: bool) -> std::io::Result<()> {
     for entry in fs::read_dir(path)? {
         if crate::exec::should_stop() {
@@ -235,6 +235,15 @@ pub(super) fn has_link(p: &Path, depth: usize) -> bool {
         return true;
     }
     md.is_dir() && (depth > 64 || fs::read_dir(p).into_iter().flatten().flatten().any(|e| has_link(&e.path(), depth + 1)))
+}
+
+/// A read-only file at `p` or under it, without following links.
+pub(super) fn has_readonly(p: &Path) -> bool {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => fs::read_dir(p).into_iter().flatten().flatten().any(|e| has_readonly(&e.path())),
+        Ok(m) => m.permissions().readonly(),
+        Err(_) => false,
+    }
 }
 
 /// True when `target` is `src` itself or lies inside it, judged on real paths (the nearest existing
