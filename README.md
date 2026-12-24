@@ -343,9 +343,13 @@ deletion, wildcard deletion, `find -delete` / `-exec rm`, deleting outside the
 workspace, package publish, inline code that deletes, or that starts a process.
 A Python call with its whole command written out in plain text
 (`subprocess.run(['git', 'status'])`, `os.system('dir')`) is judged as that
-command instead. One with a backslash, `$`, `%` or `{}` in it still warns, since a
-shell or Python may run something else. `exec` on a SQLite handle that the code
-opens itself is not a process.
+command instead. It still warns when the command has a backslash, `$`, `%` or
+`{}` in it, since a shell or Python may run something else; when it starts a
+shell or interpreter that reads its commands from stdin (`bash`,
+`timeout 60 python -`); and when the code may give `os` or `subprocess` another
+name. `exec` on a SQLite handle that the code opens itself is not a process,
+unless the SQL written there is a `DROP`, a `TRUNCATE`, or a `DELETE` or
+`UPDATE` without `WHERE`.
 
 **Shell wrappers are inspected recursively** - the payload of `cmd /c`,
 `powershell -Command`, and `bash -c` is analyzed as if typed directly, with the
