@@ -84,21 +84,7 @@ pub(super) fn orient_summary_text(root: &Root, dir: &Path, all: bool) -> (String
 fn collect_orient(root: &Root, dir: &Path, all: bool, top: usize) -> OrientData {
     let git = read_git_info(dir);
     let mut project = inspect_manifests(dir);
-    let cache_dirs: Vec<String> = if all {
-        Vec::new()
-    } else {
-        fs::read_dir(dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                (p.is_dir() && p.join("CACHEDIR.TAG").is_file())
-                    .then(|| format!("{}/", e.file_name().to_string_lossy()))
-            })
-            .collect()
-    };
+    let cache_dirs = cache_dirs(dir, all);
     let (buckets, _skipped) = walk_files(dir, all, Vec::new, |acc, p, meta| {
         let rel = p
             .strip_prefix(dir)
@@ -255,10 +241,6 @@ fn lang_for_orient(path: &Path) -> Option<&'static str> {
         "zig" => Some("zig"),
         _ => None,
     }
-}
-
-fn is_code_lang(lang: &str) -> bool {
-    !matches!(lang, "markdown" | "toml" | "yaml" | "json")
 }
 
 fn inspect_manifests(dir: &Path) -> ProjectInfo {

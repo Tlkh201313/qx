@@ -54,6 +54,12 @@ const MAX_GREP_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Past this a file is skipped (and said so); between the two it is streamed.
 const MAX_GREP_STREAM_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_WALK_FILES: usize = 200_000;
+/// What a reply says when a scan thread panicked and its files are missing from it.
+const WORKER_FAILED: &str = "[qx] a scan worker failed; results may be incomplete.\n";
+
+fn is_utf16(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+}
 
 /// The most files one scan visits. Tests lower it for their own thread: 200,000 files take minutes to make.
 fn walk_cap() -> usize {
@@ -918,6 +924,21 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn a_scan_that_loses_a_worker_says_so_and_keeps_the_rest() {
+        if fs_threads() < 2 {
+            return;
+        }
+        let files: Vec<PathBuf> = (0..64).map(|i| PathBuf::from(i.to_string())).collect();
+        let (bytes, hits, failed) = scan_files(&files, |p| {
+            assert!(p != Path::new("0"), "worker lost on purpose");
+            (1, vec![p.to_path_buf()])
+        });
+        assert!(failed);
+        assert!(bytes > 0 && bytes < 64 && hits.len() == bytes);
+        assert_eq!(hits.last(), files.last());
+    }
 
     pub(super) fn tmp(name: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);

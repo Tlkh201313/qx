@@ -503,6 +503,7 @@ struct SymbolsResult {
     total_matches: usize,
     shown: Vec<SymbolHit>,
     truncated: bool,
+    failed: bool,
 }
 
 pub(super) fn symbols(root: &Root, args: &Value) -> Result<Reply, FsError> {
@@ -527,7 +528,7 @@ pub(super) fn symbols(root: &Root, args: &Value) -> Result<Reply, FsError> {
         "files": res.scanned_files,
         "count": res.total_matches,
         "shown": res.shown.len(),
-        "truncated": res.truncated,
+        "truncated": res.truncated || res.failed,
         "bytes": res.raw_bytes,
         "symbols": symbols_hits_json(&res.shown),
     });
@@ -544,75 +545,18 @@ fn collect_symbols(
     all: bool,
 ) -> Result<SymbolsResult, FsError> {
     let md = fs::metadata(target).map_err(|e| FsError::io(format!("cannot read \"{raw}\""), e).fb("grep"))?;
-    let mut files: Vec<PathBuf> = if md.is_file() {
-        if lang_for(target).is_some() {
-            vec![target.to_path_buf()]
-        } else {
-            Vec::new()
-        }
-    } else {
-        let cache_dirs: Vec<String> = if all {
-            Vec::new()
-        } else {
-            fs::read_dir(target)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    (p.is_dir() && p.join("CACHEDIR.TAG").is_file())
-                        .then(|| format!("{}/", e.file_name().to_string_lossy()))
-                })
-                .collect()
-        };
-        let (buckets, _skipped) = walk_files(target, all, Vec::new, |acc, p, _| {
-            if lang_for(p).is_none() {
-                return;
-            }
-            if !cache_dirs.is_empty() {
-                let rel = p.strip_prefix(target).unwrap_or(p).to_string_lossy().replace('\\', "/");
-                if cache_dirs.iter().any(|c| rel.starts_with(c)) {
-                    return;
-                }
-            }
-            acc.push(p.to_path_buf());
-        });
-        buckets.into_iter().flatten().collect()
-    };
-
-    if let Some(inc) = include {
-        let rel_to = if md.is_file() { root.cwd.as_path() } else { target };
-        filter_paths_by_include(&mut files, rel_to, inc)?;
-    }
+    let files = source_files(root, target, md.is_file(), include, all, |_| true)?;
 
     let scanned_files = files.len();
     let q_low = query.map(str::to_ascii_lowercase);
     let q_bytes = q_low.as_deref().map(str::as_bytes);
-    let threads = if files.len() <= 8 {
-        1
-    } else {
-        fs_threads().min(files.len())
-    };
 
     let scan_one = |path: &Path| -> (usize, Vec<SymbolHit>) {
-        let Some(lang) = lang_for(path) else {
-            return (0, Vec::new());
-        };
-        let Ok(meta) = fs::metadata(path) else {
-            return (0, Vec::new());
-        };
-        if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
-            return (0, Vec::new());
-        }
-        let Ok(bytes) = fs::read(path) else {
+        let Some((lang, bytes)) = read_source(path) else {
             return (0, Vec::new());
         };
         let raw_len = bytes.len();
-        let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
-        if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
-            return (0, Vec::new());
-        }
+        let is_utf16 = is_utf16(&bytes);
         // Fast ASCII case-insensitive pre-filter skips >95% of non-matching files before parsing.
         if !is_utf16 && q_bytes.is_some_and(|nb| !contains_ascii_ci(&bytes, nb)) {
             return (raw_len, Vec::new());
@@ -637,41 +581,7 @@ fn collect_symbols(
         (raw_len, out)
     };
 
-    let (mut raw_bytes, mut hits) = (0usize, Vec::new());
-    if threads <= 1 {
-        for p in &files {
-            let (b, mut h) = scan_one(p);
-            raw_bytes = raw_bytes.saturating_add(b);
-            hits.append(&mut h);
-        }
-    } else {
-        let chunk = files.len().div_ceil(threads);
-        let scan_ref = &scan_one;
-        let parts: Vec<(usize, Vec<SymbolHit>)> = std::thread::scope(|s| {
-            // Collect all spawned handles before joining so chunks execute in parallel.
-            #[allow(clippy::needless_collect)]
-            let handles: Vec<_> = files
-                .chunks(chunk)
-                .map(|slice| {
-                    s.spawn(move || {
-                        let mut b_sum = 0usize;
-                        let mut local = Vec::new();
-                        for p in slice {
-                            let (b, mut h) = scan_ref(p);
-                            b_sum = b_sum.saturating_add(b);
-                            local.append(&mut h);
-                        }
-                        (b_sum, local)
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-        for (b, mut h) in parts {
-            raw_bytes = raw_bytes.saturating_add(b);
-            hits.append(&mut h);
-        }
-    }
+    let (raw_bytes, mut hits, failed) = scan_files(&files, scan_one);
 
     hits.sort_by(|a, b| {
         a.tier
@@ -692,6 +602,7 @@ fn collect_symbols(
         total_matches,
         shown: hits,
         truncated,
+        failed,
     })
 }
 
@@ -739,11 +650,12 @@ fn rank_symbol(s: &Symbol, query: Option<&str>, q_low: Option<&str>) -> Option<u
 
 fn render_symbols(res: &SymbolsResult) -> String {
     if res.shown.is_empty() {
-        return if res.query.is_empty() {
+        let none = if res.query.is_empty() {
             format!("no symbols found under {}", res.scope)
         } else {
             format!("no symbol definitions matching \"{}\" under {}", res.query, res.scope)
         };
+        return note_failed(none, res.failed);
     }
     let mut out = String::new();
     for h in &res.shown {
@@ -761,7 +673,7 @@ fn render_symbols(res: &SymbolsResult) -> String {
             res.total_matches
         );
     }
-    out.trim_end().to_string()
+    note_failed(out.trim_end().to_string(), res.failed)
 }
 
 fn symbols_hits_json(hits: &[SymbolHit]) -> Vec<Value> {
@@ -777,6 +689,125 @@ fn symbols_hits_json(hits: &[SymbolHit]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+// ------------------------------------------------------------ source files
+
+/// Build directories directly under `dir`, marked by CACHEDIR.TAG, as `name/` prefixes; none with `all`.
+pub(super) fn cache_dirs(dir: &Path, all: bool) -> Vec<String> {
+    if all {
+        return Vec::new();
+    }
+    fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            (p.is_dir() && p.join("CACHEDIR.TAG").is_file()).then(|| format!("{}/", e.file_name().to_string_lossy()))
+        })
+        .collect()
+}
+
+/// A language with callers to look for, not prose or data.
+pub(super) fn is_code_lang(lang: &str) -> bool {
+    !matches!(lang, "markdown" | "toml" | "yaml" | "json")
+}
+
+/// `target` itself if it is a file with a grammar, else every file under it in a language `keep`
+/// accepts, minus build directories (unless `all`); narrowed by `include`.
+fn source_files(
+    root: &Root,
+    target: &Path,
+    is_file: bool,
+    include: Option<&str>,
+    all: bool,
+    keep: fn(&str) -> bool,
+) -> Result<Vec<PathBuf>, FsError> {
+    let mut files: Vec<PathBuf> = if is_file {
+        lang_for(target).map(|_| target.to_path_buf()).into_iter().collect()
+    } else {
+        let cache_dirs = cache_dirs(target, all);
+        let (buckets, _skipped) = walk_files(target, all, Vec::new, |acc, p, _| {
+            if !lang_for(p).is_some_and(keep) {
+                return;
+            }
+            if !cache_dirs.is_empty() {
+                let rel = p.strip_prefix(target).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                if cache_dirs.iter().any(|c| rel.starts_with(c)) {
+                    return;
+                }
+            }
+            acc.push(p.to_path_buf());
+        });
+        buckets.into_iter().flatten().collect()
+    };
+    if let Some(inc) = include {
+        filter_paths_by_include(&mut files, if is_file { root.cwd.as_path() } else { target }, inc)?;
+    }
+    Ok(files)
+}
+
+/// Language and bytes of a file worth reading for symbols: it has a grammar, is a regular file
+/// within the grep size cap and is not binary.
+fn read_source(path: &Path) -> Option<(&'static str, Vec<u8>)> {
+    let lang = lang_for(path)?;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    (is_utf16(&bytes) || !bytes.iter().take(8192).any(|&b| b == 0)).then_some((lang, bytes))
+}
+
+/// Runs `scan` on every file, on up to `fs_threads()` threads: bytes read and hits, both in the
+/// order of `files`, and whether a worker panicked (its files are then missing).
+pub(super) fn scan_files<T: Send>(
+    files: &[PathBuf],
+    scan: impl Fn(&Path) -> (usize, Vec<T>) + Sync,
+) -> (usize, Vec<T>, bool) {
+    let run = |slice: &[PathBuf]| {
+        let (mut bytes, mut hits) = (0usize, Vec::new());
+        for p in slice {
+            let (b, mut h) = scan(p);
+            bytes = bytes.saturating_add(b);
+            hits.append(&mut h);
+        }
+        (bytes, hits)
+    };
+    let threads = if files.len() <= 8 { 1 } else { fs_threads().min(files.len()) };
+    if threads <= 1 {
+        let (bytes, hits) = run(files);
+        return (bytes, hits, false);
+    }
+    let run = &run;
+    std::thread::scope(|s| {
+        // Collect all spawned handles before joining so chunks execute in parallel.
+        #[allow(clippy::needless_collect)]
+        let handles: Vec<_> =
+            files.chunks(files.len().div_ceil(threads)).map(|slice| s.spawn(move || run(slice))).collect();
+        let (mut bytes, mut hits, mut failed) = (0usize, Vec::new(), false);
+        for handle in handles {
+            match handle.join() {
+                Ok((b, mut h)) => {
+                    bytes = bytes.saturating_add(b);
+                    hits.append(&mut h);
+                }
+                Err(_) => failed = true,
+            }
+        }
+        (bytes, hits, failed)
+    })
+}
+
+/// Adds grep's note to a reply whose scan lost a worker.
+fn note_failed(mut text: String, failed: bool) -> String {
+    if failed {
+        text.push('\n');
+        text.push_str(WORKER_FAILED.trim_end());
+    }
+    text
 }
 
 // ------------------------------------------------------------ workspace refs
@@ -803,6 +834,7 @@ struct RefsResult {
     references: usize,
     shown: Vec<RefHit>,
     truncated: bool,
+    failed: bool,
 }
 
 pub(super) fn refs(root: &Root, args: &Value) -> Result<Reply, FsError> {
@@ -832,15 +864,11 @@ pub(super) fn refs(root: &Root, args: &Value) -> Result<Reply, FsError> {
         "references": res.references,
         "count": res.definitions + res.references,
         "shown": res.shown.len(),
-        "truncated": res.truncated,
+        "truncated": res.truncated || res.failed,
         "bytes": res.raw_bytes,
         "items": refs_hits_json(&res.shown),
     });
     Ok(Reply { text, structured, ..Reply::default() })
-}
-
-fn is_code_ref_lang(lang: &str) -> bool {
-    !matches!(lang, "markdown" | "toml" | "yaml" | "json")
 }
 
 fn collect_refs(
@@ -853,8 +881,8 @@ fn collect_refs(
     all: bool,
 ) -> Result<RefsResult, FsError> {
     let md = fs::metadata(target).map_err(|e| FsError::io(format!("cannot read \"{raw}\""), e).fb("grep"))?;
-    let files = ref_files(root, target, md.is_file(), include, all)?;
-    let (raw_bytes, mut hits) = scan_refs(root, &files, &[query], false);
+    let files = source_files(root, target, md.is_file(), include, all, is_code_lang)?;
+    let (raw_bytes, mut hits, failed) = scan_refs(root, &files, &[query], false);
     hits.sort_by(|a, b| {
         b.is_def
             .cmp(&a.is_def)
@@ -875,58 +903,13 @@ fn collect_refs(
         references,
         shown: hits,
         truncated,
+        failed,
     })
 }
 
-/// Files a reference scan reads: `target` itself, or every code file under it minus
-/// CACHEDIR.TAG build dirs (unless `all`), narrowed by `include`.
-fn ref_files(root: &Root, target: &Path, is_file: bool, include: Option<&str>, all: bool) -> Result<Vec<PathBuf>, FsError> {
-    let mut files: Vec<PathBuf> = if is_file {
-        lang_for(target).map(|_| target.to_path_buf()).into_iter().collect()
-    } else {
-        let cache_dirs: Vec<String> = if all {
-            Vec::new()
-        } else {
-            fs::read_dir(target)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    (p.is_dir() && p.join("CACHEDIR.TAG").is_file())
-                        .then(|| format!("{}/", e.file_name().to_string_lossy()))
-                })
-                .collect()
-        };
-        let (buckets, _skipped) = walk_files(target, all, Vec::new, |acc, p, _| {
-            if !lang_for(p).is_some_and(is_code_ref_lang) {
-                return;
-            }
-            if !cache_dirs.is_empty() {
-                let rel = p.strip_prefix(target).unwrap_or(p).to_string_lossy().replace('\\', "/");
-                if cache_dirs.iter().any(|c| rel.starts_with(c)) {
-                    return;
-                }
-            }
-            acc.push(p.to_path_buf());
-        });
-        buckets.into_iter().flatten().collect()
-    };
-    if let Some(inc) = include {
-        filter_paths_by_include(&mut files, if is_file { root.cwd.as_path() } else { target }, inc)?;
-    }
-    Ok(files)
-}
-
-/// Whole-word code references to any of `needles` in `files`, read in parallel: (bytes read, hits).
+/// Whole-word code references to any of `needles` in `files`, read in parallel, as `scan_files` returns them.
 /// `tag_tests` also marks hits that sit in test code.
-fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) -> (usize, Vec<RefHit>) {
-    let threads = if files.len() <= 8 {
-        1
-    } else {
-        fs_threads().min(files.len())
-    };
+fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) -> (usize, Vec<RefHit>, bool) {
     let ascii_idents: HashMap<&[u8], usize> = needles
         .iter()
         .enumerate()
@@ -936,23 +919,11 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
     let ident_lens = ascii_idents.keys().fold(0u64, |m, k| m | 1 << k.len().min(63));
 
     let scan_one = |path: &Path| -> (usize, Vec<RefHit>) {
-        let Some(lang) = lang_for(path) else {
-            return (0, Vec::new());
-        };
-        let Ok(meta) = fs::metadata(path) else {
-            return (0, Vec::new());
-        };
-        if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
-            return (0, Vec::new());
-        }
-        let Ok(bytes) = fs::read(path) else {
+        let Some((lang, bytes)) = read_source(path) else {
             return (0, Vec::new());
         };
         let raw_len = bytes.len();
-        let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
-        if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
-            return (0, Vec::new());
-        }
+        let is_utf16 = is_utf16(&bytes);
         let found: Vec<usize> =
             if is_utf16 { (0..needles.len()).collect() } else { needles_in(&bytes, needles, &ascii_idents, ident_lens) };
         if found.is_empty() {
@@ -1013,42 +984,7 @@ fn scan_refs(root: &Root, files: &[PathBuf], needles: &[&str], tag_tests: bool) 
         (raw_len, out)
     };
 
-    let (mut raw_bytes, mut hits) = (0usize, Vec::new());
-    if threads <= 1 {
-        for p in files {
-            let (b, mut h) = scan_one(p);
-            raw_bytes = raw_bytes.saturating_add(b);
-            hits.append(&mut h);
-        }
-    } else {
-        let chunk = files.len().div_ceil(threads);
-        let scan_ref = &scan_one;
-        let parts: Vec<(usize, Vec<RefHit>)> = std::thread::scope(|s| {
-            // Collect all spawned handles before joining so chunks execute in parallel.
-            #[allow(clippy::needless_collect)]
-            let handles: Vec<_> = files
-                .chunks(chunk)
-                .map(|slice| {
-                    s.spawn(move || {
-                        let mut b_sum = 0usize;
-                        let mut local = Vec::new();
-                        for p in slice {
-                            let (b, mut h) = scan_ref(p);
-                            b_sum = b_sum.saturating_add(b);
-                            local.append(&mut h);
-                        }
-                        (b_sum, local)
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-        for (b, mut h) in parts {
-            raw_bytes = raw_bytes.saturating_add(b);
-            hits.append(&mut h);
-        }
-    }
-    (raw_bytes, hits)
+    scan_files(files, scan_one)
 }
 
 fn contains_exact_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1236,7 +1172,7 @@ fn clip_ref_line(s: &str) -> String {
 
 fn render_refs(res: &RefsResult) -> String {
     if res.shown.is_empty() {
-        return format!("no references to \"{}\" under {}", res.query, res.scope);
+        return note_failed(format!("no references to \"{}\" under {}", res.query, res.scope), res.failed);
     }
     let mut out = String::new();
     let _ = writeln!(
@@ -1261,7 +1197,7 @@ fn render_refs(res: &RefsResult) -> String {
             res.definitions + res.references
         );
     }
-    out.trim_end().to_string()
+    note_failed(out.trim_end().to_string(), res.failed)
 }
 
 fn refs_hits_json(hits: &[RefHit]) -> Vec<Value> {
@@ -1412,19 +1348,8 @@ fn collect_diff_symbols(
             continue;
         }
         let full = git_root.join(&df.path);
-        let syms = lang_for(&full)
-            .and_then(|lang| {
-                let bytes = fs::read(&full).ok()?;
-                if bytes.len() as u64 > MAX_GREP_FILE_BYTES {
-                    return None;
-                }
-                let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
-                if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
-                    return None;
-                }
-                let text = decode_text(&bytes);
-                Some(extract_symbols(lang, &text))
-            })
+        let syms = read_source(&full)
+            .map(|(lang, bytes)| extract_symbols(lang, &decode_text(&bytes)))
             .unwrap_or_default();
 
         let mut sym_deltas: Vec<(usize, usize, usize)> = Vec::new(); // (sym_idx, add, rem)
@@ -2147,6 +2072,7 @@ struct ImpactResult {
     scanned_files: usize,
     nodes: Vec<ImpactNode>,
     truncated: bool,
+    failed: bool,
 }
 
 /// Breadth-first caller expansion from `seeds`; `callers_of(frontier)` returns the callers of
@@ -2284,10 +2210,12 @@ fn collect_impact(
     let scope_raw = scope.unwrap_or(".");
     let scope = root.resolve_read(scope_raw).map_err(|e| e.fb("grep"))?;
     let md = fs::metadata(&scope).map_err(|e| FsError::io(format!("cannot read \"{scope_raw}\""), e).fb("grep"))?;
-    let files = ref_files(root, &scope, md.is_file(), include, all)?;
+    let files = source_files(root, &scope, md.is_file(), include, all, is_code_lang)?;
+    let mut failed = false;
     let (nodes, truncated) = compute_impact_bfs(&seeds, max_depth, max_nodes, |frontier| {
         let needles: Vec<&str> = frontier.iter().map(String::as_str).collect();
-        let (_, hits) = scan_refs(root, &files, &needles, true);
+        let (_, hits, lost) = scan_refs(root, &files, &needles, true);
+        failed |= lost;
         hits.into_iter()
             .filter(|h| !h.is_def)
             .filter_map(|h| {
@@ -2315,13 +2243,15 @@ fn collect_impact(
         scanned_files: files.len(),
         nodes,
         truncated,
+        failed,
     })
 }
 
 fn render_impact(r: &ImpactResult) -> String {
     let what = if r.mode == "file" { format!("{} ({} symbols)", r.target, r.seeds.len()) } else { r.target.clone() };
     if r.nodes.is_empty() {
-        return format!("impact {what} (depth {}): no callers across {} files", r.depth, r.scanned_files);
+        let none = format!("impact {what} (depth {}): no callers across {} files", r.depth, r.scanned_files);
+        return note_failed(none, r.failed);
     }
     let files: std::collections::HashSet<&str> = r.nodes.iter().map(|n| n.path.as_str()).collect();
     let tests = r.nodes.iter().filter(|n| n.is_test).count();
@@ -2346,7 +2276,7 @@ fn render_impact(r: &ImpactResult) -> String {
     if r.truncated {
         let _ = writeln!(out, "[qx] capped at {} callers; raise max_results (--limit) or lower depth", r.nodes.len());
     }
-    out.trim_end().to_string()
+    note_failed(out.trim_end().to_string(), r.failed)
 }
 
 fn impact_json(r: &ImpactResult) -> Value {
@@ -2368,7 +2298,7 @@ fn impact_json(r: &ImpactResult) -> Value {
         "count": r.nodes.len(),
         "callers": list(false),
         "affected_tests": list(true),
-        "truncated": r.truncated,
+        "truncated": r.truncated || r.failed,
     })
 }
 

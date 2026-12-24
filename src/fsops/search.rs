@@ -606,7 +606,7 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
         out.push_str(&skip_note(&skipped_dirs));
     }
     if panicked.load(Ordering::Relaxed) {
-        out.push_str("[qx] a scan worker failed; results may be incomplete.\n");
+        out.push_str(WORKER_FAILED);
     }
     Ok(Reply {
         text: out,
