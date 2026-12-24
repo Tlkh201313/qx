@@ -60,7 +60,7 @@ fn mkdir_cp_mv_rm_roundtrip() {
     assert!(d.join("moved/x.txt").exists());
 
     let rm = vec!["-rf".to_string(), "a".to_string(), "moved".to_string()];
-    assert_eq!(cmd_rm(&rm, Some(&d)).unwrap().code, 0);
+    assert_eq!(cmd_rm(&rm, Some(&d), false).unwrap().code, 0);
     assert!(!d.join("a").exists());
     let _ = fs::remove_dir_all(&d);
 }
@@ -138,7 +138,7 @@ fn rm_refuses_the_call_cwd_and_dot_operands() {
         "..\\".to_string(),
         "./".to_string(),
     ] {
-        let out = cmd_rm(&["-rf".into(), operand.clone()], Some(&sub)).unwrap();
+        let out = cmd_rm(&["-rf".into(), operand.clone()], Some(&sub), false).unwrap();
         assert_eq!(out.code, 1, "{operand}: {}", out.stderr);
         assert!(root.join("f").exists() && sub.join("g").exists(), "{operand} removed files");
     }
