@@ -69,7 +69,8 @@ pub(super) fn cmd_cat(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     for a in args {
         if a == "-n" {
             number = true;
-        } else if (a.starts_with('-') && a.len() > 1) || wildcard(a) {
+        } else if a.starts_with('-') || wildcard(a) {
+            // A bare `-` is stdin, which the real cat reads.
             return None;
         } else {
             files.push(a);
