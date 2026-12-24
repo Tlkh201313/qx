@@ -149,7 +149,7 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    When a built-in declines and no `name.exe` is on PATH, qx resolves the name
    from Git for Windows' `usr\bin` (`wc`, `grep`, `sed`, `awk`, `find`, `sort`,
    `cp`, `mkdir`, …), so
-   `wc -l a.txt b.txt` or a POSIX line that reached `cmd` still answers instead of
+   `wc -L a.txt` or a POSIX line that reached `cmd` still answers instead of
    failing with "command not found"; only the coreutils Git actually ships are
    eligible, and the error message says when a declined built-in had nowhere to go.
    Two names need care: System32 ships a `find.exe` and a `sort.exe` that take
