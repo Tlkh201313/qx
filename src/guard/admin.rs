@@ -1,5 +1,6 @@
 //! Windows administration: disks, boot, accounts, services, Defender, the firewall, tasks and processes.
 
+use super::ps::ps_values;
 use super::{Call, Decision, Level, op, op_word, says};
 
 /// Programs that change something when one of these words, bare or as a switch, is among their arguments: how bad
@@ -30,6 +31,9 @@ const CHANGES: &[(&str, &[&str], Level, &str)] = &[
     ),
 ];
 
+/// Processes Windows does not run without, `.exe` left out.
+const CRITICAL: &[&str] = &["explorer", "csrss", "winlogon", "wininit", "lsass", "services", "smss", "svchost", "system"];
+
 /// Index of the wmic verb. Leading switches, the alias, and a where clause are not the verb.
 /// `path` and `class` take the next word as the class name.
 pub(super) fn wmic_verb_at(args: &[String]) -> Option<usize> {
@@ -57,53 +61,6 @@ pub(super) fn wmic_verb_at(args: &[String]) -> Option<usize> {
     args.get(i).filter(|a| is_verb(a)).map(|_| i)
 }
 
-/// `-Name:lsass` is one token. The value is the part after the colon; anything else is the whole word.
-pub(super) fn switch_value(a: &str) -> &str {
-    let a = a.trim_matches('"');
-    match a.strip_prefix('-').and_then(|s| s.split_once(':')) {
-        Some((_, v)) => v.trim_matches('"'),
-        None => a,
-    }
-}
-
-pub(super) fn defender_disable_name(name: &str) -> bool {
-    matches!(
-        name,
-        "disablerealtimemonitoring" | "disableioavprotection" | "disablebehaviormonitoring" | "disablerealtime"
-    )
-}
-
-/// `$false` and `0` leave protection on. Any other value, or none, is treated as turning it off.
-pub(super) fn defender_keeps_protection(v: &str) -> bool {
-    let v = v.trim_matches(|c: char| c == '"' || c == '\'');
-    let v = v.trim_start_matches('$');
-    matches!(v.to_ascii_lowercase().as_str(), "false" | "0")
-}
-
-/// The policy `Set-ExecutionPolicy` names: a colon value, the argument after `-ExecutionPolicy`, or a bare policy word.
-pub(super) fn named_execution_policy(args: &[String]) -> Option<String> {
-    let known = |s: &str| {
-        matches!(s, "restricted" | "allsigned" | "remotesigned" | "unrestricted" | "bypass" | "default" | "undefined")
-    };
-    for (i, a) in args.iter().enumerate() {
-        let t = a.trim_matches('"');
-        if let Some(body) = t.strip_prefix('-') {
-            if let Some((name, val)) = body.split_once(':') {
-                if name.eq_ignore_ascii_case("executionpolicy") {
-                    return Some(val.trim_matches('"').to_ascii_lowercase());
-                }
-            } else if body.eq_ignore_ascii_case("executionpolicy") {
-                if let Some(v) = args.get(i + 1) {
-                    return Some(v.trim_matches('"').to_ascii_lowercase());
-                }
-            }
-        } else if known(&t.to_ascii_lowercase()) {
-            return Some(t.to_ascii_lowercase());
-        }
-    }
-    None
-}
-
 pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
     let Call { name, args, .. } = *call;
     let row = CHANGES.iter().find(|(program, words, ..)| *program == name && says(args, words));
@@ -123,36 +80,20 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             d.deny(format!("{name} changes local accounts or remote access"));
         }
         "set-mppreference" => {
-            let mut deny = false;
-            let mut i = 0;
-            while i < args.len() {
-                let trimmed = args[i].trim_matches('"');
-                if let Some(body) = trimmed.strip_prefix('-') {
-                    let (name, inline) = match body.split_once(':') {
-                        Some((n, v)) => (n, Some(v)),
-                        None => (body, None),
-                    };
-                    if defender_disable_name(&name.to_ascii_lowercase()) {
-                        let value = inline.or_else(|| args.get(i + 1).map(|s| s.as_str()));
-                        if !value.is_some_and(defender_keeps_protection) {
-                            deny = true;
-                            break;
-                        }
-                        if inline.is_none() {
-                            i += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-            if deny {
+            const PROTECTIONS: &[&str] = &["disablerealtimemonitoring", "disableioavprotection", "disablebehaviormonitoring"];
+            // `$false` and `0` leave protection on. Any other value, or none, is treated as turning it off.
+            let keeps = |v: &str| matches!(v.trim_matches(['"', '\'', '$']).to_ascii_lowercase().as_str(), "false" | "0");
+            if ps_values(args, PROTECTIONS).any(|(name, value)| !name.is_empty() && !keeps(value)) {
                 d.deny("disabling Windows Defender protection");
             } else {
                 d.warn("changing Defender preferences");
             }
         }
-        "set-executionpolicy" if named_execution_policy(args).as_deref() != Some("restricted") => {
-            d.warn("widening the PowerShell execution policy");
+        "set-executionpolicy" => {
+            let policy = ps_values(args, &["executionpolicy", "scope"]).find(|(name, _)| *name != "scope");
+            if !policy.is_some_and(|(_, policy)| policy.trim_matches('"').eq_ignore_ascii_case("restricted")) {
+                d.warn("widening the PowerShell execution policy");
+            }
         }
         "stop-service" | "set-service" | "restart-service" => d.warn("changing a Windows service"),
         "netsh" => {
@@ -232,38 +173,21 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             }
         }
         "stop-process" | "spps" => {
-            const CRITICAL: &[&str] = &["explorer", "csrss", "winlogon", "wininit", "lsass", "services", "smss", "svchost", "system"];
-            let names = args.iter().flat_map(|a| switch_value(a).split(',')).map(str::to_ascii_lowercase);
-            let by_name = names.clone().any(|n| CRITICAL.contains(&n.trim_end_matches(".exe")));
-            // System, Idle and the kernel's own pids: stopping them takes the machine down.
-            let by_id = args.windows(2).any(|w| {
-                matches!(w[0].to_ascii_lowercase().as_str(), "-id" | "-processid") && w[1].parse::<u32>().is_ok_and(|n| n <= 4)
-            }) || args.iter().any(|a| {
-                let t = a.trim_matches('"');
-                let Some((name, val)) = t.strip_prefix('-').and_then(|s| s.split_once(':')) else { return false };
-                matches!(name.to_ascii_lowercase().as_str(), "id" | "processid")
-                    && val.trim_matches('"').parse::<u32>().is_ok_and(|n| n <= 4)
-            });
-            if by_name || by_id {
+            let mut values = ps_values(args, &["name", "processname", "id", "processid"]).flat_map(|(_, value)| value.split(','));
+            let critical = |v: &str| {
+                let v = v.trim_matches('"').to_ascii_lowercase();
+                // System, Idle and the kernel's own pids: stopping them takes the machine down.
+                CRITICAL.contains(&v.trim_end_matches(".exe")) || v.parse::<u32>().is_ok_and(|pid| pid <= 4)
+            };
+            if values.any(critical) {
                 d.deny("stopping a critical Windows process");
             }
         }
-        "taskkill" => {
-            let j = args.join(" ").to_ascii_lowercase();
-            const CRITICAL: &[&str] = &[
-                "explorer.exe",
-                "csrss.exe",
-                "winlogon.exe",
-                "wininit.exe",
-                "lsass.exe",
-                "services.exe",
-                "smss.exe",
-                "svchost.exe",
-            ];
-            let force = args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "/f" | "-f"));
-            let listed = CRITICAL.iter().any(|p| j.contains(p));
-            let system = args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "system" | "system.exe"));
-            if force && (listed || system) {
+        "taskkill" if says(args, &["f"]) => {
+            // The name may stand inside a filter: `/FI "IMAGENAME eq svchost.exe"`.
+            let line = args.join(" ").to_ascii_lowercase();
+            let mut words = line.split(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '"'));
+            if words.any(|w| w == "system" || w.strip_suffix(".exe").is_some_and(|name| CRITICAL.contains(&name))) {
                 d.deny("force-killing a critical Windows process");
             }
         }

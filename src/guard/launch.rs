@@ -3,6 +3,7 @@
 use super::lex::{split_segments, tokenize};
 use super::line::{replace_ci, strip_control, strip_leading_redirects, strip_sigils};
 use super::network::check_ps_exfil;
+use super::ps::ps_values;
 use super::{Call, Decision, Depth, MAX_DEPTH, base_name, check_nested, check_payload, merge, op};
 
 /// Programs and switches that raise a Windows UAC prompt. `-Verb RunAs` as two words counts
@@ -224,7 +225,6 @@ pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec
         }
         // PowerShell: `Start-Process cmd -ArgumentList '/c','..'` runs `cmd /c ..`.
         "start-process" | "saps" => {
-            let (mut prog, mut list) = (None::<String>, Vec::<String>::new());
             // `-ArgumentList '/c','rd ..'` is a comma list; `-ArgumentList "/c rd .."` is one string
             // the program splits itself.
             let split = |v: &str| {
@@ -234,28 +234,18 @@ pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec
                     _ => parts,
                 }
             };
-            let mut i = 0;
-            while i < args.len() {
-                match args[i].to_ascii_lowercase().as_str() {
-                    "-filepath" => {
-                        prog = args.get(i + 1).cloned();
-                        i += 2;
-                    }
-                    "-argumentlist" | "-args" => {
-                        list = args.get(i + 1).map(|v| split(v)).unwrap_or_default();
-                        i += 2;
-                    }
-                    "-workingdirectory" | "-windowstyle" | "-verb" | "-credential" | "-redirectstandardoutput"
-                    | "-redirectstandarderror" | "-redirectstandardinput" => i += 2,
-                    o if o.starts_with('-') => i += 1,
-                    _ => {
-                        if prog.is_none() {
-                            prog = Some(args[i].clone());
-                        } else if list.is_empty() {
-                            list = split(&args[i]);
-                        }
-                        i += 1;
-                    }
+            const NAMES: &[&str] = &[
+                "filepath", "argumentlist", "args", "workingdirectory", "windowstyle", "verb", "environment",
+                "redirectstandardoutput", "redirectstandarderror", "redirectstandardinput",
+            ];
+            let (mut prog, mut list) = (None, Vec::new());
+            for (name, value) in ps_values(args, NAMES).filter(|(_, value)| !value.is_empty()) {
+                match name {
+                    "filepath" => prog = Some(value.to_string()),
+                    "argumentlist" | "args" => list = split(value),
+                    "" if prog.is_none() => prog = Some(value.to_string()),
+                    "" if list.is_empty() => list = split(value),
+                    _ => {}
                 }
             }
             Some((prog?, list))

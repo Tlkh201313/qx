@@ -4,6 +4,7 @@ use super::launch::*;
 use super::lex::*;
 use super::network::*;
 use super::path::*;
+use super::ps::*;
 
 mod admin;
 mod code;
@@ -16,6 +17,7 @@ mod line;
 mod log;
 mod network;
 mod path;
+mod ps;
 mod registry;
 mod script;
 

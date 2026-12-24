@@ -3,8 +3,9 @@
 use super::lex::braces;
 use super::line::unresolved_var;
 use super::path::{absolutize, allowed_root, deny_if_protected, is_drive_root, norm, peel, protected, write_protected};
+use super::ps::{ps_paths, ps_values};
 use super::registry::is_reg_hive;
-use super::{Call, Decision, POWERSHELL, base_name, origin};
+use super::{Call, Decision, POWERSHELL, base_name, only_reports, origin};
 use std::path::Path;
 
 /// A cmd.exe switch such as `/Y`, `/-Y` or `/Nu`: a slash and one or two letters, optionally after a `-`.
@@ -51,96 +52,25 @@ pub(super) fn gnu_operands<'a>(name: &str, args: &'a [String]) -> (Vec<&'a str>,
     (dirs, ops)
 }
 
-pub(super) fn ps_is_path_flag(low: &str) -> bool {
-    (low.len() >= 4 && "-path".starts_with(low))
-        || (low.len() >= 4 && "-literalpath".starts_with(low))
-        || low == "-lp"
-        || low == "-pspath"
-}
-
-pub(super) fn ps_is_filepath_flag(low: &str) -> bool {
-    ps_is_path_flag(low) || (low.len() >= 5 && "-filepath".starts_with(low))
-}
-
-pub(super) fn ps_is_dest_flag(low: &str) -> bool {
-    low.len() >= 4 && "-destination".starts_with(low)
-}
-
-pub(super) fn ps_colon_value(a: &str, allow_filepath: bool) -> Option<&str> {
-    let (flag, val) = a.split_once(':')?;
-    if val.is_empty() {
-        return None;
-    }
-    let low = flag.to_ascii_lowercase();
-    let matched = if allow_filepath { ps_is_filepath_flag(&low) } else { ps_is_path_flag(&low) };
-    matched.then_some(val)
-}
-
-pub(super) fn ps_target_arg(a: &str) -> Option<&str> {
-    if a.starts_with('-') {
-        ps_colon_value(a, true)
-    } else {
-        Some(a)
-    }
-}
-
-/// Sources and destinations of PowerShell `Copy-Item`, `Move-Item`, and `Rename-Item` calls.
+/// Sources and destinations of PowerShell `Copy-Item`, `Move-Item` and `Rename-Item` calls.
 pub(super) fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<&str>, Vec<&str>) {
     let (mut srcs, mut dsts, mut pos) = (Vec::new(), Vec::new(), Vec::new());
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if !a.starts_with('-') {
-            pos.push(a.as_str());
-        } else if let Some((flag, val)) = a.split_once(':') {
-            if !val.is_empty() {
-                let low = flag.to_ascii_lowercase();
-                if ps_is_path_flag(&low) {
-                    srcs.push(val);
-                } else if ps_is_dest_flag(&low) || (rename && low == "-newname") {
-                    dsts.push(val);
-                }
-            }
-        } else {
-            let low = a.to_ascii_lowercase();
-            if ps_is_path_flag(&low) {
-                srcs.extend(it.next().map(String::as_str));
-            } else if ps_is_dest_flag(&low) || (rename && low == "-newname") {
-                dsts.extend(it.next().map(String::as_str));
-            } else if matches!(
-                low.as_str(),
-                "-filter"
-                    | "-include"
-                    | "-exclude"
-                    | "-credential"
-                    | "-fromsession"
-                    | "-tosession"
-                    | "-erroraction"
-                    | "-ea"
-                    | "-warningaction"
-                    | "-wa"
-                    | "-informationaction"
-                    | "-errorvariable"
-                    | "-ev"
-                    | "-outvariable"
-                    | "-ov"
-                    | "-pipelinevariable"
-                    | "-pv"
-            ) {
-                let _ = it.next();
-            }
+    let names = &["path", "literalpath", "lp", "pspath", "destination", "newname"];
+    for (name, value) in ps_values(args, names).filter(|(_, value)| !value.is_empty()) {
+        match name {
+            "" => pos.push(value),
+            "destination" | "newname" => dsts.push(value),
+            _ => srcs.push(value),
         }
     }
-    if rename || !dsts.is_empty() {
+    if !rename && dsts.is_empty() && srcs.is_empty() && pos.len() > 1 {
+        dsts.extend(pos.pop());
+    }
+    // One of the two is named: the words without a name are the other.
+    if rename || !dsts.is_empty() || srcs.is_empty() {
         srcs.extend(pos);
-    } else if !srcs.is_empty() {
+    } else {
         dsts.extend(pos);
-    } else if let Some((&last, rest)) = pos.split_last() {
-        if !rest.is_empty() {
-            srcs.extend_from_slice(rest);
-            dsts.push(last);
-        } else {
-            srcs.extend(pos);
-        }
     }
     (srcs, dsts)
 }
@@ -177,28 +107,16 @@ pub(super) fn check_find(args: &[String], cwd: Option<&Path>, d: &mut Decision) 
 }
 
 pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
+    // PowerShell reads `a,b` as a list of paths, and runs `rm`/`del`/`rd`/`rmdir`/`erase` as Remove-Item.
     let ps = matches!(name, "remove-item" | "ri") || POWERSHELL.with(|p| p.get());
-    let mut targets: Vec<&str> = Vec::new();
-    for a in args {
-        if a == "--" {
-            continue;
-        }
-        if a.starts_with('-') {
-            if ps {
-                if let Some(v) = ps_colon_value(a, false) {
-                    targets.push(v);
-                }
-            }
-            continue;
-        }
-        // cmd-style switches (/s /q /f) are not paths.
-        if (name == "del" || name == "erase" || name == "rd" || name == "rmdir")
-            && a.starts_with('/')
-        {
-            continue;
-        }
-        targets.push(a.as_str());
-    }
+    let words: Vec<&str> = if ps {
+        ps_paths(args).collect()
+    } else {
+        args.iter().filter(|a| !a.starts_with('-')).map(String::as_str).collect()
+    };
+    // cmd-style switches (/s /q /f) are not paths.
+    let switches = matches!(name, "del" | "erase" | "rd" | "rmdir");
+    let targets: Vec<&str> = words.into_iter().filter(|a| !(switches && a.starts_with('/'))).collect();
 
     // `... | xargs rm -rf` or `... | Remove-Item`: the paths come from a pipe, so none can be checked.
     if targets.is_empty() || targets.contains(&"{}") {
@@ -206,12 +124,10 @@ pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &m
         return;
     }
 
-    // PowerShell reads `a,b` as a list of paths, and runs `rm`/`del`/`rd`/`rmdir`/`erase` as Remove-Item.
-    let list = matches!(name, "remove-item" | "ri") || POWERSHELL.with(|p| p.get());
     let targets: Vec<String> = targets
         .iter()
         .flat_map(|t| braces(t))
-        .flat_map(|t| if list { t.split(',').map(String::from).collect() } else { vec![t] })
+        .flat_map(|t| if ps { t.split(',').map(String::from).collect() } else { vec![t] })
         .collect();
     for t in &targets {
         // `$(pwd)`, `` `pwd` ``: peeled below to a bare word, but the shell runs it and deletes its output.
@@ -289,12 +205,7 @@ pub(super) const DELETES: &[&str] = &["rm", "del", "erase", "rd", "rmdir", "remo
 pub(super) fn file_rules(call: &Call, d: &mut Decision) {
     let Call { name, args, cwd, .. } = *call;
     match name {
-        // `-WhatIf` only reports what would be deleted; `-WhatIf:$false` and a `-WhatIf` path after `--` do not.
-        "remove-item" | "ri"
-            if args
-                .iter()
-                .take_while(|a| *a != "--")
-                .any(|a| a.eq_ignore_ascii_case("-whatif") || a.eq_ignore_ascii_case("-whatif:$true")) => {}
+        "remove-item" | "ri" if only_reports(args) => {}
         "rm" | "del" | "erase" | "rd" | "rmdir" | "remove-item" | "ri" => {
             destructive(name, args, cwd, d);
         }
@@ -330,13 +241,13 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
         }
         "copy-item" | "cpi" | "move-item" | "mi" | "rename-item" | "rni" => {
             let rename = matches!(name, "rename-item" | "rni");
-            let moves = rename || matches!(name, "move-item" | "mi");
             let (srcs, dsts) = ps_copy_move_operands(args, rename);
             for dst in dsts {
                 deny_if_protected(dst, cwd, d);
             }
-            if moves {
-                for s in srcs.iter().flat_map(|s| s.split(',')) {
+            if !matches!(name, "copy-item" | "cpi") {
+                // `a.txt, b.txt` is one list in two words, and the first ends in a comma.
+                for s in srcs.iter().flat_map(|s| s.split(',')).filter(|s| !s.is_empty()) {
                     if let Some(r) = protected(&absolutize(s, cwd), cwd) {
                         d.deny(format!("refusing to move {r}: {s}"));
                     }
@@ -401,65 +312,27 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 }
             }
         }
-        "set-content" | "add-content" | "ac" | "out-file" | "tee" | "tee-object" => {
-            for a in args.iter().filter_map(|a| ps_target_arg(a)) {
-                deny_if_protected(a, cwd, d);
+        "set-content" | "add-content" | "ac" | "out-file" | "tee" | "tee-object" | "set-acl" | "clear-content" | "clc" => {
+            match name {
+                "set-acl" => d.warn("changing file permissions"),
+                // In place: no recycle bin, no undo.
+                "clear-content" | "clc" => d.warn("Clear-Content empties files"),
+                _ => {}
+            }
+            for path in ps_paths(args) {
+                deny_if_protected(path, cwd, d);
             }
         }
         "new-item" | "ni" => {
-            let (mut paths, mut names, mut values, mut hardlink) = (Vec::new(), Vec::new(), Vec::new(), false);
-            let mut it = args.iter();
-            while let Some(a) = it.next() {
-                if !a.starts_with('-') {
-                    paths.push(a.as_str());
-                } else if let Some((flag, val)) = a.split_once(':').filter(|(_, v)| !v.is_empty()) {
-                    let low = flag.to_ascii_lowercase();
-                    if ps_is_path_flag(&low) || low == "-pa" {
-                        paths.push(val);
-                    } else if low.len() >= 2 && "-name".starts_with(&low) {
-                        names.push(val);
-                    } else if (low.len() >= 3 && "-itemtype".starts_with(&low))
-                        || (low.len() >= 3 && "-type".starts_with(&low))
-                    {
-                        hardlink |= val.eq_ignore_ascii_case("hardlink");
-                    } else if (low.len() >= 4 && "-value".starts_with(&low))
-                        || (low.len() >= 4 && "-target".starts_with(&low))
-                    {
-                        values.push(val);
-                    }
-                } else {
-                    let low = a.to_ascii_lowercase();
-                    if ps_is_path_flag(&low) || low == "-pa" {
-                        paths.extend(it.next().map(String::as_str));
-                    } else if low.len() >= 2 && "-name".starts_with(&low) {
-                        names.extend(it.next().map(String::as_str));
-                    } else if (low.len() >= 3 && "-itemtype".starts_with(&low))
-                        || (low.len() >= 3 && "-type".starts_with(&low))
-                    {
-                        hardlink |= it.next().is_some_and(|v| v.eq_ignore_ascii_case("hardlink"));
-                    } else if (low.len() >= 4 && "-value".starts_with(&low))
-                        || (low.len() >= 4 && "-target".starts_with(&low))
-                    {
-                        values.extend(it.next().map(String::as_str));
-                    } else if matches!(
-                        low.as_str(),
-                        "-credential"
-                            | "-erroraction"
-                            | "-ea"
-                            | "-warningaction"
-                            | "-wa"
-                            | "-informationaction"
-                            | "-errorvariable"
-                            | "-ev"
-                            | "-warningvariable"
-                            | "-wv"
-                            | "-outvariable"
-                            | "-ov"
-                            | "-pipelinevariable"
-                            | "-pv"
-                    ) {
-                        let _ = it.next();
-                    }
+            let (mut paths, mut names, mut targets, mut hardlink) = (Vec::new(), Vec::new(), Vec::new(), false);
+            let known = &["path", "literalpath", "lp", "pspath", "name", "itemtype", "type", "value", "target"];
+            for (name, value) in ps_values(args, known).filter(|(_, value)| !value.is_empty()) {
+                match name {
+                    "" => paths.push(value),
+                    "name" => names.push(value),
+                    "itemtype" | "type" => hardlink |= value.eq_ignore_ascii_case("hardlink"),
+                    "value" | "target" => targets.push(value),
+                    _ => paths.push(value),
                 }
             }
             if paths.is_empty() {
@@ -478,7 +351,7 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 }
             }
             if hardlink {
-                for v in &values {
+                for v in &targets {
                     if let Some(r) = write_protected(&norm(&absolutize(v, cwd))) {
                         d.deny(format!("refusing to hardlink {r}: {v}"));
                     }
@@ -507,12 +380,6 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 if mode.contains("777") || mode.contains("a+rwx") {
                     d.warn("world-writable permissions");
                 }
-            }
-        }
-        "set-acl" => {
-            d.warn("changing file permissions");
-            for a in args.iter().filter_map(|a| ps_target_arg(a)) {
-                deny_if_protected(a, cwd, d);
             }
         }
         "takeown" => {
@@ -552,13 +419,6 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 } else {
                     deny_if_protected(v, cwd, d);
                 }
-            }
-        }
-        // `Clear-Content` empties files in place: no recycle bin, no undo.
-        "clear-content" | "clc" => {
-            d.warn("Clear-Content empties files");
-            for v in args.iter().filter_map(|a| ps_target_arg(a)) {
-                deny_if_protected(v, cwd, d);
             }
         }
         "rsync" if args.iter().any(|a| a.starts_with("--delete") || a == "--del" || a == "--remove-source-files") => {

@@ -1,24 +1,22 @@
 //! Event logs.
 
 use super::path::deny_if_protected;
+use super::ps::ps_values;
 use super::{Call, Decision, only_reports, op, operands_after, says};
 use std::path::Path;
 
+/// What `Limit-EventLog` sets.
+const LIMITS: &[&str] = &["maximumsize", "overflowaction", "retentiondays"];
+
 pub(super) fn log_rules(call: &Call, d: &mut Decision) {
     let Call { name, args, cwd, .. } = *call;
-    // The name of a switch, without the value a colon joins to it.
-    let switch = |a: &String| op(a).split(':').next().unwrap_or("").to_string();
     match name {
         "wevtutil" => check_wevtutil(args, cwd, d),
         "clear-eventlog" | "limit-eventlog" if only_reports(args) => {}
-        "clear-eventlog"
-            if args.iter().any(|a| !a.starts_with(['-', '/']) || op(a).strip_prefix("logname:").is_some_and(|v| !v.is_empty())) =>
-        {
+        "clear-eventlog" if ps_values(args, &["logname", "computername"]).any(|(name, _)| name != "computername") => {
             d.deny("clearing an event log");
         }
-        "limit-eventlog" if args.iter().any(|a| matches!(switch(a).as_str(), "maximumsize" | "overflowaction" | "retentiondays")) => {
-            d.warn("changing an event log");
-        }
+        "limit-eventlog" if ps_values(args, LIMITS).any(|(name, _)| !name.is_empty()) => d.warn("changing an event log"),
         _ => {}
     }
 }

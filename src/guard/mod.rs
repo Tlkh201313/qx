@@ -17,6 +17,7 @@ mod line;
 mod log;
 mod network;
 mod path;
+mod ps;
 mod registry;
 mod script;
 #[cfg(test)]
@@ -33,6 +34,7 @@ use line::judge_text;
 use log::log_rules;
 use network::{is_network_program, network_rules, uploads_secret};
 use path::{clean, expand_dollar_env, expand_env};
+use ps::ps_alias;
 use registry::registry_rules;
 use script::without_unrun_text;
 use std::path::{Path, PathBuf};
@@ -303,6 +305,7 @@ fn gave_up(reason: &str) -> Decision {
 }
 
 /// One program with its arguments, about to run in `cwd`.
+#[derive(Clone, Copy)]
 struct Call<'a> {
     m: Mode,
     name: &'a str,
@@ -374,18 +377,22 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     }
 
     let call = Call { m, name: &name, args, cwd };
-    for rules in [
-        launch_rules,
-        file_rules,
-        network_rules,
-        code_rules,
-        dev_rules,
-        admin_rules,
-        log_rules,
-        registry_rules,
-        fsutil_rules,
-    ] {
-        rules(&call, &mut d);
+    // Under PowerShell `cp` is Copy-Item: judge both, `cp.exe` may be meant.
+    let cmdlet = ps_alias(&name).filter(|_| POWERSHELL.with(std::cell::Cell::get));
+    for call in std::iter::once(call).chain(cmdlet.map(|name| Call { name, ..call })) {
+        for rules in [
+            launch_rules,
+            file_rules,
+            network_rules,
+            code_rules,
+            dev_rules,
+            admin_rules,
+            log_rules,
+            registry_rules,
+            fsutil_rules,
+        ] {
+            rules(&call, &mut d);
+        }
     }
 
     // Credential egress is only meaningful for a program that actually talks

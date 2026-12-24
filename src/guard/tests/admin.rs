@@ -75,6 +75,8 @@ fn colon_switch_still_names_the_process() {
         "spps -Id 4",
         "Stop-Process -Id:4",
         "Stop-Process -ProcessId:0",
+        "Stop-Process 4 -Force",
+        "Stop-Process -Id 1000,4",
     ]);
     all_allowed(&[
         "Stop-Process -Name notepad",
@@ -281,6 +283,7 @@ fn a_feature_change_is_warned() {
     all_allowed(&[
         "dism /online /Get-Features",
         "dism /online /Get-FeatureInfo /FeatureName:TelnetClient",
+        "dism /online /Enable-Feature /?",
         "dism /?",
         "dism",
     ]);
@@ -528,10 +531,12 @@ fn force_switch_is_a_whole_token() {
         r"taskkill /F /IM explorer.exe",
         r"taskkill /f /im lsass.exe",
         r#"taskkill /F /FI "IMAGENAME eq svchost.exe""#,
+        r#"taskkill /F /FI "USERNAME eq SYSTEM""#,
     ]);
     all_allowed(&[
         r#"taskkill /FI "IMAGENAME eq explorer.exe""#,
         r"taskkill /FO TABLE /IM lsass.exe",
+        r"taskkill /F /IM myexplorer.exe",
         r"taskkill /F /IM notepad.exe",
     ]);
 }
