@@ -1533,6 +1533,16 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
     let Some(_level) = Depth::enter(cwd) else {
         return finalize(m, too_deep());
     };
+    let mut d = judge_text(m, command, cwd, try_cmd_sq);
+    // These readings only add to the verdict on the line as written.
+    for text in without_unrun_text(command) {
+        merge(&mut d, judge_text(m, &text, cwd, try_cmd_sq));
+    }
+    finalize(m, d)
+}
+
+/// Every reading of one text of a line.
+fn judge_text(m: Mode, command: &str, cwd: Option<&Path>, try_cmd_sq: bool) -> Decision {
     let mut d = judge_line(m, command, cwd, true);
     // Bash, and the argument parser of any program, take `\"` inside quotes for a quote: the script in
     // `bash -c "rm -rf \"$HOME\""` is one word. Above, that word ends at the first `\"`.
@@ -1591,7 +1601,113 @@ fn check_shell_mode_with_cmd(m: Mode, command: &str, cwd: Option<&Path>, try_cmd
         }
     }
     BUDGET.with(|b| b.set(shared));
-    finalize(m, d)
+    d
+}
+
+/// `command` without what a shell never runs. An apostrophe in a comment or a heredoc opens no quote, but the
+/// readings of the line as written take it for one and swallow the lines after it.
+fn without_unrun_text(command: &str) -> Vec<String> {
+    if !(["#", "<<", "@'", "@\""].iter().any(|t| command.contains(t)) && command.contains(['\'', '"'])) {
+        return Vec::new();
+    }
+    let text = command.replace("\r\n", "\n");
+    let mut out: Vec<String> = Vec::new();
+    // Bash escapes with `\`, PowerShell with a backtick.
+    for escape in ['\\', '`'] {
+        for bodies in [false, true] {
+            let cleaned = uncommented(&text, escape, bodies);
+            if cleaned != text && !out.contains(&cleaned) {
+                out.push(cleaned);
+            }
+        }
+    }
+    out
+}
+
+/// `text` without its comments and, with `bodies`, without its heredoc and here-string text.
+fn uncommented(text: &str, escape: char, bodies: bool) -> String {
+    let width = |s: &str| s.chars().next().map_or(0, char::len_utf8);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    // `ansi`: bash's `$'..'`, where the escape works inside single quotes too.
+    let (mut quote, mut ansi) = (None, false);
+    let mut heredocs: Vec<(&str, bool)> = Vec::new(); // opened on this line: the end word, and whether `<<-`
+    while let Some(c) = rest.chars().next() {
+        let mut len = c.len_utf8();
+        match quote {
+            _ if c == escape && (quote != Some('\'') || ansi) => len += width(&rest[len..]),
+            Some(q) if c == q => (quote, ansi) = (None, false),
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' => (quote, ansi) = (Some(c), c == '\'' && out.ends_with('$')),
+                '#' if out.chars().next_back().is_none_or(|p| p.is_whitespace() || ";&|()".contains(p) || (p == '{' && !out.ends_with("${"))) => {
+                    rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+                    continue;
+                }
+                '<' if rest.starts_with("<#") => {
+                    if let Some(end) = rest.find("#>") {
+                        out.push(' ');
+                        rest = &rest[end + 2..];
+                        continue;
+                    }
+                }
+                '<' if bodies && rest.starts_with("<<") && !rest.starts_with("<<<") && !out.ends_with('<') => {
+                    let (word, dash) = rest[2..].strip_prefix('-').map_or((&rest[2..], false), |w| (w, true));
+                    // The whole word, not `heredoc_word`'s: `END-OF` and `\EOF` end a heredoc too.
+                    let word = word.trim_start_matches([' ', '\t']).split(|c: char| c.is_whitespace() || ";&|<>()".contains(c)).next();
+                    let end = word.unwrap_or_default().trim_matches(['\'', '"', '\\']);
+                    if !end.is_empty() {
+                        heredocs.push((end, dash));
+                    }
+                }
+                '@' if bodies => {
+                    if let Some(after) = here_string_end(&rest[1..]) {
+                        out.push_str("''");
+                        rest = after;
+                        continue;
+                    }
+                }
+                '\n' => {
+                    out.push('\n');
+                    rest = &rest[1..];
+                    for (end, dash) in heredocs.drain(..) {
+                        rest = after_heredoc(rest, end, dash);
+                    }
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out
+}
+
+/// What follows the PowerShell here-string that `open` (the text after its `@`) starts, if it starts and ends one.
+fn here_string_end(open: &str) -> Option<&str> {
+    let close = match open.chars().next()? {
+        '\'' => "\n'@",
+        '"' => "\n\"@",
+        _ => return None,
+    };
+    if !open[1..].trim_start_matches([' ', '\t']).starts_with('\n') {
+        return None;
+    }
+    open.find(close).map(|at| &open[at + close.len()..])
+}
+
+/// What follows the line that ends a heredoc; all of `body` when no line does.
+fn after_heredoc<'a>(body: &'a str, end: &str, dash: bool) -> &'a str {
+    let mut at = 0;
+    for line in body.split_inclusive('\n') {
+        at += line.len();
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        if end == if dash { line.trim_start_matches('\t') } else { line } {
+            return &body[at..];
+        }
+    }
+    body
 }
 
 /// `for NAME in ITEMS; do`, up to and with the `do`.
@@ -1685,7 +1801,8 @@ fn carried(line: &str, shown: &str, words: &[(usize, &str, bool)], at: usize) ->
 }
 
 /// What Bash runs that the line shows only in parts: the body of `for NAME in ITEMS; do .. done` once per item with
-/// `$NAME` filled in, and each arm of a `case` without its pattern. Items that a command prints are not listed.
+/// `$NAME` filled in, and each arm of a `case` without its pattern.
+/// Both follow the `cd`s and assignments made before them. Items that a command prints are not listed.
 fn bash_bodies(line: &str) -> Vec<String> {
     use regex::Regex;
     const MAX_ITEMS: usize = 64;
@@ -1715,9 +1832,10 @@ fn bash_bodies(line: &str) -> Vec<String> {
     }
     for c in CASE.get_or_init(|| Regex::new(r"(?s)\bcase\b.+?\bin\b(.*?)\besac\b").unwrap()).captures_iter(&shown) {
         let mut at = c.get(1).unwrap().start();
+        let before = carried(line, &shown, &words, c.get(0).unwrap().start());
         for arm in c[1].split(";;") {
             if let Some(end) = arm.find(')') {
-                out.push(line[at + end + 1..at + arm.len()].to_string());
+                out.push(format!("{before}{}", &line[at + end + 1..at + arm.len()]));
             }
             at += arm.len() + 2;
         }
@@ -5913,6 +6031,90 @@ mod tests {
             assert_eq!(level(&script), Level::Allow);
             assert!(start.elapsed().as_secs_f64() < 2.0, "took {:?}", start.elapsed());
         }
+    }
+
+    const HIDDEN_AFTER_TEXT_THAT_RUNS_NOTHING: [&str; 18] = [
+        "# don't\nrm -rf /c/Windows",
+        "ls # it's here\nrm -rf /c/Windows",
+        "python - <<'PY'\n# it's\nPY\nrm -rf /c/Windows",
+        "cat <<EOF > a.txt\nit's\nEOF\nrm -rf /c/Windows",
+        "cat <<-\"END\" > a.txt\n\tit's\n\tEND\nrm -rf /c/Windows",
+        "cat <<A <<B\nit's\nA\nsay \"hi\nB\nrm -rf /c/Windows",
+        "# don't\nRemove-Item -Recurse C:\\Windows",
+        "echo ok # say \"hi\ngit push --force",
+        "@'\nit's\n'@ | Set-Content a.txt\nRemove-Item -Recurse C:\\Windows",
+        "@\"\nsay \"hi\n\"@ | Set-Content a.txt\nRemove-Item -Recurse C:\\Windows",
+        "<# don't #>\nRemove-Item -Recurse C:\\Windows",
+        "# don't\nrm -rf /c/Windows\n# can't",
+        "# a \"\nrm -rf /c/Windows\n# b \"",
+        "echo a\\ b # don't\nrm -rf /c/Windows # won't",
+        "# don't\nfor d in /c/Windows; do rm -rf $d; done",
+        "cat <<END-OF\nit's\nEND-OF\nrm -rf /c/Windows",
+        "cat <<\\EOF\nit's\nEOF\nrm -rf /c/Windows",
+        "# don't\nr^d /s /q C:\\Windows",
+    ];
+
+    /// The verdict `qx check` and the Bash and PowerShell hooks give: no cmd.exe reading, which reads `'` as text.
+    fn hook_level(cmd: &str, powershell: bool) -> Level {
+        check_shell_mode_for(Mode::Safe, cmd, powershell, Some(Path::new(r"C:\work\proj"))).level
+    }
+
+    #[test]
+    fn a_quote_in_a_comment_or_a_heredoc_hides_nothing_that_follows_it() {
+        for deny in HIDDEN_AFTER_TEXT_THAT_RUNS_NOTHING {
+            let crlf = deny.replace('\n', "\r\n");
+            for text in [deny, crlf.as_str()] {
+                assert_eq!(level(text), Level::Deny, "{text:?}");
+                assert_eq!(hook_level(text, false), Level::Deny, "bash: {text:?}");
+                assert_eq!(hook_level(text, true), Level::Deny, "powershell: {text:?}");
+            }
+            if !deny.contains(['"', '\\', '$']) {
+                let wrapped = format!("bash -c \"{deny}\"");
+                assert_eq!(level(&wrapped), Level::Deny, "{wrapped:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_case_arm_runs_after_the_cd_and_assignments_before_the_case() {
+        for deny in ["cd /c; case a in a) rm -rf Windows;; esac", "t=/c; case a in a) rm -rf $t/Windows;; esac"] {
+            assert_eq!(level(deny), Level::Deny, "{deny}");
+        }
+        assert_eq!(level("(cd /c); case a in a) rm -rf Windows;; esac"), level("case a in a) rm -rf Windows;; esac"));
+    }
+
+    #[test]
+    fn text_that_only_looks_like_a_comment_or_heredoc_is_not_warned() {
+        for ok in [
+            "git commit -m \"fix: don't # not a comment\"",
+            "git commit -m \"fix: guard\n\n# don't\nrm -rf /c/Windows was allowed\"",
+            "git commit -m 'note <<EOF\nrm -rf /c/Windows\nEOF'",
+            "git commit -m \"say \\\"# hi\\\"\nrm -rf /c/Windows was allowed\"",
+            "git commit -m \"$(cat <<'EOF'\nfix: don't hide \"# x\" text\n\nIt's done.\nEOF\n)\"",
+            "python -c \"print('a # b')\"",
+            "echo 'it'\\''s # fine'",
+            "echo $'it\\'s # fine'",
+            "grep -n '# don' a.txt",
+            "curl https://x.io/#frag -H 'a: b'",
+            "echo $# ${#x} a#b \"x\"",
+            "python - <<'PY'\n# it's a comment\nprint(\"a # b\")  # don't\nPY",
+            "sed 's/#.*//' a.txt",
+            "echo $((1<<2)) \"x\"",
+            "cat <<< \"it's # here\"",
+            "# don't stop\nls",
+            "Write-Host \"# not `\"a`\" comment\" # don't",
+            "$a = @'\n# it's <<x\n'@\nWrite-Host $a",
+        ] {
+            assert_eq!(hook_level(ok, false), Level::Allow, "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn many_commented_lines_are_judged_quickly() {
+        let script: String = (0..300).map(|i| format!("echo \"x\" # it's line {i}\n")).collect();
+        let start = std::time::Instant::now();
+        assert_eq!(level(&script), Level::Allow);
+        assert!(start.elapsed().as_secs_f64() < 1.0, "took {:?}", start.elapsed());
     }
 
     #[test]
