@@ -2380,111 +2380,20 @@ struct LineBraces {
     saw_semi: bool,
 }
 
+/// Braces on the line outside strings and comments, and whether a `;` comes before any `{`.
 fn scan_brace_line(lang: &str, line: &str, in_block_comment: &mut bool) -> LineBraces {
-    let b = line.as_bytes();
-    let n = b.len();
-    let (mut i, mut opens, mut closes, mut saw_semi) = (0, 0, 0, false);
-    let ps = lang == "powershell";
-    let rust = lang == "rust";
-    let go = lang == "go";
-    while i < n {
-        if *in_block_comment {
-            let ends_comment = i + 1 < n
-                && ((ps && b[i] == b'#' && b[i + 1] == b'>') || (!ps && b[i] == b'*' && b[i + 1] == b'/'));
-            if ends_comment {
-                *in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
+    let mut lb = LineBraces { opens: 0, closes: 0, saw_semi: false };
+    code_segments(lang, line, in_block_comment, |s, e| {
+        for c in line[s..e].bytes() {
+            match c {
+                b'{' => lb.opens += 1,
+                b'}' => lb.closes += 1,
+                b';' if lb.opens == 0 => lb.saw_semi = true,
+                _ => {}
             }
-            continue;
         }
-        let c = b[i];
-        if ps && c == b'#' {
-            break;
-        }
-        if ps && i + 1 < n && c == b'<' && b[i + 1] == b'#' {
-            *in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        if !ps && i + 1 < n && c == b'/' && b[i + 1] == b'/' {
-            break;
-        }
-        if !ps && i + 1 < n && c == b'/' && b[i + 1] == b'*' {
-            *in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        if c == b'"' {
-            i += 1;
-            while i < n {
-                if b[i] == b'\\' && !ps {
-                    i += 2;
-                } else if b[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if c == b'`' && !ps {
-            i += 1;
-            while i < n {
-                if b[i] == b'\\' && !go {
-                    i += 2;
-                } else if b[i] == b'`' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if c == b'\'' {
-            if rust {
-                if i + 1 < n && b[i + 1] == b'\\' {
-                    i += 2;
-                    while i < n && b[i] != b'\'' {
-                        i += 1;
-                    }
-                    if i < n {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if i + 2 < n && b[i + 2] == b'\'' {
-                    i += 3;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            i += 1;
-            while i < n {
-                if b[i] == b'\\' && !ps {
-                    i += 2;
-                } else if b[i] == b'\'' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        match c {
-            b'{' => opens += 1,
-            b'}' => closes += 1,
-            b';' if opens == 0 => saw_semi = true,
-            _ => {}
-        }
-        i += 1;
-    }
-    LineBraces { opens, closes, saw_semi }
+    });
+    lb
 }
 
 struct OpenBlock {
