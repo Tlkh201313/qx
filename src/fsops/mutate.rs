@@ -153,11 +153,11 @@ mod os_mutex {
 
 pub(super) fn read_file(path: &Path, fallback: &'static str) -> Result<(Vec<u8>, Version), FsError> {
     let md = fs::metadata(path)
-        .map_err(|e| FsError::io(format!("cannot read \"{}\"", path.display()), e).fb(fallback))?;
+        .map_err(|e| FsError::io(format!("cannot read \"{}\"", shown(path)), e).fb(fallback))?;
     if !md.is_file() {
         return Err(FsError::new(
             "FS_NOT_FILE",
-            format!("cannot read \"{}\": not a regular file", path.display()),
+            format!("cannot read \"{}\": not a regular file", shown(path)),
         )
         .fb(fallback));
     }
@@ -166,7 +166,7 @@ pub(super) fn read_file(path: &Path, fallback: &'static str) -> Result<(Vec<u8>,
             "FS_TOO_LARGE",
             format!(
                 "cannot read \"{}\": file is {} bytes (qx cap {})",
-                path.display(),
+                shown(path),
                 md.len(),
                 MAX_READ_BYTES,
             ),
@@ -174,13 +174,13 @@ pub(super) fn read_file(path: &Path, fallback: &'static str) -> Result<(Vec<u8>,
         .fb(fallback));
     }
     let bytes = fs::read(path)
-        .map_err(|e| FsError::io(format!("cannot read \"{}\"", path.display()), e).fb(fallback))?;
+        .map_err(|e| FsError::io(format!("cannot read \"{}\"", shown(path)), e).fb(fallback))?;
     if bytes.len() as u64 > MAX_READ_BYTES {
         return Err(FsError::new(
             "FS_TOO_LARGE",
             format!(
                 "cannot read \"{}\": file grew past the qx cap",
-                path.display()
+                shown(path)
             ),
         )
         .fb(fallback));
@@ -299,7 +299,7 @@ fn pin_parent(root: &Root, path: &Path) -> Result<(Pinned, PathBuf), FsError> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(FsError::arg("path must have a parent directory"));
     };
-    let pinned = open_dir_final(parent).map_err(|e| FsError::io(format!("cannot open {}", parent.display()), e))?;
+    let pinned = open_dir_final(parent).map_err(|e| FsError::io(format!("cannot open {}", shown(parent)), e))?;
     root.ensure_inside(&pinned.dir)?;
     let target = pinned.dir.join(name);
     Ok((pinned, target))
@@ -357,7 +357,7 @@ fn atomic_replace(root: &Root, path: &Path, bytes: &[u8], expected: Version) -> 
     let (pinned, target) = pin_parent(root, path)?;
     let temp = write_temp(&pinned.dir, bytes)?;
 
-    let refused = |code, why: &str| Err(FsError::new(code, format!("cannot modify \"{}\": {why}", path.display())));
+    let refused = |code, why: &str| Err(FsError::new(code, format!("cannot modify \"{}\": {why}", shown(path))));
     // An editor, indexer or virus scanner may hold the file for a moment without delete sharing.
     let mut attempt = 0;
     loop {
@@ -379,7 +379,7 @@ fn atomic_replace(root: &Root, path: &Path, bytes: &[u8], expected: Version) -> 
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
             }
-            Err(e) => return Err(FsError::io(format!("cannot replace \"{}\"", path.display()), e)),
+            Err(e) => return Err(FsError::io(format!("cannot replace \"{}\"", shown(path)), e)),
         }
     }
 }
@@ -417,10 +417,10 @@ fn create_noreplace(root: &Root, path: &Path, bytes: &[u8]) -> Result<(), FsErro
             "FS_EXISTS",
             format!(
                 "cannot create \"{}\": file appeared after the observation check",
-                path.display()
+                shown(path)
             ),
         )),
-        Err(e) => Err(FsError::io(format!("cannot create \"{}\"", path.display()), e)),
+        Err(e) => Err(FsError::io(format!("cannot create \"{}\"", shown(path)), e)),
     }
 }
 
@@ -980,7 +980,7 @@ mod tests {
             .map(|_| {
                 let t = std::time::Instant::now();
                 let r = invoke(&dir, "edit", json!({"path":"ro.txt","old_string":"a","new_string":"b"}));
-                assert!(r.is_error && r.text.contains("read-only"), "{}", r.text);
+                assert!(r.is_error && r.text.contains("read-only") && !r.text.contains(r"\\?\"), "{}", r.text);
                 t.elapsed()
             })
             .min()
