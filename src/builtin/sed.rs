@@ -378,11 +378,15 @@ pub(super) fn cmd_sed(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
             }
             return Some(done(String::new(), err));
         }
-        let mut out = String::new();
-        for (_, text) in loaded {
-            out.push_str(&apply_sed_subst(&subst, &text));
+        // sed reads the files as one stream of lines: a last line without a newline still ends there.
+        let mut all = String::new();
+        for (_, text) in &loaded {
+            if !text.is_empty() && !all.is_empty() && !all.ends_with('\n') {
+                all.push('\n');
+            }
+            all.push_str(text);
         }
-        return Some(ok(out));
+        return Some(ok(apply_sed_subst(&subst, &all)));
     }
     let (from, to, rest) = parse_sed_range(args)?;
     let mut paths: Vec<&str> = Vec::new();

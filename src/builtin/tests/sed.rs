@@ -185,3 +185,24 @@ fn real_sed() -> Option<&'static str> {
     .into_iter()
     .find(|p| Path::new(p).exists())
 }
+
+#[test]
+fn a_file_without_a_final_newline_does_not_join_the_next_in_sed() {
+    let d = scratch("sed-join");
+    fs::write(d.join("nonl"), "two").unwrap();
+    fs::write(d.join("x"), "x").unwrap();
+    fs::write(d.join("b"), "B\n").unwrap();
+    fs::write(d.join("empty"), "").unwrap();
+    for (args, want) in [
+        (&["s/o/0/", "nonl", "empty", "b"][..], "tw0\nB\n"),
+        // The emptied last line of `x` is still a line.
+        (&["s/x//", "x", "b"], "\nB\n"),
+        (&["s/o/0/", "b", "nonl"], "B\ntw0"),
+    ] {
+        assert_eq!(run("sed", args, &d).unwrap().stdout, want, "{args:?}");
+    }
+    // `cat` does join them, so `-n` numbers the joined line once.
+    assert_eq!(run("cat", &["-n", "nonl", "empty", "b", "x"], &d).unwrap().stdout, "     1\ttwoB\n     2\tx");
+    same_as_real(&d, &[("sed", &["s/o/0/", "nonl", "b"]), ("sed", &["s/x//", "x", "b"]), ("cat", &["-n", "nonl", "b"])]);
+    let _ = fs::remove_dir_all(&d);
+}
