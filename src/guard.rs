@@ -1668,8 +1668,8 @@ fn without_unrun_text(command: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     // Bash escapes with `\`, PowerShell with a backtick.
     for escape in ['\\', '`'] {
-        for bodies in [false, true] {
-            let cleaned = uncommented(&text, escape, bodies);
+        for scripts in [true, false] {
+            let cleaned = uncommented(&text, escape, scripts);
             if cleaned != text && !out.contains(&cleaned) {
                 out.push(cleaned);
             }
@@ -1678,8 +1678,11 @@ fn without_unrun_text(command: &str) -> Vec<String> {
     out
 }
 
-/// `text` without its comments and escaped apostrophes and, with `bodies`, without its heredoc and here-string text.
-fn uncommented(text: &str, escape: char, bodies: bool) -> String {
+/// `text` without its comments, its escaped apostrophes, and the text of its heredocs and here-strings. With
+/// `scripts` such text stays when a shell reads it.
+fn uncommented(text: &str, escape: char, scripts: bool) -> String {
+    /// Bash itself takes no more heredocs at once. Each end that is missing costs a search through all that follows.
+    const MAX_HEREDOCS: usize = 16;
     let width = |s: &str| s.chars().next().map_or(0, char::len_utf8);
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -1687,7 +1690,10 @@ fn uncommented(text: &str, escape: char, bodies: bool) -> String {
     let (mut quote, mut ansi) = (None, false);
     // In `$(..)`, also inside double quotes, quotes start afresh: what stands around each open one, and its `(`s.
     let (mut around, mut parens) = (Vec::new(), 0usize);
-    let mut heredocs: Vec<(&str, bool)> = Vec::new(); // opened on this line: the end word, and whether `<<-`
+    // Opened on this line: the end word, whether `<<-`, and whether the text stays.
+    let mut heredocs: Vec<(&str, bool, bool)> = Vec::new();
+    let mut missing = 0;
+    let mut code = String::new(); // the current statement without what it quotes
     while let Some(c) = rest.chars().next() {
         let mut len = c.len_utf8();
         match quote {
@@ -1721,22 +1727,27 @@ fn uncommented(text: &str, escape: char, bodies: bool) -> String {
                         continue;
                     }
                 }
-                '<' if bodies && rest.starts_with("<<") && !rest.starts_with("<<<") && !out.ends_with('<') => {
+                '<' if rest.starts_with("<<")
+                    && !rest.starts_with("<<<")
+                    && !out.ends_with('<')
+                    && heredocs.len() < MAX_HEREDOCS
+                    && missing < MAX_HEREDOCS =>
+                {
                     let (word, dash) = rest[2..].strip_prefix('-').map_or((&rest[2..], false), |w| (w, true));
                     // The whole word, not `heredoc_word`'s: `END-OF` and `\EOF` end a heredoc too.
                     let word = word.trim_start_matches([' ', '\t']);
                     // `<<'END OF FILE'`: a quoted word goes to its closing quote.
-                    let end = match word.chars().next() {
-                        Some(q @ ('\'' | '"')) => word[1..].split(q).next(),
-                        _ => word.split(|c: char| c.is_whitespace() || ";&|<>()".contains(c)).next().map(|w| w.trim_matches(['\'', '"', '\\'])),
+                    let (end, after) = match word.chars().next() {
+                        Some(q @ ('\'' | '"')) => word[1..].split_once(q).unwrap_or_default(),
+                        _ => word.split_at(word.find(|c: char| c.is_whitespace() || ";&|<>()".contains(c)).unwrap_or(word.len())),
                     };
-                    let end = end.unwrap_or_default();
+                    let end = end.trim_matches(['\'', '"', '\\']);
                     if !end.is_empty() {
-                        heredocs.push((end, dash));
+                        heredocs.push((end, dash, scripts && is_script(&code, &out, after)));
                     }
                 }
-                '@' if bodies => {
-                    if let Some(after) = here_string_end(&rest[1..]) {
+                '@' => {
+                    if let Some(after) = here_string_end(&rest[1..]).filter(|after| !(scripts && is_script(&code, &out, after))) {
                         out.push_str("''");
                         rest = after;
                         continue;
@@ -1744,19 +1755,49 @@ fn uncommented(text: &str, escape: char, bodies: bool) -> String {
                 }
                 '\n' => {
                     out.push('\n');
+                    code.clear();
                     rest = &rest[1..];
-                    for (end, dash) in heredocs.drain(..) {
-                        rest = after_heredoc(rest, end, dash);
+                    let keep = heredocs.iter().any(|h| h.2);
+                    for (end, dash, _) in heredocs.drain(..).filter(|_| !keep) {
+                        match after_heredoc(rest, end, dash) {
+                            Some(after) => rest = after,
+                            None => missing += 1,
+                        }
                     }
                     continue;
                 }
                 _ => {}
             },
         }
+        if quote.is_none() {
+            if c == ';' || rest.starts_with("&&") {
+                code.clear();
+            }
+            code.push_str(&rest[..len]);
+        }
         out.push_str(&rest[..len]);
         rest = &rest[len..];
     }
     out
+}
+
+/// Whether the text of a heredoc or here-string goes to a shell or into a script file. Any other text is data:
+/// a note with `Bob's` or a `# title` in it holds no commands. `code` is the statement up to it without what it
+/// quotes, `out` all that stands before it, `after` what follows on its line.
+fn is_script(code: &str, out: &str, after: &str) -> bool {
+    use regex::Regex;
+    static SHELL: OnceLock<Regex> = OnceLock::new();
+    static FILE: OnceLock<Regex> = OnceLock::new();
+    let shell = SHELL.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s|&(/\\])(?:(?:ba|z|da|k)?sh|cmd|powershell|pwsh|wsl|ssh|eval|source|iex|invoke-expression)(?:\.exe)?(?:[\s|<>)]|$)").unwrap()
+    });
+    let file = FILE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:>|\btee\b(?:\s+-\w+)*|\b(?:set-content|add-content|out-file)\b[^|;]*)\s*["']?[^\s"'<>|;&]*\.(?:sh|bash|ps1|psm1|bat|cmd)\b"#).unwrap()
+    });
+    let end = [after.find(['\n', ';']), after.find("&&")].into_iter().flatten().min().unwrap_or(after.len());
+    let after = &after[..end];
+    let line = &out[out.rfind('\n').map_or(0, |i| i + 1)..];
+    shell.is_match(&format!("{code} {}", blank_quoted(after))) || file.is_match(&format!("{line} {after}"))
 }
 
 /// What follows the PowerShell here-string that `open` (the text after its `@`) starts, if it starts and ends one.
@@ -1772,17 +1813,17 @@ fn here_string_end(open: &str) -> Option<&str> {
     open.find(close).map(|at| &open[at + close.len()..])
 }
 
-/// What follows the line that ends a heredoc; all of `body` when no line does.
-fn after_heredoc<'a>(body: &'a str, end: &str, dash: bool) -> &'a str {
+/// What follows the line that ends a heredoc, if a line does.
+fn after_heredoc<'a>(body: &'a str, end: &str, dash: bool) -> Option<&'a str> {
     let mut at = 0;
     for line in body.split_inclusive('\n') {
         at += line.len();
         let line = line.strip_suffix('\n').unwrap_or(line);
         if end == if dash { line.trim_start_matches('\t') } else { line } {
-            return &body[at..];
+            return Some(&body[at..]);
         }
     }
-    body
+    None
 }
 
 /// `for NAME in ITEMS; do`, up to and with the `do`.
@@ -6427,6 +6468,40 @@ mod tests {
             "echo \"it\\'s\" 'rm -rf /c/Windows'",
         ] {
             assert_eq!(hook_level(allow, false), Level::Allow, "{allow:?}");
+        }
+    }
+
+    #[test]
+    fn text_that_no_shell_reads_is_not_judged_as_commands() {
+        let message = |body: &str| format!("git commit -m \"$(cat <<'EOF'\n{body}\nEOF\n)\"");
+        for allow in [
+            message("`parse`'s loop stops in `next` at the first blank line."),
+            message("# It's done\n\nrm -rf /c/Windows was allowed").replace("git commit -m", "gh pr create --title \"fix bash loops\" --body"),
+            "cat > notes.md <<'EOF'\n# Bob's list\n- `run` output\nat the first line\nEOF\ngit status".to_string(),
+        ] {
+            assert_eq!(hook_level(&allow, false), Level::Allow, "{allow:?}");
+        }
+        for deny in [
+            "bash <<'EOF'\n# don't\nrm -rf /c/Windows\nEOF",
+            "cat <<'EOF' | sh\n# don't\nrm -rf /c/Windows\nEOF",
+            "out=\"$(ssh host <<'EOF'\n# don't\nrm -rf /c/Windows\nEOF\n)\"",
+            "cat > \"$DIR/clean.sh\" <<'EOF'\n# don't\nrm -rf /c/Windows\nEOF",
+            "@'\n# don't\nrm -rf /c/Windows\n'@ | bash",
+            "@'\n# don't\nRemove-Item -Recurse -Force C:\\Windows\n'@ | Set-Content clean.ps1",
+            "cat <<A <<'B' > x.md\nit's\nA\nit's\nB\nrm -rf /c/Windows",
+        ] {
+            assert_eq!(hook_level(deny, false), Level::Deny, "{deny:?}");
+        }
+    }
+
+    #[test]
+    fn heredocs_without_an_end_do_not_stall_the_check() {
+        let many = format!("echo $(x \\\"\\\"^x'' #\nx {}{}\n)", "<<a".repeat(5000), "\n".repeat(15001));
+        let lines = format!("# it's\n{}", "cat <<a\n".repeat(4000));
+        for text in [many, lines] {
+            let start = std::time::Instant::now();
+            hook_level(&text, false);
+            assert!(start.elapsed().as_secs_f64() < 2.0, "took {:?}", start.elapsed());
         }
     }
 
