@@ -3,9 +3,9 @@
 //! build re-run after an edit that changed nothing). Only a hash is kept, never the text, so the cost
 //! is a few bytes per command. `mode:"full"` and `QX_RUN_MEMORY=off` always send the text.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Entries kept; the oldest goes first.
@@ -13,19 +13,53 @@ const MAX_ENTRIES: usize = 256;
 /// After this long the text is sent again: the agent may have lost it to compaction.
 const IDLE: Duration = Duration::from_secs(30 * 60);
 /// A shorter reply is not worth a note: the note would be about as long.
-const MIN_BYTES: usize = 256;
+pub const MIN_BYTES: usize = 256;
 
-struct Seen {
+struct Sent {
     hash: u64,
-    code: i32,
     /// When the text was last sent in full (a note does not renew it).
-    sent: Instant,
+    at: Instant,
 }
 
-fn table() -> &'static Mutex<HashMap<String, Seen>> {
-    static T: OnceLock<Mutex<HashMap<String, Seen>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(HashMap::new()))
+/// The hash of what was last sent under each key: behind run memory and the result memory of `fs`.
+/// Keeps `MAX_ENTRIES`, and forgets a text sent more than `IDLE` ago.
+#[derive(Default)]
+pub struct Repeats(Mutex<BTreeMap<String, Sent>>);
+
+impl Repeats {
+    pub const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+
+    fn map(&self) -> MutexGuard<'_, BTreeMap<String, Sent>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How long ago ("45s", "5m") the text with this hash was sent under `key`, if it is still current.
+    pub fn recall(&self, key: &str, hash: u64) -> Option<String> {
+        let map = self.map();
+        let ago = map.get(key).filter(|s| s.hash == hash)?.at.elapsed();
+        (ago < IDLE).then(|| age(ago))
+    }
+
+    /// Records that the text with this hash is sent under `key` now.
+    pub fn remember(&self, key: &str, hash: u64) {
+        let mut map = self.map();
+        if map.len() >= MAX_ENTRIES && !map.contains_key(key) {
+            if let Some(oldest) = map.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key.to_string(), Sent { hash, at: Instant::now() });
+    }
+
+    /// Drops `key`: the client's latest text under it is not the remembered one.
+    pub fn forget(&self, key: &str) {
+        self.map().remove(key);
+    }
 }
+
+static RUNS: Repeats = Repeats::new();
 
 /// Also off for a client whose chats or subagents share one server: qx cannot tell whether the one that
 /// asks now is the one that got the text.
@@ -42,27 +76,16 @@ pub fn seen(key: &str, stdout: &str, stderr: &str, code: i32, timing: bool) -> O
     if len < MIN_BYTES {
         // Never noted, so never stored: short replies must not evict entries that can save text.
         // The command's older text is dropped, so a later repeat of it is not called "the same".
-        table().lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        RUNS.forget(key);
         return None;
     }
-    let hash = fingerprint(stdout, stderr, timing);
-    let now = Instant::now();
-    let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = t.get(key) {
-        if s.hash == hash && s.code == code && now.duration_since(s.sent) < IDLE {
-            return Some(format!(
-                "[qx] unchanged ({} ago, exit {code}, {len}B): the text you already have is still current; mode:\"full\" sends it again",
-                age(now.duration_since(s.sent))
-            ));
-        }
+    let hash = fingerprint(stdout, stderr, code, timing);
+    if let Some(age) = RUNS.recall(key, hash) {
+        return Some(format!(
+            "[qx] unchanged ({age} ago, exit {code}, {len}B): the text you already have is still current; mode:\"full\" sends it again"
+        ));
     }
-    if t.len() >= MAX_ENTRIES && !t.contains_key(key) {
-        let oldest = t.iter().min_by_key(|(_, s)| s.sent).map(|(k, _)| k.clone());
-        if let Some(k) = oldest {
-            t.remove(&k);
-        }
-    }
-    t.insert(key.to_string(), Seen { hash, code, sent: now });
+    RUNS.remember(key, hash);
     None
 }
 
@@ -73,8 +96,9 @@ fn age(d: Duration) -> String {
     }
 }
 
-fn fingerprint(stdout: &str, stderr: &str, timing: bool) -> u64 {
+fn fingerprint(stdout: &str, stderr: &str, code: i32, timing: bool) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut h);
     for (i, text) in [stdout, stderr].into_iter().enumerate() {
         i.hash(&mut h);
         if timing {

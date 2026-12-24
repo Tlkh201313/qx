@@ -1853,7 +1853,7 @@ mod tests {
             .map(|s| (*s).to_string())
             .collect();
         assert_eq!(dispatch(&args), 0);
-        let colon: Vec<String> = ["slice", "src/runmem.rs:table", "--context", "1"]
+        let colon: Vec<String> = ["slice", "src/runmem.rs:fingerprint", "--context", "1"]
             .iter()
             .map(|s| (*s).to_string())
             .collect();
