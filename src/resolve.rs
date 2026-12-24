@@ -1,5 +1,6 @@
 //! Process resolution: find the real executable and skip Windows shims.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -623,6 +624,15 @@ pub(crate) fn rustup_tool(program: &str) -> Option<&'static str> {
         .find(|t| stem.eq_ignore_ascii_case(t))
 }
 
+/// A path as it is typed: `canonicalize` gives `\\?\C:\x`, and `\\?\UNC\server\share` for `\\server\share`.
+pub(crate) fn plain_path(s: &str) -> Cow<'_, str> {
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) => Cow::Owned(format!(r"\\{}", &rest[4..])),
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => Cow::Borrowed(rest),
+        _ => Cow::Borrowed(s),
+    }
+}
+
 /// `p` as the NUL-terminated UTF-16 a Windows call takes.
 pub(crate) fn wide(p: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -1072,6 +1082,20 @@ mod tests {
     #[test]
     fn a_verbatim_path_is_the_same_place_as_the_plain_one() {
         assert_eq!(norm_path_str(r"\\?\C:\Users\Me\"), norm_path_str(r"c:/users/me"));
+    }
+
+    #[test]
+    fn a_plain_path_is_one_every_program_can_open() {
+        for (path, plain) in [
+            (r"\\?\C:\a\b.txt", r"C:\a\b.txt"),
+            (r"\\?\UNC\srv\share\a.txt", r"\\srv\share\a.txt"),
+            (r"\\?\unc\srv\share", r"\\srv\share"),
+        ] {
+            assert_eq!(plain_path(path), plain);
+        }
+        for same in [r"C:\a", r"\\srv\share", r"a\b", "", r"\\?\", r"\\?\Volume{1b3b1146-4076-11e1-84aa-806e6f6e6963}\a", r"\\?\UNCle\a"] {
+            assert_eq!(plain_path(same), same);
+        }
     }
     use std::fs;
 
