@@ -293,7 +293,7 @@ fn run_command(id: &Option<Value>, args: &Value, batch: Option<&BatchCtx>, call:
     // `background` still gives a command that ends at once a plain answer.
     let wait = if background { Duration::from_millis(300) } else { window + Duration::from_millis(400) };
     if rec.wait(std::time::Instant::now() + wait, &inflight, true) {
-        return rec.report(&prefix, false);
+        return rec.report(&prefix);
     }
     if inflight.cancelled() {
         return stopped_reply("cancelled", Some("cancelled"));
@@ -302,7 +302,7 @@ fn run_command(id: &Option<Value>, args: &Value, batch: Option<&BatchCtx>, call:
         // No job to hand over to: stop it, as a timeout always did.
         rec.cancel.store(true, Ordering::Relaxed);
         if rec.wait(std::time::Instant::now() + Duration::from_secs(5), &inflight, true) {
-            return rec.report(&prefix, false);
+            return rec.report(&prefix);
         }
         return stopped_reply(if inside_batch { "stopped after timeout" } else { "stopped; too many background jobs" }, None);
     }

@@ -147,7 +147,8 @@ A pull request is ready when:
 | Path | What it holds |
 |---|---|
 | `src/main.rs` | The command line: `qx <cmd>`, `qx setup`, `qx doctor`, `qx gain` and the rest |
-| `src/mcp.rs` | The MCP server (`qx mcp`) and its `run` and `fs` tools |
+| `src/mcp/` | The MCP server (`qx mcp`) and its `run` and `fs` tools |
+| `src/reply.rs`, `src/client.rs` | The reply of a tool call, and what each client needs |
 | `src/exec.rs`, `src/resolve.rs` | Starting programs: shell choice, finding the real binary |
 | `src/builtin.rs` | Commands that run inside qx without a new process (`ls`, `cat`, `grep`, ...) |
 | `src/guard.rs`, `src/redact.rs` | The safety gate and secret redaction |

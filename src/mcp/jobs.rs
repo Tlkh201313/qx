@@ -43,6 +43,8 @@ pub(super) struct JobRec {
     pub(super) ctx: RunCtx,
     pub(super) started: std::time::Instant,
     pub(super) cancel: Arc<AtomicBool>,
+    /// A caller asked for the end with `kill` while the command ran, so it did not time out.
+    stopped: AtomicBool,
     progress: Arc<Mutex<Option<Arc<exec::Progress>>>>,
     pub(super) state: Mutex<JobState>,
     /// Signalled on every change of `state`.
@@ -79,8 +81,8 @@ impl JobRec {
         !matches!(*self.state(), JobState::Running)
     }
 
-    /// The reply of a command that is `done`, made once. `by_request`: the caller stopped it, so it did not time out.
-    pub(super) fn report(&self, prefix: &str, by_request: bool) -> Reply {
+    /// The reply of a command that is `done`, made once.
+    pub(super) fn report(&self, prefix: &str) -> Reply {
         let mut state = self.state();
         let result = loop {
             match std::mem::replace(&mut *state, JobState::Rendering) {
@@ -98,13 +100,16 @@ impl JobRec {
             }
         };
         drop(state);
-        let reply = match result {
+        let make = || match result {
             Ok((mut outcome, source)) => {
-                outcome.timed_out &= !by_request;
+                outcome.timed_out &= !self.stopped.load(Ordering::Relaxed);
                 render(outcome, source, &self.ctx, prefix)
             }
             Err(why) => Reply::error(why),
         };
+        // A panic that left the state at `Rendering` would hang every later poll.
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make))
+            .unwrap_or_else(|_| Reply::error("qx internal error: making the reply panicked"));
         self.set_state(JobState::Reported { reply: reply.clone(), at: std::time::Instant::now() });
         reply
     }
@@ -143,6 +148,7 @@ pub(super) fn spawn_runner(ctx: RunCtx, work: impl FnOnce() -> RunResult + Send 
         ctx,
         started: std::time::Instant::now(),
         cancel: Arc::new(AtomicBool::new(SHUTDOWN.load(Ordering::SeqCst))),
+        stopped: AtomicBool::new(false),
         progress: Arc::new(Mutex::new(None)),
         state: Mutex::new(JobState::Running),
         cv: std::sync::Condvar::new(),
@@ -270,17 +276,19 @@ pub(super) fn job_call(id: &Option<Value>, job: &str, wait_ms: u64, kill: bool) 
         let known = if known.is_empty() { "none".to_string() } else { known.join(", ") };
         return Reply::error(format!("[qx] no job {job}; known: {known} (jobs are lost when qx restarts)"));
     };
-    // A job that was still running when asked to stop was stopped by the caller, not by a timeout.
-    let stopping = kill && !rec.done();
     let until = if kill {
+        // Before `cancel`: another poll may be the first to see the end, and makes the one reply for both.
+        if !rec.done() {
+            rec.stopped.store(true, Ordering::Relaxed);
+        }
         rec.cancel.store(true, Ordering::Relaxed);
         std::time::Instant::now() + Duration::from_secs(5)
     } else {
         std::time::Instant::now() + Duration::from_millis(wait_ms.min(client::current().spec().wait_ms))
     };
     if rec.wait(until, &call, kill) {
-        let how = if stopping { "stopped on request" } else { "finished" };
-        return rec.report(&format!("[qx] job {job} {how} after {}\n", human(rec.started.elapsed())), stopping);
+        let how = if rec.stopped.load(Ordering::Relaxed) { "stopped on request" } else { "finished" };
+        return rec.report(&format!("[qx] job {job} {how} after {}\n", human(rec.started.elapsed())));
     }
     let headline = if kill {
         format!("job {job} was asked to stop and has not exited yet ({} so far)", human(rec.started.elapsed()))

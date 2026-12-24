@@ -17,7 +17,7 @@ fn cancelled_status_poll_stops_waiting_but_leaves_the_job_running() {
     assert!(!rec.cancel.load(Ordering::Relaxed), "the job itself was not cancelled");
     let live = Inflight::child(None);
     assert!(rec.wait(std::time::Instant::now() + Duration::from_secs(5), &live, false));
-    assert_eq!(rec.report("", false).text, "finished");
+    assert_eq!(rec.report("").text, "finished");
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn two_polls_of_one_job_both_get_the_result() {
         std::thread::spawn(move || {
             let live = Inflight::child(None);
             assert!(rec.wait(std::time::Instant::now() + Duration::from_secs(5), &live, false));
-            rec.report("", false).text
+            rec.report("").text
         })
     };
     let (a, b) = (poll(rec.clone()), poll(rec));
@@ -53,6 +53,28 @@ fn a_builtin_past_timeout_ms_becomes_a_job_like_a_program() {
     let r = run(json!({"job":job,"wait_ms":8000}));
     assert_eq!(r.pointer("/result/structuredContent/exit_code"), Some(&json!(0)), "{r}");
     assert!(r.pointer("/result/structuredContent/timed_out").is_none(), "{r}");
+}
+
+#[test]
+fn a_poll_that_waits_on_a_stopped_job_reports_no_timeout() {
+    let _server = server_lock();
+    let run = |args: Value| client::scoped(Client::Dsh, || call(args));
+    // Either call may see the end first, so try it a few times.
+    for _ in 0..8 {
+        let r = run(json!({"program":"sleep","args":["30"],"background":true}));
+        let job = r.pointer("/result/structuredContent/job").and_then(Value::as_str).unwrap_or_else(|| panic!("a job handle, got {r}")).to_string();
+        let waiting = {
+            let args = json!({"job":job,"wait_ms":9000});
+            std::thread::spawn(move || client::scoped(Client::Dsh, || call(args)))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let killed = run(json!({"job":job,"kill":true}));
+        for r in [killed, waiting.join().unwrap()] {
+            let text = r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or_default();
+            assert!(text.contains("stopped on request"), "{text}");
+            assert!(r.pointer("/result/structuredContent/timed_out").is_none(), "{r}");
+        }
+    }
 }
 
 #[test]
