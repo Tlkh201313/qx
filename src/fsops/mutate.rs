@@ -435,6 +435,9 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let Some(content) = args.get("content").and_then(Value::as_str) else {
         return Err(FsError::arg("content must be a string"));
     };
+    if let Some(k) = ["symbol", "old_string", "edits"].into_iter().find(|k| filled(args, k)) {
+        return Err(FsError::arg(format!("write replaces the whole file and does not take `{k}`; use op=edit")));
+    }
     if content.len() > MAX_WRITE_BYTES {
         return Err(FsError::new(
             "FS_TOO_LARGE",

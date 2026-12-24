@@ -427,7 +427,16 @@ pub fn call(args: &Value) -> Reply {
         .then(|| default_cwd().map(|d| d.or_else(|| std::env::current_dir().ok())).ok().flatten())
         .flatten();
     let op = op_of(args);
-    let mut reply = match batch_items(args, &op) {
+    let unknown = unknown_keys(args);
+    let batch = batch_items(args, &op);
+    let (name, items) = match &batch {
+        Some(Ok(items)) => ("batch", &items[..]),
+        _ => (op.as_str(), std::slice::from_ref(args)),
+    };
+    // A file changed without an option of the call is not the change that was asked for.
+    let refused = !unknown.is_empty() && items.iter().any(|i| matches!(op_of(i).as_str(), "write" | "edit"));
+    let mut reply = match batch {
+        _ if refused => FsError::arg(format!("not fs options: {}; nothing was changed", unknown.join(", "))).reply(name),
         Some(Ok(items)) => run_batch(&items),
         Some(Err(e)) => e.reply("batch"),
         None => match dispatch(&op, args, DEFAULT_READ_BYTES, false) {
@@ -444,8 +453,7 @@ pub fn call(args: &Value) -> Reply {
             map.insert("truncated".to_string(), json!(true));
         }
     }
-    let unknown = unknown_keys(args);
-    if !unknown.is_empty() {
+    if !unknown.is_empty() && !refused {
         reply.text.push_str(&format!("\n[qx] ignored (not fs options): {}", unknown.join(", ")));
     }
     let filters = matches!(op.as_str(), "grep" | "symbols" | "refs" | "context" | "impact") || args.get("ops").is_some_and(|o| !o.is_null());
@@ -1206,6 +1214,39 @@ mod tests {
         assert!(!r.text.contains("ignored (not fs options)"), "{}", r.text);
         let r = invoke(&dir, "stat", json!({"ops":[{"op":"stat","path":"a.txt","fast":1}]}));
         assert!(r.text.contains("ignored (not fs options): fast"), "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_change_sent_with_an_option_it_does_not_have_is_refused_before_anything_runs() {
+        let dir = tmp("unknown-keys-change");
+        let before = "day 1\nday 2\n";
+        fs::write(dir.join("log.md"), before).unwrap();
+        assert!(!invoke(&dir, "read", json!({"path":"log.md"})).is_error);
+        let edit = json!({"op":"edit","path":"log.md","old_string":"day 1","new_string":"x"});
+        for (key, mut args) in [
+            ("append", json!({"op":"write","path":"log.md","content":"day 3\n","append":true})),
+            ("append", json!({"path":"log.md","content":"day 3\n","append":true})),
+            ("dry_run", json!({"op":"edit","path":"log.md","old_string":"day 1","new_string":"x","dry_run":true})),
+            // The edit before the item with the key does not run either.
+            ("append", json!({"ops":[edit, {"op":"write","path":"new.md","content":"x","append":true}]})),
+            ("dry_run", json!({"dry_run":true,"ops":[edit]})),
+        ] {
+            args["cwd"] = json!(dir);
+            let r = call(&args);
+            let said = format!("Error: not fs options: {key}; nothing was changed\n[qx] code: FS_BAD_ARG");
+            assert!(r.is_error && r.text.starts_with(&said), "{args}: {}", r.text);
+            assert_eq!(fs::read_to_string(dir.join("log.md")).unwrap(), before, "{args}");
+            assert!(!dir.join("new.md").exists());
+        }
+        // Options of `edit` that `write` has no use for.
+        for (key, value) in [("symbol", json!("small")), ("old_string", json!("day 1")), ("edits", json!([edit]))] {
+            let r = invoke(&dir, "write", json!({"path":"log.md","content":"day 3\n",key:value}));
+            assert!(r.is_error && r.text.contains(&format!("does not take `{key}`")), "{}", r.text);
+            assert_eq!(fs::read_to_string(dir.join("log.md")).unwrap(), before);
+        }
+        let r = invoke(&dir, "write", json!({"path":"log.md","content":"day 3\n","symbol":"","old_string":"","edits":[]}));
+        assert!(!r.is_error, "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
     }
 
