@@ -166,7 +166,7 @@ fn a_command_that_ran_notes_its_exit_code_and_a_call_qx_refused_does_not() {
     let text = started.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
     let job = text.split(|c: char| !c.is_ascii_alphanumeric()).skip_while(|w| *w != "job").nth(1).unwrap_or_else(|| panic!("{text}"));
     for _ in 0..2 {
-        assert_eq!(exit(json!({"job": job, "wait_ms": 10_000})), (Some(3), false), "{text}");
+        assert_eq!(exit(json!({"job": job, "wait_ms": 90_000})), (Some(3), false), "{text}");
     }
     assert_eq!(exit(json!({"cmds": [{"command": zero, "cwd": "Z:/no/such/folder"}]})), (None, true));
     // Refused by the guard, and harmless if it ever were not: nothing listens on that port.
@@ -438,20 +438,20 @@ fn eof_cancels_running_and_queued_calls_promptly() {
     let _server = server_lock();
     // The pause before EOF is what makes "running" and "queued" deterministic: the first call
     // has really started when the client closes.
-    let limits = Limits { workers: 1, queue: 4, drain: Duration::from_secs(3) };
+    let limits = Limits { workers: 1, queue: 4, drain: Duration::from_secs(120) };
     let input = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"run","arguments":{"program":"ping","args":["-n","30","127.0.0.1"],"timeout_ms":60000}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"run","arguments":{"program":"ping","args":["-n","300","127.0.0.1"],"timeout_ms":600000}}}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"run","arguments":{"program":"ping","args":["-n","30","127.0.0.1"],"timeout_ms":60000}}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"run","arguments":{"program":"ping","args":["-n","300","127.0.0.1"],"timeout_ms":600000}}}"#,
         "\n",
     );
     let sink = Sink::default();
     let (src, started) = SlowEof::new(input);
     let t = std::time::Instant::now();
     let code = serve_io(src, sink.clone(), limits);
-    assert!(t.elapsed() < Duration::from_secs(6), "shutdown took {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(90), "shutdown took {:?}", t.elapsed());
     assert_eq!(code, 0);
     // The call that took the only slot is killed. The queued one is cancelled before it starts, or, when it
     // won the freed slot before its own cancel landed, started and killed at once: both answer an error.

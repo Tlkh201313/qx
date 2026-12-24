@@ -82,7 +82,7 @@ pub(crate) struct Plan {
 /// Spawn-slot acquisition callback receiving the remaining hard timeout.
 pub type SlotAcquire<'a> = &'a dyn Fn(Option<Duration>) -> Result<Box<dyn std::any::Any>, String>;
 
-/// Runtime hooks shared by both MCP (`mcp.rs`) and CLI (`main.rs`) callers.
+/// Runtime hooks shared by both MCP (`mcp/run.rs`) and CLI (`main.rs`) callers.
 pub struct RunContext<'a> {
     pub shell: &'a str,
     pub base_envs: &'a [(String, String)],
@@ -1538,7 +1538,7 @@ mod tests {
             shell: "auto",
             base_envs: &[],
             base_cwd: Some(dir),
-            hard: Some(Duration::from_secs(10)),
+            hard: Some(Duration::from_secs(300)),
             acquire_slot: None,
         };
         try_run(cmd, &ctx).map(|r| r.expect("plan run failed"))
@@ -1654,7 +1654,7 @@ mod tests {
             shell: "bash",
             base_envs: &envs_temp,
             base_cwd: Some(&d),
-            hard: Some(Duration::from_secs(10)),
+            hard: Some(Duration::from_secs(300)),
             acquire_slot: None,
         };
         let (out, src) = try_run(r#"cat "$TEMP/envsub/note.txt""#, &ctx_env).unwrap().unwrap();
@@ -1897,16 +1897,28 @@ mod tests {
         let (o, _) = run_in("python loud.py | head -2 | wc -l", &d).unwrap();
         assert_eq!((o.code, o.stdout.trim()), (0, "2"));
         // Stopped in the first stage: its lines are not the pipeline's result, and the reply says so.
-        let ctx = RunContext { shell: "auto", base_envs: &[], base_cwd: Some(&d), hard: Some(Duration::from_secs(1)), acquire_slot: None };
-        fs::write(d.join("hang.py"), "import time\nprint('raw', flush=True); time.sleep(30)\n").unwrap();
+        fs::write(d.join("hang.py"), "import time\nprint('raw', flush=True); time.sleep(600)\n").unwrap();
+        // Python has to print before the limit is up, and a busy machine can take seconds to start it: a
+        // limit that saw no line is tried again with a longer one.
+        let cut = |line: &str| {
+            let mut secs = [1, 15, 150].into_iter();
+            loop {
+                let limit = Duration::from_secs(secs.next().unwrap());
+                let ctx = RunContext { shell: "auto", base_envs: &[], base_cwd: Some(&d), hard: Some(limit), acquire_slot: None };
+                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                exec::set_progress_slot(Some(slot.clone()));
+                let (o, _) = try_run(line, &ctx).unwrap().unwrap();
+                exec::set_progress_slot(None);
+                if o.stdout.trim() == "raw" || secs.len() == 0 {
+                    return (o, slot);
+                }
+            }
+        };
         // The lines `head` has are there to see while the program runs on.
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        exec::set_progress_slot(Some(slot.clone()));
-        let (o, _) = try_run("python hang.py | head -1", &ctx).unwrap().unwrap();
-        exec::set_progress_slot(None);
+        let (o, slot) = cut("python hang.py | head -1");
         assert_eq!((o.code, o.stdout.trim()), (124, "raw"));
         assert!(slot.lock().unwrap().is_some());
-        let (o, _) = try_run("python hang.py | wc -l", &ctx).unwrap().unwrap();
+        let (o, _) = cut("python hang.py | wc -l");
         assert_eq!((o.code, o.stdout.trim()), (124, "raw"));
         assert!(o.stderr.contains("this is what python wrote, not the result"), "{}", o.stderr);
         let _ = fs::remove_dir_all(&d);

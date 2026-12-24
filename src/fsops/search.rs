@@ -2351,8 +2351,41 @@ mod tests {
         FastGlob::new(pattern, ignore_case).map(|f| f.matches(text, ignore_case))
     }
 
+    /// The process holds `MAX_ROOTS` indexes and drops the one used longest ago, so tests that build one
+    /// take turns: a neighbour's root would push out the one being checked.
+    fn index_turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Git gets three seconds before a search goes without its answer, and keeps that empty answer for
+    /// thirty. A busy machine can take longer, so ask until git has had its say.
+    fn git_answers(root: &Path, ignored: &str) {
+        let t = Instant::now();
+        while !git_ignored_dirs(root).contains(ignored) {
+            assert!(t.elapsed() < std::time::Duration::from_secs(200), "git never named {ignored}");
+            let key = ignored_cache_key(root);
+            IGNORED_CACHE.lock().unwrap().retain(|(p, _, _)| *p != key);
+        }
+    }
+
+    /// `ignored_dirs_cached`, sorted. Git running over its three seconds reads as "nothing ignored" and
+    /// saves nothing, so an empty answer is asked for again.
+    fn saved_ignored(root: &Path, store: &Path) -> Vec<String> {
+        let mut dirs: Vec<String> = Vec::new();
+        for _ in 0..5 {
+            dirs = ignored_dirs_cached(root, Some(store)).into_iter().collect();
+            if !dirs.is_empty() {
+                break;
+            }
+        }
+        dirs.sort();
+        dirs
+    }
+
     #[test]
     fn grep_sees_a_rewrite_that_keeps_the_size_and_the_mtime() {
+        let _turn = index_turn();
         let dir = tmp("grep-same-mtime");
         let f = dir.join("a.rs");
         fs::write(&f, "fn alpha() {}\n").unwrap();
@@ -2374,11 +2407,14 @@ mod tests {
     #[test]
     fn a_scan_that_runs_out_says_so_first_and_never_claims_nothing_matched() {
         let dir = tmp("scan-cap");
-        for d in ["deep/a/b/c", "notes"] {
+        // Deep enough that a walker thread held up over `notes` cannot be overtaken at the bottom: the
+        // folders are read level by level only as closely as the threads keep step.
+        let deep = format!("deep{}", "/a".repeat(40));
+        for d in [deep.as_str(), "notes"] {
             fs::create_dir_all(dir.join(d)).unwrap();
         }
         for i in 0..30 {
-            fs::write(dir.join(format!("deep/a/b/c/f{i:02}.txt")), "alpha\n").unwrap();
+            fs::write(dir.join(format!("{deep}/f{i:02}.txt")), "alpha\n").unwrap();
         }
         fs::write(dir.join("notes/top.md"), "needle\n").unwrap();
         fs::create_dir_all(dir.join("notes/[id]")).unwrap();
@@ -2727,7 +2763,7 @@ mod tests {
         fs::write(dir.join(".gitignore"), "out/\n").unwrap();
         fs::write(dir.join("out/deep/x.rs"), "needle\n").unwrap();
         fs::write(dir.join("src/a.rs"), "needle\n").unwrap();
-        assert!(git_ignored_dirs(&dir).contains("out"), "{:?}", git_ignored_dirs(&dir));
+        git_answers(&fs::canonicalize(&dir).unwrap(), "out");
 
         let r = invoke(&dir, "grep", json!({"pattern":"needle"}));
         assert!(r.text.contains("src/a.rs") && !r.text.contains("out/deep/x.rs"), "{}", r.text);
@@ -2781,11 +2817,7 @@ mod tests {
         fs::write(dir.join(".gitignore"), "out/\ngen/\n").unwrap();
         fs::write(dir.join("out/o.rs"), "x\n").unwrap();
         fs::write(dir.join("src/a.rs"), "x\n").unwrap();
-        let ask = || {
-            let mut v: Vec<String> = ignored_dirs_cached(&dir, Some(&store)).into_iter().collect();
-            v.sort();
-            v
-        };
+        let ask = || saved_ignored(&dir, &store);
         assert_eq!(ask(), ["out"]);
         let saved = fs::read_dir(&store).unwrap().next().unwrap().unwrap().path();
         let text = fs::read_to_string(&saved).unwrap();
@@ -2819,11 +2851,7 @@ mod tests {
         fs::write(dir.join("d/x.gen.rs"), "x\n").unwrap();
         fs::write(dir.join("e/keep.rs"), "x\n").unwrap();
         fs::write(dir.join("e/y.gen.rs"), "x\n").unwrap();
-        let ask = || {
-            let mut v: Vec<String> = ignored_dirs_cached(&dir, Some(&store)).into_iter().collect();
-            v.sort();
-            v
-        };
+        let ask = || saved_ignored(&dir, &store);
         assert_eq!(ask(), ["d"]);
         fs::write(dir.join("d/real.rs"), "x\n").unwrap();
         assert!(ask().is_empty());
@@ -2850,11 +2878,7 @@ mod tests {
         fs::write(dir.join(".gitignore"), "*.gen.rs\n").unwrap();
         fs::write(dir.join("logs/a.gen.rs"), "x\n").unwrap();
         let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().is_ok_and(|o| o.status.success());
-        let ask = || {
-            let mut v: Vec<String> = ignored_dirs_cached(&dir, Some(&store)).into_iter().collect();
-            v.sort();
-            v
-        };
+        let ask = || saved_ignored(&dir, &store);
         assert!(git(&["add", "-f", "logs/a.gen.rs"]));
         assert!(ask().is_empty());
         assert!(git(&["rm", "-q", "--cached", "logs/a.gen.rs"]));
@@ -2878,11 +2902,7 @@ mod tests {
         fs::write(inner.join("x/x.rs"), "x\n").unwrap();
         fs::write(inner.join("y/y.rs"), "x\n").unwrap();
         fs::write(dir.join(".gitignore"), "inner/x/\n").unwrap();
-        let ask = || {
-            let mut v: Vec<String> = ignored_dirs_cached(&inner, Some(&store)).into_iter().collect();
-            v.sort();
-            v
-        };
+        let ask = || saved_ignored(&inner, &store);
         assert_eq!(ask(), ["x"]);
         fs::write(dir.join(".gitignore"), "inner/y/\n").unwrap();
         assert_eq!(ask(), ["y"]);
@@ -2901,11 +2921,7 @@ mod tests {
         fs::create_dir_all(dir.join("b2/other")).unwrap();
         fs::write(dir.join(".gitignore"), "b2/*\n!b2/keep/\n").unwrap();
         fs::write(dir.join("b2/other/o.rs"), "x\n").unwrap();
-        let ask = || {
-            let mut v: Vec<String> = ignored_dirs_cached(&dir, Some(&store)).into_iter().collect();
-            v.sort();
-            v
-        };
+        let ask = || saved_ignored(&dir, &store);
         assert_eq!(ask(), ["b2", "b2/other"]);
         fs::create_dir_all(dir.join("b2/keep")).unwrap();
         fs::write(dir.join("b2/keep/k.rs"), "x\n").unwrap();
@@ -3055,6 +3071,7 @@ mod tests {
 
     #[test]
     fn a_folder_inside_an_indexed_root_reuses_that_index() {
+        let _turn = index_turn();
         let dir = tmp("index-sub");
         fs::create_dir_all(dir.join("src/deep")).unwrap();
         fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
@@ -3076,6 +3093,7 @@ mod tests {
 
     #[test]
     fn the_workspace_index_follows_every_change_at_once() {
+        let _turn = index_turn();
         let dir = tmp("index");
         fs::create_dir_all(dir.join("src/deep")).unwrap();
         fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
@@ -3118,6 +3136,7 @@ mod tests {
     }
     #[test]
     fn the_index_equals_a_fresh_walk_after_random_changes() {
+        let _turn = index_turn();
         let dir = tmp("index-stress");
         crate::index::ensure(&dir);
         let canon = fs::canonicalize(&dir).unwrap();
@@ -3171,8 +3190,8 @@ mod tests {
                     want.extend(p);
                 }
                 want.sort();
-                // None is a correct answer (the walk serves): parallel tests can evict this root
-                // (MAX_ROOTS) or a watcher overflow can mark it broken. Rebuild and compare that.
+                // None is a correct answer (the walk serves): a watcher overflow can mark the index
+                // broken. Rebuild and compare that.
                 let (snap, _) = crate::index::snapshot(&canon)
                     .or_else(|| {
                         crate::index::ensure(&canon);
@@ -3187,6 +3206,7 @@ mod tests {
     }
     #[test]
     fn a_file_named_like_a_generated_folder_is_indexed_and_its_deletion_follows() {
+        let _turn = index_turn();
         let dir = tmp("index-vendor-file");
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("src/a.rs"), "").unwrap();
@@ -3210,6 +3230,7 @@ mod tests {
 
     #[test]
     fn deleting_by_a_short_8_3_name_does_not_leave_the_file_in_the_index() {
+        let _turn = index_turn();
         let dir = tmp("index-short");
         fs::write(dir.join("a.rs"), "").unwrap();
         fs::write(dir.join("longfilename.txt"), "").unwrap();
@@ -3234,6 +3255,7 @@ mod tests {
 
     #[test]
     fn the_index_leaves_out_what_git_ignores_also_a_folder_made_or_ignored_after_it_started() {
+        let _turn = index_turn();
         let dir = tmp("index-gitignore");
         if !git_init(&dir) {
             let _ = fs::remove_dir_all(&dir);
@@ -3265,6 +3287,7 @@ mod tests {
     /// has to read from names alone: a file called `vendor`, a short 8.3 name, a folder git ignores.
     #[test]
     fn indexed_glob_and_grep_equal_a_walk_after_changes_to_names_and_ignore_rules() {
+        let _turn = index_turn();
         let dir = tmp("index-vs-walk");
         if !git_init(&dir) {
             let _ = fs::remove_dir_all(&dir);
@@ -3388,6 +3411,7 @@ mod tests {
     /// then rebuilt on every call: this is what made globs and greps slow for real sessions.
     #[test]
     fn the_index_outlives_the_threads_that_built_and_read_it() {
+        let _turn = index_turn();
         let dir = tmp("index-threads");
         fs::write(dir.join("a.rs"), "x").unwrap();
         let canon = fs::canonicalize(&dir).unwrap();

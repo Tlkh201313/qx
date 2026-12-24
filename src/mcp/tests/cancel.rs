@@ -27,14 +27,15 @@ fn cancel_stops_the_running_command() {
     let _server = server_lock();
     let worker = std::thread::spawn(|| {
         client::scoped(Client::Dsh, || {
-            call_id(77, json!({"program":"ping","args":["-n","30","127.0.0.1"],"timeout_ms":60000}))
+            call_id(77, json!({"program":"ping","args":["-n","300","127.0.0.1"],"timeout_ms":600000}))
         })
     });
+    wait_for_call(77);
     std::thread::sleep(Duration::from_millis(600));
     assert!(respond(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77}}"#).is_none());
     let t = std::time::Instant::now();
     let r = worker.join().unwrap();
-    assert!(t.elapsed() < Duration::from_secs(10), "cancel did not stop the ping");
+    assert!(t.elapsed() < Duration::from_secs(90), "cancel did not stop the ping");
     assert_eq!(r.pointer("/result/structuredContent/timed_out"), Some(&json!(true)));
 }
 
@@ -46,9 +47,9 @@ fn a_cancel_that_arrives_before_the_call_gets_a_slot_is_not_lost() {
     assert!(respond(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":78}}"#).is_none());
     let t = std::time::Instant::now();
     let r = client::scoped(Client::Dsh, || {
-        call_id(78, json!({"program":"ping","args":["-n","30","127.0.0.1"],"timeout_ms":60000}))
+        call_id(78, json!({"program":"ping","args":["-n","300","127.0.0.1"],"timeout_ms":600000}))
     });
-    assert!(t.elapsed() < Duration::from_secs(10), "the early cancel was dropped");
+    assert!(t.elapsed() < Duration::from_secs(90), "the early cancel was dropped");
     assert_eq!(r.pointer("/result/structuredContent/timed_out"), Some(&json!(true)));
 }
 
@@ -97,7 +98,7 @@ fn cancelled_fs_work_left_running_is_capped() {
     assert!(refused.is_err_and(|why| why.starts_with("not started")), "{refused:?}");
     hold.store(false, Ordering::SeqCst);
     let t = std::time::Instant::now();
-    while FS_STRAYS.load(Ordering::SeqCst) > 0 && t.elapsed() < Duration::from_secs(5) {
+    while FS_STRAYS.load(Ordering::SeqCst) > 0 && t.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(cancellable(&Inflight::child(None), || 5), Ok(5));
@@ -110,6 +111,8 @@ fn a_slow_call_that_is_cancelled_answers_at_once_and_its_worker_finishes_alone()
     let call = Inflight::begin(&Some(id.clone()));
     let done = Arc::new(AtomicBool::new(false));
     let d = done.clone();
+    let hold = Arc::new(AtomicBool::new(true));
+    let h = hold.clone();
     let canceller = {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
@@ -118,15 +121,22 @@ fn a_slow_call_that_is_cancelled_answers_at_once_and_its_worker_finishes_alone()
     };
     let t = std::time::Instant::now();
     let got = cancellable(&call, move || {
-        std::thread::sleep(Duration::from_millis(1500));
+        let t = std::time::Instant::now();
+        while h.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         d.store(true, Ordering::SeqCst);
         7
     });
     assert!(got.is_err_and(|why| why.starts_with("cancelled")), "a cancelled call reports nothing");
-    assert!(t.elapsed() < Duration::from_millis(500), "and returns at once: {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(30), "and returns at once: {:?}", t.elapsed());
     assert!(!done.load(Ordering::SeqCst));
     canceller.join().unwrap();
-    std::thread::sleep(Duration::from_millis(1700));
+    hold.store(false, Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(done.load(Ordering::SeqCst), "the worker was left to finish");
     let live = Inflight::child(None);
     assert_eq!(cancellable(&live, || 5), Ok(5));

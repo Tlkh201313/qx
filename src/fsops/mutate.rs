@@ -978,11 +978,18 @@ mod tests {
         let mut p = fs::metadata(&f).unwrap().permissions();
         p.set_readonly(true);
         fs::set_permissions(&f, p.clone()).unwrap();
-        let t = std::time::Instant::now();
-        let r = invoke(&dir, "edit", json!({"path":"ro.txt","old_string":"a","new_string":"b"}));
-        assert!(r.is_error && r.text.contains("read-only"), "{}", r.text);
-        // ~10 ms alone, over 300 ms under full-suite load; the old retry loop took 600+ ms.
-        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        // The old retry loop slept 600+ ms every time. The work takes ~10 ms but a busy machine can hold
+        // any one try past 500, so the quickest of five counts: load never shortens a sleep.
+        let quickest = (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let r = invoke(&dir, "edit", json!({"path":"ro.txt","old_string":"a","new_string":"b"}));
+                assert!(r.is_error && r.text.contains("read-only"), "{}", r.text);
+                t.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(quickest < std::time::Duration::from_millis(500), "{quickest:?}");
         #[allow(clippy::permissions_set_readonly_false)]
         p.set_readonly(false);
         fs::set_permissions(&f, p).unwrap();

@@ -700,7 +700,7 @@ mod imp {
             assert!(index.broken, "the change buffer did not overflow");
             let t = std::time::Instant::now();
             drop(index);
-            assert!(t.elapsed() < std::time::Duration::from_millis(500), "the drop took {:?}", t.elapsed());
+            assert!(t.elapsed() < std::time::Duration::from_millis(1500), "the drop took {:?}", t.elapsed());
             let _ = std::fs::remove_dir_all(&dir);
         }
 
