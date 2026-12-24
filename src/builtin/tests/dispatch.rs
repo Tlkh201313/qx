@@ -62,3 +62,34 @@ fn small_emulation_gaps_fall_back() {
     assert!(run("touch", &["ro.txt"], &d).is_none());
     assert!(run("touch", &["new.txt"], &d).is_some() && d.join("new.txt").is_file());
 }
+
+#[test]
+fn small_answers_match_the_tools_they_stand_for() {
+    let d = scratch("small");
+    fs::write(d.join("f"), "x").unwrap();
+    // None: the real tool answers.
+    for (name, args, want) in [
+        ("seq", &["1", "2.5"][..], Some("1\n2\n")),
+        ("seq", &["2.5"], Some("1\n2\n")),
+        ("seq", &["1.0", "2"], Some("1.0\n2.0\n")),
+        ("cat", &["-"], None),
+        ("cat", &["f", "-"], None),
+        ("wc", &["-l", "-"], None),
+        ("basename", &[""], None),
+        ("basename", &["/"], None),
+        ("basename", &["."], None),
+        ("basename", &["a/.."], None),
+        ("basename", &["a/."], None),
+        ("basename", &["a/b/"], Some("b\n")),
+        ("dirname", &["/"], None),
+        ("dirname", &["a"], Some(".\n")),
+        ("test-path", &[""], None),
+    ] {
+        assert_eq!(run(name, args, &d).map(|o| o.stdout).as_deref(), want, "{name} {args:?}");
+    }
+    // GNU `sort -f` folds to upper case, and `-n` settles a tie on the lines as they are.
+    for (flags, stdin, want) in [("-f", "_x\nab\nZ1\n", "ab\nZ1\n_x\n"), ("-nf", "a\nA\nb\nB\n", "A\nB\na\nb\n")] {
+        assert_eq!(try_filter("sort", &[flags.into()], stdin, &[]).unwrap().stdout, want, "{flags}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
