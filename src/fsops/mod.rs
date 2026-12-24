@@ -153,7 +153,7 @@ impl FsError {
     /// The structured `fallback` is always a string (`NO_FALLBACK` here): the output schema says so, and a
     /// client that checks it (the MCP JS SDK) throws the whole reply away over a `null`.
     fn native_can_help(&self) -> bool {
-        matches!(
+        self.fallback != NO_FALLBACK && matches!(
             self.code,
             "FS_OUTSIDE_WORKSPACE"
                 | "FS_PROTECTED"
