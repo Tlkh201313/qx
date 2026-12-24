@@ -6,7 +6,7 @@
 //! a result that carries an `outputSchema` but no `structuredContent`. The server
 //! therefore asks this module what to print instead of assuming dsh.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Client {
@@ -28,6 +28,7 @@ pub enum Client {
 }
 
 /// The native tool a client has, so a qx message can tell the model where to go next.
+/// The order is that of `Spec::natives`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Native {
     Shell,
@@ -41,13 +42,56 @@ pub enum Native {
 /// How a client surfaces a tool result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Structured {
-    /// Today's behavior: `outputSchema` plus `structuredContent` with `stdout`/`stderr`.
+    /// `outputSchema` plus `structuredContent` with `stdout`/`stderr`.
     Full,
     /// `structuredContent` without `stdout` and `stderr` (the text already carries them).
     Meta,
     /// No `outputSchema` in `tools/list`, no `structuredContent` in results.
     Off,
 }
+
+/// Who else talks to the same qx process, so that "you already have this" may be said to one that never saw it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shared {
+    No,
+    /// The subagents of one session.
+    Subagents,
+    /// Every chat of a window.
+    Chats,
+}
+
+/// What qx knows about one client: a new one is a variant and a row in `Client::spec`.
+pub struct Spec {
+    /// Its name in `QX_CLIENT`, in `qx setup` and in the ledger.
+    pub key: &'static str,
+    /// Other spellings `QX_CLIENT` takes.
+    aliases: &'static [&'static str],
+    /// The `clientInfo.name` it sends. One that ends in `*` is a prefix, in any case.
+    names: &'static [&'static str],
+    /// How its model reaches a qx tool, `{}` being the tool.
+    tool: &'static str,
+    /// Its own tools, in the order of `Native`.
+    natives: [&'static str; 6],
+    pub structured: Structured,
+    pub shared: Shared,
+    /// A read without the tag frame: the call already names the path, and a batch header repeats it.
+    pub lean_reads: bool,
+    /// A foreground call is answered within this time; a command still running then becomes a background job.
+    pub wait_ms: u64,
+}
+
+const GENERIC: Spec = Spec {
+    key: "generic",
+    aliases: &[],
+    names: &[],
+    tool: "the qx `{}` tool",
+    natives: ["shell", "read", "write", "edit", "glob", "grep"],
+    structured: Structured::Full,
+    shared: Shared::No,
+    lean_reads: false,
+    // dsh gives up on a tool call at 300 s, and an answer that arrives after that is lost.
+    wait_ms: 270_000,
+};
 
 impl Native {
     /// The name qx uses in its own messages (`read`, `write`, …), matched back to a tool.
@@ -62,21 +106,10 @@ impl Native {
             _ => return None,
         })
     }
-
-    fn index(self) -> u8 {
-        match self {
-            Native::Shell => 0,
-            Native::Read => 1,
-            Native::Write => 2,
-            Native::Edit => 3,
-            Native::Glob => 4,
-            Native::Grep => 5,
-        }
-    }
 }
 
 impl Client {
-    // Used by `qx setup` to walk every client it can register.
+    /// The clients `qx setup` can register.
     pub const ALL: [Client; 10] = [
         Client::Dsh,
         Client::ClaudeCode,
@@ -90,178 +123,150 @@ impl Client {
         Client::Grok,
     ];
 
-    // Used by `qx setup` to name each client in its own config.
-    pub fn key(self) -> &'static str {
+    pub fn spec(self) -> &'static Spec {
         match self {
-            Client::Dsh => "dsh",
-            Client::ClaudeCode => "claude-code",
-            Client::Codex => "codex",
-            Client::OpenCode => "opencode",
-            Client::Hermes => "hermes",
-            Client::Pi => "pi",
-            Client::Cursor => "cursor",
-            Client::Omp => "omp",
-            Client::Antigravity => "antigravity",
-            Client::Grok => "grok",
-            Client::Generic => "generic",
-            Client::Bench => "bench",
+            Client::Dsh => &Spec {
+                key: "dsh",
+                names: &["dsh-mcp-client"],
+                tool: "mcp__qx__{}",
+                natives: ["`pwsh`", "`read`", "`write`", "`edit`", "`glob`", "`grep`"],
+                ..GENERIC
+            },
+            Client::ClaudeCode => &Spec {
+                key: "claude-code",
+                aliases: &["claude"],
+                names: &["claude-code"],
+                tool: "mcp__qx__{}",
+                natives: ["`Bash`", "`Read`", "`Write`", "`Edit`", "`Glob`", "`Grep`"],
+                structured: Structured::Off,
+                shared: Shared::Subagents,
+                lean_reads: true,
+                // An MCP call still running after 120 s moves into a task that dies with the session.
+                wait_ms: 100_000,
+            },
+            Client::Codex => &Spec {
+                key: "codex",
+                names: &["codex-mcp-client"],
+                tool: "mcp__qx__{}",
+                natives: ["`exec_command`", "`exec_command`", "`apply_patch`", "`apply_patch`", "`exec_command`", "`exec_command`"],
+                structured: Structured::Off,
+                lean_reads: true,
+                ..GENERIC
+            },
+            Client::OpenCode => &Spec {
+                key: "opencode",
+                aliases: &["open-code"],
+                names: &["opencode"],
+                tool: "qx_{}",
+                natives: ["`shell`", "`read`", "`write`", "`edit`", "`glob`", "`grep`"],
+                ..GENERIC
+            },
+            // It reports the SDK's default name, `mcp`, so only `QX_CLIENT` tells it apart.
+            Client::Hermes => &Spec {
+                key: "hermes",
+                tool: "mcp__qx__{}",
+                natives: ["`terminal`", "`read_file`", "`write_file`", "`patch`", "`search_files`", "`search_files`"],
+                structured: Structured::Meta,
+                ..GENERIC
+            },
+            Client::Pi => &Spec {
+                key: "pi",
+                names: &["pi"],
+                tool: "mcp__qx__{}",
+                natives: ["`bash`", "`read`", "`write`", "`edit`", "`bash`", "`bash`"],
+                ..GENERIC
+            },
+            // Its daemon says `Cursor`, as Grok's does, so that name is nobody's: `QX_CLIENT` decides.
+            Client::Cursor => &Spec {
+                key: "cursor",
+                names: &["cursor-vscode"],
+                // MCP tools sit behind one meta-tool; a server in ~/.cursor/mcp.json is `user-<name>`.
+                tool: "`CallMcpTool` (server `user-qx`, toolName `{}`)",
+                natives: ["`run_terminal_cmd`", "`read_file`", "`edit_file`", "`edit_file`", "`file_search`", "`grep_search`"],
+                structured: Structured::Off,
+                shared: Shared::Chats,
+                ..GENERIC
+            },
+            Client::Omp => &Spec {
+                key: "omp",
+                aliases: &["oh-my-pi"],
+                names: &["omp-coding-agent"],
+                // Server and tool are joined with one underscore (`mcp/tool-bridge.ts`).
+                tool: "mcp__qx_{}",
+                natives: ["`bash`", "`read`", "`write`", "`edit`", "`glob`", "`grep`"],
+                // It appends `structuredContent` to the text as JSON, so the model would read it twice.
+                structured: Structured::Off,
+                ..GENERIC
+            },
+            Client::Antigravity => &Spec {
+                key: "antigravity",
+                names: &["antigravity*", "gemini*"],
+                tool: "qx `{}`",
+                natives: ["`run_command`", "`read_file`", "`write_file`", "`edit_file`", "`run_command`", "`run_command`"],
+                structured: Structured::Off,
+                ..GENERIC
+            },
+            Client::Grok => &Spec {
+                key: "grok",
+                aliases: &["grok-build"],
+                // Its shell says `grok-shell-<server>`.
+                names: &["grok*"],
+                // The daemon reaches MCP tools through one meta-tool (namespace, toolName), the shell by the qualified id.
+                tool: "`CallDynamicTool` (`user-qx`, `{}`) or `qx__{}`",
+                natives: ["`Shell`", "`Read`", "`Write`", "`StrReplace`", "`Glob`", "`Grep`"],
+                // It shows the text, and its daemon drops a whole reply whose structured copy fails the schema.
+                structured: Structured::Off,
+                shared: Shared::Chats,
+                ..GENERIC
+            },
+            Client::Generic => &GENERIC,
+            Client::Bench => &Spec { key: "bench", ..GENERIC },
         }
+    }
+
+    fn find(f: impl Fn(&Spec) -> bool) -> Option<Client> {
+        Client::ALL.into_iter().chain([Client::Generic, Client::Bench]).find(|c| f(c.spec()))
     }
 
     /// The name the ledger files this client's calls under; `None` when qx cannot tell who called.
     pub fn ledger_key(self) -> Option<&'static str> {
-        match self {
-            Client::Generic => None,
-            c => Some(c.key()),
-        }
+        (self != Client::Generic).then(|| self.spec().key)
     }
 
     pub fn from_key(key: &str) -> Option<Client> {
-        Some(match key.trim().to_ascii_lowercase().as_str() {
-            "dsh" => Client::Dsh,
-            "claude-code" | "claude" => Client::ClaudeCode,
-            "codex" => Client::Codex,
-            "opencode" | "open-code" => Client::OpenCode,
-            "hermes" => Client::Hermes,
-            "pi" => Client::Pi,
-            "cursor" => Client::Cursor,
-            "omp" | "oh-my-pi" => Client::Omp,
-            "antigravity" => Client::Antigravity,
-            "grok" | "grok-build" => Client::Grok,
-            "generic" => Client::Generic,
-            "bench" => Client::Bench,
-            _ => return None,
-        })
+        let key = key.trim().to_ascii_lowercase();
+        Client::find(|s| s.key == key || s.aliases.contains(&key.as_str()))
     }
 
-    /// `QX_CLIENT`, then the exact `clientInfo.name`, then `CLAUDECODE=1`, then generic.
-    /// Hermes reports the SDK default `mcp`, which is not distinctive, so it needs `QX_CLIENT`. Grok's shell
-    /// reports `grok-shell-<server>`; its daemon says `Cursor`, as Cursor's own does, so it needs `QX_CLIENT` too.
+    /// `QX_CLIENT`, then `clientInfo.name`, then `CLAUDECODE=1`, then generic.
     pub fn detect(client_info_name: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Client {
-        if let Some(c) = env("QX_CLIENT").as_deref().and_then(Client::from_key) {
-            return c;
-        }
-        if let Some(name) = client_info_name {
-            let named = match name {
-                "dsh-mcp-client" => Some(Client::Dsh),
-                "claude-code" => Some(Client::ClaudeCode),
-                "codex-mcp-client" => Some(Client::Codex),
-                "opencode" => Some(Client::OpenCode),
-                "pi" => Some(Client::Pi),
-                "cursor-vscode" => Some(Client::Cursor),
-                "omp-coding-agent" => Some(Client::Omp),
-                n if n.eq_ignore_ascii_case("antigravity")
-                    || n.to_ascii_lowercase().starts_with("antigravity")
-                    || n.to_ascii_lowercase().starts_with("gemini") =>
-                {
-                    Some(Client::Antigravity)
-                }
-                n if n.to_ascii_lowercase().starts_with("grok") => Some(Client::Grok),
-                _ => None,
-            };
-            if let Some(c) = named {
-                return c;
-            }
-        }
-        if env("CLAUDECODE").as_deref() == Some("1") {
-            return Client::ClaudeCode;
-        }
-        Client::Generic
+        let sent = |name: &str| {
+            Client::find(|s| {
+                s.names.iter().any(|n| match n.strip_suffix('*') {
+                    Some(prefix) => name.to_ascii_lowercase().starts_with(prefix),
+                    None => *n == name,
+                })
+            })
+        };
+        env("QX_CLIENT")
+            .and_then(|key| Client::from_key(&key))
+            .or_else(|| client_info_name.and_then(sent))
+            .or_else(|| (env("CLAUDECODE").as_deref() == Some("1")).then_some(Client::ClaudeCode))
+            .unwrap_or(Client::Generic)
     }
 
-    /// How this client's model reaches the tool: OpenCode renames it, others use the
-    /// server-qualified id, and a client qx cannot name gets a phrase instead.
+    /// How this client's model reaches the tool; a client qx cannot name gets a phrase instead.
     pub fn tool_id(self, tool: &str) -> String {
-        match self {
-            Client::OpenCode => format!("qx_{tool}"),
-            // omp joins server and tool with one underscore (`mcp/tool-bridge.ts`).
-            Client::Omp => format!("mcp__qx_{tool}"),
-            // Cursor hides MCP tools behind one meta-tool; a server in ~/.cursor/mcp.json is `user-<name>`.
-            Client::Cursor => format!("`CallMcpTool` (server `user-qx`, toolName `{tool}`)"),
-            Client::Antigravity => format!("qx `{tool}`"),
-            // The daemon reaches MCP tools through one meta-tool (namespace, toolName), the shell by the qualified id.
-            Client::Grok => format!("`CallDynamicTool` (`user-qx`, `{tool}`) or `qx__{tool}`"),
-            Client::Generic | Client::Bench => format!("the qx `{tool}` tool"),
-            _ => format!("mcp__qx__{tool}"),
-        }
+        self.spec().tool.replace("{}", tool)
     }
 
     /// The backticked name of the client's own tool, safe to drop into a sentence
     /// shaped `use the native {} tool`. The generic client names no tool, so it gets
     /// the bare role (`write`) and the sentence stays true.
     pub fn native(self, n: Native) -> &'static str {
-        let named = match self {
-            Client::Dsh => ["`pwsh`", "`read`", "`write`", "`edit`", "`glob`", "`grep`"],
-            Client::ClaudeCode => ["`Bash`", "`Read`", "`Write`", "`Edit`", "`Glob`", "`Grep`"],
-            Client::Codex => [
-                "`exec_command`",
-                "`exec_command`",
-                "`apply_patch`",
-                "`apply_patch`",
-                "`exec_command`",
-                "`exec_command`",
-            ],
-            Client::OpenCode => ["`shell`", "`read`", "`write`", "`edit`", "`glob`", "`grep`"],
-            Client::Hermes => [
-                "`terminal`",
-                "`read_file`",
-                "`write_file`",
-                "`patch`",
-                "`search_files`",
-                "`search_files`",
-            ],
-            Client::Pi => ["`bash`", "`read`", "`write`", "`edit`", "`bash`", "`bash`"],
-            Client::Omp => ["`bash`", "`read`", "`write`", "`edit`", "`glob`", "`grep`"],
-            Client::Cursor => [
-                "`run_terminal_cmd`",
-                "`read_file`",
-                "`edit_file`",
-                "`edit_file`",
-                "`file_search`",
-                "`grep_search`",
-            ],
-            Client::Antigravity => [
-                "`run_command`",
-                "`read_file`",
-                "`write_file`",
-                "`edit_file`",
-                "`run_command`",
-                "`run_command`",
-            ],
-            Client::Grok => ["`Shell`", "`Read`", "`Write`", "`StrReplace`", "`Glob`", "`Grep`"],
-            Client::Generic | Client::Bench => ["shell", "read", "write", "edit", "glob", "grep"],
-        };
-        named[n.index() as usize]
+        self.spec().natives[n as usize]
     }
 
-    /// Whether a command that exits non-zero is reported as a tool error. dsh turns an error into a
-    /// thrown exception, which its own shell tool never does for a failing exit code, so only the
-    /// clients that treat a non-zero exit as a failed call keep that.
-    pub fn exit_is_error(self) -> bool {
-        // A red error block (and, in Claude Code, a cancelled parallel sibling) for `grep` finding nothing
-        // or a test run failing is noise: the exit code is in the text. `QX_EXIT_ERROR=1` restores it.
-        let _ = self;
-        std::env::var("QX_EXIT_ERROR").ok().as_deref() == Some("1")
-    }
-
-    /// Whether several chats or subagents talk to one qx process, so that "you already have this text" may
-    /// be said to one that never saw it.
-    pub fn shares_server(self) -> bool {
-        matches!(self, Client::ClaudeCode | Client::Grok | Client::Cursor)
-    }
-
-    pub fn structured(self) -> Structured {
-        match self {
-            // omp appends `structuredContent` to the text as JSON, so the model would read it twice. Grok
-            // shows the text, and its daemon drops a whole reply whose structured copy fails the schema.
-            Client::ClaudeCode | Client::Codex | Client::Cursor | Client::Omp | Client::Antigravity | Client::Grok => Structured::Off,
-            Client::Hermes => Structured::Meta,
-            Client::Dsh | Client::OpenCode | Client::Pi | Client::Generic | Client::Bench => Structured::Full,
-        }
-    }
-
-    /// Server instructions, kept under 1024 bytes: Codex reads the first 512, Claude
-    /// Code truncates at 4096, dsh fails above 32 KiB, and all three are paid per request.
     /// This client's names for `roles`, deduplicated and joined as prose ("`A`, `B` and `C`").
     /// Codex maps several roles to one tool.
     pub fn natives(self, roles: &[Native]) -> String {
@@ -275,6 +280,8 @@ impl Client {
         if names.is_empty() { last.to_string() } else { format!("{} and {last}", names.join(", ")) }
     }
 
+    /// Server instructions, kept under 1024 bytes: Codex reads the first 512, Claude
+    /// Code truncates at 4096, dsh fails above 32 KiB, and all three are paid per request.
     pub fn instructions(self, project: Option<&std::path::Path>) -> String {
         if self == Client::Omp {
             // `qx setup omp` hooks omp's own `bash` (integrations/omp/qx.js), and omp's file tools
@@ -321,44 +328,17 @@ impl Client {
             self.tool_id("fs"),
         )
     }
-    fn index(self) -> u8 {
-        match self {
-            Client::Dsh => 0,
-            Client::ClaudeCode => 1,
-            Client::Codex => 2,
-            Client::OpenCode => 3,
-            Client::Hermes => 4,
-            Client::Pi => 5,
-            Client::Cursor => 6,
-            Client::Omp => 7,
-            Client::Generic => 8,
-            Client::Bench => 9,
-            Client::Antigravity => 10,
-            Client::Grok => 11,
-        }
-    }
+}
 
-    fn from_index(i: u8) -> Client {
-        match i {
-            0 => Client::Dsh,
-            1 => Client::ClaudeCode,
-            2 => Client::Codex,
-            3 => Client::OpenCode,
-            4 => Client::Hermes,
-            5 => Client::Pi,
-            6 => Client::Cursor,
-            7 => Client::Omp,
-            9 => Client::Bench,
-            10 => Client::Antigravity,
-            11 => Client::Grok,
-            _ => Client::Generic,
-        }
-    }
+/// Whether a command that exits non-zero is a tool error. A red error block (and, in Claude Code, a cancelled
+/// parallel sibling) for `grep` finding nothing or a failing test run is noise: the exit code is in the text.
+pub fn exit_is_error() -> bool {
+    std::env::var("QX_EXIT_ERROR").is_ok_and(|v| v == "1")
 }
 
 /// The current session's client. Set from `QX_CLIENT` at startup and from
 /// `clientInfo.name` on `initialize`; one process serves one session.
-static CURRENT: AtomicU8 = AtomicU8::new(8);
+static CURRENT: Mutex<Client> = Mutex::new(Client::Generic);
 
 thread_local! {
     /// A per-thread override for tests: the global is process-wide and tests run in parallel.
@@ -366,14 +346,11 @@ thread_local! {
 }
 
 pub fn set_current(c: Client) {
-    CURRENT.store(c.index(), Ordering::Relaxed);
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = c;
 }
 
 pub fn current() -> Client {
-    match SCOPED.with(|c| c.get()) {
-        Some(c) => c,
-        None => Client::from_index(CURRENT.load(Ordering::Relaxed)),
-    }
+    SCOPED.with(|c| c.get()).unwrap_or_else(|| *CURRENT.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub fn scoped<T>(c: Client, f: impl FnOnce() -> T) -> T {
@@ -390,7 +367,7 @@ pub fn scoped<T>(c: Client, f: impl FnOnce() -> T) -> T {
 /// spawns workers.
 #[cfg(test)]
 pub fn lock_global() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -431,10 +408,9 @@ mod tests {
     }
 
     #[test]
-    fn every_client_survives_the_trip_through_its_index() {
+    fn every_client_is_found_by_its_key() {
         for c in Client::ALL.into_iter().chain([Client::Generic, Client::Bench]) {
-            assert_eq!(Client::from_index(c.index()), c);
-            assert_eq!(Client::from_key(c.key()), Some(c));
+            assert_eq!(Client::from_key(c.spec().key), Some(c));
         }
     }
 
@@ -448,7 +424,7 @@ mod tests {
             assert_eq!(Client::Bench.native(n), Client::Generic.native(n));
         }
         assert_eq!(Client::Bench.tool_id("run"), Client::Generic.tool_id("run"));
-        assert_eq!(Client::Bench.structured(), Client::Generic.structured());
+        assert_eq!(Client::Bench.spec().structured, Client::Generic.spec().structured);
         assert_eq!(Client::Bench.instructions(None), Client::Generic.instructions(None));
         assert!(!Client::ALL.contains(&Client::Bench), "`qx setup` must never configure the bench client");
     }
@@ -456,7 +432,7 @@ mod tests {
     #[test]
     fn the_ledger_names_every_client_but_the_generic_one() {
         for c in Client::ALL {
-            assert_eq!(c.ledger_key(), Some(c.key()));
+            assert_eq!(c.ledger_key(), Some(c.spec().key));
         }
         assert_eq!(Client::Bench.ledger_key(), Some("bench"));
         assert_eq!(Client::Generic.ledger_key(), None);

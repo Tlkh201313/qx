@@ -72,6 +72,23 @@ pub enum Edit {
     Refuse(String),
 }
 
+/// A rewrite that produces the same bytes is not a change.
+fn verdict(out: String, original: Option<&str>) -> Edit {
+    if original == Some(out.as_str()) {
+        Edit::Unchanged
+    } else {
+        Edit::Changed(out)
+    }
+}
+
+fn join<S: std::borrow::Borrow<str>>(lines: &[S], eol: &str, trailing_newline: bool) -> String {
+    let mut out = lines.join(eol);
+    if trailing_newline && !out.is_empty() {
+        out.push_str(eol);
+    }
+    out
+}
+
 pub struct Change {
     pub client: Client,
     pub file: PathBuf,
@@ -215,7 +232,7 @@ fn plan_with(c: Client, p: &Paths, exe: &Path, a: Action, node: bool) -> Result<
                 edit: edit_json_file(&file, &["mcpServers", "qx"], |existing| antigravity_entry(exe, existing), a),
             }])
         }
-        Client::Generic | Client::Bench => Err(format!("{} is not a client that can be configured", c.key())),
+        Client::Generic | Client::Bench => Err(format!("{} is not a client that can be configured", c.spec().key)),
     }
 }
 
@@ -708,7 +725,7 @@ fn edit_json_file(
 }
 
 /// The document as strict JSON, or `None` when the edit broke it.
-fn parse_strict(text: &str) -> Option<Value> {
+pub(crate) fn parse_strict(text: &str) -> Option<Value> {
     serde_json::from_str(&jsonc::to_strict_json(text)).ok()
 }
 
@@ -1214,7 +1231,7 @@ pub fn run(args: &[String]) -> i32 {
             if installed(c, &paths) {
                 clients.push(c);
             } else {
-                println!("{}: skipped: not installed", c.key());
+                println!("{}: skipped: not installed", c.spec().key);
             }
         }
     }
@@ -1246,16 +1263,16 @@ fn configure(clients: Vec<Client>, paths: &Paths, exe: &Path, action: Action, dr
             Ok(changes) => changes,
             Err(e) => {
                 refused = true;
-                println!("{}: refused: {e}", c.key());
+                println!("{}: refused: {e}", c.spec().key);
                 continue;
             }
         };
         if changes.is_empty() {
-            println!("{}: unchanged", c.key());
+            println!("{}: unchanged", c.spec().key);
             continue;
         }
         for change in changes {
-            let key = change.client.key();
+            let key = change.client.spec().key;
             if change.client == Client::Dsh {
                 dsh_seen = true;
                 if matches!(change.edit, Edit::Refuse(_)) {
@@ -1591,7 +1608,7 @@ ew\qx.exe");
         std::fs::write(p.home.join(".claude.json"), "{}").unwrap();
         assert!(installed(Client::Codex, &p) && installed(Client::ClaudeCode, &p));
         for c in [Client::OpenCode, Client::Dsh, Client::Hermes] {
-            assert!(!installed(c, &p), "{}", c.key());
+            assert!(!installed(c, &p), "{}", c.spec().key);
         }
         let _ = std::fs::remove_dir_all(&p.home);
     }
@@ -1701,10 +1718,7 @@ ew\qx.exe");
         let real = p.home.join("dotfiles").join("settings.json");
         put(&real, "{}\n");
         let link = p.home.join("settings.json");
-        #[cfg(windows)]
         let made = std::os::windows::fs::symlink_file(&real, &link);
-        #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(&real, &link);
         if made.is_err() {
             println!("skip: this account may not create symlinks");
             return;

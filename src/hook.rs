@@ -213,7 +213,8 @@ impl Budget {
 
 /// Builtins and keywords run inside the shell for free (and `cd`/`export` must stay there);
 /// wrappers run another command qx cannot see; editors and pagers wait for a terminal.
-const BASH_WORDS: &[&str] = &[
+/// `qx setup` reads the list too.
+pub(crate) const BASH_WORDS: &[&str] = &[
     ".", ":", "alias", "bg", "bind", "break", "builtin", "caller", "case", "cd", "command",
     "compgen", "complete", "continue", "coproc", "declare", "dirs", "disown", "do", "done", "echo",
     "elif", "else", "enable", "esac", "eval", "exec", "exit", "export", "false", "fc", "fg", "fi",
@@ -221,7 +222,7 @@ const BASH_WORDS: &[&str] = &[
     "local", "logout", "mapfile", "popd", "printf", "pushd", "pwd", "read", "readarray",
     "readonly", "return", "select", "set", "shift", "shopt", "source", "suspend", "test", "then",
     "time", "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset",
-    "until", "wait", "while", "qx",
+    "until", "wait", "while",
 ];
 
 /// Wrappers run another command qx cannot see; editors, pagers and `ssh` wait for a terminal.
@@ -627,6 +628,7 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
     let args: Vec<&str> = words.map(|(_, w)| w).collect();
     let program = program_name(name)?;
     if BASH_WORDS.contains(&program)
+        || program == "qx"
         || WRAPPERS.contains(&program)
         || crate::SUBCOMMANDS.contains(&program)
         || long_running(program, &args)
@@ -1137,8 +1139,6 @@ fn is_auto_safe_stage(stage: &str) -> bool {
 }
 
 impl Rules {
-    // (rest of impl Rules continues below)
-
     /// `Tool`, `Tool(exact)`, `Tool(prefix:*)` and `Tool(glob *)` allow rules, matched the way
     /// Claude Code matches them: `x:*` is `x *`, which also takes a bare `x` but not `xy`.
     /// PowerShell rules ignore case.
@@ -1185,18 +1185,11 @@ impl Rules {
 
 /// The system directory Claude Code reads managed settings files from.
 fn managed_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("ProgramFiles").map(|pf| Path::new(&pf).join("ClaudeCode"))
-    } else if cfg!(target_os = "macos") {
-        Some(PathBuf::from("/Library/Application Support/ClaudeCode"))
-    } else {
-        Some(PathBuf::from("/etc/claude-code"))
-    }
+    std::env::var_os("ProgramFiles").map(|pf| Path::new(&pf).join("ClaudeCode"))
 }
 
 /// The JSON policies in `SOFTWARE\Policies\ClaudeCode\Settings` under `HKLM` and `HKCU`, which
 /// Claude Code reads as managed settings; `None` when one exists but cannot be read.
-#[cfg(windows)]
 fn registry_policies() -> Option<Vec<String>> {
     use std::ffi::c_void;
     #[link(name = "advapi32")]
@@ -1244,11 +1237,6 @@ fn registry_policies() -> Option<Vec<String>> {
         }
     }
     Some(out)
-}
-
-#[cfg(not(windows))]
-fn registry_policies() -> Option<Vec<String>> {
-    Some(Vec::new())
 }
 
 /// The texts `Rules::allows_both` checks: the whole line, then per command its text from the

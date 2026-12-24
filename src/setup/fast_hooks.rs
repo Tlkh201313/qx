@@ -161,16 +161,9 @@ fn msys_rewrites(arg: &str) -> bool {
     })
 }
 
-/// Bash's builtins and reserved words: a command that starts with one is the shell's own, whatever
-/// program of that name exists.
-const SHELL_WORDS: &[&str] = &[
-    "!", ".", ":", "[", "[[", "alias", "bg", "bind", "break", "builtin", "caller", "case", "cd", "command", "compgen",
-    "complete", "compopt", "continue", "coproc", "declare", "dirs", "disown", "do", "done", "echo", "elif", "else",
-    "enable", "esac", "eval", "exec", "exit", "export", "false", "fc", "fg", "fi", "for", "function", "getopts", "hash",
-    "help", "history", "if", "in", "jobs", "kill", "let", "local", "logout", "mapfile", "popd", "printf", "pushd", "pwd",
-    "read", "readarray", "readonly", "return", "select", "set", "shift", "shopt", "source", "suspend", "test", "then",
-    "time", "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset", "until", "wait", "while",
-];
+/// What a hook may start with that is the shell's own, on top of `hook::BASH_WORDS`, whatever program of
+/// that name exists.
+const SHELL_ONLY_WORDS: &[&str] = &["!", "[", "[[", "compopt"];
 
 /// The shell's never-block endings: a failing hook then exits 0, which Claude Code never reads as a block.
 const NEVER_BLOCK: [&str; 2] = ["|| exit 0", "|| true"];
@@ -264,7 +257,7 @@ pub fn convert_command(command: &str, qx: &Path, resolve: Resolve) -> Result<Con
     if program.is_empty() {
         return Err("empty program");
     }
-    if SHELL_WORDS.contains(&program.as_str()) {
+    if crate::hook::BASH_WORDS.contains(&program.as_str()) || SHELL_ONLY_WORDS.contains(&program.as_str()) {
         return Err("shell builtin");
     }
     let path = resolve(program)?;

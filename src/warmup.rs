@@ -24,11 +24,9 @@ pub fn start() {
         return;
     }
     STARTED.store(true, Ordering::Relaxed);
-    #[cfg(windows)]
     os::boost_process();
     let _ = std::thread::Builder::new().name("qx-warm".into()).spawn(|| {
         // Preparation never competes with a call for the CPU.
-        #[cfg(windows)]
         os::lower_this_thread();
         prime_tools();
         if let Ok(dir) = std::env::current_dir() {
@@ -51,11 +49,8 @@ fn prime_tools() {
         };
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(&prefix).arg("--version");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         // Job-backed: a tool that hangs past the limit is killed together with everything it started.
         let _ = crate::exec::run_captured(cmd, Some(Duration::from_secs(5)));
     }
@@ -67,7 +62,6 @@ fn touch() {
     let _ = std::fs::metadata(Path::new("."));
 }
 
-#[cfg(windows)]
 mod os {
     use std::ffi::c_void;
 

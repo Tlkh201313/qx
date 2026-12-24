@@ -68,6 +68,29 @@ fn eol_warning(l: &str) -> bool {
         || l.starts_with("The file will have its original line endings in your working directory")
 }
 
+/// The command line the digest classifies. Plain words stop after four args (long paths and
+/// test names would only confuse the classifier), but every `-flag` counts: `-- --nocapture`
+/// and `-s` ask for the output itself.
+pub fn run_label(program: Option<&str>, args: &[String], cmdline: Option<&str>) -> String {
+    let Some(p) = program else {
+        return cmdline.unwrap_or("").to_string();
+    };
+    let base = p.rsplit(['\\', '/']).next().unwrap_or(p);
+    let base = base.len().checked_sub(4).filter(|&i| base.is_char_boundary(i) && base[i..].eq_ignore_ascii_case(".exe")).map_or(base, |i| &base[..i]);
+    let mut l = base.to_string();
+    for (i, a) in args.iter().enumerate() {
+        if !(a.starts_with('-') || (i < 4 && l.len() <= 80)) {
+            continue;
+        }
+        if l.len() >= 400 {
+            break;
+        }
+        l.push(' ');
+        l.push_str(a);
+    }
+    l
+}
+
 pub fn digest(label: &str, stdout: &str, stderr: &str, code: i32) -> Option<Digest> {
     if std::env::var("QX_DIGEST").ok().as_deref() == Some("off") {
         return None;
@@ -2808,6 +2831,24 @@ fn json_members(t: &str) -> Option<Vec<(&str, &str)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_label_uses_the_program_basename() {
+        let l = run_label(Some(r"C:\Program Files\Git\bin\git.EXE"), &["status".to_string()], None);
+        assert_eq!(l, "git status");
+    }
+
+    #[test]
+    fn the_digest_label_keeps_trailing_flags() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let l = run_label(Some("cargo"), &s(&["test", "--workspace", "--all-features", "--", "--nocapture"]), None);
+        assert!(l.ends_with("--nocapture"), "{l}");
+        // the same label makes the digest hand back a passing run's own output
+        assert!(digest(&l, "running 1 test\nhello\ntest a ... ok\ntest result: ok. 1 passed\n", "", 0).is_none());
+        let paths: Vec<String> = (0..50).map(|i| format!("path{i}/file.rs")).collect();
+        assert!(run_label(Some("rg"), &paths, None).len() < 100);
+        assert_eq!(run_label(None, &[], Some("echo hi")), "echo hi");
+    }
 
     #[test]
     fn an_invalid_assignment_word_is_not_stripped() {

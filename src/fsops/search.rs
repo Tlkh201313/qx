@@ -4,17 +4,9 @@ use super::*;
 
 /// OneDrive-style files that exist only in the cloud: reading one downloads it.
 fn cloud_placeholder(md: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
-        md.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = md;
-        false
-    }
+    use std::os::windows::fs::MetadataExt;
+    // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+    md.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0
 }
 
 /// Pull a workspace into the OS file cache in the background the first time it is named, so the first
@@ -219,8 +211,7 @@ fn glob_once(root: &Root, args: &Value, pattern: &str) -> Result<Reply, FsError>
             "scan_capped": scan_capped,
             "scanned": scanned,
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -242,13 +233,10 @@ fn capped_without_a_hit(root: &Root, dir: &Path, scanned: usize) -> FsError {
 /// `search a narrower `path`, such as a, b`: up to five folders in `dir` that hold a user's own files.
 fn narrower(root: &Root, dir: &Path) -> String {
     let own = |e: &fs::DirEntry| {
-        #[cfg(windows)]
         let hidden = {
             use std::os::windows::fs::MetadataExt;
             e.metadata().map_or(true, |m| m.file_attributes() & 0x2 != 0)
         };
-        #[cfg(not(windows))]
-        let hidden = false;
         let name = e.file_name().to_string_lossy().into_owned();
         !hidden && !name.starts_with('.') && !skip_dir(&name, false) && e.file_type().is_ok_and(|t| t.is_dir())
     };
@@ -635,8 +623,7 @@ pub(super) fn grep(root: &Root, args: &Value) -> Result<Reply, FsError> {
             "threads": threads,
             "scanned": files.len(),
         }),
-        is_error: false,
-        images: Vec::new(),
+        ..Reply::default()
     })
 }
 
@@ -751,7 +738,6 @@ fn content_put(path: &Path, mtime: SystemTime, what: Cached) {
 
 /// The index saw `path` change: what is cached for it no longer counts, even when the rewrite kept
 /// its mtime. With `tree`, everything cached below it goes too (a folder was removed or renamed away).
-#[cfg_attr(not(windows), allow(dead_code))] // only the Windows index reports changes
 pub(crate) fn content_forget(path: &Path, tree: bool) {
     let Ok(mut guard) = CONTENT.write() else { return };
     let Some(map) = guard.as_mut() else { return };
@@ -1547,14 +1533,11 @@ impl Walk<'_> {
 /// junctions/reparse points are the only case that needs `canonicalize`.
 fn child_dir(entry: &fs::DirEntry, root: &Path) -> Option<PathBuf> {
     let path = entry.path();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        let attrs = entry.metadata().ok()?.file_attributes();
-        if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-            return Some(path);
-        }
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let attrs = entry.metadata().ok()?.file_attributes();
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Some(path);
     }
     let canonical = fs::canonicalize(&path).ok()?;
     canonical.starts_with(root).then_some(canonical)
@@ -1648,14 +1631,7 @@ fn ignored_cache_key(p: &Path) -> PathBuf {
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
     let norm = s.replace('\\', "/");
     let norm = norm.trim_end_matches('/');
-    #[cfg(windows)]
-    {
-        PathBuf::from(norm.to_ascii_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from(norm)
-    }
+    PathBuf::from(norm.to_ascii_lowercase())
 }
 
 pub(crate) fn git_ignored_dirs(root: &Path) -> IgnoredDirs {
@@ -2375,7 +2351,6 @@ mod tests {
         FastGlob::new(pattern, ignore_case).map(|f| f.matches(text, ignore_case))
     }
 
-    #[cfg(windows)]
     #[test]
     fn grep_sees_a_rewrite_that_keeps_the_size_and_the_mtime() {
         let dir = tmp("grep-same-mtime");
@@ -3078,7 +3053,6 @@ mod tests {
         assert!(glob_match("src/**/x?.rs", "src/a/b/x1.rs", false));
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_folder_inside_an_indexed_root_reuses_that_index() {
         let dir = tmp("index-sub");
@@ -3100,7 +3074,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn the_workspace_index_follows_every_change_at_once() {
         let dir = tmp("index");
@@ -3143,7 +3116,6 @@ mod tests {
         assert!(invoke(&dir, "glob", json!({"pattern": "node_modules/**/*.rs"})).text.contains("node_modules/pkg/x.rs"));
         let _ = fs::remove_dir_all(&dir);
     }
-    #[cfg(windows)]
     #[test]
     fn the_index_equals_a_fresh_walk_after_random_changes() {
         let dir = tmp("index-stress");
@@ -3213,7 +3185,6 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
-    #[cfg(windows)]
     #[test]
     fn a_file_named_like_a_generated_folder_is_indexed_and_its_deletion_follows() {
         let dir = tmp("index-vendor-file");
@@ -3237,7 +3208,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn deleting_by_a_short_8_3_name_does_not_leave_the_file_in_the_index() {
         let dir = tmp("index-short");
@@ -3262,7 +3232,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn the_index_leaves_out_what_git_ignores_also_a_folder_made_or_ignored_after_it_started() {
         let dir = tmp("index-gitignore");
@@ -3294,7 +3263,6 @@ mod tests {
 
     /// The indexed `glob` and `grep` answer what a walk of the disk finds, after the changes the index
     /// has to read from names alone: a file called `vendor`, a short 8.3 name, a folder git ignores.
-    #[cfg(windows)]
     #[test]
     fn indexed_glob_and_grep_equal_a_walk_after_changes_to_names_and_ignore_rules() {
         let dir = tmp("index-vs-walk");
@@ -3418,7 +3386,6 @@ mod tests {
     /// The server builds the index on one worker thread and re-arms and reads it from others, each gone
     /// a moment later. A watch tied to its issuing thread dies with it (error 995) and the index is
     /// then rebuilt on every call: this is what made globs and greps slow for real sessions.
-    #[cfg(windows)]
     #[test]
     fn the_index_outlives_the_threads_that_built_and_read_it() {
         let dir = tmp("index-threads");

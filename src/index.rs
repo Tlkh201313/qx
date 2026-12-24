@@ -80,16 +80,6 @@ pub fn ensure(root: &Path) {
     imp::ensure(root);
 }
 
-#[cfg(not(windows))]
-mod imp {
-    use super::*;
-    pub fn snapshot(_root: &Path) -> Option<(Arc<Snapshot>, String)> {
-        None
-    }
-    pub fn ensure(_root: &Path) {}
-}
-
-#[cfg(windows)]
 mod imp {
     use super::*;
     use std::ffi::c_void;

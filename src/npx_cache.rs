@@ -396,7 +396,6 @@ fn npx_dir_name(spec: &str) -> Option<String> {
     Some(hash[..8].iter().map(|b| format!("{b:02x}")).collect())
 }
 
-#[cfg(windows)]
 fn sha512(data: &[u8]) -> Option<[u8; 64]> {
     #[link(name = "bcrypt")]
     extern "system" {
@@ -417,11 +416,6 @@ fn sha512(data: &[u8]) -> Option<[u8; 64]> {
     // SAFETY: input and output are live buffers of the lengths given; no secret.
     let status = unsafe { BCryptHash(SHA512, std::ptr::null(), 0, data.as_ptr(), len, out.as_mut_ptr(), 64) };
     (status == 0).then_some(out)
-}
-
-#[cfg(not(windows))]
-fn sha512(_: &[u8]) -> Option<[u8; 64]> {
-    None
 }
 
 #[cfg(test)]

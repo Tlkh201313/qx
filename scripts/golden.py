@@ -112,6 +112,7 @@ VARYING = [
     (re.compile(r"\b\d+(?:\.\d+)?s\b(?= ago|\)| elapsed|,)"), "Ns"),
     (re.compile(r"\b(?:just now|\d+ ?(?:s|sec|seconds?) ago)\b"), "AGO"),
     (re.compile(r"\b(?:after|for|in) \d+(?:\.\d+)?s\b"), "after Ns"),
+    (re.compile(r"(?m)^1\d{9}(?= )"), "EPOCH"),
     (re.compile(r"\bjob-[0-9a-z-]+\b"), "job-ID"),
     (re.compile(r"(?i)(spool|output|full)[\\/]+[^\s\"\\/]+\.(?:log|txt)"), r"\1/FILE"),
     (re.compile(r"\bqx-[0-9a-f-]{8,}[^\s\"]*"), "qx-TMP"),
@@ -259,6 +260,10 @@ ls out""".splitlines()),
     {"command": "echo saved one", "save": "one"}, {"command": "@one"}, {"command": "@one more words"}, {"command": "echo a | sort", "save": "piped"}, {"command": "@piped"},
     {"command": "@piped x"}, {"program": "python", "args": ["say.py", "4"], "save": "say", "cwd": "."}, {"command": "@say"}, {"command": "@list"}, {"command": "@drop:one"}, {"command": "@one"},
     {"command": "echo a", "save": "bad name!"}, {"command": "@status", "save": "st"}, {"command": "@list"},
+    {"command": "@say", "cwd": "sub"}, {"command": "@say 1 2"}, {"command": "@say", "save": "say2"}, {"command": "@verify x"}, {"command": "@test x", "save": "t"}, {"command": "@hist foo"},
+    {"command": "@list x"}, {"command": "@STATUS"}, {"command": "@Verify"}, {"command": "@drop:"}, {"command": "@hist:" + "x" * 65}, {"command": "@status", "background": True}, {"job": 5}, {},
+    {"cmds": [{"command": "@status"}, {"command": "@say 5"}, {"command": "@say", "cwd": "sub"}], "stop_on_error": False}, {"cmds": ["echo a", "@nope"]}, {"cmds": ["echo a", "@list x"]},
+    {"cmds": [{"command": "@verify"}]}, {"cmds": ["@piped x"]}, {"cmds": ["@cd sub"]}, {"cmds": ["@echo off"]}, {"cmds": [{"command": "echo a", "args": ["b"]}]}, {"cmds": ["echo a"], "args": [5]},
     # batches
     {"cmds": ["echo a", "echo b"]}, {"cmds": ["echo a", "python say.py 2", "echo never"]}, {"cmds": ["python say.py 2", "echo runs"], "stop_on_error": False},
     {"cmds": ["echo a", "echo b", "echo c"], "parallel": True}, {"cmds": [{"program": "python", "args": ["say.py"]}, {"command": "pwd", "cwd": "src"}]},
@@ -408,9 +413,12 @@ def leftovers(root, subs, name):
     for pattern, keep in [("local/qx/stats.jsonl", None), ("local/qx/history/*.log", None), ("local/qx/*macro*", None)]:
         for f in sorted(home_of(root).glob(pattern)):
             lines = [mask(line, subs) for line in f.read_text("utf-8", "replace").splitlines()]
-            # The steps of a parallel batch are logged as they end.
+            kind, seen = pattern.rsplit("/", 1)[-1], {}
+            # The steps of a parallel batch are logged as they end, so a history row goes by its key.
             for n, line in enumerate(sorted(lines) if "history" in pattern else lines):
-                out.append((f"{name} {pattern.rsplit('/', 1)[-1]} line {n}", line))
+                key = line.split(" ", 1)[0] if "history" in pattern else "line"
+                seen[key] = seen.get(key, 0) + 1
+                out.append((f"{name} {kind} {key} {seen[key]}", line))
     return out
 
 

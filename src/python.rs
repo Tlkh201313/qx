@@ -451,7 +451,6 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    #[cfg(windows)]
     #[test]
     fn venv_redirect_matches_the_redirector() {
         let d = tmp("venv-real");
@@ -503,7 +502,6 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_real_pip_launcher_runs_as_one_process() {
         let Some(launcher) = crate::resolve::find_on_path("pytest") else {

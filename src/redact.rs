@@ -147,6 +147,31 @@ const PREFIXES: &[(&str, usize, Body)] = &[
 
 use std::borrow::Cow;
 
+/// What `QX_REDACT`, the owner's switch, asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// `off`: never redact.
+    Off,
+    /// `1` or `on`: redact even what a person reads at a terminal.
+    Always,
+    /// Redact captured output.
+    Captured,
+}
+
+impl Mode {
+    pub fn parse(setting: Option<&str>) -> Mode {
+        match setting {
+            Some("off") => Mode::Off,
+            Some("1" | "on") => Mode::Always,
+            _ => Mode::Captured,
+        }
+    }
+}
+
+pub fn mode() -> Mode {
+    Mode::parse(std::env::var("QX_REDACT").ok().as_deref())
+}
+
 fn contains_ci(line: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
     line.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))

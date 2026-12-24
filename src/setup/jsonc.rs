@@ -56,7 +56,7 @@ pub fn set_member(text: &str, path: &[&str], value: &Value) -> Result<String, St
     insert_member(text, path, value)
 }
 
-/// Delete the member at `path` (a value replaced by `Removed` when it is absent).
+/// Delete the member at `path`; the text comes back as it was when there is none.
 pub fn remove_member(text: &str, path: &[&str]) -> Result<String, String> {
     if path.is_empty() {
         return Err("empty path".into());
