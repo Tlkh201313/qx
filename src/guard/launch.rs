@@ -35,19 +35,27 @@ pub(super) fn innermost(words: &[String]) -> (String, Vec<String>) {
 
 pub(super) const TOO_DEEP: &str = "<too-deep>";
 
+const POSIX_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
+
+/// Programs that read a command line, after `-c` or from stdin.
+pub(super) fn is_shell(name: &str) -> bool {
+    POSIX_SHELLS.contains(&name) || matches!(name, "cmd" | "powershell" | "pwsh")
+}
+
 /// Programs that execute the text they are given (as stdin or an argument).
 pub(super) fn reads_code(name: &str) -> bool {
-    matches!(
-        name,
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "eval" | "source" | "." | "node" | "python" | "python3" | "py" | "perl" | "ruby" | "php" | "deno" | "bun" | "powershell" | "pwsh"
-    )
+    POSIX_SHELLS.contains(&name)
+        || matches!(
+            name,
+            "eval" | "source" | "." | "node" | "python" | "python3" | "py" | "perl" | "ruby" | "php" | "deno" | "bun" | "powershell" | "pwsh"
+        )
 }
 
 /// Whether an interpreter fed by a pipe runs that input as code: it has no script operand, or it is
 /// told to read stdin (`-` or `/dev/stdin` for any interpreter, `sh -s -- stable`, `bash -xs foo`). Scans every argument,
 /// so `sh script.sh -s` is denied too, which is acceptable.
 pub(super) fn reads_stdin(name: &str, args: &[String]) -> bool {
-    let shell = matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh");
+    let shell = POSIX_SHELLS.contains(&name);
     args.iter().all(|a| a.starts_with('-'))
         || args.iter().any(|a| {
             matches!(a.as_str(), "-" | "/dev/stdin")
@@ -64,7 +72,7 @@ pub(super) fn cmd_reads_stdin(name: &str, args: &[String]) -> bool {
     name == "cmd" && args.iter().all(|a| a.starts_with('/'))
 }
 
-pub(super) fn shell_payload(args: &[String]) -> Option<String> {
+fn shell_payload(args: &[String]) -> Option<String> {
     for (i, a) in args.iter().enumerate() {
         let l = a.to_ascii_lowercase();
         // `-lc`, `-ec`, `-ic`: short-flag groups ending in `c` still run the next arg.
@@ -78,17 +86,7 @@ pub(super) fn shell_payload(args: &[String]) -> Option<String> {
         if let Some(sw) = cmd_sw {
             if let Some(rest) = sw.strip_prefix('c').or_else(|| sw.strip_prefix('k')).or_else(|| sw.strip_prefix('r')) {
                 if rest.is_empty() {
-                    // cmd takes the rest as one command line: a single argument is that line as written;
-                    // several are re-joined, quoting the ones that need it (`rd /s /q "C:\Program Files"`).
-                    return Some(match &args[i + 1..] {
-                        [one] => one.clone(),
-                        many => many
-                            .iter()
-                            .enumerate()
-                            .map(|(n, a)| if n == 0 { a.clone() } else { cmd_arg(a) })
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    });
+                    return Some(crate::exec::cmd_line_text(&args[i + 1..]));
                 }
                 // `cmd /c"rd /s /q C:\"`: no space after /c, so the command line arrives glued to the switch.
                 if a.contains(' ') {
@@ -104,17 +102,8 @@ pub(super) fn shell_payload(args: &[String]) -> Option<String> {
     None
 }
 
-/// An argument as cmd.exe needs it written back into a command line.
-pub(super) fn cmd_arg(a: &str) -> String {
-    if a.is_empty() || a.chars().any(|c| c.is_whitespace() || "&|<>^()\"".contains(c)) {
-        format!("\"{}\"", a.replace('"', "\"\""))
-    } else {
-        a.to_string()
-    }
-}
-
 /// A PowerShell command line without `-Command`: the first word that is not an option (or its value) starts the script.
-pub(super) fn ps_script(args: &[String]) -> Option<String> {
+fn ps_script(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
         let valued = matches!(
@@ -275,7 +264,7 @@ pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec
 }
 
 /// The payload after a launcher's own flags; `valued` flags consume the next word, `stop` ends the flags.
-pub(super) fn after_flags(args: &[String], valued: &[&str], stop: &[&str]) -> Option<(String, Vec<String>)> {
+fn after_flags(args: &[String], valued: &[&str], stop: &[&str]) -> Option<(String, Vec<String>)> {
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
         let a = args[i].as_str();
@@ -299,10 +288,9 @@ pub(super) fn runs_stdin(words: &[String]) -> bool {
     let (prog, args) = innermost(words);
     let name = base_name(&prog);
     // `bash -c 'cat x.sh | bash'`: a shell's own command text may start one too.
-    let shell = matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "cmd" | "powershell" | "pwsh");
     (reads_code(&name) && reads_stdin(&name, &args))
         || cmd_reads_stdin(&name, &args)
-        || (shell && shell_payload(&args).is_some_and(|line| line_runs_stdin(&line)))
+        || (is_shell(&name) && shell_payload(&args).is_some_and(|line| line_runs_stdin(&line)))
 }
 
 /// The same for a line a shell reads: any of its commands, with `'` read as a quote (sh) and as text (cmd).
@@ -380,7 +368,7 @@ pub(super) fn launch_rules(call: &Call, d: &mut Decision) {
                 merge(d, check_nested(m, &payload, cwd, false, true));
             }
         }
-        "bash" | "sh" | "zsh" | "dash" | "ksh" => {
+        _ if POSIX_SHELLS.contains(&name) => {
             if let Some(payload) = shell_payload(args) {
                 merge(d, check_nested(m, &payload, cwd, false, false));
             }

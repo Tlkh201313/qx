@@ -49,7 +49,7 @@ pub(super) fn allowed_root(path: &Path) -> bool {
     false
 }
 
-pub(super) fn system_dirs() -> &'static Vec<(String, &'static str)> {
+fn system_dirs() -> &'static Vec<(String, &'static str)> {
     static DIRS: OnceLock<Vec<(String, &'static str)>> = OnceLock::new();
     DIRS.get_or_init(|| {
         let mut dirs: Vec<(String, &'static str)> = Vec::new();
@@ -210,7 +210,7 @@ pub(super) fn msys_to_windows(s: &str) -> String {
     }
 }
 
-pub(super) fn expand_home(s: &str) -> String {
+fn expand_home(s: &str) -> String {
     let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
         return s.to_string();
     };
@@ -381,7 +381,7 @@ pub(super) fn clean(p: &Path) -> PathBuf {
 
 /// `canonicalize` the longest part of `p` that exists and append the rest: a file not yet made under
 /// `C:\PROGRA~1` is still under `C:\Program Files`. A UNC path is left as written (no network calls).
-pub(super) fn canonical(p: &Path) -> PathBuf {
+fn canonical(p: &Path) -> PathBuf {
     let cleaned = clean(p);
     let s = cleaned.to_string_lossy();
     if s.starts_with(r"\\") || s.starts_with("//") {

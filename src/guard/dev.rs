@@ -3,12 +3,12 @@
 use super::{Call, Decision};
 
 /// Subcommand after global options, skipping option values (`git -C dir push`, `kubectl -n ns delete`).
-pub(super) fn sub_command(args: &[String]) -> Option<String> {
+fn sub_command(args: &[String]) -> Option<String> {
     sub_index(args).map(|i| args[i].to_ascii_lowercase())
 }
 
 /// Position of `sub_command`'s word in `args`.
-pub(super) fn sub_index(args: &[String]) -> Option<usize> {
+fn sub_index(args: &[String]) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -48,7 +48,7 @@ pub(super) fn sub_index(args: &[String]) -> Option<usize> {
     None
 }
 
-pub(super) fn first_word(args: &[String]) -> Option<String> {
+fn first_word(args: &[String]) -> Option<String> {
     args.iter()
         .find(|a| !a.starts_with('-'))
         .map(|s| s.to_ascii_lowercase())
@@ -59,7 +59,7 @@ pub(super) fn short_flag(a: &str, c: char) -> bool {
     a.starts_with('-') && !a.starts_with("--") && a.contains(c)
 }
 
-pub(super) fn check_git(args: &[String], d: &mut Decision) {
+fn check_git(args: &[String], d: &mut Decision) {
     let joined = args.join(" ").to_ascii_lowercase();
     let at = sub_index(args);
     let sub = at.map(|i| args[i].to_ascii_lowercase());

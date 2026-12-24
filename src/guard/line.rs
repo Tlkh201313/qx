@@ -2,7 +2,7 @@
 
 use super::env::{check_env_pair, ps_env_assignment, qx_switch};
 use super::file::{DELETES, destructive};
-use super::launch::{TOO_DEEP, cmd_reads_stdin, innermost, reads_code, reads_stdin};
+use super::launch::{TOO_DEEP, cmd_reads_stdin, innermost, is_shell, reads_code, reads_stdin};
 use super::lex::{ESCAPED_QUOTE, LITERAL_DOLLAR, QUOTED_DASH, drop_substitutions, paren_aware, split_blocks, split_parens, split_segments, strip_escapes, substitutions, tokenize, tokenize_with};
 use super::network::{check_ps_exfil, has_secret_ref, is_download, is_network_program, is_url};
 use super::path::{absolutize, deny_if_protected, peel, replace_var_ci};
@@ -72,7 +72,7 @@ pub(super) fn judge_text(m: Mode, command: &str, cwd: Option<&Path>, try_cmd_sq:
 
 /// Loop items and `case` arms have their own allowance and give their readings back, so they cannot make the
 /// rest of the line too complex to judge.
-pub(super) fn judge_bodies(m: Mode, bodies: &[String], cwd: Option<&Path>, d: &mut Decision) {
+fn judge_bodies(m: Mode, bodies: &[String], cwd: Option<&Path>, d: &mut Decision) {
     let shared = BUDGET.with(std::cell::Cell::get);
     for body in bodies {
         let fits = LOOP_BYTES.with(|left| left.get().checked_sub(body.len()).map(|rest| left.set(rest)).is_some());
@@ -84,7 +84,7 @@ pub(super) fn judge_bodies(m: Mode, bodies: &[String], cwd: Option<&Path>, d: &m
 }
 
 /// One pass over a command line with a fixed idea of whether `'` quotes.
-pub(super) fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision {
+fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision {
     if !spend() {
         return gave_up("too complex to judge safely");
     }
@@ -207,7 +207,7 @@ pub(super) fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -
         let (prog, args) = innermost(words);
         let name = base_name(&prog);
         // `echo "rm -rf C:\" | sh`, `'Remove-Item ..' | powershell`: the text fed to a shell is a command line.
-        if *piped && i > 0 && matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "cmd" | "powershell" | "pwsh") && reads_stdin(&name, &args) {
+        if *piped && i > 0 && is_shell(&name) && reads_stdin(&name, &args) {
             let prev = &segments[i - 1].0;
             let text = match prev.as_slice() {
                 [one] => Some(one.clone()),
@@ -301,7 +301,7 @@ pub(super) fn strip_control(w: &mut Vec<String>) {
 }
 
 /// How many words after `if`/`for`/`foreach`/`while` belong to the condition rather than the command.
-pub(super) fn header_len(keyword: &str, rest: &[String]) -> usize {
+fn header_len(keyword: &str, rest: &[String]) -> usize {
     let lower = |i: usize| rest.get(i).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
     if rest.first().is_some_and(|t| t.starts_with('(')) {
         // A parenthesised condition: up to the word that closes it.
@@ -339,9 +339,9 @@ pub(super) fn header_len(keyword: &str, rest: &[String]) -> usize {
     }
 }
 
-/// Where a literal `cd`/`pushd`/`Set-Location` moves the shell; None for other commands and for a
-/// target built from a variable or substitution (the old directory then stays, as before).
-pub(super) fn cd_target(words: &[String], here: Option<&Path>) -> Option<Option<PathBuf>> {
+/// Where `cd`/`pushd`/`Set-Location` moves the shell: `None` for any other command, `Some(None)` for a target qx
+/// cannot resolve (a variable, a substitution), which leaves the shell somewhere unknown.
+fn cd_target(words: &[String], here: Option<&Path>) -> Option<Option<PathBuf>> {
     let name = base_name(&words[0]);
     if !matches!(name.as_str(), "cd" | "chdir" | "pushd" | "sl" | "set-location" | "push-location") {
         return None;
@@ -376,8 +376,8 @@ pub(super) fn cd_target(words: &[String], here: Option<&Path>) -> Option<Option<
 }
 
 /// A delete whose operand empties whatever directory it runs in: `*`, `.`, `./*`, `../*`.
-pub(super) fn empties_cwd(name: &str, args: &[String]) -> bool {
-    matches!(name, "rm" | "del" | "erase" | "rd" | "rmdir" | "remove-item" | "ri")
+fn empties_cwd(name: &str, args: &[String]) -> bool {
+    DELETES.contains(&name)
         && args.iter().filter(|a| !a.starts_with('-')).any(|a| matches!(peel(a).trim_end_matches(['*', '/', '\\']), "" | "." | ".."))
 }
 
@@ -389,7 +389,7 @@ pub(super) fn var_name_ok(n: &str) -> bool {
 /// `declare`, `readonly`, `typeset`), `$p = 'x'` or `$p='x'` (PowerShell), `set T=x` (cmd).
 /// Records each (name lowercased) with the variables assigned before it already substituted, so
 /// `a=/; b=$a` gives `b` the value `/`; anything else is left alone.
-pub(super) fn record_assignment(w: &[String], assigned: &mut Vec<(String, String)>) {
+fn record_assignment(w: &[String], assigned: &mut Vec<(String, String)>) {
     let mut put = |k: &str, v: &str| {
         let v = substitute_assigned(v, assigned);
         let k = k.to_ascii_lowercase();
@@ -426,7 +426,7 @@ pub(super) fn record_assignment(w: &[String], assigned: &mut Vec<(String, String
 }
 
 /// `$name`, `${name}` and cmd's forms of `name` replaced by values assigned earlier on the line.
-pub(super) fn substitute_assigned(word: &str, assigned: &[(String, String)]) -> String {
+fn substitute_assigned(word: &str, assigned: &[(String, String)]) -> String {
     if assigned.is_empty() || !word.contains(['$', '%', '!']) {
         return word.to_string();
     }
@@ -467,7 +467,7 @@ pub(super) fn replace_ci(s: &str, needle: &str, value: &str) -> String {
 
 /// `[IO.Directory]::Delete(x, $true)`, `[System.IO.File]::Delete(x)`, `(Get-Item x).Delete()`:
 /// .NET deletes that no command word announces, judged like `rm` of their target.
-pub(super) fn check_dotnet_delete(command: &str, cwd: Option<&Path>, d: &mut Decision) {
+fn check_dotnet_delete(command: &str, cwd: Option<&Path>, d: &mut Decision) {
     let low = command.to_ascii_lowercase();
     // Each needle is searched again only past its own hit, so many hits stay one linear scan.
     let next = |needle: &str, from: usize| low[from..].find(needle).map(|r| from + r);
@@ -514,7 +514,7 @@ pub(super) fn unresolved_var(s: &str) -> bool {
     })
 }
 
-pub(super) fn check_redirection(command: &str, cwd: Option<&Path>, d: &mut Decision) {
+fn check_redirection(command: &str, cwd: Option<&Path>, d: &mut Decision) {
     let bytes = command.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {

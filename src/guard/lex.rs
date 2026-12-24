@@ -204,7 +204,7 @@ pub(super) fn braces(s: &str) -> Vec<String> {
 }
 
 /// The first `{a,b}` group of a word (not `${..}`): what comes before, the alternatives, what comes after.
-pub(super) fn brace_group(w: &str) -> Option<(&str, Vec<&str>, &str)> {
+fn brace_group(w: &str) -> Option<(&str, Vec<&str>, &str)> {
     let open = w.char_indices().find(|&(i, c)| c == '{' && !w[..i].ends_with('$'))?.0;
     let (mut depth, mut start, mut parts) = (0usize, open + 1, Vec::new());
     for (i, c) in w.char_indices().skip_while(|&(i, _)| i < open) {

@@ -9,7 +9,7 @@ use super::{Call, Decision, POWERSHELL, base_name, only_reports, origin};
 use std::path::Path;
 
 /// A cmd.exe switch such as `/Y`, `/-Y` or `/Nu`: a slash and one or two letters, optionally after a `-`.
-pub(super) fn cmd_switch(a: &str) -> bool {
+fn cmd_switch(a: &str) -> bool {
     a.strip_prefix('/').is_some_and(|r| {
         let r = r.strip_prefix('-').unwrap_or(r);
         (1..=2).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphabetic())
@@ -19,7 +19,7 @@ pub(super) fn cmd_switch(a: &str) -> bool {
 /// The target-directory values and the plain operands of a copy/move line. Only GNU `cp`/`mv` take
 /// `-t DIR`; it may sit in a short cluster (`-rt DIR`, `-tDIR`) the way getopt reads one: `t` (or `S`)
 /// takes the rest of the cluster, or the next word when nothing follows it.
-pub(super) fn gnu_operands<'a>(name: &str, args: &'a [String]) -> (Vec<&'a str>, Vec<&'a String>) {
+fn gnu_operands<'a>(name: &str, args: &'a [String]) -> (Vec<&'a str>, Vec<&'a String>) {
     let gnu = matches!(name, "cp" | "mv" | "ln");
     let (mut dirs, mut ops) = (Vec::new(), Vec::new());
     let mut it = args.iter();
@@ -53,7 +53,7 @@ pub(super) fn gnu_operands<'a>(name: &str, args: &'a [String]) -> (Vec<&'a str>,
 }
 
 /// Sources and destinations of PowerShell `Copy-Item`, `Move-Item` and `Rename-Item` calls.
-pub(super) fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<&str>, Vec<&str>) {
+fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<&str>, Vec<&str>) {
     let (mut srcs, mut dsts, mut pos) = (Vec::new(), Vec::new(), Vec::new());
     let names = &["path", "literalpath", "lp", "pspath", "destination", "newname"];
     for (name, value) in ps_values(args, names).filter(|(_, value)| !value.is_empty()) {
@@ -76,7 +76,7 @@ pub(super) fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<&str>
 }
 
 /// `find ... -delete` and `find ... -exec rm` remove every match: warn, and deny from a root or system dir.
-pub(super) fn check_find(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
+fn check_find(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     let deletes = args.iter().any(|a| a == "-delete")
         || args.windows(2).any(|w| {
             matches!(w[0].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
@@ -206,9 +206,7 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
     let Call { name, args, cwd, .. } = *call;
     match name {
         "remove-item" | "ri" if only_reports(args) => {}
-        "rm" | "del" | "erase" | "rd" | "rmdir" | "remove-item" | "ri" => {
-            destructive(name, args, cwd, d);
-        }
+        _ if DELETES.contains(&name) => destructive(name, args, cwd, d),
         "find" => check_find(args, cwd, d),
         "cp" | "copy" | "mv" | "move" | "ren" | "rename" => {
             // cmd's `copy`/`move` take `/Y`-style switches after the destination; for `cp`/`mv`

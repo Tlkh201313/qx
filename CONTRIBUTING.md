@@ -136,7 +136,7 @@ A pull request is ready when:
 - Every check in step 3 passes, and CI is green.
 - It adds no new crate. qx depends on `regex`, `serde_json` and `image` only; open an issue first if
   you need more.
-- The safety gate (`src/guard.rs`, tried with `qx check '<command>'`) blocks at least what it
+- The safety gate (`src/guard/`, tried with `qx check '<command>'`) blocks at least what it
   blocked before.
 - Speed or size claims in the description come with numbers measured before and after.
 - The title follows [Conventional Commits](https://www.conventionalcommits.org): `feat:`, `fix:`,
@@ -151,7 +151,7 @@ A pull request is ready when:
 | `src/reply.rs`, `src/client.rs` | The reply of a tool call, and what each client needs |
 | `src/exec.rs`, `src/resolve.rs` | Starting programs: shell choice, finding the real binary |
 | `src/builtin.rs` | Commands that run inside qx without a new process (`ls`, `cat`, `grep`, ...) |
-| `src/guard.rs`, `src/redact.rs` | The safety gate and secret redaction |
+| `src/guard/`, `src/redact.rs` | The safety gate (a file of rules per subject) and secret redaction |
 | `src/compact.rs`, `src/digest.rs` | Cutting long output down without losing errors |
 | `src/fsops/` | The `fs` operations: read, search, edit, outline, orient |
 | `src/hook.rs` | The Claude Code hook |

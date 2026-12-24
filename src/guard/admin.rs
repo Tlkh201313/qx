@@ -36,7 +36,7 @@ const CRITICAL: &[&str] = &["explorer", "csrss", "winlogon", "wininit", "lsass",
 
 /// Index of the wmic verb. Leading switches, the alias, and a where clause are not the verb.
 /// `path` and `class` take the next word as the class name.
-pub(super) fn wmic_verb_at(args: &[String]) -> Option<usize> {
+fn wmic_verb_at(args: &[String]) -> Option<usize> {
     const VERBS: &[&str] = &["get", "list", "call", "set", "create", "delete", "assoc"];
     let is_verb = |s: &str| VERBS.iter().any(|v| s.eq_ignore_ascii_case(v));
     let mut i = 0;

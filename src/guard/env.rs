@@ -134,7 +134,7 @@ pub fn check_env(envs: &[(String, String)]) -> Decision {
 }
 
 /// Variables whose value is a program or a script that a well-known tool starts by itself.
-pub(super) fn runs_code_from_env(name: &str, value: &str) -> bool {
+fn runs_code_from_env(name: &str, value: &str) -> bool {
     match name {
         "git_ssh_command" | "git_ssh" | "git_external_diff" | "git_askpass" | "ssh_askpass" | "git_proxy_command"
         | "git_config_parameters" | "git_config_count" | "pythonstartup" | "comspec" | "bash_env"

@@ -25,7 +25,7 @@ pub(super) fn without_unrun_text(command: &str) -> Vec<String> {
 
 /// `text` without its comments, its escaped apostrophes, and the text of its heredocs and here-strings. With
 /// `scripts` such text stays when a shell reads it.
-pub(super) fn uncommented(text: &str, escape: char, scripts: bool) -> String {
+fn uncommented(text: &str, escape: char, scripts: bool) -> String {
     /// Bash itself takes no more heredocs at once. Each end that is missing costs a search through all that follows.
     const MAX_HEREDOCS: usize = 16;
     let width = |s: &str| s.chars().next().map_or(0, char::len_utf8);
@@ -129,7 +129,7 @@ pub(super) fn uncommented(text: &str, escape: char, scripts: bool) -> String {
 /// Whether the text of a heredoc or here-string goes to a shell or into a script file. Any other text is data:
 /// a note with `Bob's` or a `# title` in it holds no commands. `code` is the statement up to it without what it
 /// quotes, `out` all that stands before it, `after` what follows on its line.
-pub(super) fn is_script(code: &str, out: &str, after: &str) -> bool {
+fn is_script(code: &str, out: &str, after: &str) -> bool {
     use regex::Regex;
     static SHELL: OnceLock<Regex> = OnceLock::new();
     static FILE: OnceLock<Regex> = OnceLock::new();
@@ -146,7 +146,7 @@ pub(super) fn is_script(code: &str, out: &str, after: &str) -> bool {
 }
 
 /// What follows the PowerShell here-string that `open` (the text after its `@`) starts, if it starts and ends one.
-pub(super) fn here_string_end(open: &str) -> Option<&str> {
+fn here_string_end(open: &str) -> Option<&str> {
     let close = match open.chars().next()? {
         '\'' => "\n'@",
         '"' => "\n\"@",
@@ -159,7 +159,7 @@ pub(super) fn here_string_end(open: &str) -> Option<&str> {
 }
 
 /// What follows the line that ends a heredoc, if a line does.
-pub(super) fn after_heredoc<'a>(body: &'a str, end: &str, dash: bool) -> Option<&'a str> {
+fn after_heredoc<'a>(body: &'a str, end: &str, dash: bool) -> Option<&'a str> {
     let mut at = 0;
     for line in body.split_inclusive('\n') {
         at += line.len();
@@ -172,13 +172,13 @@ pub(super) fn after_heredoc<'a>(body: &'a str, end: &str, dash: bool) -> Option<
 }
 
 /// `for NAME in ITEMS; do`, up to and with the `do`.
-pub(super) fn bash_for() -> &'static regex::Regex {
+fn bash_for() -> &'static regex::Regex {
     static FOR: OnceLock<regex::Regex> = OnceLock::new();
     FOR.get_or_init(|| regex::Regex::new(r"\bfor\s+([A-Za-z_]\w*)\s+in\b([^;\n]*)[;\n]\s*do\b").unwrap())
 }
 
 /// The words of a blanked line: where each starts, and whether a shell reads it as the start of a command.
-pub(super) fn shell_words(shown: &str) -> Vec<(usize, &str, bool)> {
+fn shell_words(shown: &str) -> Vec<(usize, &str, bool)> {
     let bytes = shown.as_bytes();
     let breaks = |i: usize| match bytes[i] {
         b'{' => i == 0 || bytes[i - 1] != b'$',
@@ -203,7 +203,7 @@ pub(super) fn shell_words(shown: &str) -> Vec<(usize, &str, bool)> {
 }
 
 /// Where the `done` of the loop whose body starts at `from` stands.
-pub(super) fn loop_end(words: &[(usize, &str, bool)], from: usize) -> Option<usize> {
+fn loop_end(words: &[(usize, &str, bool)], from: usize) -> Option<usize> {
     let mut open = 1;
     words.iter().filter(|&&(at, _, command)| command && at >= from).find_map(|&(at, word, _)| {
         match word {
@@ -216,7 +216,7 @@ pub(super) fn loop_end(words: &[(usize, &str, bool)], from: usize) -> Option<usi
 }
 
 /// The `( .. )` and `$( .. )` groups of a blanked line, as the places of their parentheses.
-pub(super) fn subshells(shown: &str) -> Vec<(usize, usize)> {
+fn subshells(shown: &str) -> Vec<(usize, usize)> {
     let (mut open, mut out) = (Vec::new(), Vec::new());
     for (i, b) in shown.bytes().enumerate() {
         match b {
@@ -264,7 +264,7 @@ pub(super) fn carried<'a>(line: &'a str, shown: &str, words: &[(usize, &'a str, 
 
 /// What of `before` a text `uses`, written out to run ahead of it: every `cd`, and each assignment whose name
 /// stands as `$NAME` or `${NAME` in the text or in something later that is kept.
-pub(super) fn carried_for(before: &[(&str, Option<&str>)], uses: &str) -> String {
+fn carried_for(before: &[(&str, Option<&str>)], uses: &str) -> String {
     let mut used = uses.to_ascii_lowercase();
     let mut kept = Vec::new();
     for &(command, name) in before.iter().rev() {
@@ -333,7 +333,7 @@ pub(super) fn bash_bodies(line: &str) -> (Vec<String>, Vec<String>) {
 
 /// `s` with its quoted text blanked, byte for byte, so that a pattern finds only what a shell reads as syntax.
 /// A quote that never closes blanks nothing.
-pub(super) fn blank_quoted(s: &str) -> String {
+fn blank_quoted(s: &str) -> String {
     let (mut quote, mut escaped, mut out) = (None, false, String::with_capacity(s.len()));
     for b in s.bytes() {
         let plain = quote.is_none() && !escaped && b.is_ascii();
@@ -397,7 +397,7 @@ pub(super) fn function_calls(line: &str) -> Vec<String> {
 }
 
 /// `body` with its positional parameters and `$@ $* $args` replaced by `args` (a word with a space is quoted).
-pub(super) fn bind_params(body: &str, args: &[String]) -> String {
+fn bind_params(body: &str, args: &[String]) -> String {
     let quote = |a: &String| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() };
     let all = args.iter().map(quote).collect::<Vec<_>>().join(" ");
     let mut out = body.replace("\"$@\"", &all).replace("\"$*\"", &all).replace("$@", &all).replace("$*", &all).replace("$args", &all);

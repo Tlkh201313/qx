@@ -7,7 +7,7 @@ use super::{Call, Decision, Mode, check_mode, check_payload, merge};
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub(super) fn check_sql(text: &str, d: &mut Decision) {
+fn check_sql(text: &str, d: &mut Decision) {
     let u = text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
     if u.contains("DROP TABLE") || u.contains("DROP DATABASE") || u.contains("DROP SCHEMA") {
         d.deny("SQL DROP is irreversible");
@@ -30,7 +30,7 @@ pub(super) fn check_sql(text: &str, d: &mut Decision) {
 }
 
 /// Whether `check_sql` finds nothing in the literals of the call that starts `rest`; a template literal is one too.
-pub(super) fn harmless_sql(rest: &str) -> bool {
+fn harmless_sql(rest: &str) -> bool {
     let mut d = Decision::allow();
     check_sql(&call_literals(&rest.replace('`', "'")).unwrap_or_default().join(" "), &mut d);
     // Read as `'..'` above, a template literal ends at an apostrophe in an SQL comment: check all of its text too.
@@ -40,7 +40,7 @@ pub(super) fn harmless_sql(rest: &str) -> bool {
     d.reasons.is_empty()
 }
 
-pub(super) fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
+fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
     let l = text.to_ascii_lowercase();
     let network = l.contains("fetch(")
         || l.contains("requests.")
@@ -113,7 +113,7 @@ pub(super) fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decisi
 /// may replace (`\`, `$`, a backtick, `%`, `!`, `^`, `{`, `}`): what is judged has to be the text that runs. A call
 /// that starts a shell or interpreter reading stdin is judged and still warned about, and so is every call in code
 /// that may give `os` or `subprocess` another name.
-pub(super) fn written_out_calls(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) -> Vec<std::ops::Range<usize>> {
+fn written_out_calls(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) -> Vec<std::ops::Range<usize>> {
     use regex::Regex;
     static CALL: OnceLock<Regex> = OnceLock::new();
     static REBOUND: OnceLock<Regex> = OnceLock::new();
@@ -179,7 +179,7 @@ pub(super) fn written_out_calls(m: Mode, text: &str, cwd: Option<&Path>, d: &mut
 
 /// Whether `name` is a SQLite handle all through `text`, so the argument of its `exec` is SQL: the text loads a known
 /// SQLite module, makes the handle once with `name = new DatabaseSync(..)`, and otherwise only calls its methods.
-pub(super) fn is_database(text: &str, name: &str) -> bool {
+fn is_database(text: &str, name: &str) -> bool {
     use regex::Regex;
     static MODULE: OnceLock<Regex> = OnceLock::new();
     static MADE: OnceLock<Regex> = OnceLock::new();
@@ -202,13 +202,13 @@ pub(super) fn is_database(text: &str, name: &str) -> bool {
     makers == 1 && module.is_match(text)
 }
 
-pub(super) fn is_name_char(c: char) -> bool {
+fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '$')
 }
 
 /// The string literals of the call that starts `rest` (`.run(['rm','-rf','/'])`, `('rm -rf x')`, or
 /// perl's paren-less `system 'rm -rf x';`); `None` when no call follows.
-pub(super) fn call_literals(rest: &str) -> Option<Vec<String>> {
+fn call_literals(rest: &str) -> Option<Vec<String>> {
     let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.').trim_start();
     let (body, paren) = match rest.strip_prefix('(') {
         Some(b) => (b, true),

@@ -5,7 +5,7 @@ use super::path::deny_if_protected;
 use super::{Call, Decision};
 
 /// Destination file or directory for download tools (`-o`/`-O`/`-P`, long flags, PowerShell `-OutFile`).
-pub(super) fn download_output_target<'a>(name: &str, a: &'a str, next: Option<&'a str>) -> Option<&'a str> {
+fn download_output_target<'a>(name: &str, a: &'a str, next: Option<&'a str>) -> Option<&'a str> {
     let l = a.to_ascii_lowercase();
     if let Some((flag, v)) = l.split_once('=') {
         if !v.is_empty()
@@ -67,7 +67,7 @@ pub(super) fn is_download(name: &str) -> bool {
 
 /// A bitsadmin command that only lists, monitors, or queries jobs, or prints help.
 /// A job name may follow the query. A transfer, a setter, or a service repair still warns.
-pub(super) fn bitsadmin_reports(args: &[String]) -> bool {
+fn bitsadmin_reports(args: &[String]) -> bool {
     let mut saw = false;
     let mut i = 0;
     while i < args.len() {
