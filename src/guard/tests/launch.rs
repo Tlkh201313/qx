@@ -115,7 +115,7 @@ fn powershell_spellings_are_judged() {
 
 #[test]
 fn alternate_readings_do_not_multiply_the_work_per_nesting_level() {
-    // Each level is judged under up to three readings and recurses into its `$(..)`: without a
+    // Each level is judged under up to four readings and recurses into its `$(..)`: without a
     // shared work budget that is 2^depth (18 levels took seconds, 24 would take hours).
     let nested = "echo $(".repeat(18) + "echo 'a'" + &")".repeat(18);
     within(Duration::from_millis(500), || check_shell_mode(Mode::Safe, &nested, None));
@@ -127,6 +127,8 @@ fn start_process_with_a_single_string_argument_list_is_peeled() {
         r#"Start-Process cmd -ArgumentList "/c rd /s /q C:\Windows""#,
         r#"Start-Process cmd -ArgumentList '/c rd /s /q C:\Windows'"#,
         r#"saps cmd "/c rd /s /q C:\Windows""#,
+        r#"saps "-FilePath" cmd "/c rd /s /q C:\Windows""#,
+        r#"Start-Process "-FilePath" cmd '-ArgumentList' "/c rd /s /q C:\Windows""#,
         r#"Start-Process powershell -ArgumentList "-Command Remove-Item -Recurse -Force C:\Windows""#,
     ] {
         assert!(denied(bad), "{bad}");

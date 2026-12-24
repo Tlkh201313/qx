@@ -65,7 +65,8 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
     let Call { name, args, .. } = *call;
     let row = CHANGES.iter().find(|(program, words, ..)| *program == name && says(args, words));
     // `dism /online /add-package /?` prints the help of `/add-package`.
-    if let Some(&(.., level, change)) = row.filter(|_| name != "dism" || !says(args, &["?", "help"])) {
+    let help = || args.iter().any(|a| a.starts_with(['/', '-']) && matches!(op(a).as_str(), "?" | "help"));
+    if let Some(&(.., level, change)) = row.filter(|_| name != "dism" || !help()) {
         d.add(level, change.to_string());
     }
     match name {
@@ -83,7 +84,7 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             const PROTECTIONS: &[&str] = &["disablerealtimemonitoring", "disableioavprotection", "disablebehaviormonitoring"];
             // `$false` and `0` leave protection on. Any other value, or none, is treated as turning it off.
             let keeps = |v: &str| matches!(v.trim_matches(['"', '\'', '$']).to_ascii_lowercase().as_str(), "false" | "0");
-            if ps_values(args, PROTECTIONS).any(|(name, value)| !name.is_empty() && !keeps(&value)) {
+            if ps_values(args, PROTECTIONS).any(|(name, value)| !name.is_empty() && !keeps(value)) {
                 d.deny("disabling Windows Defender protection");
             } else {
                 d.warn("changing Defender preferences");
@@ -174,7 +175,7 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
         }
         "stop-process" | "spps" => {
             let mut values = ps_values(args, &["name", "processname", "id", "processid"]).flat_map(|(_, value)| ps_items(value));
-            let critical = |v: String| {
+            let critical = |v: &str| {
                 let v = v.trim_matches('"').to_ascii_lowercase();
                 // System, Idle and the kernel's own pids: stopping them takes the machine down.
                 CRITICAL.contains(&v.trim_end_matches(".exe")) || v.parse::<u32>().is_ok_and(|pid| pid <= 4)
@@ -184,10 +185,13 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             }
         }
         "taskkill" if says(args, &["f"]) => {
-            // The name may stand inside a filter: `/FI "IMAGENAME eq svchost.exe"`. `USERNAME ne SYSTEM` spares it.
-            let line = args.join(" ").to_ascii_lowercase().replace(" ne system", "");
-            let mut words = line.split(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '"' | '\\' | '>'));
-            if words.any(|w| w == "system" || w.strip_suffix(".exe").is_some_and(|name| CRITICAL.contains(&name))) {
+            // The name may stand inside a filter, with a star behind it: `/FI "IMAGENAME eq svchost.exe*"`.
+            let line = args.join(" ").to_ascii_lowercase();
+            let words: Vec<&str> = line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))).filter(|w| !w.is_empty()).collect();
+            // Inside a filter `system` is also a plain word: a window title, or the user it spares.
+            let system = |i| matches!(words[i..], ["username" | "imagename", "eq", "system", ..] | ["username", "eq", "nt", "authority", "system", ..]);
+            let critical = |i| system(i) || words[i].strip_suffix(".exe").is_some_and(|name| CRITICAL.contains(&name));
+            if says(args, &["system"]) || (0..words.len()).any(critical) {
                 d.deny("force-killing a critical Windows process");
             }
         }

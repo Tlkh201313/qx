@@ -2,6 +2,8 @@
 
 use super::vars::{expand_dollar_env, expand_env, replace_cmd_var};
 use super::{Decision, origin};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -282,7 +284,26 @@ fn canonical(p: &Path) -> PathBuf {
     cleaned
 }
 
+thread_local! {
+    /// What `norm` read from the disk since the check began: each target of a line is held against the same folders.
+    static LOOKUPS: RefCell<HashMap<PathBuf, String>> = RefCell::default();
+}
+
+pub(super) fn forget_lookups() {
+    LOOKUPS.with_borrow_mut(HashMap::clear);
+}
+
+/// The path as the file system spells it, in lower case.
 pub(super) fn norm(p: &Path) -> String {
+    if let Some(known) = LOOKUPS.with_borrow(|seen| seen.get(p).cloned()) {
+        return known;
+    }
+    let found = look_up(p);
+    LOOKUPS.with_borrow_mut(|seen| seen.insert(p.to_path_buf(), found.clone()));
+    found
+}
+
+fn look_up(p: &Path) -> String {
     let canon = canonical(p);
     let mut s = canon.to_string_lossy().to_ascii_lowercase();
     if s.starts_with("//") {

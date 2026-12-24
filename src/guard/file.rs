@@ -1,12 +1,11 @@
 //! Programs that delete, move, link, write or change the rights of files.
 
-use super::lex::braces;
+use super::lex::{QUOTED_DASH, braces};
 use super::path::{absolutize, allowed_root, deny_hardlink, deny_if_protected, deny_move, is_drive_root, norm, peel, protected, under};
 use super::ps::{ps_items, ps_paths, ps_values};
 use super::registry::is_reg_hive;
 use super::vars::unresolved_var;
 use super::{Call, Decision, Shell, base_name, only_reports, origin, shell};
-use std::borrow::Cow;
 use std::path::Path;
 
 /// A cmd.exe switch such as `/Y`, `/-Y` or `/Nu`: a slash and one or two letters, optionally after a `-`.
@@ -54,7 +53,7 @@ fn gnu_operands<'a>(name: &str, args: &'a [String]) -> (Vec<&'a str>, Vec<&'a St
 }
 
 /// Sources and destinations of PowerShell `Copy-Item`, `Move-Item` and `Rename-Item` calls.
-fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<Cow<'_, str>>, Vec<Cow<'_, str>>) {
+fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<&str>, Vec<&str>) {
     let (mut srcs, mut dsts, mut pos) = (Vec::new(), Vec::new(), Vec::new());
     // `-d` is a path only where there is a `-Destination`: to Rename-Item it is `-Debug`.
     let names: &[&str] = if rename {
@@ -171,7 +170,6 @@ fn check_new_item(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     let known = &["path", "literalpath", "lp", "pspath", "name", "itemtype", "type", "value", "target"];
     for (name, value) in ps_values(args, known).filter(|(_, value)| !value.is_empty()) {
         match name {
-            "" => paths.push(value),
             "name" => names.push(value),
             "itemtype" | "type" => hardlink |= value.eq_ignore_ascii_case("hardlink"),
             "value" | "target" => targets.push(value),
@@ -278,19 +276,30 @@ fn check_icacls(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     }
 }
 
+const EXPRESSION: &str = "delete target is an expression qx cannot evaluate; pass an explicit path";
+
 pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     // PowerShell reads `a,b` as a list of paths, and runs `rm`/`del`/`rd`/`rmdir`/`erase` as Remove-Item.
     let cmdlet = matches!(name, "remove-item" | "ri");
     let ps = cmdlet || shell() == Shell::Ps;
     // cmd-style switches (/s /q /f) are not paths.
     let switches = matches!(name, "del" | "erase" | "rd" | "rmdir");
-    let is_path = |a: &Cow<str>| !(switches && a.starts_with('/'));
-    let words = args.iter().filter(|a| !a.starts_with('-')).map(|a| Cow::from(a.as_str())).filter(is_path);
-    let mut targets: Vec<Cow<str>> = if ps { ps_paths(args).filter(is_path).collect() } else { words.clone().collect() };
+    let is_path = |a: &&str| !(switches && a.starts_with('/'));
+    let words = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).filter(is_path);
+    let mut targets: Vec<&str> = if ps { ps_paths(args).map(|(_, path)| path).filter(is_path).collect() } else { words.clone().collect() };
 
     // `... | xargs rm -rf` or `... | Remove-Item`: the paths come from a pipe, so none can be checked.
-    if targets.is_empty() || targets.iter().any(|t| t == "{}") {
+    if targets.is_empty() || targets.contains(&"{}") {
         d.deny("delete takes its targets from a pipe; qx cannot check them, pass explicit paths");
+        return;
+    }
+    // `-Exclude (gc keep.txt)`: the rest of an expression looks like a target, and the real ones may come from a pipe.
+    let cut = |a: &String| {
+        let value = if a.starts_with('-') { a.split_once(':').map_or("", |(_, value)| value) } else { a };
+        value.trim_start_matches(['$', '@']).starts_with('(') && value.matches('(').count() > value.matches(')').count()
+    };
+    if ps && args.iter().any(cut) {
+        d.deny(EXPRESSION);
         return;
     }
     if ps && !cmdlet {
@@ -305,7 +314,7 @@ pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &m
 
     let targets: Vec<String> = targets
         .iter()
-        .flat_map(|t| braces(t))
+        .flat_map(|t| braces(&t.replace(QUOTED_DASH, "-")))
         .flat_map(|t| if ps { t.split(',').map(String::from).collect() } else { vec![t] })
         .collect();
     for t in &targets {
@@ -314,7 +323,7 @@ pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &m
         let sub = t_trim.starts_with("$(") || t_trim.starts_with("@(") || t_trim.starts_with('`');
         let raw = peel(t);
         if sub && !raw.starts_with('$') && !raw.starts_with('~') {
-            d.deny("delete target is an expression qx cannot evaluate; pass an explicit path");
+            d.deny(EXPRESSION);
             continue;
         }
         if raw.is_empty() {
@@ -322,7 +331,7 @@ pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &m
         }
         // `(Join-Path ..)`, `($env:X + "\x")`: a PowerShell expression, so the real path is unknown.
         if raw.starts_with('(') || raw.starts_with("$(") || raw.starts_with("@(") {
-            d.deny("delete target is an expression qx cannot evaluate; pass an explicit path");
+            d.deny(EXPRESSION);
             continue;
         }
         if raw == "/"|| raw == "\\" || is_drive_root(raw) {
@@ -418,11 +427,11 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
             let rename = matches!(name, "rename-item" | "rni");
             let (srcs, dsts) = ps_copy_move_operands(args, rename);
             for dst in dsts {
-                deny_if_protected(&dst, cwd, d);
+                deny_if_protected(dst, cwd, d);
             }
             if !matches!(name, "copy-item" | "cpi") {
                 for s in srcs.into_iter().flat_map(ps_items) {
-                    deny_move(&s, cwd, d);
+                    deny_move(s, cwd, d);
                 }
             }
         }
@@ -435,8 +444,16 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 "clear-content" | "clc" => d.warn("Clear-Content empties files"),
                 _ => {}
             }
-            for path in ps_paths(args).flat_map(ps_items) {
-                deny_if_protected(&path, cwd, d);
+            // Only the path may be a list, named or else the first word: in `a.csv 'x,C:\y'` the second one is text.
+            let mut values: Vec<_> = ps_paths(args).collect();
+            values.sort_by_key(|(name, _)| name.is_empty());
+            let mut values = values.into_iter().map(|(_, value)| value);
+            for path in values.next().into_iter().flat_map(ps_items).chain(values) {
+                deny_if_protected(path, cwd, d);
+            }
+            // The program of that name has no parameters: `tee -- -infa FILE` writes FILE.
+            for path in args.iter().filter(|a| name == "tee" && !a.starts_with('-')) {
+                deny_if_protected(path, cwd, d);
             }
         }
         "new-item" | "ni" => check_new_item(args, cwd, d),

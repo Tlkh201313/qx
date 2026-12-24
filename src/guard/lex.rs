@@ -1,5 +1,7 @@
 //! Cutting text into commands and words: segments, quotes, blocks, parentheses, braces and substitutions.
 
+use super::{Shell, shell};
+
 /// What cmd and PowerShell make of the escape characters they swallow: `r^d` is `rd`, `` Remo`ve `` is
 /// `Remove`, and a `^` or backtick before a line break joins the lines. A backtick next to a space is
 /// left alone (a POSIX command substitution).
@@ -311,7 +313,7 @@ pub fn args_from_text(s: &str) -> Vec<String> {
             return v;
         }
     }
-    tokenize_with(t, true, false, false)
+    tokenize(t)
 }
 
 /// Stands for a `$` the shell keeps literal (single-quoted), so no expansion of the guard's touches it.
@@ -360,7 +362,9 @@ pub(super) fn tokenize_with(s: &str, sq: bool, marks: bool, literal: bool) -> Ve
                     }
                     saw_quote = false;
                 }
-                // `2>x`, `(2>x`, `&>x` and `>>x` are whole; the `&` of `x&>y` belongs to the redirect.
+                // `2>x`, `(2>x`, `&>x` and `>>x` are whole, and so is `*>x` in PowerShell; the `&` of `x&>y` belongs
+                // to the redirect.
+                '>' if marks && cur == "*" && !saw_quote && shell() == Shell::Ps => cur.push(c),
                 '>' | '<' if marks && !cur.trim_start_matches(['(', '@', '{']).bytes().all(|b| b.is_ascii_digit()) && !cur.ends_with(['>', '<']) => {
                     let start = if cur.ends_with('&') { cur.len() - 1 } else { cur.len() };
                     let redirect = cur.split_off(start) + c.encode_utf8(&mut [0; 4]);

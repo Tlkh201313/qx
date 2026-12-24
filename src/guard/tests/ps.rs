@@ -11,7 +11,6 @@ fn a_value_belongs_to_the_parameter_before_it() {
         "a", "-Path", "b", "-LiteralPath:c", "-pa:", "d", "-Recurse", "e", "-ErrorAction", "Stop", "-ea:0", "-Force:$true", "f", "--", "-", "-Path",
     ]);
     let read: Vec<_> = ps_values(&words, &["path", "literalpath"]).collect();
-    let read: Vec<_> = read.iter().map(|(name, value)| (*name, value.as_ref())).collect();
     let positional = |word| ("", word);
     assert_eq!(
         read,
@@ -20,13 +19,20 @@ fn a_value_belongs_to_the_parameter_before_it() {
 }
 
 #[test]
-fn a_list_is_one_value() {
+fn a_parameter_is_no_value_and_a_switch_may_name_its_own() {
     let read = |words: &[&str]| -> Vec<_> { ps_values(&c(words), &["path"]).map(|(name, value)| format!("{name}={value}")).collect() };
-    assert_eq!(read(&["a,", "b", "c"]), ["=a,b", "=c"]);
-    assert_eq!(read(&["a", ",b", ",", "c", "d"]), ["=a,b,c", "=d"]);
-    assert_eq!(read(&["-Path", "a,", "-b,", "c", "d"]), ["path=a,-b,c", "=d"]);
-    assert_eq!(read(&["-Path:a,", "b", "-ea", "0,", "1", "c,"]), ["path=a,b", "=c,"]);
     assert_eq!(read(&["-c rd C:/x", "-c,rd", "-ea", "-Path", "d"]), ["=-c rd C:/x", "=-c,rd", "path=d"]);
+    assert_eq!(read(&["-Path", "-Recurse", "a", "-p", "--"]), ["path=", "=a", "path="]);
+    assert_eq!(read(&["-PassThru:", "$true", "a", "-Force:", "b", "-exc", "c"]), ["=a", "=b"]);
+}
+
+#[test]
+fn a_list_is_one_word() {
+    let lists = |words: &[&str]| ps_lists(&c(words)).unwrap_or_default();
+    assert_eq!(lists(&["a,", "b", "c"]), ["a,b", "c"]);
+    assert_eq!(lists(&["a", ",b", ",", "c", "d"]), ["a,b,c", "d"]);
+    assert_eq!(lists(&["-Path:a,", "-b,", "c", "d,"]), ["-Path:a,-b,c", "d,"]);
+    assert_eq!(ps_lists(&c(&["a,b", "c", "d,"])), None);
 }
 
 #[test]
@@ -35,7 +41,16 @@ fn a_common_parameter_does_not_hide_the_target() {
         r"Get-ChildItem C:\Windows -Recurse | Remove-Item -Force",
         r"Get-ChildItem C:\Windows -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue",
         r"Get-ChildItem C:\Windows -Recurse | Remove-Item -Force -ErrorAction:SilentlyContinue -Exclude *.log",
+        // `-f` and `-p` start the names of path parameters, and a flag is no path.
+        r"Get-ChildItem C:\Windows -Name | xargs rm -f -r",
+        r"Get-Content l.txt | xargs rmdir -p -v",
+        "Get-Location; git ls-files | xargs rm -f --",
+        r#"powershell -NoProfile -Command "git ls-files | xargs rm -f -r""#,
     ]);
+    // The same verdict for the shell qx picks and the one a caller names.
+    for shell in ["auto", "powershell"] {
+        assert!(!check_shell(r"Get-ChildItem C:\Windows -Name | xargs rm -f -r", shell, Some(Path::new(r"C:\work\proj"))).allowed());
+    }
     all_denied("the Windows directory", &[
         r"Start-Process -ErrorAction Stop cmd '/c rd /s /q C:\Windows'",
         r"Copy-Item ./a.bat C:\Windows\b.bat -OutBuffer 1",
@@ -43,6 +58,17 @@ fn a_common_parameter_does_not_hide_the_target() {
         r"Remove-Item -ErrorAction SilentlyContinue C:\Windows",
     ]);
     all_allowed(&[r"Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue", r"Copy-Item a.txt b.txt -ErrorAction Stop"]);
+}
+
+#[test]
+fn the_rest_of_an_expression_is_no_target() {
+    all_denied("an expression qx cannot evaluate", &[
+        r"Get-ChildItem C:\Windows -Recurse | Remove-Item -Recurse -Exclude (gc keep.txt)",
+        r"Get-ChildItem C:\Windows | ri -Filter $(gc a.txt)",
+        r"Get-ChildItem C:\Windows | ri -Include @(gc a.txt)",
+        r"Get-ChildItem C:\Windows | ri -Credential:(New-Object A 'b c')",
+    ]);
+    all_allowed(&[r"Remove-Item build -Recurse -Exclude @('a.txt','b.txt')", r"Remove-Item build -Recurse -Confirm:($false)"]);
 }
 
 #[test]
@@ -61,6 +87,7 @@ fn every_spelling_of_a_parameter_names_it() {
 fn a_switch_does_not_swallow_the_path_after_it() {
     all_denied("the Windows directory", &[
         r"echo x | tee -i C:\Windows\x.txt",
+        r"echo x | tee -- -infa C:\Windows\x.txt",
         r"Remove-Item -f C:\Windows",
         r"Remove-Item -r -fo C:\Windows",
         r"New-Item -f C:\Windows\x.bat",
@@ -77,6 +104,9 @@ fn text_that_names_a_protected_path_is_written_not_opened() {
         r#"Add-Content -Path log.txt -Value "C:\Program Files\x was found""#,
         r"Out-File -FilePath log.txt -InputObject C:\Windows",
     ]);
+    for text in [r"Set-Content apps.csv 'node,C:\Program Files\nodejs\node.exe'", r"Add-Content -Path log.txt 'moved a.txt, C:\Windows\Temp\x'"] {
+        assert_eq!(under_powershell(text).level, Level::Allow, "{text}: {}", under_powershell(text).summary());
+    }
     all_denied("refusing to write into the Windows directory", &[r"Set-Content -Value hi -Path C:\Windows\x.txt", r"Set-Content C:\Windows\x.txt -Value hi"]);
 }
 
@@ -100,6 +130,18 @@ fn a_list_may_have_a_space_after_the_comma() {
 }
 
 #[test]
+fn a_quoted_comma_or_a_switch_with_a_value_hides_no_target() {
+    all_denied("refusing to write into the Windows directory", &[
+        r"Add-Content -Value 'a,' C:\Windows\System32\drivers\etc\hosts",
+        r"Out-File -InputObject 'a,' C:\Windows\x.txt",
+        r"Copy-Item 'a,' C:\Windows\x.txt",
+        r"Set-Content a.txt,C:\Windows\x.txt hi",
+    ]);
+    all_denied("Windows Defender", &["Set-MpPreference -ExclusionPath 'a,' -DisableRealtimeMonitoring $true"]);
+    all_denied("your own data", &[r"Move-Item -PassThru: $true $HOME\Documents, a.txt", r"Move-Item -Force: $true $HOME\Documents"]);
+}
+
+#[test]
 fn a_program_started_with_a_list_is_judged() {
     all_denied("the Windows directory", &[
         r#"Start-Process powershell -ArgumentList "-NoProfile", "-Command", "Remove-Item C:\Windows -Recurse -Force""#,
@@ -109,6 +151,7 @@ fn a_program_started_with_a_list_is_judged() {
         r"Start-Process powershell '-Command Remove-Item C:\Windows -Recurse'",
     ]);
     assert!(!under_powershell(r"start cmd '/c','rd /s /q C:\Windows'").allowed());
+    all_denied("system shutdown", &["Start-Process shutdown -ArgumentList '-s'"]);
     all_allowed(&[r"Start-Process notepad -ArgumentList 'a.txt', 'b.txt'"]);
 }
 
@@ -128,7 +171,7 @@ fn a_delete_under_powershell_may_be_the_program() {
     for bad in [r"rm.exe -r build -iv 'C:\Windows' -f", r"rm.exe build -rf -iv C:\Windows", r"rm build, '-ov' ,C:\Windows", r"rm -Path:C:\Windows -Recurse"] {
         assert!(!under_powershell(bad).allowed(), "{bad}");
     }
-    for ok in ["rm build -Recurse -Force -ErrorAction SilentlyContinue", "rm a.txt, b.txt", "rm -Path:build -Recurse", "rd build"] {
+    for ok in ["rm build -Recurse -Force -ErrorAction SilentlyContinue", "rm a.txt, b.txt", "rm -Path:build -Recurse", "rm -fr build", "rd build"] {
         assert_eq!(under_powershell(ok).level, Level::Allow, "{ok}: {}", under_powershell(ok).summary());
     }
 }

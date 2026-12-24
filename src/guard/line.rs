@@ -8,7 +8,7 @@ use super::network::{check_ps_exfil, has_secret_ref, is_download, is_network_pro
 use super::path::{absolutize, deny_if_protected, peel};
 use super::script::{FOR_VALUE, bash_bodies, bind_loop_var, for_loops, function_calls};
 use super::vars::{record_assignment, substitute_assigned};
-use super::{Added, BUDGET, DEPTH, Decision, LOOP_BYTES, Mode, Shell, abs_cwd, base_name, check_mode, check_payload, check_shell_mode, gave_up, merge, shell, spend, too_deep};
+use super::{Added, BUDGET, DEPTH, Decision, LOOP_BYTES, Mode, Shell, abs_cwd, base_name, check_mode, check_nested, check_shell_mode, gave_up, merge, shell, spend, too_deep};
 use std::path::{Path, PathBuf};
 
 /// Every reading of one text of a line.
@@ -181,7 +181,8 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
                 // is a value only to a cmdlet: bash and cmd strip the quotes, so `rm "-rf"` is a flag.
                 let name = base_name(&seg[0]);
                 let keep_dollar = DELETES.contains(&name.as_str());
-                let keep_dash = matches!(name.as_str(), "remove-item" | "ri");
+                let starts = matches!(name.as_str(), "start-process" | "saps");
+                let keep_dash = starts || matches!(name.as_str(), "remove-item" | "ri");
                 for t in seg.iter_mut() {
                     if !keep_dollar && t.contains(LITERAL_DOLLAR) {
                         *t = t.replace(LITERAL_DOLLAR, "$");
@@ -189,6 +190,10 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
                     if !keep_dash && t.contains(QUOTED_DASH) {
                         *t = t.replace(QUOTED_DASH, "-");
                     }
+                }
+                // PowerShell rejects a quoted name (`saps "-FilePath" cmd`), but it says what the line is after.
+                if starts && seg.iter().any(|t| t.contains(QUOTED_DASH)) {
+                    segments.push((seg.iter().map(|t| t.replace(QUOTED_DASH, "-")).collect(), piped));
                 }
                 segments.push((seg, piped));
             }
@@ -219,7 +224,7 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
                 _ => None,
             };
             if let Some(t) = text {
-                merge(&mut d, check_payload(m, &t, cwd, matches!(name.as_str(), "powershell" | "pwsh")));
+                merge(&mut d, check_nested(m, &t, cwd, if matches!(name.as_str(), "powershell" | "pwsh") { Shell::Ps } else { Shell::Cmd }));
             }
         }
         if prog == TOO_DEEP {
@@ -238,7 +243,8 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
             d.deny("command can upload credentials to the network");
         }
         merge(&mut d, check_mode(m, &words[0], &words[1..], here.as_deref()));
-        if let Some(plain) = &plain {
+        // A shell reads its redirects with the line it is given. Judging both would double the work at every level.
+        if let Some(plain) = plain.as_ref().filter(|_| !(is_shell(&name) && is_shell(&base_name(&innermost(words).0)))) {
             merge(&mut d, check_mode(m, &plain[0], &plain[1..], here.as_deref()));
         }
         if lost && empties_cwd(&name, &args) {
@@ -268,11 +274,11 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
 
 /// How many words a redirect that starts at `word` takes: a bare operator has its target in the next word, `>nul` and
 /// `2>&1` carry theirs. 0 for any other word.
-pub(super) fn redirect_len(word: &str) -> usize {
+fn redirect_len(word: &str) -> usize {
     let op = word.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '&' | '*'));
     match op.trim_start_matches(['>', '<']) {
         target if target.len() == op.len() => 0,
-        "" => 2,
+        "" | "&" => 2,
         _ => 1,
     }
 }
@@ -286,7 +292,7 @@ pub(super) fn strip_leading_redirects(w: &mut Vec<String>) {
 }
 
 /// A command without its redirections, wherever they stand.
-fn without_redirects(words: &[String]) -> Vec<String> {
+pub(super) fn without_redirects(words: &[String]) -> Vec<String> {
     let mut words = words.iter();
     std::iter::from_fn(|| {
         loop {

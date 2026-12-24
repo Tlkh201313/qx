@@ -34,8 +34,8 @@ use launch::{after_start_switches, elevates, launch_rules, unwrap_wrapper};
 use line::judge_text;
 use log::log_rules;
 use network::{is_network_program, network_rules, uploads_secret};
-use path::clean;
-use ps::ps_alias;
+use path::{clean, forget_lookups};
+use ps::{ps_alias, ps_lists};
 use registry::registry_rules;
 use script::without_unrun_text;
 use vars::{expand_dollar_env, expand_env};
@@ -228,6 +228,7 @@ impl Depth {
                     LOOP_BYTES.with(|b| b.set(MAX_LOOP_BYTES));
                     SPARE.with(|s| s.set((MAX_WORK, MAX_LOOP_BYTES)));
                     ORIGIN.with(|o| *o.borrow_mut() = abs_cwd(cwd));
+                    forget_lookups();
                 }
                 d.set(d.get() + 1);
                 Some(Depth)
@@ -274,12 +275,6 @@ impl Drop for Under {
 fn check_payload_kind(m: Mode, line: &str, cwd: Option<&Path>, shell: Shell) -> Decision {
     let _under = Under::enter(shell);
     check_shell_mode(m, line, cwd)
-}
-
-/// Judge `line` as text for PowerShell (`powershell`) or for another/unknown shell.
-/// Non-PowerShell nested payloads (e.g. `cmd /c ...`) keep cmd.exe dual-reading enabled.
-fn check_payload(m: Mode, line: &str, cwd: Option<&Path>, powershell: bool) -> Decision {
-    check_nested(m, line, cwd, if powershell { Shell::Ps } else { Shell::Cmd })
 }
 
 /// Judge the script one shell hands to another. Written as `-c "… \$HOME …"`, the outer shell takes
@@ -331,6 +326,10 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     // Without a cwd, `.` and `..` still mean this process's directory.
     let base = abs_cwd(cwd);
     let cwd = base.as_deref();
+
+    if let Some(lists) = ps_lists(args) {
+        merge(&mut d, check_mode(m, program, &lists, cwd));
+    }
 
     // `%ComSpec% /c ..`, `& $env:ComSpec ..`: the program word is judged by what it names.
     let name = base_name(&expand_env(&expand_dollar_env(program)));

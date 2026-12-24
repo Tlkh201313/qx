@@ -1,11 +1,7 @@
 //! The words of a PowerShell command: which are values, and which parameter each belongs to.
 
-use super::lex::QUOTED_DASH;
-use std::borrow::Cow;
-use std::iter::Peekable;
-
-/// Parameters whose value names nothing a rule judges: the ones every cmdlet has, with their aliases, and the rest of
-/// what the file cmdlets take.
+/// Parameters whose value is no path to judge: the ones every cmdlet has, with their aliases, and the rest of what the
+/// file cmdlets take.
 const OTHER: &[&str] = &[
     "ea", "erroraction", "ev", "errorvariable", "wa", "warningaction", "wv", "warningvariable", "infa", "informationaction",
     "iv", "informationvariable", "ob", "outbuffer", "ov", "outvariable", "pv", "pipelinevariable",
@@ -13,31 +9,41 @@ const OTHER: &[&str] = &[
     "stream", "tosession", "value", "variable", "width",
 ];
 
+/// The name in a word PowerShell takes for a parameter. A quoted `-c rd ..` and the list `-c,rd` are values: no name
+/// has a space or a comma.
+fn parameter(word: &str) -> Option<&str> {
+    word.strip_prefix('-').filter(|flag| !flag.split(':').next().unwrap_or("").contains(|c: char| c == ',' || c.is_whitespace()))
+}
+
 /// Each value in `args` with its parameter: one of `names`, or "" for a positional one. The start of a name will do,
 /// as in PowerShell. A parameter without a value has "", and one that is neither in `names` nor in `OTHER` is a
-/// switch: the word after it is positional. A list is one value, commas included.
-pub(super) fn ps_values<'a>(args: &'a [String], names: &'static [&'static str]) -> impl Iterator<Item = (&'static str, Cow<'a, str>)> {
+/// switch: the word after it is positional.
+pub(super) fn ps_values<'a>(args: &'a [String], names: &'static [&'static str]) -> impl Iterator<Item = (&'static str, &'a str)> {
     let mut words = args.iter().map(String::as_str).peekable();
     std::iter::from_fn(move || {
         loop {
             let word = words.next()?;
-            // A quoted `-c rd ..` and the list `-c,rd` are values: no parameter has a space or a comma in its name.
-            let is_name = |flag: &&str| !flag.split(':').next().unwrap_or("").contains(|c: char| c == ',' || c.is_whitespace());
-            let Some(flag) = word.strip_prefix('-').filter(is_name) else {
-                return Some(("", list(word, &mut words)));
+            let Some(flag) = parameter(word) else {
+                return Some(("", word));
             };
             // `-Path x`, `-Path:x` and `-Path: x`.
-            let (flag, joined) = flag.split_once(':').unwrap_or((flag, ""));
+            let (flag, joined) = flag.split_once(':').map_or((flag, None), |(flag, value)| (flag, Some(value)));
             let flag = flag.to_ascii_lowercase();
             let name = names.iter().copied().find(|name| !flag.is_empty() && name.starts_with(&flag));
-            // Too short a start may be a switch (`tee -i`), and then the word after it counts.
+            // Too short a start may be a switch (`tee -i`, `rm -fr`), and then the word after it counts.
             let other = || OTHER.iter().any(|name| *name == flag || flag.len() > 2 && name.starts_with(&flag));
             if name.is_none() && !other() {
+                // `-PassThru: $true`
+                if joined == Some("") {
+                    words.next_if(|next| matches!(next.to_ascii_lowercase().as_str(), "$true" | "$false"));
+                }
                 continue;
             }
-            // `-ErrorAction -Path x` is a mistake: do not let it hide the path.
-            let first = if joined.is_empty() { words.next_if(|next| name.is_some() || !next.starts_with('-')).unwrap_or("") } else { joined };
-            let value = list(first, &mut words);
+            // `-Path -Recurse` is a mistake to PowerShell: the second one is no value.
+            let value = match joined {
+                Some(value) if !value.is_empty() => value,
+                _ => words.next_if(|next| parameter(next).is_none()).unwrap_or(""),
+            };
             if let Some(name) = name {
                 return Some((name, value));
             }
@@ -45,26 +51,28 @@ pub(super) fn ps_values<'a>(args: &'a [String], names: &'static [&'static str]) 
     })
 }
 
-/// The value that starts with `first`: a list may have spaces around its commas, `a, b` and `a ,b`.
-fn list<'a>(first: &'a str, words: &mut Peekable<impl Iterator<Item = &'a str>>) -> Cow<'a, str> {
-    let mut value = Cow::Borrowed(first);
-    while let Some(next) = words.next_if(|next| value.ends_with(',') || next.starts_with(',')) {
-        value += next;
+/// `args` with each list in one word, as PowerShell reads `a, b` and `a ,b`; `None` when that changes nothing. A quoted
+/// `'a,'` looks the same here and is no list, so the words as written are to be judged too.
+pub(super) fn ps_lists(args: &[String]) -> Option<Vec<String>> {
+    let mut joined: Vec<String> = Vec::with_capacity(args.len());
+    for word in args {
+        match joined.last_mut() {
+            Some(list) if list.ends_with(',') || word.starts_with(',') => list.push_str(word),
+            _ => joined.push(word.clone()),
+        }
     }
-    if value.contains(QUOTED_DASH) { value.replace(QUOTED_DASH, "-").into() } else { value }
+    (joined.len() < args.len()).then_some(joined)
 }
 
 /// The items of a value that may be a list.
-pub(super) fn ps_items(value: Cow<str>) -> Vec<String> {
-    value.split(',').filter(|item| !item.is_empty()).map(String::from).collect()
+pub(super) fn ps_items(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').filter(|item| !item.is_empty())
 }
 
 /// The paths a cmdlet is given: positional words, and the values of its path parameters.
-pub(super) fn ps_paths(args: &[String]) -> impl Iterator<Item = Cow<'_, str>> {
+pub(super) fn ps_paths(args: &[String]) -> impl Iterator<Item = (&'static str, &str)> {
     // `Remove-Item -Path (Join-Path ..)` is cut at the parenthesis: a path that is not here is no path.
-    ps_values(args, &["path", "literalpath", "lp", "pspath", "filepath"])
-        .filter(|(name, value)| name.is_empty() || !value.is_empty())
-        .map(|(_, value)| value)
+    ps_values(args, &["path", "literalpath", "lp", "pspath", "filepath"]).filter(|(name, value)| name.is_empty() || !value.is_empty())
 }
 
 /// The cmdlet behind a short name that is a program of its own outside PowerShell.

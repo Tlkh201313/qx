@@ -549,6 +549,14 @@ fn taskkill_finds_the_process_wherever_it_stands() {
         "if exist a.txt (taskkill /F /IM lsass.exe>nul)",
         r#"taskkill /F /FI "USERNAME eq SYSTEM""#,
         r#"taskkill /F /FI "USERNAME eq NT AUTHORITY\SYSTEM""#,
+        r#"taskkill /F /FI "IMAGENAME eq explorer.exe*""#,
+        "taskkill /F /IM ('explorer.exe')",
+        "taskkill /IM node.exe System /F",
     ]);
-    all_allowed(&[r#"taskkill /F /IM node.exe /FI "USERNAME ne SYSTEM""#, "taskkill /F /IM node.exe>nul"]);
+    all_allowed(&[
+        r#"taskkill /F /IM node.exe /FI "USERNAME ne SYSTEM""#,
+        r#"taskkill /F /IM node.exe /FI "USERNAME ne NT AUTHORITY\SYSTEM""#,
+        r#"taskkill /F /FI "WINDOWTITLE eq my system""#,
+        "taskkill /F /IM node.exe>nul",
+    ]);
 }

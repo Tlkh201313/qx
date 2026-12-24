@@ -3,7 +3,7 @@
 use super::launch::{inline_code, line_runs_stdin, runs_stdin};
 use super::network::has_secret_ref;
 use super::path::{absolutize, is_drive_root, protected};
-use super::{Call, Decision, Mode, check_mode, check_payload, merge};
+use super::{Call, Decision, Mode, Shell, check_mode, check_nested, merge};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -85,7 +85,7 @@ fn check_code(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) {
                     let no_process = *mk == "exec" && (l[i + mk.len()..].starts_with("_module(") || (on_database(i) && harmless_sql(rest)));
                     spawn |= !no_process && !written_out.iter().any(|call| call.contains(&i));
                     if !lits.is_empty() {
-                        merge(d, check_payload(m, &lits.join(" "), cwd, false));
+                        merge(d, check_nested(m, &lits.join(" "), cwd, Shell::Cmd));
                     }
                     continue;
                 }
@@ -165,7 +165,7 @@ fn written_out_calls(m: Mode, text: &str, cwd: Option<&Path>, d: &mut Decision) 
         // One string, or a list with `shell=True`: a shell reads the line.
         let shell = list.is_none() || c.name("shell").is_some();
         if shell {
-            merge(d, check_payload(m, &words.join(" "), cwd, false));
+            merge(d, check_nested(m, &words.join(" "), cwd, Shell::Cmd));
         }
         // A shell or an interpreter without a script runs what it is sent, which this text does not show.
         // A list is also read by its words: with `shell=True` the joined line breaks a path with a space apart.

@@ -1,11 +1,11 @@
 //! Programs that run another program or a line of text, and finding what they run.
 
-use super::lex::{split_segments, tokenize};
-use super::line::{redirect_len, strip_control, strip_leading_redirects, strip_sigils};
+use super::lex::{QUOTED_DASH, split_segments, tokenize};
+use super::line::{strip_control, strip_sigils, without_redirects};
 use super::network::check_ps_exfil;
 use super::ps::ps_values;
 use super::vars::replace_ci;
-use super::{Call, Decision, Depth, MAX_DEPTH, Shell, base_name, check_nested, check_payload, merge, op};
+use super::{Call, Decision, Depth, MAX_DEPTH, Shell, base_name, check_nested, merge, op};
 
 /// Programs and switches that raise a Windows UAC prompt. `-Verb RunAs` as two words counts
 /// anywhere, so a script block (`ForEach-Object { Start-Process x -Verb RunAs }`) is caught
@@ -223,7 +223,8 @@ pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec
             // `-ArgumentList '/c','rd ..'` is a comma list; `-ArgumentList "/c rd .."` is one string
             // the program splits itself. `@('/c','rd ..')` is the same list.
             let split = |v: &str| {
-                let v = v.strip_prefix("@(").map_or(v, |list| list.strip_suffix(')').unwrap_or(list));
+                let v = v.replace(QUOTED_DASH, "-");
+                let v = v.strip_prefix("@(").map_or(v.as_str(), |list| list.strip_suffix(')').unwrap_or(list));
                 let parts = v.split(',').map(|s| s.trim().trim_matches(['\'', '"']).to_string()).collect::<Vec<_>>();
                 match parts.as_slice() {
                     [one] if one.contains(char::is_whitespace) => tokenize(one),
@@ -238,9 +239,9 @@ pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec
             for (name, value) in ps_values(args, NAMES).filter(|(_, value)| !value.is_empty()) {
                 match name {
                     "filepath" => prog = Some(value.to_string()),
-                    "argumentlist" | "args" => list = split(&value),
+                    "argumentlist" | "args" => list = split(value),
                     "" if prog.is_none() => prog = Some(value.to_string()),
-                    "" if list.is_empty() => list = split(&value),
+                    "" if list.is_empty() => list = split(value),
                     _ => {}
                 }
             }
@@ -313,13 +314,10 @@ pub(super) fn line_runs_stdin(line: &str) -> bool {
     segments.into_iter().any(|(segment, _)| {
         let mut words = tokenize(&segment);
         words.drain(..words.iter().take_while(|w| crate::exec::assignment_word(w)).count());
-        strip_leading_redirects(&mut words);
+        // `bash 2>&1`, `bash <<< ls`: a redirection is not a script to run.
+        words = without_redirects(&words);
         strip_control(&mut words);
         strip_sigils(&mut words);
-        // `bash 2>&1`, `bash <<< ls`: a redirection and what follows it are not a script to run.
-        if let Some(i) = words.iter().position(|w| redirect_len(w) > 0) {
-            words.truncate(i);
-        }
         runs_stdin(&words)
     })
 }
@@ -348,7 +346,7 @@ pub(super) fn launch_rules(call: &Call, d: &mut Decision) {
             if let Some(p) = payload {
                 let target = format!("\"{}\\{mask}\"", dir.trim_end_matches(['\\', '/']));
                 let p = ["@path", "@relpath", "@file", "@fname"].iter().fold(p, |p, v| replace_ci(&p, v, &target));
-                merge(d, check_payload(m, &p, cwd, false));
+                merge(d, check_nested(m, &p, cwd, Shell::Cmd));
             }
         }
         "powershell" | "pwsh" => {
@@ -365,7 +363,7 @@ pub(super) fn launch_rules(call: &Call, d: &mut Decision) {
                 d.deny("encoded PowerShell hides its payload");
             }
             if let Some(payload) = shell_payload(args).or_else(|| ps_script(args)) {
-                merge(d, check_payload(m, &payload, cwd, true));
+                merge(d, check_nested(m, &payload, cwd, Shell::Ps));
                 check_ps_exfil(&payload, d);
             }
         }
@@ -379,11 +377,11 @@ pub(super) fn launch_rules(call: &Call, d: &mut Decision) {
                 merge(d, check_nested(m, &payload, cwd, Shell::Posix));
             }
         }
-        "eval" => merge(d, check_payload(m, &args.join(" "), cwd, false)),
+        "eval" => merge(d, check_nested(m, &args.join(" "), cwd, Shell::Cmd)),
         // `alias x='rm -rf /'` runs its value whenever `x` is typed.
         "alias" => {
             for v in args.iter().filter_map(|a| a.split_once('=').map(|(_, v)| v)) {
-                merge(d, check_payload(m, v, cwd, false));
+                merge(d, check_nested(m, v, cwd, Shell::Cmd));
             }
         }
         _ => {}
