@@ -2973,7 +2973,7 @@ mod tests {
     fn a_named_powershell_runs_its_script_once_and_as_written() {
         let run = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-            run_captured(build_command("powershell", &args).unwrap(), Some(Duration::from_secs(60))).unwrap()
+            run_captured(build_command("powershell", &args).unwrap(), Some(STARTS)).unwrap()
         };
         let o = run(&["-NoProfile", "-Command", "1..3 | ForEach-Object { $_ + 1 }"]);
         assert_eq!((o.code, o.stdout.replace("\r\n", "\n").as_str()), (0, "2\n3\n4\n"), "{}", o.stderr);
@@ -2991,24 +2991,71 @@ mod tests {
         let script = "import sys\nfor i in range(3):\n    print('out', i, flush=True)\n    print('err', i, file=sys.stderr, flush=True)\nsys.exit(5)";
         let python = || build_command("python", &["-".to_string()]).unwrap();
         let io = |err| Io { stdin: Some(script.as_bytes().to_vec()), err, ..Io::default() };
-        let o = run_io(python(), io(ErrTo::Merged), Some(Duration::from_secs(60))).unwrap();
+        let o = run_io(python(), io(ErrTo::Merged), Some(STARTS)).unwrap();
         assert_eq!(o.stdout.replace("\r\n", "\n"), "out 0\nerr 0\nout 1\nerr 1\nout 2\nerr 2\n");
         assert_eq!((o.code, o.stderr.as_str()), (5, ""));
-        let o = run_io(python(), io(ErrTo::Null), Some(Duration::from_secs(60))).unwrap();
+        let o = run_io(python(), io(ErrTo::Null), Some(STARTS)).unwrap();
         assert_eq!((o.stdout.lines().count(), o.stderr.as_str()), (3, ""));
         let io = Io { stdin: Some(script.as_bytes().to_vec()), err: ErrTo::Merged, ..Io::default() };
-        let lines = run_piped(python(), io, Some(2), Some(Duration::from_secs(60))).unwrap().1.unwrap();
+        let lines = run_piped(python(), io, Some(2), Some(STARTS)).unwrap().1.unwrap();
         assert_eq!(decode_output(lines).replace("\r\n", "\n"), "out 0\nerr 0\n");
+    }
+
+    /// Starting a process can take over half a minute while several suites start programs at once (std
+    /// creates them one at a time), so a limit that must not fire on a call that starts one is this long.
+    const STARTS: Duration = Duration::from_secs(300);
+
+    /// A child that keeps the pipes it inherits open until this is dropped (or `STARTS` passes), for
+    /// "the call did not wait for it". `line` starts it in the background from cmd.
+    struct Holder {
+        base: PathBuf,
+        line: String,
+    }
+
+    impl Holder {
+        fn new(tag: &str) -> Self {
+            let base = std::env::temp_dir().join(format!("qx-hold-{tag}-{}", std::process::id()));
+            for ext in ["up", "gone"] {
+                let _ = std::fs::remove_file(base.with_extension(ext));
+            }
+            std::fs::write(base.with_extension("flag"), "").unwrap();
+            let script = "import os, time\nhere = os.path.splitext(os.path.abspath(__file__))[0]\nopen(here + '.up', 'w').close()\n\
+                          end = time.time() + 300\nwhile os.path.exists(here + '.flag') and time.time() < end:\n    time.sleep(0.05)\n\
+                          open(here + '.gone', 'w').close()\n";
+            std::fs::write(base.with_extension("py"), script).unwrap();
+            let line = format!("start /b python \"{}\"", base.with_extension("py").display());
+            Holder { base, line }
+        }
+
+        /// It ran, and the call came back while it was still there.
+        fn assert_not_waited_for(&self) {
+            let t = Instant::now();
+            while !self.base.with_extension("up").exists() {
+                assert!(t.elapsed() < STARTS, "the background child never ran");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!self.base.with_extension("gone").exists(), "the call waited for the background child to end");
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            for ext in ["flag", "up", "gone", "py"] {
+                let _ = std::fs::remove_file(self.base.with_extension(ext));
+            }
+        }
     }
 
     /// A background descendant keeps the write end open: the call still returns, and frees its reader.
     #[test]
     fn a_daemon_on_a_merged_pipe_does_not_hold_the_call() {
+        let holder = Holder::new("merged");
         let t = Instant::now();
         let io = Io { err: ErrTo::Merged, ..Io::default() };
-        let o = run_io(build_shell("start /b ping -n 6 127.0.0.1", "cmd").unwrap(), io, Some(Duration::from_secs(30))).unwrap();
+        let o = run_io(build_shell(&holder.line, "cmd").unwrap(), io, Some(STARTS)).unwrap();
         assert_eq!(o.code, 0);
-        assert!(t.elapsed() < Duration::from_secs(4), "waited for the daemon: {:?}", t.elapsed());
+        assert!(t.elapsed() < STARTS / 2, "the reply stalled: {:?}", t.elapsed());
+        holder.assert_not_waited_for();
     }
 
     #[test]
@@ -3036,7 +3083,7 @@ mod tests {
             return;
         }
         let args: Vec<String> = ["-c", "printf %s \"$1\"", "_", "a \"b\" c"].map(String::from).to_vec();
-        let o = run_captured(build_command("bash", &args).unwrap(), Some(Duration::from_secs(20))).unwrap();
+        let o = run_captured(build_command("bash", &args).unwrap(), Some(STARTS)).unwrap();
         assert_eq!(o.stdout, "a \"b\" c", "stderr: {}", o.stderr);
     }
 
@@ -3129,7 +3176,7 @@ mod tests {
     fn capture_is_capped_and_keeps_partial_data() {
         let input = std::io::repeat(b'x').take(100);
         let (sink, done) = capture_from_cap(input, 10);
-        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        done.recv_timeout(Duration::from_secs(30)).unwrap();
         let (data, cut) = snapshot(&sink);
         assert_eq!(data.len(), 10);
         assert!(cut);
@@ -3139,7 +3186,7 @@ mod tests {
     fn capture_keeps_small_output() {
         let input = std::io::Cursor::new(b"hello".to_vec());
         let (sink, done) = capture_from_cap(input, 10);
-        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        done.recv_timeout(Duration::from_secs(30)).unwrap();
         let (data, cut) = snapshot(&sink);
         assert_eq!(data, b"hello");
         assert!(!cut);
@@ -3152,7 +3199,7 @@ mod tests {
             &["/c".to_string(), "where ping".to_string()],
         )
         .unwrap();
-        let out = run_captured(cmd, Some(Duration::from_secs(10))).unwrap();
+        let out = run_captured(cmd, Some(STARTS)).unwrap();
         assert_eq!(out.code, 0, "stderr: {}", out.stderr);
         assert!(
             out.stdout.to_ascii_lowercase().contains("ping.exe"),
@@ -3233,14 +3280,14 @@ mod tests {
     fn timeout_kills_the_process_tree() {
         let cmd = build_command(
             "cmd",
-            &["/c".to_string(), "ping -n 10 127.0.0.1".to_string()],
+            &["/c".to_string(), "ping -n 300 127.0.0.1".to_string()],
         )
         .unwrap();
         let start = Instant::now();
         let out = run_captured(cmd, Some(Duration::from_millis(500))).unwrap();
         assert!(out.timed_out);
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < STARTS / 2,
             "timeout took {:?}",
             start.elapsed()
         );
@@ -3310,7 +3357,7 @@ mod tests {
             return;
         }
         let line = "$x = 'é1','b2','é3'; $x | grep -n 'é' | tail -n 1; (Get-Command sort).CommandType";
-        let o = run_captured(build_shell(line, "auto").unwrap(), Some(Duration::from_secs(60))).unwrap();
+        let o = run_captured(build_shell(line, "auto").unwrap(), Some(STARTS)).unwrap();
         assert_eq!((o.code, o.stdout.replace("\r\n", "\n").as_str()), (0, "3:é3\nAlias\n"), "{}", o.stderr);
     }
 
@@ -3687,7 +3734,7 @@ mod tests {
     #[test]
     fn a_cut_stream_is_flagged_and_bounded() {
         let (sink, done) = capture_from_cap(std::io::Cursor::new(vec![b'x'; 100]), 10);
-        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        done.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(sink.truncated.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(sink.data.lock().unwrap().head.len(), 10);
     }
@@ -3697,7 +3744,7 @@ mod tests {
         let mut log: Vec<u8> = (0..20_000).flat_map(|i| format!("line {i}\n").into_bytes()).collect();
         log.extend_from_slice(b"error: the final failure\n");
         let (sink, done) = capture_from_cap(std::io::Cursor::new(log), 16 * 1024);
-        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        done.recv_timeout(Duration::from_secs(30)).unwrap();
         let (data, cut) = snapshot(&sink);
         let text = String::from_utf8(data).unwrap();
         assert!(cut);
@@ -3719,7 +3766,7 @@ mod tests {
         for cap in [16 * 1024, 16 * 1024 + 1, 16 * 1024 + 2] {
             let log = "\u{4e2d}".repeat(20_000).into_bytes();
             let (sink, done) = capture_from_cap(std::io::Cursor::new(log), cap);
-            done.recv_timeout(Duration::from_secs(5)).unwrap();
+            done.recv_timeout(Duration::from_secs(30)).unwrap();
             let (data, cut) = snapshot(&sink);
             assert!(cut);
             let text = String::from_utf8(data).expect("the cut must fall on character boundaries");
@@ -3742,7 +3789,7 @@ mod tests {
             // Nor is it once a cmdlet failed after it.
             ("cmd /c exit 7; Get-Item C:\\qx-no-such-zz", 1),
         ] {
-            let o = run_captured(build_shell(cmd, "powershell").unwrap(), Some(Duration::from_secs(60))).unwrap();
+            let o = run_captured(build_shell(cmd, "powershell").unwrap(), Some(STARTS)).unwrap();
             assert_eq!(o.code, want, "{cmd}");
             assert!(!o.stderr.contains("CLIXML"), "{cmd}: errors must stay plain text: {}", o.stderr);
         }
@@ -3756,7 +3803,7 @@ mod tests {
         let raw = |script: &str| {
             let mut c = build_shell(script, "powershell").unwrap();
             apply_cwd(&mut c, &Some(dir.clone()));
-            let o = run_captured(c, Some(Duration::from_secs(120))).unwrap();
+            let o = run_captured(c, Some(STARTS)).unwrap();
             (o.code, o.stdout, o.stderr)
         };
         let run = |script: &str| {
@@ -3764,10 +3811,8 @@ mod tests {
             let (pid, rest) = err.split_once(';').unwrap();
             (pid[4..].parse::<u32>().unwrap(), (code, out, rest.to_string()))
         };
-        // One time limit for the whole test: 20 retries of a 60 s wait each could hang a run for 20 minutes.
-        let overall = Instant::now() + Duration::from_secs(120);
-        let wait_parked = || {
-            let deadline = (Instant::now() + Duration::from_secs(20)).min(overall);
+        let wait_parked = |overall: Instant| {
+            let deadline = (Instant::now() + STARTS / 2).min(overall);
             while warm::parked_pid().is_none() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -3775,15 +3820,15 @@ mod tests {
         };
         // A parked one that went stale (its environment no longer matches) is dropped and
         // refilled, so wait and try again.
-        let parked = |script: &str| {
+        let parked = |script: &str, overall: Instant| {
             while Instant::now() < overall {
-                let pid = wait_parked();
+                let pid = wait_parked(overall);
                 let (ran_on, out) = run(script);
                 if pid == Some(ran_on) {
                     return out;
                 }
             }
-            panic!("never ran on the parked PowerShell within 120 s");
+            panic!("never ran on the parked PowerShell in time");
         };
         let cases = [
             "echo a; Write-Error 'e1'; echo b",
@@ -3798,44 +3843,51 @@ mod tests {
         assert!(cold_parse.2.contains("Missing closing ')'"), "{}", cold_parse.2);
         warm::enable();
         raw("exit 0"); // runs cold and parks the first one
+        // One time limit for all the retries, counted from here: the cold runs above are not what it bounds.
+        let overall = Instant::now() + STARTS * 2;
         for (c, want) in cases.iter().zip(&cold) {
-            assert_eq!(&parked(c), want, "{c}");
+            assert_eq!(&parked(c, overall), want, "{c}");
         }
-        wait_parked();
+        wait_parked(overall);
         assert_eq!(raw("echo ("), cold_parse);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_grandchild_holding_the_pipe_cannot_stall_the_reply() {
-        let t = std::time::Instant::now();
-        let o = run_captured(build_shell("start /b ping -n 6 127.0.0.1", "cmd").unwrap(), Some(Duration::from_secs(30))).unwrap();
+        let holder = Holder::new("grandchild");
+        let t = Instant::now();
+        let o = run_captured(build_shell(&holder.line, "cmd").unwrap(), Some(STARTS)).unwrap();
         assert_eq!(o.code, 0);
-        assert!(t.elapsed() < Duration::from_secs(4), "waited {:?} for the background ping", t.elapsed());
+        assert!(t.elapsed() < STARTS / 2, "the reply stalled: {:?}", t.elapsed());
+        holder.assert_not_waited_for();
     }
 
     #[test]
     fn a_background_child_holding_the_pipes_keeps_no_reader_thread() {
         let slot = ProgressSlot::default();
         set_progress_slot(Some(slot.clone()));
+        let holder = Holder::new("readers");
         let t = Instant::now();
-        let o = run_captured(build_shell("start /b ping -n 6 127.0.0.1 & echo x", "cmd").unwrap(), Some(Duration::from_secs(30)));
+        let o = run_captured(build_shell(&format!("{} & echo x", holder.line), "cmd").unwrap(), Some(STARTS));
         set_progress_slot(None);
         let o = o.unwrap();
         assert_eq!(o.code, 0, "stderr: {}", o.stderr);
         assert!(o.stdout.lines().any(|l| l.trim() == "x"), "stdout: {}", o.stdout);
-        assert!(t.elapsed() < Duration::from_secs(3), "waited {:?} for the background ping", t.elapsed());
+        assert!(t.elapsed() < STARTS / 2, "the reply stalled: {:?}", t.elapsed());
+        holder.assert_not_waited_for();
         // A live reader thread holds one more reference to its capture.
         let p = slot.lock().unwrap().take().expect("collect publishes its progress");
         let readers = || std::sync::Arc::strong_count(&p.out) + std::sync::Arc::strong_count(&p.err) - 2;
         let t = Instant::now();
-        while readers() > 0 && t.elapsed() < Duration::from_secs(2) {
+        while readers() > 0 && t.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(readers(), 0, "a reader thread is still blocked on the ping's pipe");
-        // The drainer keeps the pipes open for ping, and ends once ping has exited.
+        assert_eq!(readers(), 0, "a reader thread is still blocked on the child's pipe");
+        // The drainer keeps the pipes open for the child, and ends once the child has exited.
+        drop(holder);
         let t = Instant::now();
-        while !orphans::idle() && t.elapsed() < Duration::from_secs(20) {
+        while !orphans::idle() && t.elapsed() < STARTS {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(orphans::idle(), "the drainer thread outlived its last pipe");
@@ -3843,11 +3895,11 @@ mod tests {
 
     #[test]
     fn a_stream_timeout_kills_the_child() {
-        let args = ["-n".to_string(), "20".to_string(), "127.0.0.1".to_string()];
+        let args = ["-n".to_string(), "300".to_string(), "127.0.0.1".to_string()];
         let mut c = build_command("ping", &args).unwrap();
         let t = std::time::Instant::now();
         assert_eq!(run_stream(&mut c, Some(Duration::from_secs(1))).unwrap(), 124);
-        assert!(t.elapsed() < Duration::from_secs(8));
+        assert!(t.elapsed() < STARTS / 2, "{:?}", t.elapsed());
     }
 
     #[test]
@@ -3855,7 +3907,7 @@ mod tests {
         let args = ["/c".to_string(), "echo".to_string(), "%QX_C_ARG%".to_string()];
         let mut c = build_command("cmd", &args).unwrap();
         c.env("QX_C_ARG", "expanded");
-        let o = run_captured(c, Some(Duration::from_secs(20))).unwrap();
+        let o = run_captured(c, Some(STARTS)).unwrap();
         assert_eq!(o.stdout.trim(), "expanded", "stderr: {}", o.stderr);
     }
 
@@ -3893,7 +3945,7 @@ mod tests {
     #[test]
     fn a_bare_quote_in_an_argument_cannot_start_a_second_command() {
         let args = ["/b".to_string(), "a\"b".to_string(), "c&echo PWNED".to_string()];
-        let o = run_captured(build_command("dir", &args).unwrap(), Some(Duration::from_secs(20))).unwrap();
+        let o = run_captured(build_command("dir", &args).unwrap(), Some(STARTS)).unwrap();
         assert!(
             !o.stdout.contains("PWNED") && !o.stderr.contains("PWNED"),
             "the second command ran: stdout={:?} stderr={:?}",
@@ -3905,7 +3957,7 @@ mod tests {
     #[test]
     fn cmd_c_receives_its_text_unmangled() {
         let args = ["/c".to_string(), "echo \"a b\"".to_string()];
-        let o = run_captured(build_command("cmd", &args).unwrap(), Some(Duration::from_secs(20))).unwrap();
+        let o = run_captured(build_command("cmd", &args).unwrap(), Some(STARTS)).unwrap();
         assert_eq!(o.stdout.trim(), "\"a b\"", "stderr: {}", o.stderr);
     }
 
@@ -3927,7 +3979,7 @@ mod tests {
         let (sink, done) = capture_from_cap(Fed(rx), 1024);
         tx.send(b"early".to_vec()).unwrap();
         let t = Instant::now();
-        while sink.data.lock().unwrap().head.len() < 5 && t.elapsed() < Duration::from_secs(2) {
+        while sink.data.lock().unwrap().head.len() < 5 && t.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(5));
         }
         let (data, _) = snapshot(&sink);
@@ -3935,14 +3987,14 @@ mod tests {
         // a daemon that keeps writing after the call returned must not grow a hidden buffer
         tx.send(b"late".to_vec()).unwrap();
         drop(tx);
-        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        done.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(sink.data.lock().is_ok_and(|b| b.head.is_empty() && b.tail.is_empty()), "bytes after the snapshot were buffered");
     }
 
     #[test]
     fn a_captured_child_gets_no_stdin_by_default() {
         let c = build_command("findstr", &["^".to_string()]).unwrap();
-        let o = run_captured(c, Some(Duration::from_secs(10))).unwrap();
+        let o = run_captured(c, Some(STARTS)).unwrap();
         assert_eq!((o.code, o.stdout.as_str()), (1, ""));
     }
 }

@@ -335,7 +335,7 @@ mod tests {
         let dst = dir.join("qx.exe");
         std::fs::copy(&ping, &dst).unwrap();
         let mut child = std::process::Command::new(&dst)
-            .args(["-n", "6", "127.0.0.1"])
+            .args(["-n", "300", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

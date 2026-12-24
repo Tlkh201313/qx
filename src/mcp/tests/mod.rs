@@ -28,6 +28,16 @@ fn call_id(id: u64, args: Value) -> Value {
         .expect("a call is always answered")
 }
 
+/// Wait until the call `id` has registered: a cancel sent before that names nothing and is dropped.
+fn wait_for_call(id: u64) {
+    let key = id.to_string();
+    let t = std::time::Instant::now();
+    while !INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, _)| *k == key) {
+        assert!(t.elapsed() < std::time::Duration::from_secs(30), "call {id} never started");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// `SHUTDOWN` and the current client are process-wide, so the tests that drive a whole
 /// server run one at a time and never overlap a test that changes either.
 static SERVER: Mutex<()> = Mutex::new(());
