@@ -93,3 +93,10 @@ fn small_answers_match_the_tools_they_stand_for() {
     }
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn which_reports_a_missing_name_on_stderr() {
+    let o = run("which", &["qx-no-such-program", "cmd"], Path::new(".")).unwrap();
+    assert_eq!((o.code, o.stderr.as_str()), (1, "qx-no-such-program: not found\n"));
+    assert_eq!(o.stdout.lines().count(), 1, "{}", o.stdout);
+}
