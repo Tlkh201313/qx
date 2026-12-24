@@ -1,7 +1,7 @@
 use super::*;
 
 /// A kill gives the job five seconds to end and says so when it has not: a starved thread can need more, and
-/// the next poll has the outcome.
+/// the next poll has the outcome. The job must outlast that poll, or one that was never stopped looks stopped.
 fn ended(job: &str, reply: Value) -> Value {
     let text = reply.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or_default();
     if !text.contains("has not exited yet") {
@@ -78,7 +78,7 @@ fn a_poll_that_waits_on_a_stopped_job_reports_no_timeout() {
     let run = |args: Value| client::scoped(Client::Dsh, || call(args));
     // Either call may see the end first, so try it a few times.
     for _ in 0..8 {
-        let r = run(json!({"program":"sleep","args":["30"],"background":true}));
+        let r = run(json!({"program":"sleep","args":["300"],"background":true}));
         let job = r.pointer("/result/structuredContent/job").and_then(Value::as_str).unwrap_or_else(|| panic!("a job handle, got {r}")).to_string();
         let waiting = {
             let args = json!({"job":job,"wait_ms":90000});
@@ -135,7 +135,7 @@ fn a_reported_job_keeps_its_reply_and_frees_the_raw_output() {
 fn a_job_stopped_on_request_says_so_and_is_not_a_timeout() {
     let _server = server_lock();
     let run = |args: Value| client::scoped(Client::Dsh, || call(args));
-    let r = run(json!({"program":"sleep","args":["60"],"background":true}));
+    let r = run(json!({"program":"sleep","args":["300"],"background":true}));
     let job = r
         .pointer("/result/structuredContent/job")
         .and_then(Value::as_str)

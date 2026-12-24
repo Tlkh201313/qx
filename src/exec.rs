@@ -3020,8 +3020,8 @@ mod tests {
             }
             std::fs::write(base.with_extension("flag"), "").unwrap();
             let script = "import os, time\nhere = os.path.splitext(os.path.abspath(__file__))[0]\nopen(here + '.up', 'w').close()\n\
-                          end = time.time() + 300\nwhile os.path.exists(here + '.flag') and time.time() < end:\n    time.sleep(0.05)\n\
-                          open(here + '.gone', 'w').close()\n";
+                          end = time.time() + 300\nwhile os.path.exists(here + '.flag'):\n    if time.time() > end:\n        \
+                          open(here + '.gone', 'w').close()\n        break\n    time.sleep(0.05)\n";
             std::fs::write(base.with_extension("py"), script).unwrap();
             let line = format!("start /b python \"{}\"", base.with_extension("py").display());
             Holder { base, line }

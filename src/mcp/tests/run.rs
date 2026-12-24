@@ -17,21 +17,21 @@ fn a_non_string_argument_is_an_error_not_a_different_command() {
 #[test]
 fn a_builtin_stops_on_timeout_and_on_cancel() {
     let _server = server_lock();
-    let t = std::time::Instant::now();
+    // Ten seconds is the longest the built-in takes; Git's `sleep` runs a longer one. Only the built-in says this.
+    let stopped = |r: &Value| r.to_string().contains("qx: stopped");
     let r = client::scoped(Client::Dsh, || {
-        call_id(80, json!({"program":"sleep","args":["60"],"timeout_ms":1000,"kill_on_timeout":true}))
+        call_id(80, json!({"program":"sleep","args":["10"],"timeout_ms":1000,"kill_on_timeout":true}))
     });
-    assert!(t.elapsed() < Duration::from_secs(30), "timeout ignored: {:?}", t.elapsed());
+    assert!(stopped(&r), "timeout ignored: {r}");
     assert_eq!(r.pointer("/result/structuredContent/timed_out"), Some(&json!(true)), "{r}");
     let worker = std::thread::spawn(|| {
-        client::scoped(Client::Dsh, || call_id(81, json!({"program":"sleep","args":["60"],"timeout_ms":90000})))
+        client::scoped(Client::Dsh, || call_id(81, json!({"program":"sleep","args":["10"],"timeout_ms":90000})))
     });
     wait_for_call(81);
     std::thread::sleep(Duration::from_millis(300));
     assert!(respond(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":81}}"#).is_none());
-    let t = std::time::Instant::now();
     let r = worker.join().unwrap();
-    assert!(t.elapsed() < Duration::from_secs(30), "cancel ignored: {:?}", t.elapsed());
+    assert!(stopped(&r), "cancel ignored: {r}");
     assert_eq!(r.pointer("/result/structuredContent/timed_out"), Some(&json!(true)), "{r}");
 }
 
