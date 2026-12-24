@@ -29,6 +29,8 @@ pub(crate) use lang::{lang_for, resolve_symbol_spans};
 #[cfg(test)]
 pub(crate) use lang::{code_segments, extract_symbols};
 pub(super) use refs::refs;
+#[cfg(test)]
+pub(super) use sources::LOSE_WORKER;
 pub(super) use sources::{cache_dirs, is_code_lang, scan_files};
 pub(super) use symbols::symbols;
 
@@ -418,19 +420,3 @@ pub fn slice_cli(
     };
     Ok((bytes.len(), rendered))
 }
-
-// ------------------------------------------------------------ workspace symbols
-
-// ------------------------------------------------------------ source files
-
-// ------------------------------------------------------------ workspace refs
-
-// ------------------------------------------------------------ semantic diff-symbols
-
-// ------------------------------------------------------------ token-budgeted context packer
-
-// ------------------------------------------------------------ transitive impact blast-radius
-
-// ------------------------------------------------------------------ braced langs
-
-// ------------------------------------------------------------ non-braced langs

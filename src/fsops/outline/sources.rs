@@ -58,9 +58,15 @@ pub(super) fn source_files(
     Ok(files)
 }
 
+/// Tests put a file of this name in a tree to lose the worker that reads it.
+#[cfg(test)]
+pub(in crate::fsops) const LOSE_WORKER: &str = "lose-this-worker.rs";
+
 /// Language and bytes of a file worth reading for symbols: it has a grammar, is a regular file
 /// within the grep size cap and is not binary.
 pub(super) fn read_source(path: &Path) -> Option<(&'static str, Vec<u8>)> {
+    #[cfg(test)]
+    assert!(!path.ends_with(LOSE_WORKER), "worker lost on purpose");
     let lang = lang_for(path)?;
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {

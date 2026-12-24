@@ -6,17 +6,6 @@ pub(super) const DEFAULT_CONTEXT_BUDGET: usize = 4_096;
 pub(super) const MIN_CONTEXT_BUDGET: usize = 512;
 pub(super) const MAX_CONTEXT_BUDGET: usize = 65_536;
 
-pub(super) struct ContextResult {
-    pub(super) mode: &'static str,
-    pub(super) target: String,
-    pub(super) budget: usize,
-    pub(super) raw_bytes: usize,
-    pub(super) text: String,
-    pub(super) sections: Vec<String>,
-    pub(super) files: Vec<String>,
-    pub(super) truncated: bool,
-}
-
 pub(super) fn clip_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..floor_boundary(s, max_bytes)]
 }
@@ -76,10 +65,8 @@ pub(crate) fn pack_sections(header: &str, sections: &[(&str, String)], budget: u
 }
 
 pub(in crate::fsops) fn context(root: &Root, args: &Value) -> Result<Reply, FsError> {
-    let raw_path = path_arg(args).map(str::trim).filter(|s| !s.is_empty());
+    let path = path_arg(args).map(str::trim).filter(|s| !s.is_empty());
     let query = opt_str(args, "pattern").map(str::trim).filter(|s| !s.is_empty());
-    let include = opt_str(args, "include").map(str::trim).filter(|s| !s.is_empty());
-    let all = bool_arg(args, "all", false);
     let budget = usize_arg(
         args,
         if args.get("limit").is_some() { "limit" } else { "max_results" },
@@ -87,13 +74,204 @@ pub(in crate::fsops) fn context(root: &Root, args: &Value) -> Result<Reply, FsEr
         MIN_CONTEXT_BUDGET,
         MAX_CONTEXT_BUDGET,
     )?;
-    let res = collect_context(root, raw_path, query, include, budget, all)?;
-    let structured = context_json(&res);
-    Ok(Reply {
-        text: res.text,
-        structured,
-        ..Reply::default()
-    })
+    let mut packer = Packer {
+        root,
+        include: opt_str(args, "include").map(str::trim).filter(|s| !s.is_empty()),
+        all: bool_arg(args, "all", false),
+        budget,
+        sections: Vec::new(),
+        files: Vec::new(),
+        raw_bytes: 0,
+        incomplete: false,
+    };
+    let (mode, target) = packer.gather(path, query)?;
+    Ok(packer.reply(mode, &target))
+}
+
+/// One `context` reply on its way: where it looks, and what it has gathered.
+struct Packer<'a> {
+    root: &'a Root,
+    include: Option<&'a str>,
+    all: bool,
+    budget: usize,
+    /// Most important first: the budget cuts from the end.
+    sections: Vec<(&'static str, String)>,
+    files: Vec<String>,
+    raw_bytes: usize,
+    /// A slice was trimmed, or a scan lost a worker.
+    incomplete: bool,
+}
+
+impl Packer<'_> {
+    /// Fills the sections for what was asked, and returns the mode and the name of the target.
+    fn gather(&mut self, path: Option<&str>, query: Option<&str>) -> Result<(&'static str, String), FsError> {
+        if let Some(p) = path.filter(|&p| p != ".") {
+            let file = self.root.resolve_read(p).map_err(|e| e.fb("read"))?;
+            let md = fs::metadata(&file).map_err(|e| FsError::io(format!("cannot read \"{p}\""), e).fb("read"))?;
+            if md.is_file() {
+                return match query {
+                    Some(name) => self.file_symbol(&file, p, name),
+                    None => self.file(&file, p),
+                };
+            }
+        }
+        let Some(query) = query else {
+            return self.folder(path.unwrap_or("."));
+        };
+        // Without a path the query itself may name a file, or `file:symbol`.
+        if path.is_none() {
+            if let Some((file, name)) = split_file_symbol(self.root, query) {
+                return self.file_symbol(&file, query, &name);
+            }
+            if let Some(file) = self.root.resolve_read(query).ok().filter(|p| p.is_file()) {
+                return self.file(&file, query);
+            }
+        }
+        self.symbol(path.unwrap_or("."), query)
+    }
+
+    /// A file: its outline and its first lines.
+    fn file(&mut self, path: &Path, raw: &str) -> Result<(&'static str, String), FsError> {
+        let text = self.read(path, raw)?;
+        let shown = self.root.display(path);
+        push_unique(&mut self.files, shown.clone());
+        if let Some(lang) = lang_for(path) {
+            self.outline(lang, &text, 80);
+        }
+        let total = count_lines(text.as_bytes());
+        if total > 0 {
+            self.sections.push(("head", format_numbered_span(&text, 1, total.min(80))));
+        }
+        Ok(("file", shown))
+    }
+
+    /// A symbol in a known file: its body, who uses it, and the file's outline.
+    fn file_symbol(&mut self, path: &Path, raw: &str, name: &str) -> Result<(&'static str, String), FsError> {
+        let text = self.read(path, raw)?;
+        let shown = self.root.display(path);
+        push_unique(&mut self.files, shown.clone());
+        let Some(lang) = lang_for(path) else {
+            return Err(FsError::new(
+                "FS_UNSUPPORTED",
+                format!("no outline grammar for \"{shown}\" to resolve symbol \"{name}\""),
+            )
+            .fb("read"));
+        };
+        let (matches, hints) = resolve_symbol_spans(lang, &text, name);
+        let Some(first) = matches.first() else {
+            let hint = if hints.is_empty() { String::new() } else { format!(" (available: {})", hints.join(", ")) };
+            return Err(FsError::new("FS_NOT_FOUND", format!("symbol \"{name}\" not found in \"{shown}\"{hint}")).fb("read"));
+        };
+        let bodies: Vec<String> =
+            matches.iter().take(2).map(|m| numbered_body(&shown, &text, m.start, m.end, &m.signature)).collect();
+        let callers = self.callers(&self.root.cwd, ".", &first.name);
+        self.slices("slice", &bodies, callers);
+        self.outline(lang, &text, 40);
+        Ok(("file_symbol", format!("{shown}:{}", first.name)))
+    }
+
+    /// A symbol looked up in a folder: its definitions, the first two bodies, and who uses the first.
+    fn symbol(&mut self, raw: &str, query: &str) -> Result<(&'static str, String), FsError> {
+        let scope = self.root.resolve_read(raw).map_err(|e| e.fb("grep"))?;
+        let found = collect_symbols(self.root, &scope, raw, Some(query), self.include, 20, self.all)?;
+        self.raw_bytes = self.raw_bytes.saturating_add(found.raw_bytes);
+        self.incomplete |= found.failed;
+        self.sections.push(("definitions", render_symbols(&found)));
+        if let Some(first) = found.shown.first() {
+            let mut bodies = Vec::new();
+            for hit in found.shown.iter().take(2) {
+                push_unique(&mut self.files, hit.path.clone());
+                let Ok(file) = self.root.resolve_read(&hit.path) else { continue };
+                if let Ok(text) = self.read(&file, &hit.path) {
+                    bodies.push(numbered_body(&hit.path, &text, hit.start, hit.end, &hit.signature));
+                }
+            }
+            let callers = self.callers(&scope, raw, &first.name);
+            self.slices("slices", &bodies, callers);
+        }
+        Ok(("symbol", query.to_string()))
+    }
+
+    /// A folder: what kind of project it is, and its first symbols when the budget has room for them.
+    fn folder(&mut self, raw: &str) -> Result<(&'static str, String), FsError> {
+        let scope = self.root.resolve_read(raw).map_err(|e| e.fb("list"))?;
+        let (summary, read) = orient::orient_summary_text(self.root, &scope, self.all);
+        self.raw_bytes = self.raw_bytes.saturating_add(read);
+        self.sections.push(("orient", summary));
+        if self.budget >= 1536 {
+            if let Ok(found) = collect_symbols(self.root, &scope, raw, None, self.include, 25, self.all) {
+                self.incomplete |= found.failed;
+                for hit in &found.shown {
+                    push_unique(&mut self.files, hit.path.clone());
+                }
+                if !found.shown.is_empty() || found.failed {
+                    self.sections.push(("symbols", render_symbols(&found)));
+                }
+            }
+        }
+        Ok(("repo", self.root.display(&scope)))
+    }
+
+    fn read(&mut self, path: &Path, raw: &str) -> Result<String, FsError> {
+        let (text, len) = read_text_for_context(path, raw)?;
+        self.raw_bytes = self.raw_bytes.saturating_add(len);
+        Ok(text)
+    }
+
+    fn outline(&mut self, lang: &str, text: &str, max_items: usize) {
+        let syms = extract_symbols(lang, text);
+        if !syms.is_empty() {
+            self.sections.push(("outline", format_outline_compact(&syms, max_items)));
+        }
+    }
+
+    /// Who uses `name` under `scope`, if anyone does.
+    fn callers(&mut self, scope: &Path, raw: &str, name: &str) -> Option<String> {
+        let found = collect_refs(self.root, scope, raw, name, self.include, 25, self.all).ok()?;
+        self.raw_bytes = self.raw_bytes.saturating_add(found.raw_bytes);
+        self.incomplete |= found.failed;
+        for hit in &found.shown {
+            push_unique(&mut self.files, hit.path.clone());
+        }
+        (!found.shown.is_empty() || found.failed).then(|| render_refs(&found))
+    }
+
+    /// Adds the bodies, trimmed when callers need the room, and then the callers.
+    fn slices(&mut self, title: &'static str, bodies: &[String], callers: Option<String>) {
+        if !bodies.is_empty() {
+            let mut text = bodies.join("\n\n").trim_end().to_string();
+            if callers.is_some() {
+                let (kept, cut) = reserve_slice_budget(&text, self.budget);
+                text = kept;
+                self.incomplete |= cut;
+            }
+            self.sections.push((title, text));
+        }
+        if let Some(callers) = callers {
+            self.sections.push(("callers", callers));
+        }
+    }
+
+    fn reply(self, mode: &str, target: &str) -> Reply {
+        let badge = orient::repo_badge(&self.root.cwd);
+        let header = format!("[context] {badge} | mode={mode} | target={target} | budget={}B", self.budget);
+        let (text, included, cut) = pack_sections(&header, &self.sections, self.budget);
+        let structured = json!({
+            "op": "context",
+            "mode": mode,
+            "target": target,
+            "budget": self.budget,
+            "bytes": text.len(),
+            "raw_bytes": self.raw_bytes,
+            "estimated_tokens": text.len().div_ceil(4),
+            "sections": included,
+            "files": self.files.len(),
+            "file_paths": self.files,
+            "truncated": cut || self.incomplete,
+            "text": text,
+        });
+        Reply { text, structured, ..Reply::default() }
+    }
 }
 
 pub(super) fn split_file_symbol(root: &Root, raw: &str) -> Option<(PathBuf, String)> {
@@ -161,182 +339,9 @@ pub(super) fn push_unique(list: &mut Vec<String>, item: String) {
     }
 }
 
-pub(super) fn collect_context(
-    root: &Root,
-    raw_path: Option<&str>,
-    query: Option<&str>,
-    include: Option<&str>,
-    budget: usize,
-    all: bool,
-) -> Result<ContextResult, FsError> {
-    let badge = orient::repo_badge(&root.cwd);
-    let mut sections: Vec<(&str, String)> = Vec::new();
-    let mut files: Vec<String> = Vec::new();
-    let mut raw_bytes = 0usize;
-
-    // Resolve file vs file:symbol vs symbol vs repo mode cleanly.
-    let explicit_file = match raw_path {
-        Some(p) if p != "." => {
-            let r = root.resolve_read(p).map_err(|e| e.fb("read"))?;
-            let md = fs::metadata(&r).map_err(|e| FsError::io(format!("cannot read \"{p}\""), e).fb("read"))?;
-            if md.is_file() { Some((r, p.to_string())) } else { None }
-        }
-        _ => None,
-    };
-
-    let mut slice_trimmed = false;
-    let (mode, target_label): (&'static str, String) = if let Some((file_path, raw_p)) = explicit_file {
-        if let Some(sym_q) = query {
-            pack_file_symbol(root, &file_path, &raw_p, sym_q, include, budget, all, &mut sections, &mut files, &mut raw_bytes, &mut slice_trimmed)?
-        } else {
-            pack_file(root, &file_path, &raw_p, &mut sections, &mut files, &mut raw_bytes)?
-        }
-    } else if let Some(q) = query {
-        if raw_path.is_none() {
-            if let Some((file_path, sym_name)) = split_file_symbol(root, q) {
-                pack_file_symbol(root, &file_path, q, &sym_name, include, budget, all, &mut sections, &mut files, &mut raw_bytes, &mut slice_trimmed)?
-            } else if let Some(file_path) = root.resolve_read(q).ok().filter(|p| p.is_file()) {
-                pack_file(root, &file_path, q, &mut sections, &mut files, &mut raw_bytes)?
-            } else {
-                pack_symbol_query(root, raw_path.unwrap_or("."), q, include, budget, all, &mut sections, &mut files, &mut raw_bytes, &mut slice_trimmed)?
-            }
-        } else {
-            pack_symbol_query(root, raw_path.unwrap_or("."), q, include, budget, all, &mut sections, &mut files, &mut raw_bytes, &mut slice_trimmed)?
-        }
-    } else {
-        let scope_raw = raw_path.unwrap_or(".");
-        let scope_dir = root.resolve_read(scope_raw).map_err(|e| e.fb("list"))?;
-        let (orient_txt, orient_raw) = orient::orient_summary_text(root, &scope_dir, all);
-        raw_bytes = raw_bytes.saturating_add(orient_raw);
-        sections.push(("orient", orient_txt));
-        if budget >= 1536 {
-            if let Ok(sym_res) = collect_symbols(root, &scope_dir, scope_raw, None, include, 25, all) {
-                if !sym_res.shown.is_empty() {
-                    for h in &sym_res.shown {
-                        push_unique(&mut files, h.path.clone());
-                    }
-                    sections.push(("symbols", render_symbols(&sym_res)));
-                }
-            }
-        }
-        ("repo", root.display(&scope_dir))
-    };
-
-    let header = format!("[context] {badge} | mode={mode} | target={target_label} | budget={budget}B");
-    let (text, included, packed_trunc) = pack_sections(&header, &sections, budget);
-    Ok(ContextResult {
-        mode,
-        target: target_label,
-        budget,
-        raw_bytes,
-        text,
-        sections: included,
-        files,
-        truncated: packed_trunc || slice_trimmed,
-    })
-}
-
-pub(super) fn pack_file(
-    root: &Root,
-    file_path: &Path,
-    raw_p: &str,
-    sections: &mut Vec<(&'static str, String)>,
-    files: &mut Vec<String>,
-    raw_bytes: &mut usize,
-) -> Result<(&'static str, String), FsError> {
-    let (text, bytes_len) = read_text_for_context(file_path, raw_p)?;
-    *raw_bytes = raw_bytes.saturating_add(bytes_len);
-    let disp = root.display(file_path);
-    push_unique(files, disp.clone());
-    if let Some(lang) = lang_for(file_path) {
-        let syms = extract_symbols(lang, &text);
-        if !syms.is_empty() {
-            sections.push(("outline", format_outline_compact(&syms, 80)));
-        }
-    }
-    let total = count_lines(text.as_bytes());
-    if total > 0 {
-        sections.push(("head", format_numbered_span(&text, 1, total.min(80))));
-    }
-    Ok(("file", disp))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn pack_file_symbol(
-    root: &Root,
-    file_path: &Path,
-    raw_p: &str,
-    sym_name: &str,
-    include: Option<&str>,
-    budget: usize,
-    all: bool,
-    sections: &mut Vec<(&'static str, String)>,
-    files: &mut Vec<String>,
-    raw_bytes: &mut usize,
-    slice_trimmed: &mut bool,
-) -> Result<(&'static str, String), FsError> {
-    let (text, bytes_len) = read_text_for_context(file_path, raw_p)?;
-    *raw_bytes = raw_bytes.saturating_add(bytes_len);
-    let disp = root.display(file_path);
-    push_unique(files, disp.clone());
-    let Some(lang) = lang_for(file_path) else {
-        return Err(FsError::new(
-            "FS_UNSUPPORTED",
-            format!("no outline grammar for \"{disp}\" to resolve symbol \"{sym_name}\""),
-        )
-        .fb("read"));
-    };
-    let (matches, hints) = resolve_symbol_spans(lang, &text, sym_name);
-    if matches.is_empty() {
-        let hint = if hints.is_empty() {
-            String::new()
-        } else {
-            format!(" (available: {})", hints.join(", "))
-        };
-        return Err(FsError::new(
-            "FS_NOT_FOUND",
-            format!("symbol \"{sym_name}\" not found in \"{disp}\"{hint}"),
-        )
-        .fb("read"));
-    }
-    let mut slice_buf = String::new();
-    for (idx, m) in matches.iter().take(2).enumerate() {
-        if idx > 0 {
-            slice_buf.push('\n');
-        }
-        let _ = writeln!(slice_buf, "{disp}:{}-{} ({})", m.start, m.end, m.signature);
-        slice_buf.push_str(&format_numbered_span(&text, m.start, m.end));
-        slice_buf.push('\n');
-    }
-    let lookup_name = matches[0].name.as_str();
-    let callers_text = collect_refs(root, &root.cwd, ".", lookup_name, include, 25, all)
-        .ok()
-        .and_then(|refs_res| {
-            *raw_bytes = raw_bytes.saturating_add(refs_res.raw_bytes);
-            if refs_res.shown.is_empty() {
-                None
-            } else {
-                for h in &refs_res.shown {
-                    push_unique(files, h.path.clone());
-                }
-                Some(render_refs(&refs_res))
-            }
-        });
-    let mut slice_text = slice_buf.trim_end().to_string();
-    if callers_text.is_some() {
-        let (trimmed, did_trim) = reserve_slice_budget(&slice_text, budget);
-        slice_text = trimmed;
-        *slice_trimmed |= did_trim;
-    }
-    sections.push(("slice", slice_text));
-    if let Some(ct) = callers_text {
-        sections.push(("callers", ct));
-    }
-    let syms = extract_symbols(lang, &text);
-    if !syms.is_empty() {
-        sections.push(("outline", format_outline_compact(&syms, 40)));
-    }
-    Ok(("file_symbol", format!("{disp}:{lookup_name}")))
+/// A symbol's `path:start-end (signature)` line and its numbered lines.
+fn numbered_body(path: &str, text: &str, start: usize, end: usize, signature: &str) -> String {
+    format!("{path}:{start}-{end} ({signature})\n{}", format_numbered_span(text, start, end))
 }
 
 pub(super) fn reserve_slice_budget(slice_text: &str, total_budget: usize) -> (String, bool) {
@@ -352,87 +357,4 @@ pub(super) fn reserve_slice_budget(slice_text: &str, total_budget: usize) -> (St
         _ => cut,
     };
     (format!("{}{note}", clean.trim_end()), true)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn pack_symbol_query(
-    root: &Root,
-    scope_raw: &str,
-    query: &str,
-    include: Option<&str>,
-    budget: usize,
-    all: bool,
-    sections: &mut Vec<(&'static str, String)>,
-    files: &mut Vec<String>,
-    raw_bytes: &mut usize,
-    slice_trimmed: &mut bool,
-) -> Result<(&'static str, String), FsError> {
-    let scope_dir = root.resolve_read(scope_raw).map_err(|e| e.fb("grep"))?;
-    let sym_res = collect_symbols(root, &scope_dir, scope_raw, Some(query), include, 20, all)?;
-    *raw_bytes = raw_bytes.saturating_add(sym_res.raw_bytes);
-    sections.push(("definitions", render_symbols(&sym_res)));
-
-    if !sym_res.shown.is_empty() {
-        let mut slice_buf = String::new();
-        for (idx, hit) in sym_res.shown.iter().take(2).enumerate() {
-            push_unique(files, hit.path.clone());
-            if let Ok(resolved) = root.resolve_read(&hit.path) {
-                if let Ok((text, b_len)) = read_text_for_context(&resolved, &hit.path) {
-                    *raw_bytes = raw_bytes.saturating_add(b_len);
-                    if idx > 0 {
-                        slice_buf.push('\n');
-                    }
-                    let _ = writeln!(slice_buf, "{}:{}-{} ({})", hit.path, hit.start, hit.end, hit.signature);
-                    slice_buf.push_str(&format_numbered_span(&text, hit.start, hit.end));
-                    slice_buf.push('\n');
-                }
-            }
-        }
-
-        let top_name = sym_res.shown[0].name.as_str();
-        let callers_text = collect_refs(root, &scope_dir, scope_raw, top_name, include, 25, all)
-            .ok()
-            .and_then(|refs_res| {
-                *raw_bytes = raw_bytes.saturating_add(refs_res.raw_bytes);
-                if refs_res.shown.is_empty() {
-                    None
-                } else {
-                    for h in &refs_res.shown {
-                        push_unique(files, h.path.clone());
-                    }
-                    Some(render_refs(&refs_res))
-                }
-            });
-
-        if !slice_buf.is_empty() {
-            let mut slice_text = slice_buf.trim_end().to_string();
-            if callers_text.is_some() {
-                let (trimmed, did_trim) = reserve_slice_budget(&slice_text, budget);
-                slice_text = trimmed;
-                *slice_trimmed |= did_trim;
-            }
-            sections.push(("slices", slice_text));
-        }
-        if let Some(ct) = callers_text {
-            sections.push(("callers", ct));
-        }
-    }
-    Ok(("symbol", query.to_string()))
-}
-
-pub(super) fn context_json(r: &ContextResult) -> Value {
-    json!({
-        "op": "context",
-        "mode": r.mode,
-        "target": r.target,
-        "budget": r.budget,
-        "bytes": r.text.len(),
-        "raw_bytes": r.raw_bytes,
-        "estimated_tokens": r.text.len().div_ceil(4),
-        "sections": r.sections,
-        "files": r.files.len(),
-        "file_paths": r.files,
-        "truncated": r.truncated,
-        "text": r.text,
-    })
 }

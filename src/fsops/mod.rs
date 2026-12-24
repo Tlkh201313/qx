@@ -767,9 +767,10 @@ impl PathList {
     }
 }
 
-/// Runs a `glob`/`grep` and notes it in the repo history (never replayed: the tree may differ next time).
+/// A `glob` or `grep`, which also collects the paths it shows.
 type Search = fn(&Root, &Value, &mut PathList) -> Result<Reply, FsError>;
 
+/// Runs a `glob`/`grep` and notes it in the repo history (never replayed: the tree may differ next time).
 fn searched(root: &Root, args: &Value, op: &str, run: Search) -> Result<Reply, FsError> {
     let started = Instant::now();
     let mut shown = PathList::default();
@@ -1230,6 +1231,13 @@ mod tests {
         let r = call(&json!({"cwd": dir, "ops":[{"op":"read","ops":[]}]}));
         assert!(r.is_error, "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stray_block_comment_end_is_a_line_comment_in_powershell() {
+        let syms = extract_symbols("powershell", "function Get-One {\n    #> { stray\n}\nfunction Get-Two {\n}\n");
+        let spans: Vec<_> = syms.iter().map(|s| (s.name.as_str(), s.start, s.end)).collect();
+        assert_eq!(spans, [("Get-One", 1, 3), ("Get-Two", 4, 5)]);
     }
 
     #[test]
@@ -1787,6 +1795,40 @@ fn test_compute() {
         assert!(evil.is_error && evil.structured["code"] == "FS_BAD_ARG", "{}", evil.text);
         assert!(!dir.join("evil.txt").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_scan_that_loses_a_worker_is_marked_incomplete() {
+        if fs_threads() < 2 {
+            return;
+        }
+        let dir = tmp("lost-worker");
+        fs::write(dir.join("a.rs"), "fn shared() {}\nfn user() {\n    shared();\n}\n").unwrap();
+        for i in 0..40 {
+            fs::write(dir.join(format!("other{i}.rs")), "const X: u8 = 1;\n").unwrap();
+        }
+        let asks = [
+            ("symbols", json!({ "pattern": "shared" })),
+            ("refs", json!({ "pattern": "shared" })),
+            ("impact", json!({ "pattern": "shared" })),
+            ("context", json!({ "pattern": "shared" })),
+            ("context", json!({ "pattern": "nobody" })),
+            ("context", json!({ "path": "a.rs", "pattern": "shared" })),
+            ("context", json!({ "limit": 8192 })),
+        ];
+        let note = WORKER_FAILED.trim_end();
+        for lost in [false, true] {
+            if lost {
+                fs::write(dir.join(LOSE_WORKER), "").unwrap();
+            }
+            for (op, args) in &asks {
+                let r = invoke(&dir, op, args.clone());
+                assert!(!r.is_error, "{op} {args}: {}", r.text);
+                assert_eq!(r.structured["truncated"], lost, "{op} {args}: {}", r.text);
+                assert_eq!(r.text.contains(note), lost, "{op} {args}: {}", r.text);
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

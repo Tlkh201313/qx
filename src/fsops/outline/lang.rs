@@ -122,7 +122,7 @@ pub(crate) fn code_segments(lang: &str, line: &str, in_block_comment: &mut bool,
         }
         let c = b[i];
         // Line comments stop the rest of the line.
-        if (py && c == b'#') || (ps && c == b'#' && !(i + 1 < n && b[i + 1] == b'>')) {
+        if (py || ps) && c == b'#' {
             break;
         }
         if !ps && !py && c == b'/' && i + 1 < n && b[i + 1] == b'/' {
