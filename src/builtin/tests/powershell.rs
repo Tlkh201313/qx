@@ -681,3 +681,20 @@ fn set_and_add_content_match_powershell_semantics_in_process() {
     clear_readonly(&ro);
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn add_content_leaves_a_utf16_file_to_powershell() {
+    let d = scratch("ps-add-utf16");
+    let f = d.join("u16.txt");
+    // What PowerShell 5.1 `>` writes: ASCII bytes appended to it read as nonsense.
+    let bytes = [0xFF, 0xFE, b'h', 0, b'i', 0];
+    fs::write(&f, bytes).unwrap();
+    assert!(run("add-content", &["u16.txt", "more"], &d).is_none());
+    assert_eq!(fs::read(&f).unwrap(), bytes);
+    set_readonly(&f);
+    assert!(run("ac", &["-Force", "u16.txt", "more"], &d).is_none());
+    assert!(fs::metadata(&f).unwrap().permissions().readonly(), "a declined call changes nothing");
+    assert_eq!(fs::read(&f).unwrap(), bytes);
+    clear_readonly(&f);
+    let _ = fs::remove_dir_all(&d);
+}
