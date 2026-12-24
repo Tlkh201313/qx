@@ -1,6 +1,6 @@
 //! Reading files: `cat`, `head` and `wc`, and the caps on how much is read.
 
-use super::{done, fail, ok, path_of, wildcard};
+use super::{done, fail, ok, path_of, stopped, wildcard};
 use crate::exec::Outcome;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -330,20 +330,23 @@ pub(super) fn read_head_tail(path: &Path, count: usize, tail: bool) -> std::io::
     Ok(Some(ring.into_iter().collect()))
 }
 
-pub(super) fn cmd_wc(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
-    let mut lines_f = false;
-    let mut words_f = false;
-    let mut bytes_f = false;
+/// `wc`'s flags as [lines, words, bytes], all three when none is given, and its operands. A bare `-`
+/// is stdin, which only the real tool reads.
+pub(super) fn parse_wc(args: &[String]) -> Option<([bool; 3], Vec<&str>)> {
+    let mut want = [false; 3];
     let mut files: Vec<&str> = Vec::new();
     for a in args {
-        if a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'l' => lines_f = true,
-                    'w' => words_f = true,
-                    'c' => bytes_f = true,
+        if let Some(flags) = a.strip_prefix('-') {
+            if flags.is_empty() {
+                return None;
+            }
+            for ch in flags.chars() {
+                want[match ch {
+                    'l' => 0,
+                    'w' => 1,
+                    'c' => 2,
                     _ => return None,
-                }
+                }] = true;
             }
         } else if wildcard(a) {
             return None;
@@ -351,36 +354,58 @@ pub(super) fn cmd_wc(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
             files.push(a);
         }
     }
-    if files.len() != 1 {
-        return None;
+    if want == [false; 3] {
+        want = [true; 3];
     }
-    let path = path_of(cwd, files[0]);
-    let (lines, words, bytes, ascii) = match count_file(&path) {
-        Ok(v) => v,
-        Err(e) => return Some(fail(format!("wc: {}: {e}", path.display()))),
-    };
-    let any = lines_f || words_f || bytes_f;
-    // GNU counts words by locale whitespace (U+00A0 and friends in UTF-8); only ASCII is exact here.
-    if !ascii && (words_f || !any) {
-        return None;
-    }
-    let mut parts: Vec<String> = Vec::new();
-    if lines_f || !any {
-        parts.push(lines.to_string());
-    }
-    if words_f || !any {
-        parts.push(words.to_string());
-    }
-    if bytes_f || !any {
-        parts.push(bytes.to_string());
-    }
-    parts.push(files[0].to_string());
-    Some(ok(format!("{}\n", parts.join(" "))))
+    Some((want, files))
 }
 
-/// Stream the file so `wc` on a multi-gigabyte log stays bounded.
-fn count_file(path: &Path) -> std::io::Result<(usize, usize, usize, bool)> {
-    let mut f = File::open(path)?;
+/// One `wc` row: the counts asked for, right-aligned to `width`, then the name if there is one.
+pub(super) fn wc_row(counts: [usize; 3], want: [bool; 3], width: usize, name: &str) -> String {
+    let mut cols: Vec<String> = counts.iter().zip(want).filter(|(_, w)| *w).map(|(n, _)| format!("{n:>width$}")).collect();
+    if !name.is_empty() {
+        cols.push(name.to_string());
+    }
+    cols.join(" ") + "\n"
+}
+
+pub(super) fn cmd_wc(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
+    let (want, files) = parse_wc(args)?;
+    if files.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(files.len() + 1);
+    let mut total = [0usize; 3];
+    for &name in &files {
+        let path = path_of(cwd, name);
+        // GNU prints an error and a `0` row for a folder: the real one does that.
+        if path.is_dir() {
+            return None;
+        }
+        match File::open(&path).and_then(count) {
+            Ok((_, false)) if want[1] => return None,
+            Ok((c, _)) => {
+                total = [total[0] + c[0], total[1] + c[1], total[2] + c[2]];
+                rows.push((c, name));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Some(stopped()),
+            // With several files the real one words its error among the rows of the others.
+            Err(_) if files.len() > 1 => return None,
+            Err(e) => return Some(fail(format!("wc: {}: {e}", path.display()))),
+        }
+    }
+    // GNU's width: none for one count of one file, else the digits of all the files' bytes.
+    let single = files.len() == 1 && want.iter().filter(|w| **w).count() == 1;
+    let width = if single { 1 } else { total[2].to_string().len() };
+    if files.len() > 1 {
+        rows.push((total, "total"));
+    }
+    Some(ok(rows.into_iter().map(|(c, name)| wc_row(c, want, width, name)).collect()))
+}
+
+/// [lines, words, bytes] of a stream and whether it is all ASCII. Streamed so `wc` on a
+/// multi-gigabyte log stays bounded.
+pub(super) fn count(mut f: impl Read) -> std::io::Result<([usize; 3], bool)> {
     let mut buf = [0u8; 64 * 1024];
     let (mut lines, mut words, mut bytes) = (0usize, 0usize, 0usize);
     let mut in_word = false;
@@ -408,5 +433,6 @@ fn count_file(path: &Path) -> std::io::Result<(usize, usize, usize, bool)> {
             }
         }
     }
-    Ok((lines, words, bytes, ascii))
+    // GNU counts words by locale whitespace (U+00A0 and friends in UTF-8); only ASCII is exact here.
+    Ok(([lines, words, bytes], ascii))
 }

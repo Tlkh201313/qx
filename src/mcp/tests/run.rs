@@ -171,18 +171,17 @@ fn qx_npm_run_plain_script_end_to_end() {
 fn a_declined_builtin_reaches_git_coreutils() {
     // Runs a real child, so it must not overlap a server test that sets `SHUTDOWN`.
     let _server = server_lock();
-    // `wc` with two files is what the built-in declines: the model must still get an answer.
+    // `wc -L` is a flag the built-in declines: the model must still get an answer.
     if crate::resolve::git_coreutil("wc").is_none() {
         println!("skip: Git for Windows coreutils are not installed here");
         return;
     }
     let d = std::env::temp_dir().join(format!("qx-mcp-coreutil-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("create_dir_all({}): {e}", d.display()));
-    std::fs::write(d.join("a.txt"), "1\n").unwrap();
-    std::fs::write(d.join("b.txt"), "1\n2\n").unwrap();
+    std::fs::write(d.join("a.txt"), "abc\n").unwrap();
     let cwd = d.to_string_lossy().to_string();
     let r = client::scoped(Client::Dsh, || {
-        call(json!({"program":"wc","args":["-l","a.txt","b.txt"],"cwd":cwd,"mode":"full"}))
+        call(json!({"program":"wc","args":["-L","a.txt"],"cwd":cwd,"mode":"full"}))
     });
     let stderr = r
         .pointer("/result/structuredContent/stderr")
@@ -206,6 +205,5 @@ fn a_declined_builtin_reaches_git_coreutils() {
         Some(&json!(0)),
         "reply: {r}"
     );
-    assert!(text.contains("total"), "{text}");
-    assert!(text.contains('3'), "{text}");
+    assert_eq!(text.trim(), "3 a.txt");
 }
