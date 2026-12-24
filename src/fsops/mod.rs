@@ -8,6 +8,7 @@
 //! tool instead.
 
 use crate::client::{current, Native};
+use crate::compact::floor_boundary;
 use crate::reply::{ImageBlock, Reply};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -57,8 +58,13 @@ pub(crate) const MAX_WALK_FILES: usize = 200_000;
 /// What a reply says when a scan thread panicked and its files are missing from it.
 const WORKER_FAILED: &str = "[qx] a scan worker failed; results may be incomplete.\n";
 
-fn is_utf16(bytes: &[u8]) -> bool {
+pub(crate) fn is_utf16(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+}
+
+/// A NUL in the first 8 KB of what is not UTF-16.
+fn is_binary(bytes: &[u8]) -> bool {
+    !is_utf16(bytes) && bytes.iter().take(8192).any(|&b| b == 0)
 }
 
 /// The most files one scan visits. Tests lower it for their own thread: 200,000 files take minutes to make.
@@ -431,10 +437,7 @@ pub fn call(args: &Value) -> Reply {
     };
     if reply.text.len() > CLIENT_REPLY_BYTES {
         let total = reply.text.len();
-        let mut cut = CLIENT_REPLY_BYTES;
-        while !reply.text.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = floor_boundary(&reply.text, CLIENT_REPLY_BYTES);
         reply.text.truncate(cut);
         reply.text.push_str(&format!("\n[qx] reply cut at {cut} of {total} bytes; narrow the pattern or path, or ask for less per call"));
         if let Value::Object(map) = &mut reply.structured {

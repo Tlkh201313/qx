@@ -504,11 +504,7 @@ fn clip_inline(s: &str, max: usize) -> String {
     if single.len() <= max {
         single
     } else {
-        let mut end = max.saturating_sub(3);
-        while !single.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &single[..end])
+        format!("{}...", &single[..floor_boundary(&single, max.saturating_sub(3))])
     }
 }
 

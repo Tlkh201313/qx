@@ -218,11 +218,7 @@ fn outline_single_file(
     limit: usize,
 ) -> Result<FileOutline, FsError> {
     let (bytes, _version) = read_file(path, "read")?;
-    if bytes
-        .iter()
-        .take(8192)
-        .any(|&b| b == 0 && !(bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])))
-    {
+    if is_binary(&bytes) {
         return Err(FsError::new("FS_BINARY", format!("cannot outline \"{raw}\": binary data")).fb("read"));
     }
     let text = decode_text(&bytes);
@@ -397,11 +393,7 @@ pub fn slice_cli(
     let root = Root::new(&json!({ "cwd": base })).map_err(|e| e.text())?;
     let resolved = root.resolve_read(raw_path).map_err(|e| e.text())?;
     let (bytes, _) = read_file(&resolved, "read").map_err(|e| e.text())?;
-    if bytes
-        .iter()
-        .take(8192)
-        .any(|&b| b == 0 && !(bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])))
-    {
+    if is_binary(&bytes) {
         return Err(format!("cannot slice \"{raw_path}\": binary data"));
     }
     let text = decode_text(&bytes);
@@ -758,7 +750,7 @@ fn read_source(path: &Path) -> Option<(&'static str, Vec<u8>)> {
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    (is_utf16(&bytes) || !bytes.iter().take(8192).any(|&b| b == 0)).then_some((lang, bytes))
+    (!is_binary(&bytes)).then_some((lang, bytes))
 }
 
 /// Runs `scan` on every file, on up to `fs_threads()` threads: bytes read and hits, both in the
@@ -1162,11 +1154,7 @@ fn clip_ref_line(s: &str) -> String {
     if s.len() <= MAX_SIG_CHARS {
         s.to_string()
     } else {
-        let mut end = MAX_SIG_CHARS - 3;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &s[..end])
+        format!("{}...", clip_utf8(s, MAX_SIG_CHARS - 3))
     }
 }
 
@@ -1618,14 +1606,7 @@ struct ContextResult {
 }
 
 fn clip_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..floor_boundary(s, max_bytes)]
 }
 
 /// Deterministically pack priority-ordered sections into at most `budget.max(64)` bytes,
@@ -1714,8 +1695,7 @@ fn split_file_symbol(root: &Root, raw: &str) -> Option<(PathBuf, String)> {
 
 fn read_text_for_context(path: &Path, raw: &str) -> Result<(String, usize), FsError> {
     let (bytes, _) = read_file(path, "read")?;
-    let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
-    if !is_utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
+    if is_binary(&bytes) {
         return Err(FsError::new(
             "FS_BINARY",
             format!("cannot pack context for \"{raw}\": binary data"),
@@ -2674,15 +2654,7 @@ fn collect_signature(lines: &[&str], start_idx: usize, lang: &str) -> String {
         .replace(" )", ")")
         .replace(", )", ")")
         .replace(",)", ")");
-    if cleaned.len() > MAX_SIG_CHARS {
-        let mut end = MAX_SIG_CHARS - 3;
-        while !cleaned.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &cleaned[..end])
-    } else {
-        cleaned
-    }
+    clip_ref_line(&cleaned)
 }
 
 // ------------------------------------------------------------ non-braced langs

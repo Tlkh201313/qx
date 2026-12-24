@@ -501,6 +501,15 @@ fn rescue_groups(middle: &[Cow<'_, str>], follow: usize) -> Vec<std::ops::Range<
     groups
 }
 
+/// The largest character boundary of `s` that is at most `max`: where to cut it to `max` bytes or fewer.
+pub fn floor_boundary(s: &str, max: usize) -> usize {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

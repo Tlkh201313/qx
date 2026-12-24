@@ -81,6 +81,7 @@ pub fn ensure(root: &Path) {
 }
 
 mod imp {
+    use crate::resolve::wide;
     use super::*;
     use std::ffi::c_void;
     use std::sync::Mutex;
@@ -207,11 +208,6 @@ mod imp {
     fn key(p: &Path) -> String {
         let s = p.to_string_lossy().replace('/', "\\");
         s.strip_prefix("\\\\?\\").unwrap_or(&s).trim_end_matches('\\').to_ascii_lowercase()
-    }
-
-    fn wide(p: &Path) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     }
 
     impl Index {

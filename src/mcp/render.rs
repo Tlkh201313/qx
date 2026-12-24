@@ -3,6 +3,7 @@
 use super::cwd::peel_simple_cd;
 use super::jobs::RunCtx;
 use crate::client::Structured;
+use crate::compact::floor_boundary;
 use crate::reply::Reply;
 use crate::{client, compact, digest, exec, redact, runmem};
 use serde_json::{json, Value};
@@ -211,10 +212,7 @@ pub(super) fn cap_text(s: &mut String, max: usize) -> bool {
         return false;
     }
     let head_len = max / 5;
-    let mut h = head_len;
-    while !s.is_char_boundary(h) {
-        h -= 1;
-    }
+    let h = floor_boundary(s, head_len);
     let mut t = s.len() - (max - head_len);
     while !s.is_char_boundary(t) {
         t += 1;

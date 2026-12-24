@@ -1725,7 +1725,7 @@ fn snapshot(c: &Capture) -> (Vec<u8>, bool) {
 /// decoded in that page instead of turning into U+FFFD. Valid UTF-8 lines are never re-read, and a
 /// line with other whole UTF-8 characters in it was only cut inside one (`cut -b`, `head -c`).
 pub(crate) fn decode_output(bytes: Vec<u8>) -> String {
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+    if crate::fsops::is_utf16(&bytes) {
         return decode(&bytes);
     }
     let bytes = match String::from_utf8(bytes) {
@@ -2653,7 +2653,7 @@ pub(crate) fn decode(bytes: &[u8]) -> String {
 /// `decode` for bytes the caller no longer needs: valid UTF-8 (nearly every file) becomes the string
 /// without a second copy.
 pub(crate) fn decode_owned(bytes: Vec<u8>) -> String {
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+    if crate::fsops::is_utf16(&bytes) {
         return decode(&bytes);
     }
     match String::from_utf8(bytes) {

@@ -1458,7 +1458,7 @@ fn read_text_ends(path: &Path) -> std::io::Result<(String, bool)> {
     let got = f.read(&mut bom)?;
     f.seek(SeekFrom::Start(0))?;
     // UTF-16 has to be decoded from its start, so it keeps the plain cap.
-    if len <= READ_CAP || (got == 2 && (bom == [0xFF, 0xFE] || bom == [0xFE, 0xFF])) {
+    if len <= READ_CAP || crate::fsops::is_utf16(&bom[..got]) {
         drop(f);
         let (mut text, cut) = read_text_capped(path)?;
         if cut {
@@ -1522,11 +1522,7 @@ fn cmd_cat(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
                     out.push_str(&text);
                 }
                 if out.len() > READ_CAP as usize {
-                    let mut end = READ_CAP as usize;
-                    while end > 0 && !out.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    out.truncate(end);
+                    out.truncate(crate::compact::floor_boundary(&out, READ_CAP as usize));
                     out.push_str("\n[qx] cat truncated at 32 MiB\n");
                     break;
                 }
@@ -1680,7 +1676,7 @@ fn read_head_tail(path: &Path, count: usize, tail: bool) -> std::io::Result<Opti
     let mut bom = [0u8; 2];
     let got = f.read(&mut bom)?;
     f.seek(SeekFrom::Start(0))?;
-    if got == 2 && (bom == [0xFF, 0xFE] || bom == [0xFE, 0xFF]) {
+    if crate::fsops::is_utf16(&bom[..got]) {
         let (text, cut) = read_text_capped(path)?;
         if cut {
             return Ok(None);

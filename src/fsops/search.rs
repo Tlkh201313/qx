@@ -828,8 +828,7 @@ fn read_unless_binary(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>>
     let mut f = fs::File::open(path)?;
     let mut bytes = Vec::with_capacity(len as usize + 1);
     Read::by_ref(&mut f).take(8192).read_to_end(&mut bytes)?;
-    let utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
-    if !utf16 && bytes.contains(&0) {
+    if is_binary(&bytes) {
         return Ok(None);
     }
     f.read_to_end(&mut bytes)?;

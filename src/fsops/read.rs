@@ -310,11 +310,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     {
         return super::image::view_single_loaded(root, &path, raw, &bytes, version, args);
     }
-    if bytes
-        .iter()
-        .take(8192)
-        .any(|&b| b == 0 && !(bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])))
-    {
+    if is_binary(&bytes) {
         return Err(FsError::new(
             "FS_BINARY",
             format!("cannot read \"{raw}\" as text: binary data"),
@@ -755,7 +751,7 @@ pub(super) fn count_lines(text: &[u8]) -> usize {
 }
 
 pub(super) fn decode_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+    if is_utf16(bytes) {
         return std::borrow::Cow::Owned(crate::exec::decode(bytes));
     }
     let s = String::from_utf8_lossy(bytes);

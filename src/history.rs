@@ -14,6 +14,7 @@
 //! The `key` is the hash of (cwd, command text) only: callers must pass a command line as `cmd` for
 //! runs and a pattern for `fs grep`/`fs glob`, so the two do not share keys in practice.
 
+use crate::compact::floor_boundary;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -382,11 +383,7 @@ fn cut(s: String) -> String {
     if s.len() <= REPLY_CAP {
         return s;
     }
-    let mut end = REPLY_CAP - '…'.len_utf8();
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
+    format!("{}…", &s[..floor_boundary(&s, REPLY_CAP - '…'.len_utf8())])
 }
 
 fn encode(rel: &str, rec: &Rec) -> String {
@@ -570,11 +567,7 @@ fn one_line(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s;
     }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
+    format!("{}…", &s[..floor_boundary(&s, max)])
 }
 
 fn list_in(file: &Path, now: u64, q: &Query) -> String {
