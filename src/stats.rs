@@ -204,7 +204,7 @@ fn line(e: &Entry) -> String {
     format!("{v}\n")
 }
 
-/// Queue one entry. Never waits; with a stalled disk the entry is dropped.
+/// Queue one entry. Never waits.
 pub fn record(e: Entry) {
     if enabled() {
         LEDGER.send(line(&e));

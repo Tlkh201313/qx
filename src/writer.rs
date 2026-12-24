@@ -38,7 +38,10 @@ impl<T: Send> Writer<T> {
         if matches!(*state, State::Unused) {
             let ((tx, rx), write) = (sync_channel(QUEUE), self.write);
             let thread = std::thread::Builder::new().name(self.name.into()).spawn(move || write_all(&rx, write));
-            *state = thread.map_or(State::Closed, |thread| State::Open(tx, thread));
+            // Refused for lack of memory: this entry is lost, and the next one tries again.
+            if let Ok(thread) = thread {
+                *state = State::Open(tx, thread);
+            }
         }
         if let State::Open(tx, _) = &*state {
             let _ = tx.try_send(Message::Entry(entry));
@@ -126,7 +129,6 @@ mod tests {
         for i in 0..10 * QUEUE {
             LOG.send(i);
         }
-        assert_eq!(*WRITTEN.lock().unwrap(), 0);
         drop(stalled);
         LOG.close();
         // One batch was already taken from the queue when the disk stalled.

@@ -88,10 +88,21 @@ impl Default for RunOpts {
 fn main() {
     exec::seal_std_handles();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = dispatch(&args);
-    history::flush();
-    stats::flush();
+    let code = {
+        let _logs = Logs;
+        dispatch(&args)
+    };
     std::process::exit(code);
+}
+
+/// Dropped when the command is done, also by a panic (`println!` into a closed pipe): writes what is still queued.
+struct Logs;
+
+impl Drop for Logs {
+    fn drop(&mut self) {
+        history::flush();
+        stats::flush();
+    }
 }
 
 /// The first words `dispatch` takes as qx's own commands: `qx which git` is not `which git`.

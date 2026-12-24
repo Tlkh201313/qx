@@ -53,10 +53,10 @@ struct Rec {
 }
 
 /// Finished commands, each with the folder it ran in.
-static LOG: Writer<(PathBuf, Rec)> = Writer::new("qx-history", |done| file_away(&dir(), &done, &CAPS));
+static LOG: Writer<(PathBuf, Rec)> = Writer::new("qx-history", |done| file_away(&dir(), &done));
 
 /// One write per repo: each opens the log, and waits a second when another program holds it.
-fn file_away(store: &Path, done: &[(PathBuf, Rec)], caps: &Caps) {
+fn file_away(store: &Path, done: &[(PathBuf, Rec)]) {
     let mut repos: Vec<(PathBuf, String)> = Vec::new();
     for (cwd, rec) in done {
         let Some((root, rel)) = place(cwd) else { continue };
@@ -67,7 +67,7 @@ fn file_away(store: &Path, done: &[(PathBuf, Rec)], caps: &Caps) {
         }
     }
     for (root, lines) in repos {
-        append_lines(store, &root, &lines, caps);
+        append_lines(store, &root, &lines, &CAPS);
     }
 }
 
@@ -99,9 +99,12 @@ pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
         return Before::Run(None);
     }
     let Some((root, rel)) = locate(cwd) else { return Before::Run(None) };
+    if !fresh {
+        // Before the fingerprint: an edit made during the wait must not pass for the tree that was tested.
+        LOG.settle();
+    }
     let fp = fingerprint(&root);
     if !fresh && fp.is_some() {
-        LOG.settle();
         if let Some((code, text)) = replay_in(&dir(), &root, &rel, cmd, now(), fp.as_deref(), &CAPS) {
             return Before::Replay(code, text);
         }
@@ -112,18 +115,17 @@ pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
 /// Note a finished command. `fp` is the fingerprint `before` took before it started. A search (`grep`, `rg`,
 /// `find`, `fd`) counts its hits: the non-empty `stdout` lines not starting with `[qx]`.
 pub fn record_output(cwd: &Path, cmd: &str, code: i32, ms: u64, stdout: &str, reply: &str, fp: Option<String>) {
+    if !enabled() {
+        return;
+    }
     let hits = search_cmd(cmd).then(|| stdout.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("[qx]")).count() as u64);
-    record(cwd, Rec { cmd: cmd.into(), code, ms, reply: reply.into(), hits, fp, ts: now() });
+    LOG.send((cwd.to_path_buf(), Rec { cmd: cmd.into(), code, ms, reply: reply.into(), hits, fp, ts: now() }));
 }
 
 /// Note a finished `fs` `glob` or `grep`: the paths it showed and how many matches it counted.
 pub fn record_search(cwd: &Path, cmd: String, ms: u64, paths: String, hits: u64) {
-    record(cwd, Rec { cmd, code: 0, ms, reply: paths, hits: Some(hits), fp: None, ts: now() });
-}
-
-fn record(cwd: &Path, rec: Rec) {
     if enabled() {
-        LOG.send((cwd.to_path_buf(), rec));
+        LOG.send((cwd.to_path_buf(), Rec { cmd, code: 0, ms, reply: paths, hits: Some(hits), fp: None, ts: now() }));
     }
 }
 
@@ -707,7 +709,7 @@ mod tests {
             std::fs::create_dir_all(repo.join("src")).unwrap();
         }
         let done = [(a.clone(), "one"), (b.clone(), "two"), (a.join("src"), "three"), (a.clone(), "four")];
-        file_away(&store, &done.map(|(cwd, cmd)| (cwd, rec(cmd, "", None, 100))), &CAPS);
+        file_away(&store, &done.map(|(cwd, cmd)| (cwd, rec(cmd, "", None, 100))));
         let kept = |repo: &Path| -> Vec<(String, String)> {
             let log = std::fs::read_to_string(log_file(&store, repo)).unwrap();
             let rows = log.lines().map(|l| serde_json::from_str::<Value>(&l[17..]).unwrap());

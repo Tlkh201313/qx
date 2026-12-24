@@ -898,7 +898,7 @@ would change, and `qx doctor` says whether cargo reads the block.
 - `qx history` keeps each command with its exit code, time and the first 4 KB of its reply, secrets masked, in
   `%LOCALAPPDATA%\qx\history` (one file per repo, 64 MB in all). `QX_HISTORY=off` turns it off, and with it the
   replay of an unchanged test run.
-- Threads of their own write both logs, so a reply of the MCP server never waits for the disk.
+- Each log has a thread of its own that writes it, so the reply to a command does not wait for them.
 
 ## Tests, forks and contributing
 
