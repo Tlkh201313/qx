@@ -278,9 +278,12 @@ pub(super) fn job_call(id: &Option<Value>, job: &str, wait_ms: u64, kill: bool) 
     };
     let until = if kill {
         // Before `cancel`: another poll may be the first to see the end, and makes the one reply for both.
-        if !rec.done() {
+        // Under the lock that ends the job, so a command that has ended is never marked.
+        let state = rec.state();
+        if matches!(*state, JobState::Running) {
             rec.stopped.store(true, Ordering::Relaxed);
         }
+        drop(state);
         rec.cancel.store(true, Ordering::Relaxed);
         std::time::Instant::now() + Duration::from_secs(5)
     } else {

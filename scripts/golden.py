@@ -107,6 +107,8 @@ VARYING = [
     (re.compile(r'(\\?"(?:duration_ms|elapsed_ms|ms|ts|pid|threads)\\?": ?)\d+'), r"\1N"),
     (re.compile(r"(?<![0-9a-f])([0-9a-f]{8}) +\d+[smhd]\b"), r"\1 AGE"),
     (re.compile(r"\b[0-9a-f]{16}\.log\b"), "HASH.log"),
+    # a history row's tree fingerprint
+    (re.compile(r'(\\?"fp\\?": ?\\?")[0-9a-f]{16}'), r"\1FP"),
     (re.compile(r"\b\d{4}-\d\d-\d\dT[\d_]+Z\b"), "STAMP"),
     (re.compile(r" *\b\d+(?:\.\d+)? ?ms\b"), " N ms"),
     (re.compile(r"\b\d+(?:\.\d+)?s\b(?= ago|\)| elapsed|,)"), "Ns"),

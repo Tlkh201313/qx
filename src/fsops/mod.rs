@@ -464,7 +464,7 @@ pub fn call(args: &Value) -> Reply {
     reply
 }
 
-/// Every key the `fs` tool reads (its input schema in `mcp.rs`). Anything else is a typo or a
+/// Every key the `fs` tool reads (its input schema in `mcp/schema.rs`). Anything else is a typo or a
 /// guess, and a silently ignored `ignorecase` returns the wrong answer without a sign of it.
 const KNOWN_KEYS: &[&str] = &[
     "op", "cwd", "path", "file_path", "content", "old_string", "new_string", "replace_all", "ops", "paths", "edits",

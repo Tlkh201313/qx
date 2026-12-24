@@ -82,7 +82,7 @@ pub(crate) struct Plan {
 /// Spawn-slot acquisition callback receiving the remaining hard timeout.
 pub type SlotAcquire<'a> = &'a dyn Fn(Option<Duration>) -> Result<Box<dyn std::any::Any>, String>;
 
-/// Runtime hooks shared by both MCP (`mcp.rs`) and CLI (`main.rs`) callers.
+/// Runtime hooks shared by both MCP (`mcp/run.rs`) and CLI (`main.rs`) callers.
 pub struct RunContext<'a> {
     pub shell: &'a str,
     pub base_envs: &'a [(String, String)],
