@@ -264,7 +264,11 @@ fn cmd_basename(args: &[String]) -> Option<Outcome> {
     if a.starts_with('-') {
         return None;
     }
-    Some(ok(format!("{}\n", Path::new(a).file_name().unwrap_or_default().to_string_lossy())))
+    // For `.`, `..`, `/` and an empty name `file_name` gives nothing, or the part before: GNU does not.
+    if matches!(a.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next(), Some(".")) {
+        return None;
+    }
+    Some(ok(format!("{}\n", Path::new(a).file_name()?.to_string_lossy())))
 }
 
 fn cmd_dirname(args: &[String]) -> Option<Outcome> {
@@ -274,6 +278,10 @@ fn cmd_dirname(args: &[String]) -> Option<Outcome> {
     let mut out = String::new();
     for a in args {
         let p = Path::new(a);
+        // GNU's `dirname /` is `/`, where there is no parent to print.
+        if p.parent().is_none() && a.contains(['/', '\\']) {
+            return None;
+        }
         let parent = p.parent().filter(|x| !x.as_os_str().is_empty());
         out.push_str(&format!(
             "{}\n",
@@ -368,7 +376,8 @@ fn cmd_seq(args: &[String]) -> Option<Outcome> {
     if args.iter().any(|a| a.contains(['e', 'E'])) {
         return None;
     }
-    let places = args.iter().map(|a| a.split_once('.').map_or(0, |(_, f)| f.len())).max().unwrap_or(0);
+    // GNU takes the precision from the first number and the step, never from the last.
+    let places = args[..args.len() - 1].iter().map(|a| a.split_once('.').map_or(0, |(_, f)| f.len())).max().unwrap_or(0);
     let mut out = String::new();
     for i in 0..count as u64 {
         let _ = writeln!(out, "{:.*}", places, first + step * i as f64);
