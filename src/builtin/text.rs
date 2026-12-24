@@ -108,11 +108,16 @@ pub(super) fn cmd_cat(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
                 }
             }
             Err(e) => {
-                err.push_str(&format!("cat: {}: {e}\n", path.display()));
+                err.push_str(&format!("cat: {}: {}\n", path.display(), why(&path, &e)));
             }
         }
     }
     Some(done(out, err))
+}
+
+/// Windows calls opening a folder "Access is denied", which reads as a permissions problem.
+fn why(path: &Path, e: &std::io::Error) -> String {
+    if path.is_dir() { "Is a directory".to_string() } else { e.to_string() }
 }
 
 /// `usize::parse` accepts `+2`, which `tail -n +2` means as "from line 2".
@@ -206,7 +211,7 @@ pub(super) fn cmd_head(args: &[String], cwd: Option<&Path>, tail: bool) -> Optio
             Ok(Some(t)) => Some(ok(t)),
             // Raw bytes cannot survive the reply format: a binary window runs for real.
             Ok(None) => None,
-            Err(e) => Some(fail(format!("{tool}: {}: {e}", path.display()))),
+            Err(e) => Some(fail(format!("{tool}: {}: {}", path.display(), why(&path, &e)))),
         };
     }
     let Window::Lines(count) = window else { return None };
@@ -214,7 +219,7 @@ pub(super) fn cmd_head(args: &[String], cwd: Option<&Path>, tail: bool) -> Optio
         Ok(Some(t)) => Some(ok(t)),
         // Too big for the 32 MiB window: the real tool prints all of it.
         Ok(None) => None,
-        Err(e) => Some(fail(format!("{tool}: {}: {e}", path.display()))),
+        Err(e) => Some(fail(format!("{tool}: {}: {}", path.display(), why(&path, &e)))),
     }
 }
 
