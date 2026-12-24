@@ -999,11 +999,7 @@ impl Stage {
 
 /// The command that starts a stage's program.
 fn stage_command(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(String, String)], dialect: Dialect) -> Result<Command, String> {
-    let bash = dialect == Dialect::Bash;
-    let mut cmd = exec::build_command_in(program, args, cwd, envs, bash)?;
-    if bash {
-        exec::add_git_tools(&mut cmd);
-    }
+    let mut cmd = exec::build_command_in(program, args, cwd, envs, dialect == Dialect::Bash)?;
     exec::apply_envs(&mut cmd, envs);
     if let Some(d) = cwd {
         cmd.current_dir(d);
@@ -1526,6 +1522,7 @@ fn run_stage0(
         return done(stopped_outcome(none.into()), false);
     }
 
+    let remaining = exec::time_left().or(remaining);
     let cmd = match stage_command(program, args, cwd, envs, dialect) {
         Ok(c) => c,
         Err(_) if allow_fallback => return Stage0Result::FallbackToShell,

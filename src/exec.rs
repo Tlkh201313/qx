@@ -418,18 +418,6 @@ fn prepend_paths(cmd: &mut Command, front: &[std::path::PathBuf]) {
     }
 }
 
-/// Give the child of a line Bash would have run the PATH Bash gives it: Git's tools first, so a script
-/// that starts `grep` or `find` still gets those. A PATH already chosen for the child stays.
-pub fn add_git_tools(cmd: &mut Command) {
-    if cmd.get_envs().any(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
-        return;
-    }
-    let root = resolve::git_bash().and_then(|b| b.ancestors().find(|d| d.join(r"usr\bin").is_dir()).map(Path::to_path_buf));
-    if let Some(git) = root {
-        prepend_paths(cmd, &[git.join("mingw64").join("bin"), git.join("usr").join("bin")]);
-    }
-}
-
 /// PowerShell has no `head`, `tail`, `grep` or `sed`: `cargo build 2>&1 | tail -3; $x = …` finds Git's.
 /// Last on PATH, so its aliases and every program found before keep their meaning.
 fn add_git_tools_last(cmd: &mut Command) {
@@ -1201,6 +1189,9 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
     let v = Scan::of(s);
     let code = v.code.as_str();
     let chained = code.contains("&&") || code.contains("||");
+    if posix_compound(code) && !here_string(s) && !ps_assignment(code) && !segments(code).into_iter().any(|seg| verb_noun(first_word(seg))) {
+        return "bash";
+    }
     if powershell_syntax(&v) {
         return "powershell";
     }
@@ -1241,6 +1232,35 @@ pub(crate) fn pick_shell(s: &str) -> &'static str {
     } else {
         "cmd"
     }
+}
+
+/// `for f in *.c; do …; done`, `if …; then …; fi`, `case … esac`. PowerShell and cmd have their own `for` and
+/// `if`, but neither has the closing word.
+fn posix_compound(code: &str) -> bool {
+    let starts: Vec<&str> = segments(code).into_iter().map(first_word).collect();
+    [("do", "done"), ("then", "fi"), ("case", "esac")].iter().any(|(open, close)| starts.contains(open) && starts.contains(close))
+}
+
+/// `@'` or `@"` that starts a word and ends a line opens a PowerShell here-string. An apostrophe in its text can end the quote
+/// early for `Scan`, which then takes a script that is only being saved for the line's own code.
+fn here_string(s: &str) -> bool {
+    ["@'", "@\""].iter().any(|open| {
+        s.match_indices(open).any(|(i, _)| {
+            let starts_word = s[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || "(=,;|&{[+:".contains(c));
+            starts_word && s[i + 2..].trim_start_matches([' ', '\t', '\r']).starts_with('\n')
+        })
+    })
+}
+
+/// A line that starts `$name =`: PowerShell assigns there, Bash would run the value of `$name`.
+fn ps_assignment(code: &str) -> bool {
+    code.lines().any(|line| {
+        line.trim_start().strip_prefix('$').is_some_and(|rest| {
+            let value = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':');
+            let after = value.trim_start();
+            value.len() < rest.len() && after.starts_with('=') && !after.starts_with("==")
+        })
+    })
 }
 
 /// `%NAME%`: a variable to cmd.exe. `'%d of %d' % x` and `%H:%M` are not.
@@ -1296,7 +1316,7 @@ fn bash_invocation(s: &str) -> bool {
             }
             match w.as_str() {
                 "bash" | "bash.exe" => *matched = true,
-                "sh" | "sh.exe" if resolve::find_on_path(&w).is_none() => *matched = true,
+                "sh" | "sh.exe" if resolve::missing_from_path(&w) => *matched = true,
                 _ => {}
             }
             true
@@ -1327,7 +1347,7 @@ fn bash_invocation(s: &str) -> bool {
 fn missing_posix_tool(code: &str) -> bool {
     segments(code).into_iter().any(|seg| {
         let w = first_word(seg);
-        BASH_ONLY.contains(&w) && resolve::find_on_path(w).is_none() && resolve::git_coreutil(w).is_some()
+        BASH_ONLY.contains(&w) && resolve::missing_from_path(w) && resolve::git_coreutil(w).is_some()
     }) && resolve::git_bash().is_some()
 }
 /// `ls logs\*.tmp` or `rm -f C:\x\*.tmp` on cmd: Git's tool globs the word itself and reads
@@ -2005,6 +2025,11 @@ thread_local! {
 
 pub fn set_deadline(at: Option<Instant>) {
     DEADLINE.with(|d| d.set(at));
+}
+
+/// What is left of the deadline, for the real tool when a built-in used some of the time and then declined.
+pub fn time_left() -> Option<Duration> {
+    DEADLINE.with(|d| d.get().map(|t| t.saturating_duration_since(Instant::now())))
 }
 
 /// The call running on this thread was cancelled or has run out of time: in-process work
@@ -3371,7 +3396,24 @@ mod tests {
         for line in ["python a.py x \\\n  y", "cmd //c \"echo hi\""] {
             assert_eq!(pick_shell(line), "bash", "{line}");
         }
+        for line in [
+            "for i in 1 2; do echo $i; done",
+            "for f in *.py; do echo \"$f\"; done | sort",
+            "for i in 1 2\ndo\n  echo \"n $i\"\ndone",
+            "if [ -f a.txt ]; then echo yes; else echo no; fi",
+            "if test -d x; then $PY a.py; fi",
+            "case abc in a*) echo hit;; esac",
+            "until true; do echo x; done; echo end",
+            "while read -r l; do echo \"$l\"; done < a.txt",
+        ] {
+            assert_eq!(pick_shell(line), "bash", "{line}");
+        }
         for (line, shell) in [
+            ("for %i in (1 2) do @echo %i", "cmd"),
+            ("if exist a.txt echo there", "cmd"),
+            ("do { 'x' } while ($false)", "powershell"),
+            ("foreach ($i in 1..2) { $i }; echo done", "powershell"),
+            ("if ($true) { 'yes' } else { 'no' }", "powershell"),
             // Windows' own `find` and `sort`, and PowerShell's.
             ("tasklist | find /i \"explorer\"", "cmd"),
             ("sort /r a.txt", "cmd"),
@@ -3418,6 +3460,30 @@ mod tests {
             }
         }
         assert_eq!(pick_shell("sort < t.txt"), "cmd");
+    }
+
+    #[test]
+    fn a_script_in_a_here_string_is_saved_not_run() {
+        for line in [
+            "@'\n#!/bin/bash\n# don't stop\nfor i in 1 2; do\n  echo ran $i\ndone\n'@ | Set-Content run.sh",
+            "$s = @'\n# don't stop\nfor i in 1 2; do echo $i; done\n'@\n$s > run.sh",
+            "@'\nit's\nif true; then\n  echo x\nfi\n'@ | Out-File run.sh",
+            "@\"\nsay \"hi\nfor i in 1 2; do echo x; done\n\"@ | Set-Content run.sh",
+            "# it's\nSet-Content run.sh 'for i in 1 2; do echo x; done'",
+            "sc run.sh -Value:@'\n# don't stop\nfor i in 1 2; do\n  echo ran $i\ndone\n'@",
+            "# don't\n$s = 'for i in 1 2; do echo $i\ndone'",
+        ] {
+            assert_eq!(pick_shell(line), "powershell", "{line}");
+        }
+        if resolve::git_bash().is_some() {
+            for line in [
+                "for a in \"$@\"\ndo\n  ssh root@\"$a\" ls\ndone",
+                "for a in x y; do\n  echo \"root@\"\ndone",
+                "for a in x y; do\n  [[ $a = b && $c = d ]] && echo y\ndone",
+            ] {
+                assert_eq!(pick_shell(line), "bash", "{line}");
+            }
+        }
     }
 
     #[test]

@@ -1498,9 +1498,6 @@ fn macro_ref_with_args(cmd: &str) -> Option<(&str, &str)> {
 /// Peels a single leading `cd [/d] <existing-dir> &&|; <rest>` solely for memory/history keying,
 /// respecting the resolved shell's exact `cd` semantics. Guard and execution always see the original line.
 fn peel_simple_cd<'a>(cmd: &'a str, base_cwd: Option<&Path>, shell: &str) -> Option<(PathBuf, &'a str)> {
-    let eff = if shell == "auto" { exec::pick_shell(cmd) } else { shell };
-    let is_cmd = eff.eq_ignore_ascii_case("cmd");
-    let is_bash = eff.eq_ignore_ascii_case("bash");
     let mut s = cmd.trim_start();
     if !s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("cd")) {
         return None;
@@ -1510,6 +1507,9 @@ fn peel_simple_cd<'a>(cmd: &'a str, base_cwd: Option<&Path>, shell: &str) -> Opt
         return None;
     }
     s = s.trim_start();
+    let eff = if shell == "auto" { exec::pick_shell(cmd) } else { shell };
+    let is_cmd = eff.eq_ignore_ascii_case("cmd");
+    let is_bash = eff.eq_ignore_ascii_case("bash");
     let mut has_slash_d = false;
     if is_cmd
         && s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("/d"))
@@ -3234,6 +3234,7 @@ fn run_direct(
         let none = builtin::BuiltinOut { code: 124, stdout: String::new(), stderr: String::new(), elapsed: Duration::ZERO };
         return Ok((stopped(none.into()), "builtin"));
     }
+    let hard = exec::time_left().unwrap_or(hard);
     let mut cmd = exec::build_command_env(program, args, cwd, envs)?;
     exec::apply_envs(&mut cmd, envs);
     if let Some(d) = cwd {

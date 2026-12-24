@@ -49,8 +49,16 @@ struct RunOpts {
     /// --max-lines, --head or --tail was given.
     limited: bool,
     timeout: Option<Duration>,
+    started: Instant,
     cwd: Option<PathBuf>,
     shell: String,
+}
+
+impl RunOpts {
+    /// One limit for the whole call: what a built-in or an earlier step used is gone for the next.
+    fn time_left(&self) -> Option<Duration> {
+        self.timeout.map(|t| t.saturating_sub(self.started.elapsed()))
+    }
 }
 
 impl Default for RunOpts {
@@ -64,6 +72,7 @@ impl Default for RunOpts {
             tail: 60,
             limited: false,
             timeout: None,
+            started: Instant::now(),
             cwd: None,
             shell: "auto".to_string(),
         }
@@ -491,7 +500,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
                 shell: &o.shell,
                 base_envs: &base_envs,
                 base_cwd: o.cwd.as_deref(),
-                hard: o.timeout,
+                hard: o.time_left(),
                 acquire_slot: None,
             };
             if let Some(res) = shell_plan::try_run(&sh, &plan_ctx) {
@@ -573,11 +582,16 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
 
 /// A built-in runs in this process, so `--timeout` is its deadline too (a child is killed by it).
 fn run_builtin(program: &str, args: &[String], envs: &[(String, String)], o: &RunOpts) -> Option<exec::Outcome> {
-    exec::set_deadline(o.timeout.map(|t| Instant::now() + t));
+    exec::set_deadline(o.time_left().map(|t| Instant::now() + t));
     let b = builtin::try_exec(program, args, o.cwd.as_deref(), envs);
     let stopped = exec::should_stop();
     exec::set_deadline(None);
-    let mut out: exec::Outcome = b?.into();
+    let mut out: exec::Outcome = match b {
+        Some(b) => b.into(),
+        // It gave up because the time ran out: the real tool would start over with a fresh limit.
+        None if stopped => builtin::BuiltinOut { code: 124, stdout: String::new(), stderr: String::new(), elapsed: o.timeout.unwrap_or_default() }.into(),
+        None => return None,
+    };
     // A built-in that finished its work right at the deadline did the work: it is reported done.
     if stopped && out.code != 0 {
         out.timed_out = true;
@@ -605,7 +619,7 @@ fn execute(cmds: Vec<Command>, o: &RunOpts, label: &str) -> i32 {
         let start = Instant::now();
         let mut code = 0;
         for mut cmd in cmds {
-            code = match exec::run_stream(&mut cmd, o.timeout) {
+            code = match exec::run_stream(&mut cmd, o.time_left()) {
                 Ok(code) => code,
                 Err(e) => {
                     eprintln!("qx: {e}");
@@ -625,7 +639,7 @@ fn execute(cmds: Vec<Command>, o: &RunOpts, label: &str) -> i32 {
         return code;
     }
 
-    match exec::run_chain(cmds, exec::ErrTo::Capture, o.timeout) {
+    match exec::run_chain(cmds, exec::ErrTo::Capture, o.time_left()) {
         Ok(out) => emit(out, o, label),
         Err(e) => {
             eprintln!("qx: {e}");
@@ -1538,7 +1552,7 @@ USAGE
     println!(
         r#"  qx gain [--since 7d] [--line|--json] [--all] [--by client]  calls, timings and output savings per tool; --line: one-line summary; --by client: one row per agent CLI; --all: count qx's own benchmark rows (QX_CLIENT=bench) too (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
-                                     commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns)
+                                     commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns; QX_HISTORY=off keeps and replays nothing)
   qx check <program|command>         dry-run the safety gate
   qx audit [N]                       review recent warnings/blocks
 
@@ -1554,7 +1568,7 @@ FLAGS
   --cwd DIR           working directory
   --shell cmd|bash|powershell    shell for -c (default auto: cmdlet or $variable
                                  syntax -> powershell, a POSIX utility in a pipeline
-                                 -> Git Bash, else cmd)
+                                 or a loop with `done` -> Git Bash, else cmd)
 
 SAFETY GATE
   QX_GUARD=safe|strict|off   default safe (deny catastrophic, warn risky)

@@ -1316,30 +1316,22 @@ struct LongStyle {
 
 impl LongStyle {
     fn new<I: IntoIterator<Item = (u64, Option<SystemTime>, bool)>>(full: bool, items: I) -> LongStyle {
-        let mut width = 1;
-        let mut date: Option<String> = None;
-        let mut minute: Option<String> = None;
+        // Compared as numbers: a listing of 1,000 files must not format 2,000 dates to print one.
+        let minutes = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 60);
+        let mut largest = 0;
+        let mut first: Option<SystemTime> = None;
         let (mut same_date, mut same_minute) = (true, true);
         for (len, modified, is_dir) in items {
             if !is_dir {
-                width = width.max(len.to_string().len());
+                largest = largest.max(len);
             }
             let t = modified.unwrap_or(UNIX_EPOCH);
-            let (d, m) = (ymd_string(t), hm_string(t));
-            match &date {
-                None => date = Some(d),
-                Some(prev) if *prev != d => same_date = false,
-                _ => {}
-            }
-            match &minute {
-                None => minute = Some(m),
-                Some(prev) if *prev != m => same_minute = false,
-                _ => {}
-            }
+            let (a, b) = (minutes(*first.get_or_insert(t)), minutes(t));
+            same_date &= a / 1440 == b / 1440;
+            same_minute &= a == b;
         }
-        let date = if same_date { date } else { None };
-        let minute = if same_date && same_minute { minute } else { None };
-        LongStyle { full, width, date, minute }
+        let width = largest.to_string().len();
+        LongStyle { full, width, date: first.filter(|_| same_date).map(ymd_string), minute: first.filter(|_| same_minute).map(hm_string) }
     }
 
     /// One line stating what the rows omit; empty in full mode.
@@ -2504,8 +2496,9 @@ fn cmd_grep(args: &[String], cwd: Option<&Path>) -> Option<BuiltinOut> {
     let mut hits = 0usize;
     let mut printed = false;
     for (disp, path) in &files {
+        // The caller marks it as timed out; what was found so far is worth having.
         if crate::exec::should_stop() {
-            return None;
+            return Some(BuiltinOut { code: 1, stdout: out, stderr: String::new(), elapsed: Duration::ZERO });
         }
         if fs::metadata(path).ok()?.len() > READ_CAP {
             return None;
