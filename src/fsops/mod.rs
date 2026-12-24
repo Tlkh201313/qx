@@ -1,8 +1,8 @@
 //! In-process filesystem operations for the MCP `fs` tool.
 //!
 //! The fast paths are deliberately workspace-confined: every path is resolved
-//! against an explicit `cwd`, symlinks may not escape that root, and mutations
-//! require a prior read of the same version. Writes are atomic (temp + replace)
+//! against an explicit `cwd`, symlinks may not escape that root, and replacing a whole
+//! file needs a prior read of the same version. Writes are atomic (temp + replace)
 //! and never touch VCS metadata. When an operation cannot be completed safely,
 //! the reply carries a stable code and tells the caller to use the client's own
 //! tool instead.
