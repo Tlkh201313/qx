@@ -1163,7 +1163,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
     let mut timed_out = false;
     let mut cut = false;
 
-    for (step_idx, step) in plan.steps.iter().enumerate() {
+    for step in &plan.steps {
         match step.op_before {
             ChainOp::First | ChainOp::Seq => {}
             ChainOp::And if last_code != 0 => continue,
@@ -1193,7 +1193,6 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     ErrTo::Merged => total_stdout.push_str(&text),
                     ErrTo::Null => {}
                 }
-                any_ran = true;
             }
             continue;
         }
@@ -1243,26 +1242,21 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             reader,
             plan.dialect,
             ctx.acquire_slot,
-            !any_ran && step_idx == 0,
         ) {
             Stage0Result::Done { out, external, pipe, next } => {
                 any_external |= external;
                 any_ran = true;
                 (out, pipe, next)
             }
-            Stage0Result::NotFound(msg) => {
-                // Earlier steps already executed: report exit 127 like a shell so prior stdout and
-                // `||` / `;` recovery stay intact.
-                any_ran = true;
-                (
-                    exec::Outcome { code: 127, stderr: format!("{msg}\n"), ..exec::Outcome::default() },
-                    Some(Piped::Text(String::new())),
-                    1,
-                )
-            }
             Stage0Result::Busy(out) => return Some(Ok((out, "busy"))),
-            Stage0Result::FallbackToShell => return None,
-            Stage0Result::Error(msg) => return Some(Err(msg)),
+            // The shell may know the name, and it repeats nothing: no step has done anything.
+            Stage0Result::NotStarted { code: 127, .. } if !any_ran => return None,
+            Stage0Result::NotStarted { msg, .. } if plan.steps.len() == 1 => return Some(Err(msg)),
+            Stage0Result::NotStarted { code, msg } => {
+                any_ran = true;
+                let (out, pipe) = not_started(code, &msg);
+                (out, pipe, 1)
+            }
         };
 
         cut |= stage_out.cut;
@@ -1322,9 +1316,6 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     // A filter that is a program (`rg`), or a rare data-dependent fallback (e.g. non-ASCII `tr`/`wc`): spawn it
                     // with piped stdin so an already-started chain never aborts or re-runs.
                     let rem = ctx.hard.map(|h| h.saturating_sub(start.elapsed()));
-                    let Some(cmd) = real.or_else(|| start_real().ok()) else {
-                        return Some(Err(format!("failed to start filter `{}`", st.program)));
-                    };
                     let _slot = match ctx.acquire_slot.map(|f| f(rem)) {
                         Some(Ok(g)) => Some(g),
                         Some(Err(msg)) => return Some(Ok((exec::Outcome::busy(msg), "busy"))),
@@ -1332,18 +1323,18 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     };
                     any_external = true;
                     let io = exec::Io { stdin: Some(pipe.into_bytes()), ..exec::Io::default() };
-                    let ran = if i + 1 == step.stages.len() {
-                        exec::run_io(cmd, io, rem).map(|mut o| {
-                            let text = std::mem::take(&mut o.stdout);
-                            (o, Some(Piped::Text(text)))
-                        })
-                    } else {
-                        exec::run_piped(cmd, io, None, rem).map(|(o, bytes)| (o, bytes.map(Piped::Bytes)))
-                    };
-                    match ran {
-                        Ok(r) => r,
-                        Err(e) => return Some(Err(format!("failed to start: {e}"))),
-                    }
+                    let ran = real.map_or_else(start_real, Ok).map_err(|msg| (127, msg)).and_then(|cmd| {
+                        if i + 1 == step.stages.len() {
+                            exec::run_io(cmd, io, rem).map(|mut o| {
+                                let text = std::mem::take(&mut o.stdout);
+                                (o, Some(Piped::Text(text)))
+                            })
+                        } else {
+                            exec::run_piped(cmd, io, None, rem).map(|(o, bytes)| (o, bytes.map(Piped::Bytes)))
+                        }
+                        .map_err(|e| (126, format!("failed to start {}: {e}", st.program)))
+                    });
+                    ran.unwrap_or_else(|(code, msg)| not_started(code, &msg))
                 };
                 if f_out.timed_out {
                     timed_out = true;
@@ -1404,10 +1395,9 @@ enum Stage0Result {
     /// `pipe`: what it wrote to stdout, `None` when that was more than qx passes on. `next`: the stage
     /// that reads it.
     Done { out: exec::Outcome, external: bool, pipe: Option<Piped>, next: usize },
-    NotFound(String),
+    /// `code` is a shell's: 127 for a program that is not there, 126 for one Windows refuses to start.
+    NotStarted { code: i32, msg: String },
     Busy(exec::Outcome),
-    FallbackToShell,
-    Error(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1420,10 +1410,9 @@ fn run_stage0(
     reader: Reader,
     dialect: Dialect,
     acquire_slot: Option<SlotAcquire<'_>>,
-    allow_fallback: bool,
 ) -> Stage0Result {
     let program = stage.program.as_str();
-    let started = |e| Stage0Result::Error(format!("failed to start: {e}"));
+    let started = |e| Stage0Result::NotStarted { code: 126, msg: format!("failed to start {program}: {e}") };
     let done = |mut out: exec::Outcome, external| {
         let pipe = Some(Piped::Text(std::mem::take(&mut out.stdout)));
         Stage0Result::Done { out, external, pipe, next: 1 }
@@ -1475,8 +1464,7 @@ fn run_stage0(
     let remaining = exec::time_left().or(remaining);
     let cmd = match stage_command(program, args, cwd, envs, dialect) {
         Ok(c) => c,
-        Err(_) if allow_fallback => return Stage0Result::FallbackToShell,
-        Err(e) => return Stage0Result::NotFound(e),
+        Err(msg) => return Stage0Result::NotStarted { code: 127, msg },
     };
     let _slot = match acquire_slot.map(|f| f(remaining)) {
         Some(Ok(g)) => Some(g),
@@ -1514,6 +1502,11 @@ fn run_stage0(
 fn open_target(cwd: Option<&Path>, path: &str, append: bool) -> std::io::Result<std::fs::File> {
     let at = cwd.map_or_else(|| PathBuf::from(path), |c| c.join(path));
     std::fs::OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(at)
+}
+
+/// What a stage that did not start leaves: the reason on stderr, and nothing for the next one to read.
+fn not_started(code: i32, msg: &str) -> (exec::Outcome, Option<Piped>) {
+    (exec::Outcome { code, stderr: format!("{msg}\n"), ..exec::Outcome::default() }, Some(Piped::Text(String::new())))
 }
 
 /// A shell does not start a command whose output file it cannot open.
@@ -1801,6 +1794,35 @@ mod tests {
         let (out, src) = run_in("tar --version | head -1", &d).unwrap();
         assert_eq!(src, "direct");
         assert!(out.stdout.contains("GNU tar"), "{}", out.stdout);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_ends_its_step_and_not_the_line() {
+        let d = scratch("no-start");
+        fs::create_dir(d.join("bin")).unwrap();
+        fs::write(d.join("a.txt"), "alpha\n").unwrap();
+        // Windows refuses to start a text file. The call's PATH decides which `findstr` a line gets.
+        fs::write(d.join("bad.exe"), "not a program\n").unwrap();
+        fs::write(d.join("bin/findstr.exe"), "not a program\n").unwrap();
+        let path = |dir: &str| [("PATH".to_string(), d.join(dir).to_string_lossy().into_owned())];
+        let (none, bad, missing) = (&[][..], &path("bin")[..], &path("gone")[..]);
+        for (envs, line, code, stdout, stderr) in [
+            (none, "cat a.txt && ./bad.exe || echo recovered", 0, "alpha\nrecovered\n", "failed to start ./bad.exe: "),
+            (none, "cat a.txt; ./bad.exe; echo after", 0, "alpha\nafter\n", "failed to start ./bad.exe: "),
+            (none, "./bad.exe 2>/dev/null; cat a.txt && ./bad.exe", 126, "alpha\n", "failed to start ./bad.exe: "),
+            (bad, "cat a.txt; cat a.txt | findstr a || echo after", 0, "alpha\nafter\n", "failed to start findstr: "),
+            (bad, "cat a.txt | findstr a", 126, "", "failed to start findstr: "),
+            (missing, "cat a.txt; cat a.txt | findstr a", 127, "alpha\n", "command not found: findstr"),
+            // As in Bash, the stage after it reads nothing.
+            (bad, "cat a.txt | findstr a | wc -l", 0, "0\n", "failed to start findstr: "),
+        ] {
+            let (o, _) = run_with(envs, line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
+            assert_eq!((o.code, o.stdout.as_str()), (code, stdout), "{line}: {}", o.stderr);
+            assert!(o.stderr.starts_with(stderr) && o.stderr.lines().count() == 1, "{line}: {}", o.stderr);
+        }
+        // Nothing but a `cd` came before a name qx cannot find: the shell gets the whole line.
+        assert!(run_with(missing, "cd bin && ls --no-such-flag", &d).is_none());
         let _ = fs::remove_dir_all(&d);
     }
 
