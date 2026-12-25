@@ -23,6 +23,10 @@ extern "system" {
     fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, how: u32, flags: u32, t: Handle) -> Handle;
     fn ReadFile(h: Handle, buf: *mut c_void, len: u32, got: *mut u32, overlapped: *mut c_void) -> i32;
     fn WriteFile(h: Handle, buf: *const c_void, len: u32, put: *mut u32, overlapped: *mut c_void) -> i32;
+    fn PeekNamedPipe(pipe: Handle, buf: *mut c_void, len: u32, got: *mut u32, there: *mut u32, left: *mut u32) -> i32;
+    fn GetTickCount64() -> u64;
+    fn Sleep(ms: u32);
+    fn CloseHandle(h: Handle) -> i32;
     fn GetNamedPipeServerProcessId(pipe: Handle, pid: *mut u32) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn GetCurrentProcess() -> Handle;
@@ -166,11 +170,20 @@ unsafe fn ask() -> Option<u32> {
         // Refused before it was read whole: nothing ran.
         return None;
     }
-    let read = ReadFile(pipe, (&mut code as *mut u32).cast(), 4, &mut got, null_mut());
-    if read != 0 && got == 1 {
-        return None; // refused
+    // Two words before anything runs: it is ready (2, not 1: refused), and yes, go on. Nobody ready in time: nothing ran.
+    let (since, mut there) = (GetTickCount64(), 0);
+    while there == 0 {
+        if PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut there, null_mut()) == 0 || GetTickCount64() - since > 250 {
+            CloseHandle(pipe);
+            return None;
+        }
+        Sleep(0);
     }
-    if read == 0 || got != 4 {
+    if ReadFile(pipe, (&mut code as *mut u32).cast(), 1, &mut got, null_mut()) == 0 || code != 2 || WriteFile(pipe, (&code as *const u32).cast(), 1, &mut put, null_mut()) == 0 {
+        CloseHandle(pipe);
+        return None;
+    }
+    if ReadFile(pipe, (&mut code as *mut u32).cast(), 4, &mut got, null_mut()) == 0 || got != 4 {
         // It may have run in part, so it is not run again.
         let why = b"qx: the waiting qx ended without an answer\n";
         WriteFile(GetStdHandle(-12i32 as u32), why.as_ptr().cast(), why.len() as u32, &mut put, null_mut());

@@ -24,7 +24,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           mkdir x | Out-Null
-          foreach ($tag in 'park', 'loop', 'cold') {
+          foreach ($tag in 'park', 'loop', 'cold', 'hung') {
             $env:QX_TAG = $tag
             rustc --edition 2021 -O -C panic=abort -C strip=symbols client/thin.rs -o x/$tag.exe -C link-args="/ENTRY:start /SUBSYSTEM:CONSOLE /NODEFAULTLIB kernel32.lib ntdll.lib"
             if ($LASTEXITCODE) { exit 1 }

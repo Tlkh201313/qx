@@ -219,6 +219,9 @@ pub fn serve(args: &[String]) -> i32 {
         // SAFETY: a blocking wait on a pipe this function owns; a client that is already there counts as connected.
         unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
         SERVING.fetch_add(1, Ordering::Relaxed);
+        if how == "stall" {
+            std::thread::sleep(Duration::from_secs(60)); // for the test of a server that hangs
+        }
         let answered = one(pipe, &mine);
         SERVING.fetch_add(1, Ordering::Relaxed);
         if how == "once" {
@@ -258,6 +261,14 @@ fn one(pipe: Handle, mine: &Rights) -> bool {
     let mut body = vec![0u16; dir + line + env];
     // SAFETY: the same memory seen as bytes.
     if !read_exact(pipe, unsafe { std::slice::from_raw_parts_mut(body.as_mut_ptr().cast(), body.len() * 2) }) {
+        return false;
+    }
+    // The client goes on only if it hears this soon, and this process only if the client is still there: so a command never
+    // runs twice, and a waiting qx that hangs costs the client a moment and not the command.
+    let mut go = [2u8];
+    // SAFETY: one valid byte.
+    unsafe { WriteFile(pipe, go.as_ptr(), 1, &mut 0, std::ptr::null_mut()) };
+    if !read_exact(pipe, &mut go) {
         return false;
     }
     let mut std_handles = [std::ptr::null_mut(); 3];

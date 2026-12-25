@@ -2,7 +2,7 @@
 The folder holds qx.exe (this tree), qx-full.exe (its copy), v1.exe, park.exe / loop.exe / cold.exe (thin client, one tag each) and tiny.exe.
 First the answers must be the same, then the ways alternate, with a pause before each start: an agent does not start commands back to back,
 and a waiting qx that was used up needs a moment to be replaced. A second table does without the pause."""
-import json, os, random, shutil, statistics, subprocess, sys, tempfile, time
+import json, os, random, shutil, signal, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 LIMIT = float(sys.argv[1]); X = Path(sys.argv[2]).resolve()
 D = Path(tempfile.mkdtemp(prefix="qxthin_")); (D / "sub dir").mkdir()
@@ -46,6 +46,16 @@ def same_answers():
         while not mark.exists() and time.time() - t < 10: time.sleep(.02)
         time.sleep(.3); p.kill(); time.sleep(.5); a = mark.read_text(); time.sleep(.5)
         print(f"{name} killed: its command {'ended' if mark.read_text() == a else 'IS STILL RUNNING'}")
+    # Ctrl+Break reaches the client alone; the command must end with it
+    for name, exe in ("qx.exe", qx), ("park", park):
+        mark = D / f"broken-{name}"
+        p = subprocess.Popen([exe, "python", "-c", f"import time,pathlib\nfor i in range(100): pathlib.Path(r'{mark}').write_text(str(i)); time.sleep(.05)"], cwd=D, env=BASE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=0x200)
+        t = time.time()
+        while not mark.exists() and time.time() - t < 10: time.sleep(.02)
+        time.sleep(.3); p.send_signal(signal.CTRL_BREAK_EVENT); code = p.wait(10); time.sleep(.5); a = mark.read_text(); time.sleep(.5)
+        print(f"{name} Ctrl+Break: exit {code & 0xffffffff:#x}, its command {'ended' if mark.read_text() == a else 'IS STILL RUNNING'}")
+    # a waiting qx that hangs
+    wait_for("hung", 1, "stall"); time.sleep(1); t = time.perf_counter(); got = out([str(X / "hung.exe"), "echo", "hi"]); print(f"server hangs: {got} after {(time.perf_counter() - t) * 1e3:.0f} ms")
     # a client with fewer rights is not served by a waiting qx with more
     low = D / "low.exe"; shutil.copy(park, low); shutil.copy(full, D / "qx-full.exe"); subprocess.run(["icacls", str(low), "/setintegritylevel", "low"], check=True, capture_output=True)
     code = "import subprocess;print([l.split('Label')[1].split('Level')[0].strip()+' level' for l in subprocess.run(['whoami','/groups'],capture_output=True,text=True).stdout.splitlines() if 'Mandatory Label' in l],__import__('os').getppid())"
