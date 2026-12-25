@@ -907,32 +907,73 @@ pub fn slash_windows_paths<'a>(line: &'a str, cwd: Option<&Path>) -> std::borrow
     Cow::Owned(out)
 }
 
+/// What a `^` in front of it makes plain text for cmd.
+const CARET_ESCAPES: &str = "&|<>()%\"\n";
+
 /// Whether each unquoted `^` of `line` is text (`HEAD^`, `HEAD^{tree}`, `^main`) and none is cmd's escape (`^&`).
 pub(crate) fn caret_is_text(line: &str) -> bool {
     line.contains('^') && {
         let code = Scan::of(line).code;
         let mut after = code.split('^').skip(1).peekable();
-        after.peek().is_some() && after.all(|rest| !rest.starts_with(['&', '|', '<', '>', '(', ')', '%', '"', '\n']))
+        after.peek().is_some() && after.all(|rest| !rest.starts_with(|c| CARET_ESCAPES.contains(c)))
     }
 }
 
-/// `line` for cmd.exe, which drops a `^` in front of text: `git show HEAD^` would answer for HEAD. Quotes keep it, also
-/// in a pipe, where cmd reads the line twice.
+/// `line` for cmd.exe, which drops a `^` in front of text: `git show HEAD^` would answer for HEAD. Quotes around the word
+/// keep it, also in a pipe, where cmd reads the line twice. cmd's own `echo` and `set` would print the quotes, and `call`
+/// doubles a `^` in them: there `^^` stands for it. A word with cmd's escape in it (`^&`) stays as it is.
 fn quote_carets(line: &str) -> std::borrow::Cow<'_, str> {
-    if !caret_is_text(line) {
+    if !line.contains('^') {
         return line.into();
     }
-    let ends_word = |c: char| c.is_whitespace() || "&|<>()".contains(c);
-    let mut quoted = false;
-    let words = line.split_inclusive(|c: char| {
-        quoted ^= c == '"';
-        !quoted && ends_word(c)
-    });
-    let quote = |word: &str| {
-        let text = word.trim_end_matches(ends_word);
-        if text.contains('^') && !text.contains('"') { format!("\"{text}\"{}", &word[text.len()..]) } else { word.to_string() }
-    };
-    words.map(quote).collect::<String>().into()
+    let (mut out, mut rest) = (String::with_capacity(line.len() + 8), line);
+    // Whether the next word names a command, and whether the command is one of the three.
+    let (mut starts, mut own) = (true, false);
+    while !rest.is_empty() {
+        let (len, caret) = cmd_word(rest);
+        let (word, after) = rest.split_at(len);
+        if starts && !word.is_empty() {
+            own = ["echo", "set", "call"].iter().any(|c| word.trim_start_matches('@').eq_ignore_ascii_case(c));
+            starts = false;
+        }
+        // The two sides of `if a==b` are compared with their quotes; `\"` is a quote the program is to see.
+        if !caret || word.contains("==") || word.contains("\\\"") || own && word.contains('"') {
+            out += word;
+        } else if own {
+            out += &word.replace('^', "^^");
+        } else {
+            let text = word.replace('"', "");
+            // `\"` would not end the word.
+            let slashes = text.len() - text.trim_end_matches('\\').len();
+            out += &format!("\"{text}{}\"", "\\".repeat(slashes));
+        }
+        let end = after.chars().next();
+        out.extend(end);
+        starts |= end.is_some_and(|c| "&|()\n".contains(c));
+        rest = &after[end.map_or(0, char::len_utf8)..];
+    }
+    out.into()
+}
+
+/// How long the word at the start of `line` is as cmd reads it, and whether it holds a `^` that is text and none that is
+/// cmd's escape.
+fn cmd_word(line: &str) -> (usize, bool) {
+    let (mut quoted, mut text, mut escape) = (false, false, false);
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '^' if chars.peek().is_some_and(|(_, next)| CARET_ESCAPES.contains(*next)) => {
+                escape = true;
+                chars.next();
+            }
+            '^' => text = true,
+            _ if c.is_whitespace() || "&|<>()".contains(c) => return (i, text && !escape),
+            _ => {}
+        }
+    }
+    (line.len(), text && !escape)
 }
 
 pub fn build_shell(command: &str, shell: &str) -> Result<Command, String> {
@@ -3163,8 +3204,15 @@ mod tests {
             ("cd /d d && git show HEAD^", r#"cd /d d && git show "HEAD^""#),
             ("(git log ^main HEAD^2>nul) & x", r#"(git log "^main" "HEAD^2">nul) & x"#),
             (r#"git show "a b^c" HEAD^ |find "^""#, r#"git show "a b^c" "HEAD^" |find "^""#),
+            // A quoted part of the word, and a `\` at its end.
+            (r#"git show HEAD^:"my file" "HEAD"^"#, r#"git show "HEAD^:my file" "HEAD^""#),
+            (r"rg ^fn\s\w+\( a^b\ c", r#"rg "^fn\s\w+\\"( "a^b\\" c"#),
+            // cmd's own commands.
+            ("cd /d d && echo 2^10 a^|b & git show HEAD^", r#"cd /d d && echo 2^^10 a^|b & git show "HEAD^""#),
+            ("call git show HEAD^", "call git show HEAD^^"),
+            ("if a^b==ab git show HEAD^", r#"if a^b==ab git show "HEAD^""#),
             // cmd's own escape, and nothing to do.
-            ("echo a^&b HEAD^", "echo a^&b HEAD^"),
+            ("git show HEAD^ a^&b^c", r#"git show "HEAD^" a^&b^c"#),
             (r#"find "^x" f"#, r#"find "^x" f"#),
         ] {
             assert_eq!(quote_carets(line), want);
@@ -3172,7 +3220,8 @@ mod tests {
         // Git refuses a branch name with a `^` in it: exit 1. `cd /d` leaves the line to cmd.exe.
         let code = |line: &str, shell: &str| run_shell(line, shell, &[], &None, None).unwrap().code;
         assert_eq!(code("cd /d . && git check-ref-format refs/heads/x^", "auto"), 1);
-        assert_eq!(code("git check-ref-format refs/heads/x^ | find /v \"\" && git check-ref-format refs/heads/x^", "auto"), 1);
+        let in_a_pipe = "(git check-ref-format refs/heads/x^ && echo ok) | findstr ok";
+        assert_eq!((code(in_a_pipe, "auto"), code(in_a_pipe, "cmd")), (1, 0));
         assert_eq!(code("git check-ref-format refs/heads/x^", "cmd"), 0);
     }
 
