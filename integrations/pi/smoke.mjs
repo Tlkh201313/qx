@@ -6,10 +6,11 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { QxBridge } from "./qx/bridge.js";
 
-const exe = process.argv[2];
+// Absolute: below, qx also starts in another folder.
+const exe = process.argv[2] && resolve(process.argv[2]);
 if (!exe) {
   console.error("usage: node integrations/pi/smoke.mjs <path-to-qx.exe>");
   process.exit(2);
