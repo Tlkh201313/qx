@@ -261,6 +261,11 @@ fn mv_and_cp_refuse_what_would_lose_a_file() {
         assert!(o.code == 1 && o.stderr.contains("(os error 2)"), "{to}: {}", o.stderr);
         assert_eq!(both(), ("A".into(), "B".into()), "{to}");
     }
+    // A link to nothing is neither file nor folder, and a rename would still put it on `b`.
+    if std::os::windows::fs::symlink_file(d.join("nothing"), d.join("dangling")).is_ok() {
+        assert_eq!(run("mv", &["dangling", "b/"], &d).unwrap().code, 1);
+        assert_eq!(both(), ("A".into(), "B".into()));
+    }
     // A folder takes the slash, as its new name and as a target.
     fs::create_dir(d.join("dir")).unwrap();
     assert_eq!(run("mv", &["dir", "new/"], &d).unwrap().code, 0);
