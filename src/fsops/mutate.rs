@@ -387,8 +387,9 @@ fn atomic_replace(root: &Root, path: &Path, bytes: &[u8], expected: Version) -> 
             std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
         } else if gone {
             // A name of its own: `sweep_stale_temps` removes old temp files.
+            let number = temp.path.file_name().unwrap_or_default().to_string_lossy().replace(".qx-tmp", "");
             let mut kept = target.into_os_string();
-            kept.push(".qx-kept");
+            kept.push(format!(".qx-kept{number}"));
             let kept = if move_noreplace(&temp.path, Path::new(&kept)).is_ok() { PathBuf::from(kept) } else { temp.path.clone() };
             std::mem::forget(temp);
             return refused("FS_STALE", &format!("another program made it anew during the replace and holds it; the whole new text is in \"{}\"", shown(&kept)));
@@ -1062,8 +1063,9 @@ mod tests {
                 r.expect("nearly every edit meets it")
             });
             assert!(r.is_error || lets_go, "{}", r.text);
-            assert!(!r.is_error || r.text.contains("log.csv.qx-kept\""), "{}", r.text);
-            let at = if r.is_error { dir.join("log.csv.qx-kept") } else { f };
+            let kept = || fs::read_dir(&dir).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("log.csv.qx-kept-"));
+            let at = if r.is_error { kept().expect(&r.text).path() } else { f };
+            assert!(!r.is_error || r.text.contains(&*at.file_name().unwrap().to_string_lossy()), "{}", r.text);
             assert!(fs::read_to_string(at).unwrap().ends_with(&old), "{}", r.text);
             let _ = fs::remove_dir_all(&dir);
         }
