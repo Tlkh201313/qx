@@ -19,23 +19,30 @@ fn percent_in_a_cmd_arg_cannot_expand_a_variable() {
 
 #[test]
 fn msys_tools_get_their_arguments_back_unchanged() {
+    let msys_quote = |a| msys_quote(a, false);
     assert_eq!(msys_quote("abc"), None);
     assert_eq!(msys_quote(r"\d+"), None);
     // A sed script that starts like a drive letter is still globbed by MSYS: quote it.
     assert_eq!(msys_quote("s:a{2}:b:").as_deref(), Some(r#""s:a{2}:b:""#));
-    assert_eq!(msys_quote(r"C:\a b"), None);
+    // Inside quotes MSYS takes `\\` for `\`, in a drive path too.
+    assert_eq!(msys_quote(r"C:\a b").as_deref(), Some(r#""C:\\a b""#));
+    // Only the caller's own `C:/x/*.txt` is left for the tool to expand.
+    assert_eq!(msys_quote("C:/x/*.txt"), None);
     assert_eq!(msys_quote(r#""n"\|x"#).as_deref(), Some(r#""\"n\"\\|x""#));
     let printf = Path::new(r"C:\Program Files\Git\usr\bin\printf.exe");
     if !printf.is_file() {
         return; // no Git for Windows here
     }
-    let args = ["[%s]\\n", "a{2}", "don't", "f*.txt", "@x", r"a\\b c", r#""n"\|x"#, "~y", "(z)"];
+    let args = ["[%s]\\n", "a{2}", "don't", "f*.txt", "@x", r"a\\b c", r#""n"\|x"#, "~y", "(z)", "C:/x/[ab]{c}", "C:/don't", r"C:\a [b]\"];
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let out = build_command(&printf.to_string_lossy(), &args).unwrap().output().unwrap();
     let want: String = args[1..].iter().map(|a| format!("[{a}]\n")).collect();
     assert_eq!(String::from_utf8_lossy(&out.stdout), want);
-    let out = build_shell(r"printf '%s\n' a\\b", "bash").unwrap().output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "a\\b\n");
+    // The line itself is such an argument, also one that starts with a drive path and holds a `*`.
+    for line in [r"printf '%s\n' a\\b", r"C:/no-such-qx* || printf '%s\n' a\\b"] {
+        let out = build_shell(line, "bash").unwrap().output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a\\b\n", "{line}");
+    }
 }
 
 #[test]
@@ -120,7 +127,7 @@ fn a_windows_path_in_a_bash_line_reaches_the_right_file() {
 fn a_cmd_shim_refuses_a_newline_in_an_argument() {
     let shim = Target::Shim(PathBuf::from("x.cmd"));
     let args = ["line1\nline2".to_string(), "--dry-run".to_string()];
-    let err = command_for("x.cmd", shim, &args, &[]).expect_err("must refuse, cmd.exe would cut the line");
+    let err = command_for("x.cmd", shim, &args, &[], false).expect_err("must refuse, cmd.exe would cut the line");
     assert!(err.contains("newline"), "{err}");
 }
 
@@ -128,7 +135,7 @@ fn a_cmd_shim_refuses_a_newline_in_an_argument() {
 fn every_cmd_route_refuses_a_line_cmd_would_cut() {
     let long = "x".repeat(9000);
     let shim = Target::Shim(PathBuf::from("x.cmd"));
-    assert!(command_for("x.cmd", shim, std::slice::from_ref(&long), &[]).is_err(), ".cmd shim");
+    assert!(command_for("x.cmd", shim, std::slice::from_ref(&long), &[], false).is_err(), ".cmd shim");
     assert!(build_command("cmd", &["/c".to_string(), format!("echo {long}")]).is_err(), "cmd /c");
     assert!(build_command("dir", &["/b".to_string(), long]).is_err(), "cmd internal");
 }
