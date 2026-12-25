@@ -189,8 +189,7 @@ impl Budget {
     }
 }
 
-/// Builtins and keywords run inside the shell for free (and `cd`/`export` must stay there);
-/// wrappers run another command qx cannot see; editors and pagers wait for a terminal.
+/// Builtins and keywords run inside the shell for free (and `cd`/`export` must stay there).
 /// `qx setup` reads the list too.
 pub(crate) const BASH_WORDS: &[&str] = &[
     ".", ":", "alias", "bg", "bind", "break", "builtin", "caller", "case", "cd", "command",
@@ -676,7 +675,7 @@ fn known_program(name: &str, powershell: bool) -> bool {
 }
 
 /// Whether qx starts this program measurably faster than the shell does, which pays for
-/// qx's own ~10 ms even where qx only passes the output through: Python (startup hooks
+/// qx's own start even where qx only passes the output through: Python (startup hooks
 /// stubbed, venv redirector skipped), npm/npx/pnpm scripts (no npm CLI), rustup proxies
 /// (straight to the toolchain), Windows PowerShell (no profile), and npm or pip shims
 /// that qx runs on their interpreter directly.
@@ -993,6 +992,49 @@ impl Rules {
             is_auto_safe_stage(orig) && (orig == rew || self.allows(tool, strip_env_prefix(rew)))
         })
     }
+
+    /// `Tool`, `Tool(exact)`, `Tool(prefix:*)` and `Tool(glob *)` allow rules, matched the way
+    /// Claude Code matches them: `x:*` is `x *`, which also takes a bare `x` but not `xy`.
+    /// PowerShell rules ignore case.
+    fn allows(&self, tool: &str, command: &str) -> bool {
+        let fold = |s: &str| if tool == "PowerShell" { s.to_ascii_lowercase() } else { s.to_string() };
+        let command = fold(command);
+        self.allow.iter().any(|rule| {
+            let Some(rest) = rule.strip_prefix(tool) else { return false };
+            let Some(pat) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+                return rest.is_empty();
+            };
+            let pat = fold(&pat.strip_suffix(":*").map_or(pat.to_string(), |p| format!("{p} *")));
+            let bare = pat.strip_suffix(" *").filter(|p| !p.contains('*'));
+            bare == Some(command.as_str()) || glob(&pat, &command)
+        })
+    }
+
+    /// Whether a deny or ask rule could name this command. Such a rule must keep seeing the
+    /// command as Claude wrote it: after a rewrite Claude Code would match `qx ...` instead.
+    /// Over-matching is harmless, it only leaves the command unwrapped, so a rule matches
+    /// anywhere in the line (`cd x && git push` still meets `Bash(git push:*)`).
+    /// Case is ignored too: PowerShell rules do, and `GIT push` runs git all the same.
+    fn restricts(&self, tool: &str, command: &str) -> bool {
+        let command = command.to_ascii_lowercase();
+        self.patterns.iter().any(|rule| {
+            // Claude Code also holds `cat .env` to a `Read(./.env)` rule; `qx cat .env` escapes it.
+            let name = rule.split('(').next().unwrap_or(rule);
+            // A tool-name glob (`*`, `B*`) may name this tool.
+            if ["Read", "Edit", "Write"].contains(&name) || (name.contains('*') && glob(name, tool)) {
+                return true;
+            }
+            let Some(rest) = rule.strip_prefix(tool) else { return false };
+            if rest.is_empty() {
+                return true;
+            }
+            let Some(pat) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+                return false;
+            };
+            let pat = pat.strip_suffix(":*").unwrap_or(pat).trim_end_matches('*').trim_end();
+            glob(&format!("*{}*", pat.to_ascii_lowercase()), &command)
+        })
+    }
 }
 
 fn strip_env_prefix(stage: &str) -> &str {
@@ -1113,51 +1155,6 @@ fn is_auto_safe_stage(stage: &str) -> bool {
             Some("doctor" | "gain" | "history" | "which" | "orient" | "outline" | "symbols" | "refs" | "diff-symbols" | "context" | "impact" | "--version" | "--help")
         ),
         _ => false,
-    }
-}
-
-impl Rules {
-    /// `Tool`, `Tool(exact)`, `Tool(prefix:*)` and `Tool(glob *)` allow rules, matched the way
-    /// Claude Code matches them: `x:*` is `x *`, which also takes a bare `x` but not `xy`.
-    /// PowerShell rules ignore case.
-    fn allows(&self, tool: &str, command: &str) -> bool {
-        let fold = |s: &str| if tool == "PowerShell" { s.to_ascii_lowercase() } else { s.to_string() };
-        let command = fold(command);
-        self.allow.iter().any(|rule| {
-            let Some(rest) = rule.strip_prefix(tool) else { return false };
-            let Some(pat) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
-                return rest.is_empty();
-            };
-            let pat = fold(&pat.strip_suffix(":*").map_or(pat.to_string(), |p| format!("{p} *")));
-            let bare = pat.strip_suffix(" *").filter(|p| !p.contains('*'));
-            bare == Some(command.as_str()) || glob(&pat, &command)
-        })
-    }
-
-    /// Whether a deny or ask rule could name this command. Such a rule must keep seeing the
-    /// command as Claude wrote it: after a rewrite Claude Code would match `qx ...` instead.
-    /// Over-matching is harmless, it only leaves the command unwrapped, so a rule matches
-    /// anywhere in the line (`cd x && git push` still meets `Bash(git push:*)`).
-    /// Case is ignored too: PowerShell rules do, and `GIT push` runs git all the same.
-    fn restricts(&self, tool: &str, command: &str) -> bool {
-        let command = command.to_ascii_lowercase();
-        self.patterns.iter().any(|rule| {
-            // Claude Code also holds `cat .env` to a `Read(./.env)` rule; `qx cat .env` escapes it.
-            let name = rule.split('(').next().unwrap_or(rule);
-            // A tool-name glob (`*`, `B*`) may name this tool.
-            if ["Read", "Edit", "Write"].contains(&name) || (name.contains('*') && glob(name, tool)) {
-                return true;
-            }
-            let Some(rest) = rule.strip_prefix(tool) else { return false };
-            if rest.is_empty() {
-                return true;
-            }
-            let Some(pat) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
-                return false;
-            };
-            let pat = pat.strip_suffix(":*").unwrap_or(pat).trim_end_matches('*').trim_end();
-            glob(&format!("*{}*", pat.to_ascii_lowercase()), &command)
-        })
     }
 }
 
