@@ -687,7 +687,9 @@ fn accelerated(word: &str) -> bool {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
     let path = base.len() != name.len();
-    if python_name(name) {
+    // The interpreter (`python3.12`, `pythonw`), not a script named after it (`python_run.sh`).
+    let version = stem.strip_prefix("python").map(|v| v.strip_suffix('w').unwrap_or(v));
+    if version.is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
         // A path is resolved against the cwd the line has by then, which only the shell knows.
         return path || !matches!(resolve(name, None), Target::Missing);
     }
@@ -704,10 +706,6 @@ fn accelerated(word: &str) -> bool {
         Target::Direct { prefix, .. } => named || !prefix.is_empty(),
         _ => named,
     }
-}
-
-fn python_name(word: &str) -> bool {
-    program_name(word).is_some_and(|n| n.rsplit(['/', '\\']).next().unwrap_or(n).to_ascii_lowercase().starts_with("python"))
 }
 
 /// Git Bash starts these without converting `/x/y` arguments: its own MSYS tools, and the
@@ -1349,6 +1347,8 @@ mod tests {
             ("f() { head a; }", None),
             ("cat <(ls)", None),
             ("./build.sh", None),
+            ("./python_run.sh x", None),
+            ("./v/python3.12.exe a.py", Some("qx ./v/python3.12.exe a.py")),
             ("'unterminated", None),
             // A pipe continued on the next line still feeds the next stage.
             ("cat a |\n  tail -5", None),
