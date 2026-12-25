@@ -4,8 +4,8 @@
 //!
 //! A command whose output goes straight back to the model gets `qx ` (captured and compacted).
 //! A command that feeds a pipe, a file or a loop gets `qx --stream ` (its output passes through
-//! untouched) when qx starts it faster than the shell does. Shell builtins, servers, and
-//! commands a deny or ask rule names stay exactly as written.
+//! untouched) when qx starts it faster than the shell does. Shell builtins, servers, arguments
+//! Git Bash would rewrite for qx, and commands a deny or ask rule names stay exactly as written.
 
 use crate::exec::assignment_word;
 use serde_json::{json, Value};
@@ -744,20 +744,29 @@ fn long_running(name: &str, args: &[&str]) -> bool {
         || (name == "ping" && args.iter().any(|a| a.eq_ignore_ascii_case("-t")))
 }
 
-/// Git Bash rewrites `/x/y` arguments into Windows paths when it starts a native program such as
-/// qx, but not when it starts its own tools (sed, awk, grep). `/c/Users/...` becomes
-/// `C:/Users/...`, the same file, so a drive path whose first folder exists is safe; any other
-/// leading `/` (a sed script such as `/x/p`, a regex, `/dev/null`) could change meaning.
-fn msys_converts(arg: &str) -> bool {
-    let a = arg.trim_start_matches(['\'', '"']);
-    let Some(rest) = a.strip_prefix('/') else {
-        return a.contains("=/");
-    };
-    let drive_path = rest
-        .split_once('/')
+/// Whether Git Bash rewrites this argument (the raw shell word) when it starts a native program such
+/// as qx, which it does not do for its own tools (sed, awk, grep). A `/` with no word before it reads
+/// as a path from Git's root: `/x/p`, `@/lib`, `^/api`, `-d/`, `href="/x`. `/c/Users/...` becomes
+/// `C:/Users/...`, the same file, so a drive path whose first folder exists is safe.
+pub(crate) fn msys_converts(arg: &str) -> bool {
+    const QUOTES: [char; 2] = ['\'', '"'];
+    let drive_path = arg
+        .trim_start_matches(QUOTES)
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_once('/'))
         .filter(|(d, _)| d.len() == 1 && d.bytes().all(|c| c.is_ascii_alphabetic()))
         .is_some_and(|(d, tail)| Path::new(&format!("{d}:/{}", tail.split('/').next().unwrap_or(""))).exists());
+    // Git Bash looks at each side of a `=`, and past a short option, on its own.
     !drive_path
+        && arg.split('=').any(|part| {
+            let part = part.trim_start_matches(QUOTES);
+            let part = match part.as_bytes() {
+                [b'-', c, ..] if c.is_ascii_alphabetic() => &part[2..],
+                _ => part,
+            };
+            let word = |c: char| c.is_ascii_alphanumeric() || ".:-*?[]`~".contains(c);
+            part.split_once('/').is_some_and(|(before, _)| !before.contains(word))
+        })
 }
 
 /// PowerShell words that are not external programs, including the default aliases that shadow
@@ -1305,6 +1314,16 @@ mod tests {
             ("tail -f log.txt", None),
             ("sed -n '/x/p' f", None),
             ("sed -n '/c/p' f", None),
+            // Git Bash makes `C:/Program Files/Git/...` of these for qx, not for its own grep, cut and sort.
+            ("grep -n \"@/components\" app.ts", None),
+            ("grep -rn \"@/lib\" .", None),
+            ("grep -rn 'href=\"/about' .", None),
+            ("grep -n \"^/api\" app.ts", None),
+            ("cut -d/ -f2 paths.txt", None),
+            ("sort -t/ -k2", None),
+            // It leaves a `/` after a word alone.
+            ("grep -rn src/lib .", Some("qx grep -rn src/lib .")),
+            ("grep -rn --include=src/*.rs 'a|/old/b' .", Some("qx grep -rn --include=src/*.rs 'a|/old/b' .")),
             ("cat <<EOF\nno end", None),
             ("cat $(ls", None),
             ("cat \"$(case x in a) echo;; esac)\"", None),
