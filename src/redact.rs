@@ -201,7 +201,8 @@ pub fn redact(input: &str) -> (String, usize) {
         let has_begin = pk && contains_ci(line, "-----BEGIN");
         let has_end = pk && contains_ci(line, "-----END");
 
-        if let Some(n) = hidden {
+        // A header inside an open block is shown too: a search for keys names every file.
+        if let Some(n) = hidden.filter(|_| !has_begin) {
             if has_end {
                 hidden = None;
                 out.push_str(nl);
@@ -251,10 +252,9 @@ pub fn redact(input: &str) -> (String, usize) {
             }
             // A JSON-encoded key keeps BEGIN and END on one line; a PEM dump
             // spreads them across lines and must stay suppressed until END. A header that
-            // is only quoted in source code does not own the lines after it.
-            if !has_end && starts_block(line, lines.peek().copied()) {
-                hidden = Some(0);
-            }
+            // is only quoted in source code does not own the lines after it, nor does it end an open block.
+            let open = tail.is_none() && (hidden.is_some() || starts_block(line, lines.peek().copied()));
+            hidden = open.then_some(0);
             out.push_str(nl);
             continue;
         }
@@ -1607,5 +1607,23 @@ mod tests {
             assert_eq!(redact(&format!("curl https://{host}{id}{body} -d x")), (format!("curl https://{host}*** -d x"), 1));
         }
         assert_untouched(&["see https://hooks.slack.com/services/T000/B000/XXX"]);
+    }
+
+    #[test]
+    fn a_search_for_key_headers_shows_every_file() {
+        let hdr = "-----BEGIN PRIVATE KEY-----";
+        let hits: String = (0..5).map(|i| format!("src/f{i}.pem:1:{hdr}\n")).collect();
+        let (s, n) = redact(&hits);
+        assert_eq!((s, n), ((0..5).map(|i| format!("src/f{i}.pem:1:[REDACTED PRIVATE KEY]\n")).collect(), 5));
+        // A quoted header inside an open block does not end the block.
+        let (s, _) = redact(&format!("{hdr}\nlet h = \"{hdr}\";\nshort\nlines\n"));
+        assert!(!s.contains("short") && !s.contains("lines"), "{s}");
+    }
+
+    /// `cat a.pem b.pem` where a.pem has no newline at its end.
+    #[test]
+    fn a_key_that_starts_on_the_end_line_of_another_is_hidden() {
+        let (s, n) = redact("-----BEGIN PRIVATE KEY-----\nMIIEfirst\n-----END PRIVATE KEY----------BEGIN PRIVATE KEY-----\nMIIEsecond\n-----END PRIVATE KEY-----\nafter\n");
+        assert!(n == 2 && !s.contains("MIIE") && s.ends_with("after\n"), "{s}");
     }
 }
