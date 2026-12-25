@@ -128,8 +128,8 @@ pub(crate) fn open_locked(path: &std::path::Path) -> Option<std::fs::File> {
     open_when_free(path, std::fs::OpenOptions::new().read(true).write(true).create(true))
 }
 
-/// The same, to add lines at the end and nothing else. Every command ends with this: Defender scans a file that
-/// has changed when it is next opened for reading, and that open waits for the scan (6 ms for a log of one line).
+/// The same, to add lines at the end and nothing else. Every command ends with this: with
+/// Defender on, a changed log takes 6 ms to open for reading and writing, 0.15 ms to open for appending.
 pub(crate) fn open_to_append(path: &std::path::Path) -> Option<std::fs::File> {
     open_when_free(path, std::fs::OpenOptions::new().append(true).create(true))
 }
