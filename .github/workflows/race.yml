@@ -14,11 +14,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base }
-          - { name: dyn, flags: '-C debuginfo=0' }
-          - { name: fat, args: '--config profile.release.lto="fat"' }
-          - { name: s, args: '--config profile.release.opt-level="s"' }
-          - { name: z, args: '--config profile.release.opt-level="z"' }
+          # base: the code as it was, with the clock marks only.
+          - { name: base, ref: 76c0562 }
+          - { name: z, ref: 76c0562, args: '--config profile.release.opt-level="z"' }
+          - { name: lean }
+          - { name: leandyn, flags: '-C debuginfo=0' }
     env:
       RUSTFLAGS: ${{ matrix.flags || '-C target-feature=+crt-static' }}
     steps:
@@ -31,17 +31,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: 'exe-${{ matrix.name }}', path: out }
 
-  size:
+  test:
     runs-on: windows-latest
     timeout-minutes: 20
-    env:
-      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          rustc -vV
-          cargo rustc --release --locked --bin qx --config 'profile.release.strip="none"' -- -C link-arg=/MAP:qx.map
-          python -X utf8 scripts/sizes.py (Get-ChildItem -Recurse -Filter qx.map | Select-Object -First 1).FullName
+      - run: cargo test --locked -- stats:: npx_cache:: writer:: hook::
 
   bench:
     needs: build
@@ -58,8 +53,6 @@ jobs:
         run: |
           gh release download v1.0.0 -p 'qx-x86_64*' -D v1
           Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x; Copy-Item v1/x/qx.exe exe/v1.exe
-          python scripts/pe.py --flags 0x800 aslr exe/base.exe exe/sysdll.exe
-          python scripts/pe.py --flags 0 noaslr exe/base.exe exe/fixed.exe
           Copy-Item exe/base.exe exe/signed.exe
           # A certificate this runner trusts: what a signature alone changes, without a known publisher.
           $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=qx bench' -CertStoreLocation Cert:\CurrentUser\My
@@ -70,6 +63,7 @@ jobs:
         shell: pwsh
         run: |
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMProductVersion
+          Get-Volume | Format-Table DriveLetter, FileSystemType, Size; fltmc filters; fltmc instances
           python -X utf8 -u scripts/parts.py 170 15 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
       - name: Defender on, with behaviour monitoring and cloud lookups as on a home PC
         shell: pwsh

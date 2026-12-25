@@ -6,7 +6,7 @@ from pathlib import Path
 import pe
 
 LIMIT, FRESH = float(sys.argv[1]), int(sys.argv[2]); QX = dict(a.split("=", 1) for a in sys.argv[3:])
-D = Path(tempfile.mkdtemp(prefix="qxparts_")); (D / "fresh").mkdir(); (D / "cwd").mkdir()
+D = Path(tempfile.mkdtemp(prefix="qxparts_")); (D / "fresh").mkdir(); (D / "cwd/.git").mkdir(parents=True)
 K = ctypes.WinDLL("kernel32"); _t = ctypes.c_int64(); K.QueryPerformanceFrequency(ctypes.byref(_t)); FREQ = _t.value / 1e3
 def now(): K.QueryPerformanceCounter(ctypes.byref(_t)); return _t.value
 
@@ -18,6 +18,7 @@ BARE = '''#![no_std] #![no_main]
 #[panic_handler] fn p(_:&core::panic::PanicInfo)->!{ loop{} }
 #[link(name="kernel32")] extern "system" { fn ExitProcess(c:u32)->!; }
 %s
+#[no_mangle] static _fltused:i32=0;
 #[no_mangle] pub extern "C" fn start()->!{ unsafe{ExitProcess(%s)} }
 '''
 (D / "pad.bin").write_bytes(random.Random(1).randbytes(7_000_000))
@@ -25,8 +26,11 @@ def tiny(top="", body=""): return top + MARK + "fn main(){ let a=q(); " + body +
 USE = "if std::env::args().count()==99 { %s } "
 SRC = {
     "bare": (BARE % ("", "0"), ["-C", "panic=abort", "-C", "link-args=/ENTRY:start /NODEFAULTLIB /SUBSYSTEM:CONSOLE"]),
-    "bare+7MB": (BARE % ('static P:&[u8;7000000]=include_bytes!("pad.bin");', "(P[P.len()-1] as u32)*0"), ["-C", "panic=abort", "-C", "opt-level=0", "-C", "link-args=/ENTRY:start /NODEFAULTLIB /SUBSYSTEM:CONSOLE"]),
+    "bare+7MB": (BARE % ('static P:&[u8;7000000]=include_bytes!("pad.bin");', "*core::hint::black_box(P.as_ptr()) as u32 & 0"), ["-C", "panic=abort", "-C", "link-args=/ENTRY:start /NODEFAULTLIB /SUBSYSTEM:CONSOLE"]),
+    "bare, no console": (BARE % ("", "0"), ["-C", "panic=abort", "-C", "link-args=/ENTRY:start /NODEFAULTLIB /SUBSYSTEM:WINDOWS"]),
     "tiny": (tiny(), []),
+    "tiny+manifest": (tiny(), ["-C", "link-args=/MANIFEST:EMBED /MANIFESTUAC:level='asInvoker'"]),
+    "tiny+terminate": (tiny('#[link(name="kernel32")] extern "system" { fn TerminateProcess(h:isize,c:u32)->i32; }\n').replace("q()); }\n", "q()); unsafe{TerminateProcess(-1,0);} }\n"), []),
     "tiny dyn CRT": (tiny(), None),
     "tiny+7MB": (tiny('static P: &[u8] = include_bytes!("pad.bin");\n', USE % 'println!("{}", P.iter().map(|b| *b as u64).sum::<u64>());'), []),
     "tiny+winmm": (tiny('#[link(name="winmm")] extern "system" { fn timeBeginPeriod(p:u32)->u32; }\n', USE % "unsafe{timeBeginPeriod(1);}"), []),
@@ -54,9 +58,13 @@ def signed_pair(name, exe, dlls=()):
     add(f"{name} signed", [a, "--version"]); add(f"{name} unsigned", [b, "--version"])
 if real: signed_pair("git", real, list(real.parent.glob("*.dll")))
 if shutil.which("gh"): signed_pair("gh", shutil.which("gh"))
-for n, e in QX.items(): add(f"{n} --version", [e, "--version"]); add(f"{n} echo", [e, "echo", "hi"])
-last = list(QX)[-1]; first_qx = next(iter(QX))
-for n in dict.fromkeys((first_qx, *QX)):
+# Every exe in one folder: where an exe lies changes what its start costs. The same qx in other places, to see how much.
+for n, e in QX.items(): shutil.copyfile(e, D / f"{n}.exe"); QX[n] = str(D / f"{n}.exe"); add(f"{n} --version", [QX[n], "--version"]); add(f"{n} echo", [QX[n], "echo", "hi"])
+home, one = Path.home(), next(iter(QX)); places = {"~/.cargo/bin": home / ".cargo/bin", "C:/qxplace": Path("C:/qxplace"), "~/qxplace": home / "qxplace", "%LOCALAPPDATA%": home / "AppData/Local/qxplace", "%TEMP%, long name": D.resolve(), "D:": Path("D:/qxplace")}
+if os.environ.get("CI"):
+    for p, d in places.items():
+        if Path(d.anchor).exists(): d.mkdir(parents=True, exist_ok=True); shutil.copyfile(QX[one], d / "qxplace.exe"); add(f"{one} in {p}", [d / "qxplace.exe", "--version"])
+for n in QX:
     if n in ("base", "lean"):
         add(f"{n} echo, logs off", [QX[n], "echo", "hi"]); add(f"{n} echo, big logs", [QX[n], "echo", "hi"]); add(f"{n} check", [QX[n], "check", "git status"])
 
@@ -99,7 +107,7 @@ def start(name, argv=None):
 
 print("\n".join(f"{n}: {', '.join(pe.Pe(a[0]).imports())}" for n, a in exes.items() if n.startswith(("bare", "tiny", "git signed")) or n.endswith("--version")))
 first = {n: start(n)["total"] for n in exes}
-got = {n: [] for n in exes}; end = time.time() + LIMIT; k = 0; order = list(exes)
+got = {n: [] for n in exes}; end = time.time() + LIMIT; k = 0; print("timing", flush=True); order = list(exes)
 while time.time() < end or k < 5:
     random.Random(k // 2).shuffle(order)
     for n in (order if k % 2 else order[::-1]): got[n].append(start(n))
@@ -116,7 +124,8 @@ if FRESH:
         random.Random(i).shuffle(names)
         for j, n in enumerate(names):
             c = D / "fresh" / f"{i}_{j}.exe"; shutil.copyfile(exes[n][0], c); argv = [str(c), *exes[n][1:]]; new[n].append((start(n, argv)["total"], start(n, argv)["total"]))
-            c.unlink(missing_ok=True)
+            try: c.unlink()
+            except OSError: pass          # a scanner still has it open; the folder goes at the end
     print(f"\n### first start of a new copy, {FRESH} copies each, ms\n| program | MB | first p10 | first median | second median |\n|---|---|---|---|---|")
     for n in sorted(new): a, b = zip(*new[n]); print(f"| {n} | {os.path.getsize(exes[n][0]) / 1e6:.1f} | {sorted(a)[len(a) // 10]:.1f} | **{statistics.median(a):.1f}** | {statistics.median(b):.1f} |")
 shutil.rmtree(D, ignore_errors=True)
