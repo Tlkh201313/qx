@@ -47,7 +47,7 @@ register({ registerTool: (tool) => (extension[tool.name.replace("mcp__qx__", "")
 // The logs of this run stay in its own folder. The checks below read argument names and the in-process tool list,
 // which the client's wording does not change.
 const dir = mkdtempSync(join(tmpdir(), "qx-pi-smoke-"));
-const env = { QX_CLIENT: "bench", LOCALAPPDATA: dir };
+const env = { QX_CLIENT: "bench", LOCALAPPDATA: dir, QX_HISTORY: "on" };
 const bridge = new QxBridge(exe, env);
 try {
   const run = await bridge.call("run", { program: "pwd" });
@@ -100,7 +100,7 @@ try {
   // A thread beside the replies writes the history: a listing must wait for the commands before it.
   for (let i = 0; i < 20; i++) {
     await bridge.call("run", { cwd: dir, command: `echo mark${i}` });
-    const listed = await bridge.call("fs", { op: "history", cwd: dir, limit: 1 });
+    const listed = await bridge.call("fs", { op: "history", cwd: dir, n: 1 });
     assert.match(listed.text, new RegExp(`echo mark${i}\\b`));
   }
   const qx = (...args) => execFileSync(exe, args, { cwd: dir, env: { ...process.env, ...env }, encoding: "utf8" });

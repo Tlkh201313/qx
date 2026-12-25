@@ -1,6 +1,6 @@
 //! Logs written by a thread of their own, so that a call never waits for the disk.
 
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -44,7 +44,10 @@ impl<T: Send> Writer<T> {
             }
         }
         if let State::Open(tx, _) = &*state {
-            let _ = tx.try_send(Message::Entry(entry));
+            // A panic ended the thread: the next entry starts a new one.
+            if let Err(TrySendError::Disconnected(_)) = tx.try_send(Message::Entry(entry)) {
+                *state = State::Unused;
+            }
         }
     }
 
@@ -133,5 +136,19 @@ mod tests {
         LOG.close();
         // One batch was already taken from the queue when the disk stalled.
         assert!((QUEUE..=2 * QUEUE + 1).contains(&*WRITTEN.lock().unwrap()));
+    }
+
+    #[test]
+    fn a_panic_loses_a_few_entries_and_not_the_log() {
+        static WRITTEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        static LOG: Writer<u32> = Writer::new("qx-test-panic", |entries| {
+            assert!(!entries.contains(&0));
+            WRITTEN.lock().unwrap().extend(entries);
+        });
+        for i in 0..100 {
+            LOG.send(i);
+            LOG.settle();
+        }
+        assert!(WRITTEN.lock().unwrap().ends_with(&[98, 99]));
     }
 }
