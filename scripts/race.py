@@ -14,8 +14,9 @@ CMDS = {"echo hi": None, "ls": None, "cat f.txt": None, "grep needle f.txt": Non
         "git --version": 1, "git status --short": 1, "python -c pass": 1, "node -e 1": 1}
 def run(argv, **k):
     t = time.perf_counter(); r = subprocess.run(argv, cwd=D, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, **k); ms = (time.perf_counter() - t) * 1e3
-    if r.returncode: raise SystemExit(f"{argv}: exit {r.returncode} {r.stderr[:300]}")
+    if r.returncode: raise Fails(f"{argv}: exit {r.returncode} {r.stderr[:300]}")
     return ms
+class Fails(Exception): pass
 class Mcp:
     def __init__(s, exe):
         s.p = subprocess.Popen([exe, "mcp"], cwd=D, env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL); s.n = 0
@@ -29,7 +30,7 @@ class Mcp:
             if r.get("id") == s.n: return r
     def call(s, line):
         t = time.perf_counter(); r = s.ask("tools/call", {"name": "run", "arguments": {"command": line, "cwd": str(D), "fresh": True}}); ms = (time.perf_counter() - t) * 1e3
-        if "error" in r or r["result"].get("isError"): raise SystemExit(f"mcp {line}: {str(r)[:300]}")
+        if "error" in r or r["result"].get("isError"): raise Fails(f"mcp {line}: {str(r)[:300]}")
         return ms
 class Open:
     """A Git Bash that stays open; each line is timed from here until its end mark comes back."""
@@ -54,8 +55,9 @@ def ways(line, prog):
 end = time.time() + LIMIT; got = {}
 table = {c: ways(c, p) for c, p in CMDS.items() if not p or shutil.which(c.split()[0])}
 for w in table.values():
-    for n, f in w.items():            # one start that does not count: caches and scanners
-        ms = f()
+    for n, f in list(w.items()):      # one start that does not count: caches and scanners
+        try: ms = f()
+        except Fails as e: print(f"left out, it fails: {n}: {str(e)[:160]}", file=sys.stderr, flush=True); del w[n]; continue
         if ms > 1000 or os.environ.get("RACE_LOG"): print(f"first start {n}: {ms:.0f} ms", file=sys.stderr, flush=True)
 rounds = 0
 while time.time() < end or rounds < 3:
