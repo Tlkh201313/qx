@@ -235,14 +235,15 @@ pub fn redact(input: &str) -> (String, usize) {
             let mut at = 0;
             while let Some(begin) = key_header(&lower, at) {
                 let mut before = &line[at..begin];
-                if lower[at..begin].contains("-----end") {
-                    hidden = None; // the open block ends before this header
-                } else if hidden.is_some() {
+                if hidden.is_some() {
                     // `cat a.pem b` where a.pem is cut short: its last bytes stand before this header, or before
                     // the `{` of a JSON file.
                     before = before.trim_end_matches(is_base64_char);
                     let json = before.trim_start_matches(is_base64_char);
                     before = if json.starts_with('{') { json } else { before };
+                }
+                if lower[at..begin].contains("-----end") {
+                    hidden = None; // the open block ends before this header
                 }
                 let (before, n) = mask_line(before);
                 out.push_str(&before);
@@ -1658,7 +1659,8 @@ mod tests {
     /// `cat a.pem b.pem` where a.pem has no newline at its end, whole or cut short.
     #[test]
     fn a_key_that_starts_on_the_last_line_of_another_is_hidden() {
-        for last in ["-----END PRIVATE KEY-----", "MIIElast", "     3\tMIIElast+/=", r#"MIIElast{"key":""#] {
+        let json = r#"MIIElast{"cert":"-----END CERTIFICATE-----","key":""#;
+        for last in ["-----END PRIVATE KEY-----", "MIIElast", "     3\tMIIElast+/=", json] {
             let (s, n) = redact(&format!(
                 "-----BEGIN PRIVATE KEY-----\nMIIEfirst\n{last}-----BEGIN PRIVATE KEY-----\nMIIEsecond\n-----END PRIVATE KEY-----\nafter\n"
             ));
