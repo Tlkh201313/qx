@@ -58,7 +58,7 @@ const RUN_PARAMETERS = Type.Object({
   save: Type.Optional(Type.String({ description: "Save command as @name (persists across sessions)." })),
   cmds: Type.Optional(
     Type.Array(Type.Union([Type.String(), Type.Object({})]), {
-      description: "Batch commands (max 16).",
+      description: "Batch commands (max 16); a step is killed at `timeout_ms`.",
     }),
   ),
   parallel: Type.Optional(Type.Boolean({ description: "Run `cmds` concurrently (max 4)." })),
