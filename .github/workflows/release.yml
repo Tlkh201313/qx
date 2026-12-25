@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - '.cargo/config.toml'
+      - 'build.rs'
       - 'install.ps1'
 
 permissions:
