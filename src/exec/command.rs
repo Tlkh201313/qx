@@ -33,18 +33,18 @@ pub fn build_command_env(
     build_command_in(program, args, cwd, envs, false)
 }
 
-/// `build_command_env`, looking in Git's own folders first when `git_first`: Bash's PATH starts with
-/// them, so its `tar` and `curl` are Git's and not those of System32.
+/// `build_command_env`, or for the words of a `bash_line`: Bash's PATH starts with Git's own folders, so
+/// its `tar` and `curl` are Git's and not those of System32, and its words are not expanded again.
 pub fn build_command_in(
     program: &str,
     args: &[String],
     cwd: Option<&std::path::Path>,
     envs: &[(String, String)],
-    git_first: bool,
+    bash_line: bool,
 ) -> Result<Command, String> {
     // `bash` on this PATH is usually the WSL launcher, which fails without a distro; Git Bash is the one meant.
     if matches!(program.to_ascii_lowercase().as_str(), "bash" | "bash.exe" | "sh" | "sh.exe") {
-        if let Some(c) = git_bash(args, envs) {
+        if let Some(c) = git_bash(args, envs, bash_line) {
             return Ok(c);
         }
     }
@@ -93,7 +93,7 @@ pub fn build_command_in(
     // `PATH=<dir> tool`: the child gets that PATH instead of qx's, so it is the only place the program is looked up.
     let mut target = match envs.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
         Some((_, p)) => resolve::resolve_only(program, &std::env::split_paths(p).collect::<Vec<_>>(), cwd),
-        None => match git_first.then(|| resolve::git_tool(program)).flatten() {
+        None => match bash_line.then(|| resolve::git_tool(program)).flatten() {
             Some(exe) => Target::Direct { exe, prefix: Vec::new() },
             None => resolve::resolve(program, cwd),
         },
@@ -104,12 +104,12 @@ pub fn build_command_in(
         if let Some(exe) = resolve::git_coreutil(program) {
             target = Target::Direct { exe, prefix: Vec::new() };
         }
-    } else if !git_first && windows_switches(program, args) {
+    } else if !bash_line && windows_switches(program, args) {
         if let Some(exe) = system32().map(|d| d.join(program).with_extension("exe")).filter(|e| e.is_file()) {
             target = Target::Direct { exe, prefix: Vec::new() };
         }
     }
-    command_for(program, target, args, envs)
+    command_for(program, target, args, envs, bash_line)
 }
 
 pub(super) fn system32() -> Option<PathBuf> {
@@ -154,7 +154,7 @@ fn npmish(program: &str) -> bool {
 /// One resolved target to the command that runs it. `build_command_at` and the npm fast
 /// path share this, so a script step and a direct call cannot drift apart. `envs` are the
 /// call's `NAME=value` prefixes, applied by the caller afterwards.
-pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(String, String)]) -> Result<Command, String> {
+pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(String, String)], bash_line: bool) -> Result<Command, String> {
     let npmish = npmish(program);
     match target {
         Target::Direct { exe, prefix } => {
@@ -177,7 +177,7 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
                 None => exe.as_path(),
             };
             let mut c = Command::new(program);
-            add_args(&mut c, &prefix);
+            add_args(&mut c, &prefix, true);
             if skip_profile {
                 // A profile adds 300+ ms and can print into the output.
                 c.arg("-NoProfile");
@@ -192,7 +192,7 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
                     use std::os::windows::process::CommandExt;
                     c.raw_arg(raw);
                 }
-                _ => add_args(&mut c, args),
+                _ => add_args(&mut c, args, bash_line),
             }
             prepare(&mut c);
             if let Some(v) = &venv {
@@ -272,8 +272,8 @@ pub(super) fn cmd_internal(program: &str) -> bool {
 
 /// Git Bash with `args`, for a call that will also get `envs`. `bin\bash.exe` is a launcher that sets a few variables
 /// and starts `usr\bin\bash.exe`; doing that here saves a process. The launcher's own options (`--cd=`, `--no-cd`, ..), made
-/// for shortcuts on the desktop, are not read here: Bash refuses them.
-pub(super) fn git_bash<S: AsRef<std::ffi::OsStr> + AsRef<str>>(args: &[S], envs: &[(String, String)]) -> Option<Command> {
+/// for shortcuts on the desktop, are not read here: Bash refuses them. `exact`: see `msys_quote`.
+pub(super) fn git_bash<S: AsRef<std::ffi::OsStr> + AsRef<str>>(args: &[S], envs: &[(String, String)], exact: bool) -> Option<Command> {
     let launcher = resolve::git_bash()?;
     let root = launcher.parent()?.parent()?;
     let bash = root.join("usr").join("bin").join("bash.exe");
@@ -282,7 +282,7 @@ pub(super) fn git_bash<S: AsRef<std::ffi::OsStr> + AsRef<str>>(args: &[S], envs:
     let theirs = |key: &str| resolve::LAUNCHER_VARS.iter().any(|v| v.eq_ignore_ascii_case(key));
     let direct = bash.is_file() && !envs.iter().any(|(key, _)| theirs(key));
     let mut c = Command::new(if direct { &bash } else { &launcher });
-    add_args(&mut c, args);
+    add_args(&mut c, args, exact);
     prepare(&mut c);
     if direct {
         let path = c.get_envs().find(|(key, _)| *key == "PATH").and_then(|(_, path)| path.map(OsString::from));
@@ -296,11 +296,11 @@ pub(super) fn git_bash<S: AsRef<std::ffi::OsStr> + AsRef<str>>(args: &[S], envs:
 
 /// Appends `args` so the program parses them back unchanged. `Command` quotes for the MSVC
 /// runtime; an MSYS/Cygwin program reads its command line by other rules (`msys_quote`).
-fn add_args<S: AsRef<str>>(c: &mut Command, args: &[S]) {
-    if args.iter().any(|a| msys_quote(a.as_ref()).is_some()) && msys_runtime(Path::new(c.get_program())) {
+fn add_args<S: AsRef<str>>(c: &mut Command, args: &[S], exact: bool) {
+    if args.iter().any(|a| msys_quote(a.as_ref(), exact).is_some()) && msys_runtime(Path::new(c.get_program())) {
         use std::os::windows::process::CommandExt;
         for a in args {
-            match msys_quote(a.as_ref()) {
+            match msys_quote(a.as_ref(), exact) {
                 Some(q) => c.raw_arg(q),
                 None => c.arg(a.as_ref()),
             };
@@ -319,7 +319,7 @@ pub fn build_shell_in(command: &str, shell: &str, cwd: Option<&Path>, envs: &[(S
     match shell_for(command, shell) {
         "bash" => {
             // `ls | head` has no cmd.exe equivalent: bash is the only shell that runs it.
-            git_bash(&["-c", slash_windows_paths(command, cwd).as_ref()], envs).ok_or_else(|| {
+            git_bash(&["-c", slash_windows_paths(command, cwd).as_ref()], envs, true).ok_or_else(|| {
                 "this line needs a POSIX utility (ls/cat/grep/head…), but Git Bash was not found; \
                  pass `program` + `args`, or install Git for Windows"
                     .to_string()

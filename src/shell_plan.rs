@@ -1,6 +1,6 @@
 //! Unified shell-free command plan & in-process pipeline engine.
 //!
-//! Parses safe command lines (quotes, `;`/`&&`/`||` chains, several lines, `cd <dir>`, `*`/`?` globs,
+//! Parses safe command lines (quotes, `;`/`&&`/`||` chains, several lines, `cd <dir>`, `~/`, `*`/`?` globs,
 //! `2>/dev/null`, `2>&1`, `> file`, `<<'EOF'` bodies and `|` pipelines into in-process filters) and
 //! runs them without spawning `bash.exe`, `cmd.exe` or `powershell.exe`.
 //!
@@ -45,7 +45,7 @@ struct Word {
     text: String,
     has_unquoted_glob: bool,
     was_quoted: bool,
-    /// True when this word expanded `HOME`/`TEMP`/`TMP` on Windows (MSYS2 rewrites those to
+    /// True when this word expanded `~` or `HOME`/`TEMP`/`TMP` on Windows (MSYS2 rewrites those to
     /// POSIX paths like `/c/Users/...` or `/tmp`), so only file-path built-ins may consume it.
     used_msys_env: bool,
 }
@@ -144,12 +144,16 @@ fn resolve_safe_env(name: &str, base_envs: &[(String, String)]) -> Option<String
     if !SAFE_ENV_VARS.contains(&name) {
         return None;
     }
-    let val = base_envs
-        .iter()
-        .rev()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var(name).ok())?;
+    let get = |name: &str| {
+        let own = base_envs.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name));
+        own.map(|(_, v)| v.clone()).or_else(|| std::env::var(name).ok())
+    };
+    // Git Bash looks for an unset `HOME` in this order.
+    let home = || {
+        let drive = get("HOMEDRIVE").zip(get("HOMEPATH")).map(|(d, p)| d + &p);
+        drive.filter(|h| Path::new(h).is_dir()).or_else(|| get("USERPROFILE"))
+    };
+    let val = get(name).or_else(|| if name == "HOME" { home() } else { None })?;
     if val.is_empty() || val.contains(['\0', '\r', '\n']) {
         return None;
     }
@@ -362,6 +366,15 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                     used_msys_env |= msys;
                     text.push_str(&val);
                     i = end;
+                }
+                b'~' if dialect == Dialect::Bash
+                    && text.is_empty()
+                    && !had_quote
+                    && (bytes.get(i + 1) == Some(&b'/') || is_tok_boundary(&line[i..], 1)) =>
+                {
+                    text = resolve_safe_env("HOME", base_envs)?.replace('\\', "/");
+                    used_msys_env = true;
+                    i += 1;
                 }
                 // `HEAD~1`; `~` first in a word, or after `=` or `:`, is a home folder.
                 b'~' if i > start_i && !matches!(bytes[i - 1], b'=' | b':') => {
@@ -626,11 +639,6 @@ fn plain_text(b: &[u8]) -> Option<&str> {
     std::str::from_utf8(b).ok().filter(|t| !t.contains('\0'))
 }
 
-fn is_grep_pattern_flag(program: &str, word: &str) -> bool {
-    program.eq_ignore_ascii_case("grep")
-        && (word.starts_with("--include=") || word.starts_with("--exclude="))
-}
-
 fn glob_syntax_safe(pat: &str) -> bool {
     if pat.contains("**") || pat.starts_with(['/', '\\']) {
         return false;
@@ -670,8 +678,7 @@ fn simple_glob_match(pat: &str, name: &str) -> bool {
 }
 
 /// Expand a `*`/`?` glob against `cwd`, one path part at a time, sorted in POSIX lexicographical order.
-/// Returns `None` when 0 entries match (caller falls back to real shell before side effects, or
-/// preserves the literal word per POSIX default after earlier steps have run).
+/// Returns `None` when nothing matches.
 fn expand_glob(cwd: Option<&Path>, pat: &str) -> Option<Vec<String>> {
     let at = |p: &str| match cwd {
         Some(c) => c.join(p),
@@ -924,15 +931,6 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
         if stages.len() > 1 && stages[0].program.eq_ignore_ascii_case("cd") {
             return None;
         }
-        // `ls a b 2>&1 | head`: a built-in keeps its errors apart from its output, so it cannot tell
-        // which came first. A child process writes both to one pipe.
-        if stages.len() > 1
-            && stages[0].stderr == ErrTo::Merged
-            && builtin::is_builtin(&stages[0].program)
-            && matches!(stages[1].program.to_ascii_lowercase().as_str(), "head" | "tail")
-        {
-            return None;
-        }
         steps.push(Step { op_before, stages });
     }
 
@@ -1165,7 +1163,7 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
     let mut timed_out = false;
     let mut cut = false;
 
-    for (step_idx, step) in plan.steps.iter().enumerate() {
+    for step in &plan.steps {
         match step.op_before {
             ChainOp::First | ChainOp::Seq => {}
             ChainOp::And if last_code != 0 => continue,
@@ -1195,7 +1193,6 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     ErrTo::Merged => total_stdout.push_str(&text),
                     ErrTo::Null => {}
                 }
-                any_ran = true;
             }
             continue;
         }
@@ -1206,12 +1203,15 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             if w.has_unquoted_glob {
                 match expand_glob(cur_cwd.as_deref(), &w.text) {
                     Some(hits) => s0_args.extend(hits),
-                    // Unmatched `--include=*.ext` / `--exclude=*.ext` stays literal in POSIX (no
-                    // file named `--include=...` exists in practice).
-                    None if is_grep_pattern_flag(&stage0.program, &w.text) => s0_args.push(w.text.clone()),
-                    // Before any side effect, let real bash apply its unmatched-glob rules; after
-                    // an earlier step ran, keep literal per POSIX default.
-                    None if !any_ran => return None,
+                    // cmd and PowerShell match the names for `dir` and `del` themselves, in any case.
+                    None if !any_ran
+                        && plan.dialect != Dialect::Bash
+                        && builtin::is_builtin(&stage0.program)
+                        && !w.text.starts_with('-') =>
+                    {
+                        return None;
+                    }
+                    // Unmatched, a shell passes the word on as it is.
                     None => s0_args.push(w.text.clone()),
                 }
             } else {
@@ -1245,26 +1245,21 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             reader,
             plan.dialect,
             ctx.acquire_slot,
-            !any_ran && step_idx == 0,
         ) {
             Stage0Result::Done { out, external, pipe, next } => {
                 any_external |= external;
                 any_ran = true;
                 (out, pipe, next)
             }
-            Stage0Result::NotFound(msg) => {
-                // Earlier steps already executed: report exit 127 like a shell so prior stdout and
-                // `||` / `;` recovery stay intact.
-                any_ran = true;
-                (
-                    exec::Outcome { code: 127, stderr: format!("{msg}\n"), ..exec::Outcome::default() },
-                    Some(Piped::Text(String::new())),
-                    1,
-                )
-            }
             Stage0Result::Busy(out) => return Some(Ok((out, "busy"))),
-            Stage0Result::FallbackToShell => return None,
-            Stage0Result::Error(msg) => return Some(Err(msg)),
+            // The shell may know the name, and it repeats nothing: no step has done anything.
+            Stage0Result::NotStarted { code: 127, .. } if !any_ran => return None,
+            Stage0Result::NotStarted { msg, .. } if plan.steps.len() == 1 => return Some(Err(msg)),
+            Stage0Result::NotStarted { code, msg } => {
+                any_ran = true;
+                let (out, pipe) = not_started(code, &msg);
+                (out, pipe, 1)
+            }
         };
 
         cut |= stage_out.cut;
@@ -1324,9 +1319,6 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     // A filter that is a program (`rg`), or a rare data-dependent fallback (e.g. non-ASCII `tr`/`wc`): spawn it
                     // with piped stdin so an already-started chain never aborts or re-runs.
                     let rem = ctx.hard.map(|h| h.saturating_sub(start.elapsed()));
-                    let Some(cmd) = real.or_else(|| start_real().ok()) else {
-                        return Some(Err(format!("failed to start filter `{}`", st.program)));
-                    };
                     let _slot = match ctx.acquire_slot.map(|f| f(rem)) {
                         Some(Ok(g)) => Some(g),
                         Some(Err(msg)) => return Some(Ok((exec::Outcome::busy(msg), "busy"))),
@@ -1334,18 +1326,18 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
                     };
                     any_external = true;
                     let io = exec::Io { stdin: Some(pipe.into_bytes()), ..exec::Io::default() };
-                    let ran = if i + 1 == step.stages.len() {
-                        exec::run_io(cmd, io, rem).map(|mut o| {
-                            let text = std::mem::take(&mut o.stdout);
-                            (o, Some(Piped::Text(text)))
-                        })
-                    } else {
-                        exec::run_piped(cmd, io, None, rem).map(|(o, bytes)| (o, bytes.map(Piped::Bytes)))
-                    };
-                    match ran {
-                        Ok(r) => r,
-                        Err(e) => return Some(Err(format!("failed to start: {e}"))),
-                    }
+                    let ran = real.map_or_else(start_real, Ok).map_err(|msg| (127, msg)).and_then(|cmd| {
+                        if i + 1 == step.stages.len() {
+                            exec::run_io(cmd, io, rem).map(|mut o| {
+                                let text = std::mem::take(&mut o.stdout);
+                                (o, Some(Piped::Text(text)))
+                            })
+                        } else {
+                            exec::run_piped(cmd, io, None, rem).map(|(o, bytes)| (o, bytes.map(Piped::Bytes)))
+                        }
+                        .map_err(|e| (126, format!("failed to start {}: {e}", st.program)))
+                    });
+                    ran.unwrap_or_else(|(code, msg)| not_started(code, &msg))
                 };
                 if f_out.timed_out {
                     timed_out = true;
@@ -1406,10 +1398,9 @@ enum Stage0Result {
     /// `pipe`: what it wrote to stdout, `None` when that was more than qx passes on. `next`: the stage
     /// that reads it.
     Done { out: exec::Outcome, external: bool, pipe: Option<Piped>, next: usize },
-    NotFound(String),
+    /// `code` is a shell's: 127 for a program that is not there, 126 for one Windows refuses to start.
+    NotStarted { code: i32, msg: String },
     Busy(exec::Outcome),
-    FallbackToShell,
-    Error(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1422,10 +1413,9 @@ fn run_stage0(
     reader: Reader,
     dialect: Dialect,
     acquire_slot: Option<SlotAcquire<'_>>,
-    allow_fallback: bool,
 ) -> Stage0Result {
     let program = stage.program.as_str();
-    let started = |e| Stage0Result::Error(format!("failed to start: {e}"));
+    let started = |e| Stage0Result::NotStarted { code: 126, msg: format!("failed to start {program}: {e}") };
     let done = |mut out: exec::Outcome, external| {
         let pipe = Some(Piped::Text(std::mem::take(&mut out.stdout)));
         Stage0Result::Done { out, external, pipe, next: 1 }
@@ -1462,7 +1452,12 @@ fn run_stage0(
         Some(body) => builtin::try_filter(program, args, body, envs),
         None => builtin::try_exec(program, args, cwd, envs),
     };
-    if let Some(mut o) = built_in {
+    // `ls a b 2>&1 | head`: with text in both streams only the real tool, where there is one, shows which
+    // came first. No built-in that changes files fills both, so nothing is done twice.
+    let in_order = |o: &exec::Outcome| {
+        reader == Reader::Reply || stage.stderr != ErrTo::Merged || o.stdout.is_empty() || o.stderr.is_empty()
+    };
+    if let Some(mut o) = built_in.filter(|o| in_order(o) || stage_command(program, args, cwd, envs, dialect).is_err()) {
         if let Target::File { path, append } = &stage.stdout {
             let written = open_target(cwd, path, *append).and_then(|mut f| std::io::Write::write_all(&mut f, o.stdout.as_bytes()));
             o = written.map_or_else(|e| not_written(path, &e), |()| exec::Outcome { stdout: String::new(), ..o });
@@ -1477,8 +1472,7 @@ fn run_stage0(
     let remaining = exec::time_left().or(remaining);
     let cmd = match stage_command(program, args, cwd, envs, dialect) {
         Ok(c) => c,
-        Err(_) if allow_fallback => return Stage0Result::FallbackToShell,
-        Err(e) => return Stage0Result::NotFound(e),
+        Err(msg) => return Stage0Result::NotStarted { code: 127, msg },
     };
     let _slot = match acquire_slot.map(|f| f(remaining)) {
         Some(Ok(g)) => Some(g),
@@ -1516,6 +1510,11 @@ fn run_stage0(
 fn open_target(cwd: Option<&Path>, path: &str, append: bool) -> std::io::Result<std::fs::File> {
     let at = cwd.map_or_else(|| PathBuf::from(path), |c| c.join(path));
     std::fs::OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(at)
+}
+
+/// What a stage that did not start leaves: the reason on stderr, and nothing for the next one to read.
+fn not_started(code: i32, msg: &str) -> (exec::Outcome, Option<Piped>) {
+    (exec::Outcome { code, stderr: format!("{msg}\n"), ..exec::Outcome::default() }, Some(Piped::Text(String::new())))
 }
 
 /// A shell does not start a command whose output file it cannot open.
@@ -1564,15 +1563,21 @@ mod tests {
             r#"grep -rn "native(" src --include=*.rs | grep -v "fn native" | cut -c1-170"#,
             r#"FOO=bar echo ok"#,
             "echo a\necho b",
+            "cd ~/x && ls",
+            "git diff > ~/x.txt",
             "echo a; git status # and a note",
             "cat a.txt | findstr x",
             "git diff > out.txt",
             "python x.py > /dev/null 2>&1",
+            "cat a.txt 2>&1 | head -5",
         ] {
             assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
         }
         for decline in [
             "echo $HOME",
+            "echo ~/x",
+            "ls ~other/x",
+            "dir ~",
             "echo \"hi $USER\"",
             "echo $(pwd)",
             "grep x a.txt > out.txt",
@@ -1599,11 +1604,13 @@ mod tests {
             r"ls C:\*.toml",
             "ls 'foo?bar'*.txt",
             "ls .*",
-            "cat a.txt 2>&1 | head -5",
         ] {
             assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
         }
         assert!(parse_plan(r"echo a\.b", "bash").is_none());
+        for line in [r"rm C:/x/\[a\]*.txt", "rm ~/'*.txt'", "sed 's:lp*h:x:' a.txt", "python a.py 'C:/x/*.txt'"] {
+            assert!(parse_plan(line, "bash").is_some(), "expected plan for: {line}");
+        }
         assert!(parse_plan("echo hi", "cmd").is_none());
         assert!(parse_plan("echo hi", "powershell").is_none());
         // A comment ends the line, whatever it says.
@@ -1647,6 +1654,16 @@ mod tests {
         // `2>&1` merges stderr into downstream pipe.
         let (out, _) = run_in("cat no_such_file.txt 2>&1 | grep -i no_such_file | wc -l", &d).unwrap();
         assert_eq!(out.stdout, "1\n");
+        let (out, src) = run_in("cat a.rs 2>&1 | head -1", &d).unwrap();
+        assert_eq!((src, out.stdout.as_str()), ("builtin", "pub fn alpha() {}\n"));
+        // Text in both streams: `ls` names what is missing first. Where there is no `ls`, the built-in's answer stands.
+        let line = "ls sub missing 2>&1 | sed -n '1p'";
+        if resolve::git_tool("ls").is_some() {
+            let (out, src) = run_in(line, &d).unwrap();
+            assert!(src == "direct" && out.stdout.contains("missing"), "{src}: {}", out.stdout);
+        }
+        let (out, src) = run_with(&[("PATH".into(), String::new())], line, &d).unwrap();
+        assert_eq!((src, out.stdout.as_str()), ("builtin", "sub:\n"));
 
         // Safe env expansion (`$TEMP` / `${TEMP}` in double quotes or unquoted) runs in-process
         // for file-path built-ins; single quotes stay literal, unknown/empty/IFS-split vars decline,
@@ -1738,6 +1755,10 @@ mod tests {
         ] {
             assert_eq!(args_of(line, shell), None, "{line}");
         }
+        let home = [("HOME".to_string(), r"C:\a b".to_string())];
+        let p = parse_plan_env("ls ~ ~/x/*.md '~/y' z~; cd ~&& ls", "bash", &home).unwrap();
+        assert_eq!(p.steps[0].stages[0].plain_args(), ["C:/a b", "C:/a b/x/*.md", "~/y", "z~"]);
+        assert_eq!(p.steps[1].stages[0].plain_args(), ["C:/a b"]);
         let p = parse_plan(r#"sleep 1; powershell -c "\$_""#, "auto").unwrap();
         assert_eq!(p.steps[1].stages[0].plain_args(), ["-c", "$_"]);
     }
@@ -1810,6 +1831,59 @@ mod tests {
     }
 
     #[test]
+    fn gits_tools_do_not_expand_the_names_of_a_bash_line_again() {
+        if resolve::git_tool("stat").is_none() {
+            return;
+        }
+        let d = scratch("ho'me");
+        fs::create_dir(d.join("x")).unwrap();
+        for f in ["a.txt", "b.txt", "[ab].txt", "don't.md", "it's.md", "z.md", "{s}.tsx", "s.tsx"] {
+            fs::write(d.join("x").join(f), "1\n").unwrap();
+        }
+        let home = [("HOME".to_string(), d.to_string_lossy().into_owned())];
+        for (line, want) in [
+            ("wc -l ~/x/*.md | tail -1", "3 total"),
+            ("stat -c %n ~/x/*.md ~/x/*.tsx | sed 's:.*/::'", "don't.md\nit's.md\nz.md\ns.tsx\n{s}.tsx"),
+            ("stat -c %n ~/x/'[ab].txt' | sed 's:.*/::'", "[ab].txt"),
+            ("stat -c %n ~/x/'*.txt' || echo none", "none"),
+            (r"stat -c %n ~/x/\[z\]*.md || echo none", "none"),
+        ] {
+            let (o, src) = run_with(&home, line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
+            assert_eq!((src, o.stdout.trim()), ("direct", want), "{line}: {}", o.stderr);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_ends_its_step_and_not_the_line() {
+        let d = scratch("no-start");
+        fs::create_dir(d.join("bin")).unwrap();
+        fs::write(d.join("a.txt"), "alpha\n").unwrap();
+        // Windows refuses to start a text file. The call's PATH decides which `findstr` a line gets.
+        fs::write(d.join("bad.exe"), "not a program\n").unwrap();
+        fs::write(d.join("bin/findstr.exe"), "not a program\n").unwrap();
+        let path = |dir: &str| [("PATH".to_string(), d.join(dir).to_string_lossy().into_owned())];
+        let (none, bad, missing) = (&[][..], &path("bin")[..], &path("gone")[..]);
+        for (envs, line, code, stdout, stderr) in [
+            (none, "cat a.txt && ./bad.exe || echo recovered", 0, "alpha\nrecovered\n", "failed to start ./bad.exe: "),
+            (none, "cat a.txt; ./bad.exe; echo after", 0, "alpha\nafter\n", "failed to start ./bad.exe: "),
+            (none, "./bad.exe 2>/dev/null; cat a.txt && ./bad.exe", 126, "alpha\n", "failed to start ./bad.exe: "),
+            (bad, "cat a.txt; cat a.txt | findstr a || echo after", 0, "alpha\nafter\n", "failed to start findstr: "),
+            (bad, "cat a.txt | findstr a", 126, "", "failed to start findstr: "),
+            (missing, "cat a.txt; cat a.txt | findstr a", 127, "alpha\n", "command not found: findstr"),
+            // As in Bash, the stage after it reads nothing.
+            (bad, "cat a.txt | findstr a | wc -l", 0, "0\n", "failed to start findstr: "),
+        ] {
+            let (o, _) = run_with(envs, line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
+            assert_eq!((o.code, o.stdout.as_str()), (code, stdout), "{line}: {}", o.stderr);
+            assert!(o.stderr.starts_with(stderr) && o.stderr.lines().count() == 1, "{line}: {}", o.stderr);
+        }
+        // Nothing but a `cd` came before a name qx cannot find: the shell gets the whole line.
+        assert!(run_with(missing, "cd bin && ls --no-such-flag", &d).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn heredocs_lines_files_and_merged_streams_need_no_shell() {
         let d = scratch("io");
         // The body is data: its quotes, `$` and `|` reach the program untouched, and the line goes on after it.
@@ -1850,6 +1924,10 @@ mod tests {
         fs::create_dir(d.join("g/c")).unwrap();
         let (out, src) = run_in("ls g/*/x.txt; cat g/*/*.txt | wc -l", &d).unwrap();
         assert_eq!((src, out.stdout.as_str()), ("builtin", "g/a/x.txt\ng/b/x.txt\n3\n"));
+        // One that matches nothing stays as typed. cmd's own `dir` has yet to match it, in any case.
+        let (out, src) = run_in("echo *.nosuch g/*/*.TXT | cat", &d).unwrap();
+        assert_eq!((src, out.stdout.as_str()), ("builtin", "*.nosuch g/*/*.TXT\n"));
+        assert!(run_in("dir *.PY", &d).is_none());
 
         let _ = fs::remove_dir_all(&d);
     }
