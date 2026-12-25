@@ -13,6 +13,7 @@ mod exec;
 mod fsops;
 #[cfg(test)]
 mod fuzz;
+mod git;
 mod guard;
 mod history;
 mod hook;
@@ -602,6 +603,10 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
 
 /// A built-in runs in this process, so `--timeout` is its deadline too (a child is killed by it).
 fn run_builtin(program: &str, args: &[String], envs: &[(String, String)], o: &RunOpts) -> Option<exec::Outcome> {
+    // To a terminal git writes colours and starts a pager.
+    if o.stream && program.eq_ignore_ascii_case("git") {
+        return None;
+    }
     exec::set_deadline(o.time_left().map(|t| Instant::now() + t));
     let b = builtin::try_exec(program, args, o.cwd.as_deref(), envs);
     let stopped = exec::should_stop();

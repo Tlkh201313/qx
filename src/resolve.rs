@@ -320,7 +320,7 @@ pub(crate) fn git_root_dir() -> Option<PathBuf> {
 }
 
 /// The Git for Windows root above a `git.exe`: the nearest ancestor (up to three levels) with `usr\bin`.
-fn git_root_above(git: &Path) -> Option<PathBuf> {
+pub(crate) fn git_root_above(git: &Path) -> Option<PathBuf> {
     let mut dir = git.parent()?.to_path_buf();
     for _ in 0..3 {
         if dir.join("usr").join("bin").is_dir() {
