@@ -143,6 +143,10 @@ const PREFIXES: &[(&str, usize, Body)] = &[
     ("pypi-", 20, Body::Word),
     ("whsec_", 20, Body::Word),
     ("dckr_pat_", 20, Body::Word),
+    // Whoever holds a webhook URL can post with it.
+    ("hooks.slack.com/services/", 20, Body::Wide),
+    ("discord.com/api/webhooks/", 20, Body::Wide),
+    ("discordapp.com/api/webhooks/", 20, Body::Wide),
 ];
 
 use std::borrow::Cow;
@@ -547,9 +551,10 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
         if sep == b':' && b.get(p + 1) == Some(&b':') && !b[..name_start(b, key_at)].ends_with(b"=") {
             continue;
         }
+        let arrow = b[p..].starts_with(b"=>");
         let harmless = |v: &[u8]| {
             let digits = v.iter().filter(|c| c.is_ascii_digit()).count();
-            no_secret(v, sep)
+            no_secret(v, if arrow { b':' } else { sep })
                 || (digits == v.len() && ends_with(b"pass") && *counts)
                 // `unrecognized token: "@name"`: a parser quotes source. With a digit it may be a server naming a login token.
                 || (digits == 0
@@ -558,24 +563,27 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
         };
         // A capitalised `Pass:` / `PASS:` is a test runner's verdict (`--- PASS: TestX`, `Pass: true`);
         // lowercase `pass: x`, `db_pass:`, `dbPass:` and the JSON key `"pass":` are config keys.
-        if short && sep == b':' && !quoted && !compound_key(b, key_at) && b[key_at..e].iter().any(u8::is_ascii_uppercase) {
+        if short && (arrow || sep == b':') && !quoted && !compound_key(b, key_at) && b[key_at..e].iter().any(u8::is_ascii_uppercase) {
             continue;
         }
-        let mut j = p + 1;
-        while j < b.len() && matches!(b[j], b' ' | b'\t') {
-            j += 1;
+        let blank = |k: usize| k + b[k..].iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
+        // `{\"password\":\"x\"}`: a JSON string inside a string.
+        let escaped = |k: usize| b[k..].starts_with(b"\\\"");
+        let opens_quote = |k: usize| escaped(k) || matches!(b.get(k), Some(b'"' | b'\''));
+        let mut j = blank(p + 1);
+        // `"password" => "x"` (Ruby, PHP), `password := "x"` (Go). Without a quote it is code: `token => token.id`.
+        if (arrow || b[p..].starts_with(b":=")) && opens_quote(blank(p + 2)) {
+            j = blank(p + 2);
         }
         // `PWD=/c/Users/x`: the shell's working folder.
         if short && value_is_path(&b[j..]) {
             continue;
         }
-        // `{\"password\":\"x\"}`: a JSON string inside a string.
-        let escaped = b[j..].starts_with(b"\\\"");
-        if escaped || matches!(b.get(j), Some(b'"' | b'\'')) {
+        if opens_quote(j) {
             // A quoted value is one secret, spaces and `;` included; an unclosed quote runs to the end of
             // the line (fail closed). `password=""` has nothing to mask.
-            let start = j + 1 + usize::from(escaped);
-            let end = if escaped {
+            let start = j + 1 + usize::from(escaped(j));
+            let end = if escaped(j) {
                 b[start..].windows(2).position(|w| w == b"\\\"").map_or(b.len(), |i| start + i)
             } else {
                 let mut k = start;
@@ -599,11 +607,15 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
             }
             word = (start, j);
         }
+        // `DB_PASSWORD=ab,cd`: on a line of an .env file or a shell only white space ends the value. The keys in
+        // the rest are still judged: `TOKEN=ab;PASSWORD="c d"`.
+        let env_line = sep == b'=' && start == p + 1 && matches!(&b[..name_start(b, key_at)], b"" | b"export " | b"set ");
+        let end = if env_line { j + b[j..].iter().take_while(|c| !c.is_ascii_whitespace()).count() } else { j };
         // The classifier looks at the start of the value only: scanning all of a long run again for
         // every separator inside it is what made a hostile line quadratic.
-        let judged = &b[start..j.min(start + 256)];
-        if j - start >= 4 && !is_code_or_prose(b, key_at, sep, start > p + 1, judged, &b[j..]) && !harmless(judged) {
-            ranges.push((start, j));
+        let judged = &b[start..end.min(start + 256)];
+        if end - start >= 4 && !is_code_or_prose(b, key_at, sep, start > p + 1, judged, &b[j..]) && !harmless(judged) {
+            ranges.push((start, end));
             skip_until = j;
         }
     }
@@ -1559,5 +1571,41 @@ mod tests {
             ("login failed: user=bob pass=12345678", "12345678"),
             ("::set-output name=token::abcd1234wxyz", "abcd1234wxyz"),
         ]);
+    }
+
+    #[test]
+    fn a_quoted_value_after_an_arrow_or_walrus_is_masked() {
+        assert_masked(&[
+            (r#""password" => "hunter2xyz""#, "hunter2xyz"),
+            (r#":password=>"hunter2xyz""#, "hunter2xyz"),
+            ("'api_key' => 'abcd1234wxyz',", "abcd1234wxyz"),
+            (r#"password := "hunter2xyz""#, "hunter2xyz"),
+            // Without a quote the second byte belongs to the value.
+            ("PASSWORD=>hunter2xyz", "hunter2xyz"),
+            ("API_KEY:=abcd1234wxyz", "abcd1234wxyz"),
+        ]);
+        assert_untouched(&["token => token.id", "token := newToken(ctx, id)", "'password' => 'required',", r#"Tok::Secret => "secret","#]);
+    }
+
+    #[test]
+    fn a_glued_value_on_an_env_line_runs_to_white_space() {
+        for open in ["", "export ", "set "] {
+            for cut in [",", ";", "'", "\""] {
+                let line = format!("{open}DB_PASSWORD=abcd{cut}hunter2xyz next");
+                assert_eq!(redact(&line), (format!("{open}DB_PASSWORD=*** next"), 1), "{line}");
+            }
+        }
+        assert_eq!(redact("TOKEN=abcd;PASSWORD=\"correct horse battery\" next").0, "TOKEN=***\" next");
+        // Anywhere else a comma ends it: an argument list goes on.
+        assert_eq!(redact("f(password=hunter2xyz,user=bob)").0, "f(password=***,user=bob)");
+    }
+
+    #[test]
+    fn webhook_urls_are_masked() {
+        let body = "Zz9".repeat(8);
+        for (host, id) in [("hooks.slack.com/services/", "T0123ABCD/B0123ABCD/"), ("discord.com/api/webhooks/", "1234567890/"), ("discordapp.com/api/webhooks/", "1234567890/")] {
+            assert_eq!(redact(&format!("curl https://{host}{id}{body} -d x")), (format!("curl https://{host}*** -d x"), 1));
+        }
+        assert_untouched(&["see https://hooks.slack.com/services/T000/B000/XXX"]);
     }
 }
