@@ -3,6 +3,7 @@
 #[cfg(not(windows))]
 compile_error!("qx runs on Windows only");
 
+mod ask;
 mod builtin;
 mod client;
 mod compact;
@@ -21,6 +22,7 @@ mod mcp;
 mod near;
 mod npm;
 mod npx_cache;
+mod parked;
 mod python;
 mod redact;
 mod reply;
@@ -586,6 +588,13 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
         let full_env: Vec<(String, String)> = if o.compact { Vec::new() } else { vec![("QX_LS_FULL".into(), "1".into())] };
         if let Some(out) = run_builtin(program, rest, &full_env, &o) {
             return emit(out, &o, &label);
+        }
+        // A server that already holds the answer saves the start of git.
+        if !o.stream && program == "git" {
+            let dir = o.cwd.clone().or_else(|| std::env::current_dir().ok());
+            if let Some(out) = dir.and_then(|d| ask::ask(rest, &d)) {
+                return emit(out, &o, &label);
+            }
         }
         match exec::build_command_at(program, rest, o.cwd.as_deref()) {
             Ok(c) => (c, label),

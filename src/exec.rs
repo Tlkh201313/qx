@@ -1844,7 +1844,7 @@ mod std_handles {
     }
 }
 
-mod job {
+pub(crate) mod job {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
 
@@ -2215,6 +2215,16 @@ pub fn run_io(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Resul
                 return Ok(o);
             }
             trace(begun, "parked PowerShell refused the script; running it cold");
+        }
+        if let Some(question) = crate::parked::question(&cmd) {
+            let started = match crate::parked::take(&question) {
+                Some((child, job)) => Started::of(child, job),
+                None => start(cmd, io)?,
+            };
+            let done = collect(started, timeout.map(|t| t.saturating_sub(begun.elapsed())), begun);
+            // After the answer, so that the next git does not slow this one down.
+            crate::parked::again(question);
+            return done;
         }
     }
     let started = start(cmd, io)?;
