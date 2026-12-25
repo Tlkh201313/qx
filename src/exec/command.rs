@@ -44,7 +44,7 @@ pub fn build_command_in(
 ) -> Result<Command, String> {
     // `bash` on this PATH is usually the WSL launcher, which fails without a distro; Git Bash is the one meant.
     if matches!(program.to_ascii_lowercase().as_str(), "bash" | "bash.exe" | "sh" | "sh.exe") {
-        if let Some(c) = git_bash(args, envs, true) {
+        if let Some(c) = git_bash(args, envs, bash_line) {
             return Ok(c);
         }
     }
