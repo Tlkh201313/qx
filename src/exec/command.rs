@@ -45,7 +45,7 @@ pub fn build_command_in(
     if matches!(program.to_ascii_lowercase().as_str(), "bash" | "bash.exe" | "sh" | "sh.exe") {
         if let Some(b) = resolve::git_bash() {
             let mut c = Command::new(b);
-            add_args(&mut c, args, true);
+            add_args(&mut c, args, bash_line);
             prepare(&mut c);
             apply_python_fast(&mut c);
             apply_node_cache(&mut c);
