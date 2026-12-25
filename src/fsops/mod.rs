@@ -781,8 +781,8 @@ fn searched(root: &Root, args: &Value, op: &str, run: Search) -> Result<Reply, F
             Some(p) => format!("grep {pattern} {p}"),
             None => format!("{op} {pattern}"),
         };
-        let hits = reply.structured["count"].as_u64();
-        crate::history::record(&root.cwd, &cmd, crate::history::Kind::Search, 0, started.elapsed().as_millis() as u64, &shown.lines, hits, None);
+        let hits = reply.structured["count"].as_u64().unwrap_or(0);
+        crate::history::record_search(&root.cwd, cmd, started.elapsed().as_millis() as u64, shown.lines, hits);
     }
     Ok(reply)
 }

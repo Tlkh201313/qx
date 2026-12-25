@@ -2,13 +2,15 @@
 // calls, and checks the extension's tool schemas against the ones qx serves.
 // Usage: node integrations/pi/smoke.mjs <path-to-qx.exe>   (Node 22.15 or newer)
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { QxBridge } from "./qx/bridge.js";
 
-const exe = process.argv[2];
+// Absolute: below, qx also starts in another folder.
+const exe = process.argv[2] && resolve(process.argv[2]);
 if (!exe) {
   console.error("usage: node integrations/pi/smoke.mjs <path-to-qx.exe>");
   process.exit(2);
@@ -43,10 +45,12 @@ const extension = {};
 const { default: register } = await import("./qx.js");
 register({ registerTool: (tool) => (extension[tool.name.replace("mcp__qx__", "")] = tool) });
 
-// QX_CLIENT=bench files the smoke run's calls apart from pi's in `qx gain`. The checks below read argument
-// names and the in-process tool list, which the client's wording does not change.
-const bridge = new QxBridge(exe, { QX_CLIENT: "bench" });
-const dir = mkdtempSync(join(tmpdir(), "qx-pi-smoke-"));
+// The logs of this run stay in its own folder. The checks below read argument names and the in-process tool list,
+// which the client's wording does not change. The long name: GitHub's runner has its temp folder as `RUNNER~1`, and qx
+// takes that for another folder than the one it reads the history of.
+const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "qx-pi-smoke-")));
+const env = { QX_CLIENT: "bench", LOCALAPPDATA: dir, QX_HISTORY: "on" };
+const bridge = new QxBridge(exe, env);
 try {
   const run = await bridge.call("run", { program: "pwd" });
   if (run.isError) throw new Error(`run failed: ${run.text}`);
@@ -94,6 +98,16 @@ try {
   const grep = await bridge.call("fs", { op: "grep", cwd: dir, pattern: "arr[0]", literal: true });
   assert.ok(!grep.isError, `literal grep failed: ${grep.text}`);
   assert.match(grep.text, /arr\[0\] = 1;/);
+
+  // A thread beside the replies writes the history: a listing must wait for the commands before it.
+  for (let i = 0; i < 20; i++) {
+    await bridge.call("run", { cwd: dir, command: `echo mark${i}` });
+    const listed = await bridge.call("fs", { op: "history", cwd: dir, n: 1 });
+    assert.match(listed.text, new RegExp(`echo mark${i}\\b`));
+  }
+  const qx = (...args) => execFileSync(exe, args, { cwd: dir, env: { ...process.env, ...env }, encoding: "utf8" });
+  qx("echo", "kept");
+  assert.match(qx("history", "-n", "1"), /echo kept/);
 
   // `op: "image"` returns an MCP image block through the bridge (not silently stripped).
   const tinyPng = Buffer.from(
