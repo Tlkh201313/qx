@@ -261,6 +261,12 @@ fn the_readings_without_comments_take_nothing_from_the_line_as_written() {
     assert_eq!(hook_level(&in_substitution, false), Level::Deny);
     let called = format!("f() {{\n# it's a loop\nfor x in 0 1 2 3 4 5 6 7 8 9 10 11; do echo $x{}; done\n}}\nf\nf\nf\n{DELETE}", " pad".repeat(25));
     assert_eq!(hook_level(&called, false), Level::Deny);
+    // `build, test` may be a PowerShell list, so the payload is judged a second time.
+    let words: String = (0..40).map(|i| format!("a{i} ")).collect();
+    let list = format!("timeout 60 bash -c 'for f in {words}; do echo \"$f\" {}; done' build, test; {DELETE}", "x".repeat(150));
+    assert_eq!(hook_level(&list, false), Level::Deny);
+    let lists = format!("# don't\n{}bash -c \"rm -rf /c/Windows\"", "bash -c ls a, b\n".repeat(1100));
+    assert_eq!(hook_level(&lists, false), Level::Deny);
 }
 
 #[test]
