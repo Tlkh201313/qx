@@ -167,7 +167,7 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    disables that injection; `QX_PYTHON_FAST=off` runs the hooks untouched.
 3. **Shim bypass** — resolves the real binary behind Windows launchers:
    - `Git\cmd\*.exe` and `Git\bin\git.exe` → `Git\ucrt64\bin\*.exe`, `mingw64` before
-     Git 2.56.1.windows.2 (the child's PATH gets that folder and `Git\usr\bin` first, so hooks that need `sh` still run)
+     Git 2.56.0 (the child's PATH gets that folder and `Git\usr\bin` first, so hooks that need `sh` still run)
    - `npm.cmd` / `npx.cmd` / `pnpm.cmd` / `yarn.cmd` → `node.exe` + JS entrypoint
    - **any** pip/distlib or uv console-script launcher (`pytest.exe`, `black.exe`,
      `hermes.exe`, …) → `python.exe <launcher.exe>`. Those launchers are a stub
