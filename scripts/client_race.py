@@ -12,7 +12,7 @@ OFF = dict(BASE, QX_STATS="off", QX_HISTORY="off"); LEAN = dict(BASE, QX_PROTO_L
 for a in (["init", "-q"], ["add", "f.txt"]): subprocess.run(["git", *a], cwd=D, check=True, capture_output=True)
 GIT = Path(shutil.which("git")).resolve().parents[1]
 BASH = next(p for p in (GIT / "bin/bash.exe", GIT.parent / "bin/bash.exe", Path(r"C:\Program Files\Git\bin\bash.exe")) if p.is_file())
-qx, full, v1, park, loop, cold, tiny = (str(X / f"{n}.exe") for n in ("qx", "qx-full", "v1", "park", "loop", "cold", "tiny"))
+qx, full, v1, park, loop, cold, tiny, lean = (str(X / f"{n}.exe") for n in ("qx", "qx-full", "v1", "park", "loop", "cold", "tiny", "lean"))
 
 def wait_for(tag, n, how):
     for _ in range(n): subprocess.Popen([full, "_park", tag, how, "45"], creationflags=8, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
@@ -48,13 +48,14 @@ def same_answers():
         print(f"{name} killed: its command {'ended' if mark.read_text() == a else 'IS STILL RUNNING'}")
     # a client with fewer rights is not served by a waiting qx with more
     low = D / "low.exe"; shutil.copy(park, low); shutil.copy(full, D / "qx-full.exe"); subprocess.run(["icacls", str(low), "/setintegritylevel", "low"], check=True, capture_output=True)
-    code = "import subprocess;print([l for l in subprocess.run(['whoami','/groups'],capture_output=True,text=True).stdout.splitlines() if 'Mandatory' in l][0].split()[2])"
+    code = "import subprocess;print([l.split('Label')[1].split('Level')[0].strip()+' level' for l in subprocess.run(['whoami','/groups'],capture_output=True,text=True).stdout.splitlines() if 'Mandatory Label' in l],__import__('os').getppid())"
     print("low integrity client:", out([str(low), "python", "-c", code]), "/ normal client:", out([park, "python", "-c", code]))
+    print(subprocess.run(["tasklist", "/FI", "IMAGENAME eq qx-full.exe"], capture_output=True, text=True).stdout)
 
 def ways(line, tail):
-    return {"tiny": ([tiny], BASE), "v1": ([v1, *tail], BASE), "qx": ([qx, *tail], BASE), "qx, no logs": ([qx, *tail], OFF), "qx, row only": ([qx, *tail], LEAN),
+    return {"tiny": ([tiny], BASE), "v1": ([v1, *tail], BASE), "qx": ([qx, *tail], BASE), "qx, no logs": ([qx, *tail], OFF), "qx, row only": ([qx, *tail], LEAN), "lean qx, row only": ([lean, *tail], LEAN), "lean qx, no logs": ([lean, *tail], OFF),
             "client + parked": ([park, *tail], BASE), "client + parked, no logs": ([park, *tail], OFF), "client + server": ([loop, *tail], BASE), "client, none waiting": ([cold, *tail], BASE),
-            "bash -c qx": ([str(BASH), "-c", f"'{qx}' {line}"], BASE), "bash -c client + parked": ([str(BASH), "-c", f"'{park}' {line}"], BASE)}
+            "bash -c qx": ([str(BASH), "-c", f"'{qx}' {line}"], BASE), "bash -c lean qx": ([str(BASH), "-c", f"'{lean}' {line}"], LEAN), "bash -c client + parked": ([str(BASH), "-c", f"'{park}' {line}"], BASE)}
 CMDS = {"echo hi": ["echo", "hi"], '-c "cat f.txt | grep needle | wc -l"': ["-c", "cat f.txt | grep needle | wc -l"], "git status --short": ["git", "status", "--short"]}
 def once(argv, env):
     t = time.perf_counter(); r = subprocess.run(argv, cwd=D, env=env, capture_output=True, stdin=subprocess.DEVNULL); ms = (time.perf_counter() - t) * 1e3

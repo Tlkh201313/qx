@@ -34,10 +34,22 @@ jobs:
       - run: cargo build --release --locked
         env:
           RUSTFLAGS: -C target-feature=+crt-static
+      - name: The same qx, with every DLL it does not need at once loaded late
+        shell: pwsh
+        run: |
+          mkdir -Force x | Out-Null; Copy-Item target/release/qx.exe x/qx.exe
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find '**\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          & $dumpbin /nologo /dependents x/qx.exe
+          $late = 'advapi32', 'winmm', 'shell32', 'user32', 'ole32', 'oleaut32', 'ws2_32', 'userenv', 'bcrypt', 'crypt32' | ForEach-Object { "-C link-arg=/DELAYLOAD:$_.dll" }
+          $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=delayimp.lib $($late -join ' ')"
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target/release/qx.exe x/lean.exe
+          & $dumpbin /nologo /dependents x/lean.exe
       - name: Same answers
         shell: pwsh
         run: |
-          Copy-Item target/release/qx.exe x/qx.exe; Copy-Item target/release/qx.exe x/qx-full.exe; Copy-Item v1/x/qx.exe x/v1.exe
+          Copy-Item x/qx.exe x/qx-full.exe; Copy-Item v1/x/qx.exe x/v1.exe
           Get-ChildItem x/*.exe | Format-Table Name, Length
           python -u scripts/client_race.py 0 x --answers
       - name: Race
@@ -54,3 +66,9 @@ jobs:
             Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMServiceEnabled
             python -u scripts/client_race.py 150 x
           }
+  unit:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked park::
