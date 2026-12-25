@@ -227,7 +227,7 @@ fn msys_exe(name: &str) -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-/// The folders Git for Windows has kept its Windows programs in: `ucrt64` since 2.56.1.windows.2, `mingw64` before,
+/// The folders Git for Windows has kept its Windows programs in: `ucrt64` since 2.56.0, `mingw64` before,
 /// `clangarm64` and `mingw32` on other processors. Upper case, the name is also the `MSYSTEM` of its Bash.
 pub const GIT_FLAVORS: [&str; 4] = ["ucrt64", "mingw64", "clangarm64", "mingw32"];
 
@@ -255,8 +255,8 @@ pub fn git_dirs(root: &Path) -> [PathBuf; 2] {
 /// `PLINK_PROTOCOL` is not one of them: a call's own value wins either way.
 pub const LAUNCHER_VARS: [&str; 8] = ["PATH", "HOME", "HOMEDRIVE", "HOMEPATH", "USERPROFILE", "MSYSTEM", "MSYS", "EXEPATH"];
 
-/// What the launchers in `cmd` and `bin` of the Git for Windows at `git` set for the program they start, on top of the
-/// environment `env` reads. A variable the user has set is theirs.
+/// What the launcher `bin\bash.exe` of the Git for Windows at `git` sets for the Bash it starts, on top of the environment
+/// `env` reads. A variable the user has set is theirs.
 pub fn git_launcher_env(git: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
     let set = |key: &str| env(key).filter(|v| !v.is_empty());
     let home = bash_home(env);

@@ -1772,7 +1772,7 @@ mod tests {
         let got = msys_env(git, &none, cwd, "node", false);
         assert_eq!(value(&got, "PATH").as_deref(), Some(r"C:\qxfakegit\mingw64\bin;C:\qxfakegit\usr\bin"));
         assert_eq!(value(&got, "HOME"), None);
-        // Git for Windows keeps its programs in `ucrt64` since 2.56.1.windows.2.
+        // Git for Windows keeps its programs in `ucrt64` since 2.56.0.
         let git = std::env::temp_dir().join(format!("qx-ucrt-{}", std::process::id()));
         let bin = git.join("ucrt64").join("bin");
         for dir in [&bin, &git.join("cmd")] {
