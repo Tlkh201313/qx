@@ -8,6 +8,17 @@ fn bash_as_a_program_gets_its_arguments_back_unchanged() {
     let args: Vec<String> = ["-c", "printf %s \"$1\"", "_", "a \"b\" c"].map(String::from).to_vec();
     let o = run_captured(build_command("bash", &args).unwrap(), Some(STARTS)).unwrap();
     assert_eq!(o.stdout, "a \"b\" c", "stderr: {}", o.stderr);
+    // A pattern in a drive path is still expanded, the script's name too; in a Bash line it is text.
+    let d = scratch("bash-args");
+    for (f, text) in [("tool.sh", "echo \"${@##*/}\""), ("a.txt", ""), ("b.txt", "")] {
+        std::fs::write(d.join(f), text).unwrap();
+    }
+    for (script, bash_line, want) in [("t*.sh", false, "a.txt b.txt\n"), ("tool.sh", true, "*.txt\n")] {
+        let args = [script, "*.txt"].map(|f| d.join(f).to_string_lossy().replace('\\', "/"));
+        let o = run_captured(build_command_in("bash", &args, None, &[], bash_line).unwrap(), Some(STARTS)).unwrap();
+        assert_eq!(o.stdout, want, "stderr: {}", o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
