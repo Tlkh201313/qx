@@ -661,6 +661,9 @@ mod tests {
     #[test]
     fn ansi_is_removed() {
         assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
+        assert_eq!(strip_ansi("a\x1b]0;title\x07b\x1b]0;title\x1b\\c"), "abc");
+        // A title nobody ended stops at the line break: the lines after it are output.
+        assert_eq!(strip_ansi("before\n\x1b]0;title\nline 2\nline 3\n"), "before\n\nline 2\nline 3\n");
     }
 
     #[test]
@@ -717,10 +720,9 @@ mod tests {
     }
 
     #[test]
-    fn keeps_short_repeats() {
-        let text = "a\na\nb\n";
-        let (s, _) = compact(text, 10, 3, 3);
-        assert_eq!(s, "a\na\nb\n");
+    fn keeps_repeats_that_cost_less_than_the_marker() {
+        let text = "a\na\n\n\n\nb\n    }\n    }\n    }\nc\n";
+        assert_eq!(compact(text, 10, 3, 3), (text.to_string(), false));
     }
 
     #[test]

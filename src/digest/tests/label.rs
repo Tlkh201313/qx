@@ -29,6 +29,7 @@ fn searching_for_a_runner_name_is_a_search_not_a_test_run() {
     }
     assert!(is_test("python -m pytest -q") && is_test("npx jest") && is_test("cargo test"));
     assert!(is_test("npm run test:unit") && is_test("make tests"));
+    assert!(!is_test("python report.py test") && !is_test("py report.py test"));
 }
 
 #[test]
