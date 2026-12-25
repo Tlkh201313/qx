@@ -3,7 +3,7 @@
 // Usage: node integrations/pi/smoke.mjs <path-to-qx.exe>   (Node 22.15 or newer)
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,8 +45,9 @@ const { default: register } = await import("./qx.js");
 register({ registerTool: (tool) => (extension[tool.name.replace("mcp__qx__", "")] = tool) });
 
 // The logs of this run stay in its own folder. The checks below read argument names and the in-process tool list,
-// which the client's wording does not change.
-const dir = mkdtempSync(join(tmpdir(), "qx-pi-smoke-"));
+// which the client's wording does not change. The long name: GitHub's runner has its temp folder as `RUNNER~1`, and qx
+// takes that for another folder than the one it reads the history of.
+const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "qx-pi-smoke-")));
 const env = { QX_CLIENT: "bench", LOCALAPPDATA: dir, QX_HISTORY: "on" };
 const bridge = new QxBridge(exe, env);
 try {
