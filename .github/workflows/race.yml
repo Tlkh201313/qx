@@ -1,40 +1,86 @@
 name: race
-# The same commands through Git Bash and through qx, on a PC that is not the author's.
+# What a start of qx.exe costs, part by part: every build in a job of its own, all of them timed on one machine.
 on:
   workflow_dispatch:
   push:
-    branches: [qx/honest-speed, 'qx/speed-*']
+    branches: ['qx/speed-*']
 permissions:
   contents: read
 jobs:
-  race:
+  build:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: base }
+          - { name: dyn, flags: '-C debuginfo=0' }
+          - { name: fat, args: '--config profile.release.lto="fat"' }
+          - { name: s, args: '--config profile.release.opt-level="s"' }
+          - { name: z, args: '--config profile.release.opt-level="z"' }
+    env:
+      RUSTFLAGS: ${{ matrix.flags || '-C target-feature=+crt-static' }}
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release --locked
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-      - name: The published v1.0.0
+        with: { ref: "${{ matrix.ref || github.sha }}" }
+      - shell: bash
+        run: |
+          cargo build --release --locked $(echo '${{ matrix.args }}')
+          mkdir out && cp target/release/qx.exe out/${{ matrix.name }}.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: 'exe-${{ matrix.name }}', path: out }
+
+  size:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustc -vV
+          cargo rustc --release --locked --bin qx --config 'profile.release.strip="none"' -- -C link-arg=/MAP:qx.map
+          python -X utf8 scripts/sizes.py (Get-ChildItem -Recurse -Filter qx.map | Select-Object -First 1).FullName
+
+  bench:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: exe, pattern: exe-*, merge-multiple: true }
+      - name: v1.0.0, and copies of base with one thing changed
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download v1.0.0 -p 'qx-x86_64*' -D v1
-          Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x
-      - name: Race
+          Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x; Copy-Item v1/x/qx.exe exe/v1.exe
+          python scripts/pe.py --flags 0x800 aslr exe/base.exe exe/sysdll.exe
+          python scripts/pe.py --flags 0 noaslr exe/base.exe exe/fixed.exe
+          Copy-Item exe/base.exe exe/signed.exe
+          # A certificate this runner trusts: what a signature alone changes, without a known publisher.
+          $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=qx bench' -CertStoreLocation Cert:\CurrentUser\My
+          foreach ($s in 'Root', 'TrustedPublisher') { $st = [Security.Cryptography.X509Certificates.X509Store]::new($s, 'LocalMachine'); $st.Open('ReadWrite'); $st.Add($c); $st.Close() }
+          Set-AuthenticodeSignature exe/signed.exe -Certificate $c -HashAlgorithm SHA256 | Format-List Status, StatusMessage
+          python -X utf8 scripts/pe.py (Get-ChildItem exe/*.exe).FullName
+      - name: Defender as the runner has it (off)
         shell: pwsh
         run: |
-          $qx = "v1=$PWD/v1/x/qx.exe", "new=$PWD/target/release/qx.exe"
-          foreach ($scan in 'as the runner comes', 'Defender on') {
-            if ($scan -eq 'Defender on') {
-              $p = Get-MpPreference
-              if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
-              Set-MpPreference -DisableRealtimeMonitoring $false
-              Start-Sleep 20
-            }
-            "## $scan"
-            Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMServiceEnabled
-            python -u scripts/starts.py 30 @qx
-            python -u scripts/race.py 60 @qx
-          }
+          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMProductVersion
+          python -X utf8 -u scripts/parts.py 170 15 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
+      - name: Defender on, with behaviour monitoring and cloud lookups as on a home PC
+        shell: pwsh
+        run: |
+          $p = Get-MpPreference
+          "exclusions: $($p.ExclusionPath) | $($p.ExclusionProcess) | $($p.ExclusionExtension)"
+          if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+          if ($p.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          foreach ($o in @{ DisableBehaviorMonitoring = $false }, @{ DisableIOAVProtection = $false }, @{ MAPSReporting = 'Advanced' }, @{ SubmitSamplesConsent = 'NeverSend' }) { try { Set-MpPreference @o -ErrorAction Stop } catch { "$($o.Keys): $_" } }
+          Start-Sleep 25
+          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled
+          Get-MpPreference | Format-List DisableBehaviorMonitoring, MAPSReporting, CloudBlockLevel, DisableAsyncScanOnOpen, PerformanceModeStatus, EnableFileHashComputation
+          python -X utf8 -u scripts/parts.py 170 15 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
