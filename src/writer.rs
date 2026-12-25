@@ -1,6 +1,7 @@
 //! Logs written after the reply: by a thread of their own in a server, so that a call never waits for the disk,
 //! and by the process itself, as the last thing it does, in a `qx <cmd>` that ends right after its reply.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -51,8 +52,13 @@ impl<T: Send> Writer<T> {
                 }
                 return;
             }
-            let ((tx, rx), write) = (sync_channel(QUEUE), self.write);
-            let thread = std::thread::Builder::new().name(self.name.into()).spawn(move || write_all(&rx, write));
+            let ((tx, rx), write, early) = (sync_channel(QUEUE), self.write, std::mem::take(held));
+            let thread = std::thread::Builder::new().name(self.name.into()).spawn(move || {
+                if !early.is_empty() {
+                    write(early);
+                }
+                write_all(&rx, write);
+            });
             // Refused for lack of memory: this entry is lost, and the next one tries again.
             if let Ok(thread) = thread {
                 *state = State::Open(tx, thread);
@@ -87,7 +93,8 @@ impl<T: Send> Writer<T> {
                 drop(tx);
                 let _ = thread.join();
             }
-            State::Held(held) if !held.is_empty() => (self.write)(held),
+            // A panic in here must not change the exit code of the command, as one in the thread does not.
+            State::Held(held) if !held.is_empty() => drop(catch_unwind(AssertUnwindSafe(|| (self.write)(held)))),
             _ => {}
         }
     }
@@ -127,9 +134,10 @@ mod tests {
             WRITTEN.lock().unwrap().extend(entries);
         });
         let written = || WRITTEN.lock().unwrap().clone();
-        LOG.use_thread();
         LOG.settle();
-        for i in 0..100 {
+        LOG.send(0);
+        LOG.use_thread();
+        for i in 1..100 {
             LOG.send(i);
         }
         LOG.settle();

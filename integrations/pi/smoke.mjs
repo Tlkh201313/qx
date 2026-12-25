@@ -3,10 +3,11 @@
 // Usage: node integrations/pi/smoke.mjs <path-to-qx.exe>   (Node 22.15 or newer)
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { QxBridge } from "./qx/bridge.js";
 
 // Absolute: below, qx also starts in another folder.
@@ -105,6 +106,10 @@ try {
     const listed = await bridge.call("fs", { op: "history", cwd: dir, n: 1 });
     assert.match(listed.text, new RegExp(`echo mark${i}\\b`));
   }
+  // The server writes its ledger while it lives, not when it ends.
+  const ledger = join(dir, "qx", "stats.jsonl");
+  for (let i = 0; i < 100 && !existsSync(ledger); i++) await delay(50);
+  assert.match(readFileSync(ledger, "utf8"), /"tool":"run"/);
   const qx = (...args) => execFileSync(exe, args, { cwd: dir, env: { ...process.env, ...env }, encoding: "utf8" });
   qx("echo", "kept");
   assert.match(qx("history", "-n", "1"), /echo kept/);

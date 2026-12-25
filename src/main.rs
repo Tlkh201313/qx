@@ -1244,6 +1244,8 @@ fn verify_cmd(rest: &[String]) -> i32 {
         Ok(l) => l,
         Err(code) => return code,
     };
+    // A step can run for minutes: the commands before it are in the history even if it is killed.
+    history::use_thread();
     let (fast, dry_run, keep_going, as_json) = (l.on("--fast"), l.on("--dry-run"), l.on("--keep-going"), l.on("--json"));
     let fresh = l.on("--fresh") || std::env::var("QX_FRESH").ok().as_deref() == Some("1");
     let timeout = Duration::from_secs(l.num("--timeout", 300).max(1));
