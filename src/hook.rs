@@ -748,20 +748,19 @@ fn long_running(name: &str, args: &[&str]) -> bool {
 
 /// Whether Git Bash rewrites this argument (the raw shell word) when it starts a native program such
 /// as qx, which it does not do for its own tools (sed, awk, grep). A `/` with no word before it reads
-/// as a path from Git's root: `/x/p`, `@/lib`, `^/api`, `-d/`, `href="/x`. `/c/Users/...` becomes
+/// as a path from Git's root: `/x/p`, `@/lib`, `^/api`, `-d/`, `fetch("/x`. `/c/Users/...` becomes
 /// `C:/Users/...`, the same file, so a drive path whose first folder exists is safe.
 pub(crate) fn msys_converts(arg: &str) -> bool {
-    const QUOTES: [char; 2] = ['\'', '"'];
     let drive_path = arg
-        .trim_start_matches(QUOTES)
+        .trim_start_matches(['\'', '"'])
         .strip_prefix('/')
         .and_then(|rest| rest.split_once('/'))
         .filter(|(d, _)| d.len() == 1 && d.bytes().all(|c| c.is_ascii_alphabetic()))
         .is_some_and(|(d, tail)| Path::new(&format!("{d}:/{}", tail.split('/').next().unwrap_or(""))).exists());
-    // Git Bash looks at each side of a `=`, and past a short option, on its own.
+    // Git Bash looks at each side of a `=` or a `"`, and past a short option, on its own.
     !drive_path
-        && arg.split('=').any(|part| {
-            let part = part.trim_start_matches(QUOTES);
+        && arg.split(['=', '"']).any(|part| {
+            let part = part.trim_start_matches('\'');
             let part = match part.as_bytes() {
                 [b'-', c, ..] if c.is_ascii_alphabetic() => &part[2..],
                 _ => part,
@@ -1348,7 +1347,9 @@ mod tests {
             ("grep -n \"^/api\" app.ts", None),
             ("cut -d/ -f2 paths.txt", None),
             ("sort -t/ -k2", None),
-            // It leaves a `/` after a word alone.
+            ("grep -rn 'fetch(\"/api' src", None),
+            // It leaves a `/` after a word alone, also past a single quote.
+            ("grep -rn \"fetch('/api\" src", Some("qx grep -rn \"fetch('/api\" src")),
             ("grep -rn src/lib .", Some("qx grep -rn src/lib .")),
             ("grep -rn --include=src/*.rs 'a|/old/b' .", Some("qx grep -rn --include=src/*.rs 'a|/old/b' .")),
             ("cat <<EOF\nno end", None),
