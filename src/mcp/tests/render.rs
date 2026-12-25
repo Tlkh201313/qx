@@ -82,3 +82,14 @@ fn short_runtime_traceback_gets_relative_paths() {
     assert!(!t.contains(&format!("File \"{}", d.display())), "{t}");
     assert!(t.contains(&printed), "{t}");
 }
+
+#[test]
+fn a_small_output_is_whole_however_many_lines_it_has() {
+    let d = std::env::temp_dir();
+    let seq: String = (1..=300).map(|i| format!("{i}\n")).collect();
+    assert_eq!(render_text("somecmd --render-small-a", &d, 0, &seq, ""), seq);
+    assert_eq!(render_text("somecmd --render-small-b", &d, 0, "", &seq), format!("[stderr]\n{seq}"));
+    let long: String = (1..=300).map(|i| format!("{i} {}\n", "z".repeat(40 + i % 50))).collect();
+    let t = render_text("somecmd --render-small-c", &d, 0, &long, "");
+    assert!(t.contains("lines omitted") && t.contains("full output:") && t.len() < 12_000, "{t}");
+}

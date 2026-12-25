@@ -1,8 +1,4 @@
-//! Reading a command label: its words, what wraps it, and which kind of command it is.
-
-pub(super) fn words(l: &str) -> impl Iterator<Item = &str> {
-    l.split_whitespace()
-}
+//! Reading a command label: what wraps the command, and which kind of command it is.
 
 /// The command a label is really about: `cd app && CI=1 npx tsc 2>&1 | tail` -> `tsc`.
 /// The one `&&`/`;`/`||` segment that is not setup (`cd`, `echo`, ...), the part of it before any
@@ -75,9 +71,9 @@ fn strip_wrappers(seg: &str) -> String {
     w.join(" ")
 }
 
-/// Git subcommand of a lowercased label, skipping `-c`/`-C <value>`.
-pub(super) fn git_sub(l: &str) -> Option<&str> {
-    let mut w = words(l);
+/// The git subcommand of a lowercased label (so `-c <value>` is also `-C <value>`) and its words before `--`.
+fn git_command(l: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
+    let mut w = l.split_whitespace();
     if w.next() != Some("git") {
         return None;
     }
@@ -85,31 +81,19 @@ pub(super) fn git_sub(l: &str) -> Option<&str> {
         if x == "-c" {
             w.next();
         } else if !x.starts_with('-') {
-            return Some(x);
+            return Some((x, w.take_while(|a| *a != "--")));
         }
     }
     None
 }
 
-/// Words following git subcommand `sub` (skipping `-c`/`-C <value>`), stopping before `--`.
-fn git_args_after_sub<'a>(l: &'a str, sub: &str) -> Option<impl Iterator<Item = &'a str>> {
-    let mut w = words(l);
-    if w.next() != Some("git") {
-        return None;
-    }
-    while let Some(x) = w.next() {
-        if matches!(x, "-c" | "-C") {
-            w.next();
-        } else if !x.starts_with('-') {
-            return (x == sub).then(|| w.take_while(|a| *a != "--"));
-        }
-    }
-    None
+pub(super) fn git_sub(l: &str) -> Option<&str> {
+    git_command(l).map(|(sub, _)| sub)
 }
 
 /// Short-form status (`-s`, `--short`, `-sb`), excluding machine-readable `--porcelain` / `-z` / `--verbose`.
 pub(super) fn is_git_status_short(l: &str) -> bool {
-    let Some(args) = git_args_after_sub(l, "status") else { return false };
+    let Some(("status", args)) = git_command(l) else { return false };
     let mut has_short = false;
     for w in args {
         if w.starts_with("--porcelain") || matches!(w, "-z" | "--null" | "-v" | "--verbose" | "--long") {
@@ -132,15 +116,13 @@ pub(super) fn is_git_status_short(l: &str) -> bool {
 /// Long-form status only: `-s`, `--short` and `--porcelain` print ` M file` lines the digest has no section for.
 pub(super) fn is_git_status(l: &str) -> bool {
     git_sub(l) == Some("status")
-        && !words(l).any(|w| {
+        && !l.split_whitespace().any(|w| {
             w.starts_with("--short") || w.starts_with("--porcelain") || (!w.starts_with("--") && w.starts_with('-') && w.contains('s'))
         })
 }
 
 pub(super) fn is_git_stat(l: &str) -> bool {
-    let Some(args) = git_args_after_sub(l, "diff").or_else(|| git_args_after_sub(l, "show")) else {
-        return false;
-    };
+    let Some(("diff" | "show", args)) = git_command(l) else { return false };
     let mut has_stat = false;
     for w in args {
         if matches!(
@@ -163,7 +145,7 @@ pub(super) fn is_git_stat(l: &str) -> bool {
 /// Default `git log` only: any custom format or patch flag is left alone.
 pub(super) fn is_git_log(l: &str) -> bool {
     git_sub(l) == Some("log")
-        && !words(l).skip_while(|w| *w != "log").any(|w| {
+        && !l.split_whitespace().skip_while(|w| *w != "log").any(|w| {
             matches!(
                 w,
                 "-p" | "--patch" | "--graph" | "--oneline" | "--stat" | "--numstat" | "--shortstat"
@@ -194,7 +176,7 @@ pub(super) fn is_test(l: &str) -> bool {
     // The runner in command position (`pytest`, `python -m pytest`, `yarn jest`, `cargo nextest`),
     // not anywhere: `rg -n jest` searches for the word.
     let runner = |w: &str| matches!(w, "pytest" | "py.test" | "jest" | "vitest" | "nextest");
-    let w: Vec<&str> = words(l).take(3).collect();
+    let w: Vec<&str> = l.split_whitespace().take(3).collect();
     let at_front = match w.as_slice() {
         [first, ..] if runner(first) => true,
         ["python" | "python3" | "py", "-m", r, ..] => runner(r),
@@ -204,10 +186,10 @@ pub(super) fn is_test(l: &str) -> bool {
     if at_front {
         return true;
     }
-    if !words(l).any(|w| w == "test" || w == "tests" || w.starts_with("test:")) {
+    if !l.split_whitespace().any(|w| w == "test" || w == "tests" || w.starts_with("test:")) {
         return false;
     }
-    ["cargo ", "npm ", "pnpm ", "yarn ", "npx ", "go ", "dotnet ", "mvn ", "gradle ", "make ", "python ", "py "]
+    ["cargo ", "npm ", "pnpm ", "yarn ", "npx ", "go ", "dotnet ", "mvn ", "gradle ", "make "]
         .iter()
         .any(|p| l.starts_with(p))
 }
@@ -269,14 +251,14 @@ pub(super) fn is_runtime(l: &str) -> bool {
 
 /// Commands whose whole output is one path per line.
 pub(super) fn is_pathlist(l: &str) -> bool {
-    let mut w = words(l);
+    let mut w = l.split_whitespace();
     match (w.next(), w.next()) {
-        (Some("find" | "fd" | "fdfind"), _) => !words(l).any(|x| x.starts_with("-exec") || x == "-ls"),
+        (Some("find" | "fd" | "fdfind"), _) => !l.split_whitespace().any(|x| x.starts_with("-exec") || x == "-ls"),
         (Some("git"), Some("ls-files")) => true,
         (Some("rg" | "grep"), _) => {
-            words(l).any(|x| matches!(x, "--files" | "-l" | "--files-with-matches" | "-rl" | "-lr" | "-Rl"))
+            l.split_whitespace().any(|x| matches!(x, "--files" | "-l" | "--files-with-matches" | "-rl" | "-lr"))
         }
-        (Some("dir"), _) => words(l).any(|x| x == "/b"),
+        (Some("dir"), _) => l.split_whitespace().any(|x| x == "/b"),
         _ => false,
     }
 }
