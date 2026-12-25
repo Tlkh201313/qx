@@ -336,7 +336,7 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
         // Only a mod can use an answer; a settings hook can do no more than change the line.
         let (line, cwd) = (event["tool_input"]["command"].as_str(), event["cwd"].as_str());
         if let (Some(true), Some(line), Some(cwd)) = (event["answer"].as_bool(), line, cwd) {
-            if crate::hook::reads_only(line, Some(std::path::Path::new(cwd))) {
+            if crate::hook::may_answer(line, Some(std::path::Path::new(cwd))) {
                 let reply = run_call(&id, &json!({ "command": line, "cwd": cwd }), None);
                 let text = json!({ "ran": reply.text }).to_string();
                 return ok(id, json!({ "content": [{ "type": "text", "text": text }] }));

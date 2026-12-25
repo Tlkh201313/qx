@@ -124,6 +124,7 @@ def session(name, plan):
     env.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{api.server_port}", ANTHROPIC_API_KEY="sk-ant-none", CLAUDE_CONFIG_DIR=str(d / "cfg"), PATH=path,
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1", QX_STATS="off", QX_RUN_MEMORY="off", QX_FRESH="1", QX_HISTORY="off")
     for k, v in extra.items(): env.update({k: v}) if v else env.pop(k, None)
+    if os.environ.get("CALL_PREFIX"): env["CLAUDE_CODE_SHELL_PREFIX"] = os.environ["CALL_PREFIX"]
     Api.tool, Api.plan, Api.got, Api.seen = tool, plan, [], []
     argv = [CLAUDE, "-p", "go", "--settings", str(d / "set.json"), "--mcp-config", str(d / "mcp.json"), "--strict-mcp-config", "--dangerously-skip-permissions",
             "--model", "claude-sonnet-4-5", "--debug-file", str(d / "debug.txt")] + (["--plugin-dir", str(plugin)] if plugin else [])
@@ -146,7 +147,7 @@ if os.environ.get("CALL_PROBE"):
         for g in got: print(f"{g['ms']:8.1f} ms  err={int(g['error'])} {len(g['text']):6} chars  {g['line'][:60]!r} -> {g['text'][:110]!r} {('EXTRA ' + g['extra'][:200]) if g['extra'] else ''}")
         if got: print("the model's own call as sent back:", got[-1]["asked"][:300])
         dbg = (d / "debug.txt").read_text(encoding="utf-8", errors="replace") if (d / "debug.txt").exists() else ""
-        for l in [l for l in dbg.splitlines() if re.search(r"hook|plugin|mod\b|in.process|snapshot", l, re.I)][:int(os.environ.get("CALL_DEBUG", "25"))]: print("  dbg", l[:260])
+        for l in [l for l in dbg.splitlines() if re.search(os.environ.get("CALL_GREP", "hook|plugin|snapshot"), l, re.I)][:int(os.environ.get("CALL_DEBUG", "25"))]: print("  dbg", l[:260])
         for s in (d / "cfg").rglob("snapshot*.sh"): print("  snapshot", s.stat().st_size, "bytes")
     if (TMP / "probe.txt").exists(): print("\n### what an mcp_tool hook sends\n" + "\n".join((TMP / "probe.txt").read_text(encoding="utf-8").splitlines()[:12]))
     sys.exit()

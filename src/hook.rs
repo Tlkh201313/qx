@@ -48,10 +48,15 @@ pub(crate) fn answer(event: &Value) -> Option<Value> {
     respond(&event, Rules::load, qx_on_path)
 }
 
+/// Whether a mod may answer this line itself: only qx's readers, and no deny or ask rule could name it.
+pub(crate) fn may_answer(line: &str, cwd: Option<&Path>) -> bool {
+    reads_only(line) && Rules::load(cwd).is_some_and(|r| !r.restricts("Bash", line))
+}
+
 /// A Bash line qx can answer in its own process, with no shell at all: a chain of its own readers with plain
-/// words, on paths below the folder it runs in, that no deny or ask rule could name. These are commands Claude
-/// Code itself runs without asking. Anything a shell would expand, redirect or remember is not such a line.
-pub(crate) fn reads_only(line: &str, cwd: Option<&Path>) -> bool {
+/// words, on paths below the folder it runs in. These are commands Claude Code itself runs without asking.
+/// Anything a shell would expand, redirect or remember is not such a line.
+fn reads_only(line: &str) -> bool {
     const READERS: &[&str] = &["cat", "head", "tail", "wc", "ls", "grep", "cut", "sort", "uniq", "tr", "echo", "pwd", "basename", "dirname"];
     let Some(stages) = bash_stages(line) else { return false };
     let plain = |w: &str| match w.as_bytes() {
@@ -76,7 +81,7 @@ pub(crate) fn reads_only(line: &str, cwd: Option<&Path>) -> bool {
         }
         last = s.end;
     }
-    !stages.is_empty() && Rules::load(cwd).is_some_and(|r| !r.restricts("Bash", line))
+    !stages.is_empty()
 }
 
 fn usage() -> String {
@@ -188,6 +193,13 @@ fn respond(
     let command = input.get("command")?.as_str()?;
     let budget = Budget::from_secs(tool_budget_secs(input.get("timeout").and_then(Value::as_u64)));
     let rewritten = match tool {
+        // A line the guard has something to say about goes through qx whatever it costs.
+        "Bash" if std::env::var("QX_HOOK_RULE").is_ok_and(|v| v == "pay")
+            && crate::guard::check_shell_mode_for(crate::guard::Mode::Safe, command, false, event["cwd"].as_str().map(Path::new)).level
+                == crate::guard::Level::Allow =>
+        {
+            apply(command, bash_edits_by(command, Some(budget), true)?)
+        }
         "Bash" => rewrite_bash_within(command, Some(budget))?,
         "PowerShell" => rewrite_powershell(command, Some(budget))?,
         _ => return None,
@@ -345,6 +357,11 @@ fn rewrite_bash_within(cmd: &str, budget: Option<Budget>) -> Option<String> {
 }
 
 fn bash_edits(cmd: &str, budget: Option<Budget>) -> Option<Vec<(Range<usize>, String)>> {
+    bash_edits_by(cmd, budget, false)
+}
+
+/// `pay`: leave a stage as written where qx neither starts the program faster nor makes its reply clearly shorter.
+fn bash_edits_by(cmd: &str, budget: Option<Budget>, pay: bool) -> Option<Vec<(Range<usize>, String)>> {
     let stages = bash_stages(cmd)?;
     let first = |s: &Stage| {
         // `time ( ... ) | wc` and `! { ...; }` still pipe the group as a whole.
@@ -358,7 +375,11 @@ fn bash_edits(cmd: &str, budget: Option<Budget>) -> Option<Vec<(Range<usize>, St
         return None;
     }
     let compound = stages.iter().any(|s| first(s).is_some_and(|w| COMPOUND_WORDS.contains(&w)));
-    let run = |shared| stages.iter().filter_map(|s| plan(cmd, s, compound, budget, shared)).collect::<Vec<_>>();
+    let run = |shared| {
+        let last = stages.len().saturating_sub(1);
+        let stages = stages.iter().enumerate();
+        stages.filter_map(|(i, s)| plan(cmd, s, compound, budget, shared, pay.then_some(i == last))).collect::<Vec<_>>()
+    };
     let mut edits = run(false);
     // The stages run one after another inside the tool's time: give them one end time, not one budget each.
     if edits.len() > 1 && edits.iter().any(|e| e.2) {
@@ -654,7 +675,8 @@ fn skip_heredocs(cmd: &str, mut i: usize, heredocs: &mut Vec<(String, bool)>) ->
 /// The edit that routes one stage through qx: `qx ` (or `qx --stream `) before its program,
 /// replacing a leading `timeout N` with qx's own `--timeout`.
 /// The third value: the stage took the shared budget (so its flag changes if the line chains stages).
-fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared: bool) -> Option<(Range<usize>, String, bool)> {
+/// `pay`: only where it pays (see `pays`); the value says whether this is the line's last stage.
+fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared: bool, pay: Option<bool>) -> Option<(Range<usize>, String, bool)> {
     if stage.background {
         return None;
     }
@@ -683,7 +705,7 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
     // not when it starts one of its own MSYS tools, which qx's built-ins stand in for.
     // A `$var` or `` `cmd` `` may expand to such a path, which only the shell sees.
     let same_args = !msys_tool(program) || !args.iter().any(|a| msys_converts(a) || a.contains(['$', '`']));
-    if whole && !pays(program) && !accelerated(name) {
+    if pay.is_some() && !pays(program, &args, whole) {
         return None;
     }
     // Streamed output gains only where qx starts the program faster than the shell does.
@@ -700,14 +722,47 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
         text.push_str(&b.flag(shared));
         took_budget = true;
     }
+    // Claude Code knows that exit 1 of `grep` means "no match", but only while the line says `grep`: `qx grep`
+    // with no match is shown to the model as a failed command. Nothing but Claude Code reads the last stage's code.
+    if whole && pay == Some(true) && (["grep", "rg"].contains(&program) || (program == "git" && args.first().is_some_and(|a| ["diff", "grep"].contains(a)))) {
+        text.insert_str(3, "--one-ok ");
+    }
     Some((start..at, text, took_budget))
 }
 
-/// Whether a captured program's reply gets clearly shorter through qx. These print what was asked for, so qx
-/// hands on the same text after one more process start. (`QX_HOOK_RULE=pay` while this is a prototype.)
-fn pays(program: &str) -> bool {
-    const SAME: &[&str] = &["cat", "head", "tail", "sed", "awk", "wc", "cut", "sort", "uniq", "tr", "basename", "dirname", "date", "stat", "du", "file"];
-    !(SAME.contains(&program) && std::env::var("QX_HOOK_RULE").is_ok_and(|v| v == "pay"))
+/// Whether a stage gains more from qx than the start of one more process costs (about 10 ms on a fast PC, 100 on a
+/// slow one). Faster: npm and rustup shims, a Python with start-up hooks or in a venv, a search of a tree.
+/// Shorter: replies qx has a digest for. The rest prints the same text either way.
+fn pays(program: &str, args: &[&str], whole: bool) -> bool {
+    const SAME: &[&str] = &[
+        "cat", "head", "tail", "sed", "awk", "wc", "cut", "sort", "uniq", "tr", "basename", "dirname", "date", "stat", "du", "file", "find", "mkdir", "rm", "cp",
+        "mv", "touch", "sleep", "node", "whoami", "hostname", "realpath", "seq", "curl", "diff", "tee", "egrep", "fgrep",
+    ];
+    let flag = |short: char, long: &str| args.iter().any(|a| (a.starts_with('-') && !a.starts_with("--") && a.contains(short)) || *a == long);
+    if python_name(program) {
+        return python_starts_slowly(program);
+    }
+    match program {
+        "git" => {
+            let quiet = flag('s', "--short") || args.iter().any(|a| ["--oneline", "--porcelain", "--name-only", "--name-status"].contains(a) || a.starts_with("--format") || a.starts_with("--pretty"));
+            whole && !quiet && args.iter().find(|a| !a.starts_with('-')).is_some_and(|a| ["status", "log", "diff", "show", "grep"].contains(a))
+        }
+        "grep" => whole && (flag('r', "--recursive") || flag('R', "--dereference-recursive")),
+        "ls" => whole && flag('l', "--long"),
+        _ => !SAME.contains(&program),
+    }
+}
+
+/// A venv's `python.exe` starts a second one, and a `.pth` file with an import line runs at every start: qx skips both.
+fn python_starts_slowly(name: &str) -> bool {
+    if name.contains(['/', '\\']) {
+        return true;
+    }
+    let crate::resolve::Target::Direct { exe, .. } = crate::resolve::resolve(name, None) else { return false };
+    let Some(dir) = exe.parent() else { return false };
+    let mut packages = std::fs::read_dir(dir.join("Lib").join("site-packages")).into_iter().flatten().flatten().map(|e| e.path());
+    dir.join("..").join("pyvenv.cfg").is_file()
+        || packages.any(|p| p.extension().is_some_and(|e| e == "pth") && std::fs::read_to_string(p).is_ok_and(|t| t.lines().any(|l| l.starts_with("import "))))
 }
 
 /// `timeout`'s duration in whole seconds: `30`, `30s`, `5m`, `1h`. Options and fractions are
@@ -1412,6 +1467,37 @@ mod tests {
             ("exec >log; head a", None),
         ] {
             assert_eq!(rewrite_bash(cmd).as_deref(), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_stage_that_gains_nothing_stays_as_written() {
+        let by = |cmd: &str| bash_edits_by(cmd, None, true).map(|e| apply(cmd, e));
+        for cmd in ["cat a.txt", "cd src && wc -l a.rs", "head a; tail b", "grep -n x a.txt", "ls src", "git status --short", "git log --oneline -5", "git add -A", "git commit -m x"] {
+            assert_eq!(by(cmd), None, "{cmd}");
+        }
+        assert_eq!(by("ls -la src").as_deref(), Some("qx ls -la src"));
+        assert_eq!(by("grep -rn x src").as_deref(), Some("qx --one-ok grep -rn x src"));
+        // Another command reads this exit code: it stays what it is.
+        assert_eq!(by("grep -rn x src || echo none").as_deref(), Some("qx grep -rn x src || echo none"));
+        assert_eq!(by("git add -A && git status").as_deref(), Some("git add -A && qx git status"));
+        assert_eq!(by("git diff").as_deref(), Some("qx --one-ok git diff"));
+    }
+
+    #[test]
+    fn only_plain_readers_are_answered_without_a_shell() {
+        for line in [
+            "cat a.txt", "head -20 src/hook.rs", "cat a.txt | grep needle | wc -l", "ls -la src && wc -l src/hook.rs", "echo hi",
+            "grep -n 'fn .*x' src/hook.rs", "pwd; ls", "grep -c x a | sort -n", "tail -n 5 a.txt",
+        ] {
+            assert!(reads_only(line), "{line}");
+        }
+        for line in [
+            "", "cd src && ls", "cat $f", "cat `ls`", "cat *.txt", "cat ~/x", "cat a{1,2}", "cat /etc/passwd", "cat ../x", "cat 'C:/x'", "cat a > b", "cat a 2>/dev/null",
+            "wc -l < a", "cat <<'E'\nx\nE", "cat a &", "sort -o a b", "sort --output=a b", "uniq a b", "tail -f a", "tail -qf a", "echo -e x", "echo \"a\"", "FOO=1 cat a",
+            "rm a", "cat a | xargs rm", "git status", "sed -i s/a/b/ f", "(cat a)", "! cat a", "cat a # x", "cat a\nrm b", "cat a # x\nls", "{ cat a; }", "cat 'a",
+        ] {
+            assert!(!reads_only(line), "{line}");
         }
     }
 

@@ -7,6 +7,12 @@ on:
 permissions:
   contents: read
 jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked hook
   race:
     runs-on: windows-latest
     timeout-minutes: 25

@@ -350,6 +350,11 @@ fn cli_decision(shell_cmd: Option<&str>, shell: &str, rest: &[String], cwd: Opti
 }
 
 fn run_cli(args: &[String], force_raw: bool) -> i32 {
+    // From the hook, for a search that ends a line: Claude Code would show `qx grep` with no match as a failure.
+    if args.first().is_some_and(|a| a == "--one-ok") {
+        let code = run_cli(&args[1..], force_raw);
+        return if code == 1 { 0 } else { code };
+    }
     let mut o = RunOpts::default();
     // `echo data | qx grep x`: the command reads qx's stdin. At a terminal it already does.
     // Not in tests: they share one process, and a test run's stdin is never a terminal, so this
