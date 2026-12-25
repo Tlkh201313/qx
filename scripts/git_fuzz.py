@@ -222,23 +222,38 @@ def compare(w, how_many):
         first = real() if R.random() < .3 else None
         if R.random() < .06:
             r = subprocess.run([QX, "--raw", "git", *q.split()], cwd=cwd, env=ENV, capture_output=True, stdin=subprocess.DEVNULL); via, got = "cli", (r.returncode, out(r.stdout))
+            if "\ufffd" in (first or real())[1]: continue  # another encoding, which the command line turns into UTF-8
         else:
             via, code, text = mcp.run("git " + q, cwd); got = (code, text)
         want = first or real(); count[via] += 1; c = by_ask.setdefault(q, Counter()); c[via] += 1
         # What git ran for went through qx as every command does, colours taken out: not the question here.
         if got != want and via != "direct":
             again = real()
-            if blind(w, got[1], want[1]): unseen.append(q); continue
-            bad.append(q); print(f"\nDIFFERENT #{len(bad)} seed {SEED} git {q} in {cwd.relative_to(w.top).as_posix()} via {via}\n--- qx {got[0]}\n{got[1][:1500]}--- git {want[0]}\n{want[1][:1500]}--- git again {'same' if again == want else again}\nsteps: {' '.join(steps[-25:])}\nconfig: {out(git(cwd, 'config', '--list', '--show-scope').stdout)[-900:]}", flush=True)
+            if blind(w, cwd, "--porcelain" not in q, got[1], want[1]): unseen.append(q); continue
+            bad.append(q); print(f"\nDIFFERENT #{len(bad)} seed {SEED} git {q} in {cwd.relative_to(w.top).as_posix()} via {via}\n--- qx {got[0]}\n{got[1][:1500]}--- git {want[0]}\n{want[1][:1500]}--- git again {'same' if again == want else again}\n{rules(w)}steps: {' '.join(steps[-25:])}\nconfig: {out(git(cwd, 'config', '--list', '--show-scope').stdout)[-900:]}", flush=True)
 
 
-def blind(w, qx, git_says):
-    """Whether qx only names files more that did change and that git takes for unchanged: same size and a time that was set back."""
+def rules(w):
+    """All that decides which files are listed, to read a difference by."""
+    got = [w.gitdir("info/exclude"), HOME / "ignore.txt"] + [p for p in w.names() if p.name.lower() == ".gitignore"]
+    text = "".join(f"rules {p}: {p.read_bytes()!r}\n" for p in got if p.is_file())
+    return text + "others: " + repr(out(git(w.top, "ls-files", "-o").stdout).split("\n")[:30]) + "\nnot ignored: " + repr(out(git(w.top, "ls-files", "-o", "--exclude-standard").stdout).split("\n")[:30]) + "\n"
+
+
+def blind(w, cwd, rel, qx, git_says):
+    """Whether qx only names files more that did change and that git takes for unchanged: a time that was set back, or a program that still holds the file."""
     a, b = qx.splitlines(), git_says.splitlines(); more = [l for l in a if l not in b]
-    names = [l[3:] if l.startswith(" M ") else l.split("modified:   ")[1] if "\tmodified:   " in l else None for l in more]
-    if "edit_hidden" not in steps or not more or None in names or [l for l in b if l not in a]: return False
-    fact = lambda n: out(git(w.top, "hash-object", "--", n).stdout) != out(git(w.top, "rev-parse", ":" + n).stdout)
-    return all('"' not in n and "../" not in n and (w.top / n).is_file() and fact(n) for n in names)
+    around = ("nothing to commit", "nothing added", "no changes added", "Changes not staged", "  (use")
+    more, less = [l for l in more if not l.startswith(around)], [l for l in b if l not in a and not l.startswith(around)]
+    names = [l[3:] if l[1:3] == "M " else l.split("modified:   ")[1] if "\tmodified:   " in l else None for l in more]
+    # `A  x` in git's answer beside `AM x` in qx's.
+    if not more or None in names or [l for l in less if l[:1] + "M" + l[2:] not in more]: return False
+    plain = lambda n: (n[1:-1].encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8") if n.startswith('"') else n)
+    def fact(n):
+        p = Path(os.path.normpath(cwd / plain(n))).relative_to(w.top).as_posix() if rel else plain(n)
+        if not (w.top / p).is_file(): return False
+        return out(git(w.top, "hash-object", "--", p).stdout) != out(git(w.top, "rev-parse", ":" + p).stdout)
+    return all(fact(n) for n in names)
 
 
 def while_it_changes(w):

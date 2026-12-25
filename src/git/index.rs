@@ -5,6 +5,9 @@ use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 
+/// Past this many files git, which looks at them from several threads, is as fast as this.
+const MAX_FILES: usize = 6000;
+
 /// Seconds since 1970 and the nanoseconds after them, cut to 32 bits as the index holds them.
 pub(super) type Stamp = (u32, u32);
 
@@ -54,6 +57,9 @@ impl Index {
             return None;
         }
         let count = word(8)? as usize;
+        if count > MAX_FILES {
+            return None;
+        }
         let mut entries: Vec<Entry> = Vec::with_capacity(count.min(body.len() / 62));
         let mut at = 12;
         for _ in 0..count {
@@ -89,6 +95,8 @@ impl Index {
             let data = body.get(at + 8..(at + 8).checked_add(len)?)?;
             match kind {
                 b"TREE" => tree = CachedTree::read(&mut &data[data.iter().position(|b| *b == 0)? + 1..], 0),
+                // Untracked files git remembers: it answers from these, and may be behind.
+                b"UNTR" => return None,
                 // A capital first letter: a reader may skip it. The others change what the entries mean.
                 [b'A'..=b'Z', ..] => {}
                 _ => return None,

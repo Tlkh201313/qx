@@ -216,7 +216,7 @@ const NO_MATTER: &[&str] = &[
 
 const DIFF: &[&str] = &[
     "algorithm", "colormoved", "colormovedws", "context", "guitool", "indentheuristic", "interhunkcontext", "mnemonicprefix", "noprefix",
-    "renamelimit", "renames", "submodule", "tool", "wserrorhighlight",
+    "renamelimit", "submodule", "tool", "wserrorhighlight",
 ];
 
 const CORE: &[&str] = &[
@@ -273,6 +273,8 @@ impl Config {
                 ("core", "filemode" | "bare" | "sparsecheckout" | "sparsecheckoutcone") => no,
                 ("core", "fsmonitor") => no || value.is_empty(),
                 ("core", name) => CORE.contains(&name),
+                // `copies` shows in a status too.
+                ("diff", "renames") => yes || no,
                 // One driver's settings only show in a diff's text.
                 ("diff", name) => name.contains('.') || DIFF.contains(&name),
                 ("color", _) => matches!(value.as_str(), "auto" | "true" | "false" | "never") || name.contains('.'),
