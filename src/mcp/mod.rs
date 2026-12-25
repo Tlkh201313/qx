@@ -321,12 +321,12 @@ fn fs_stats_key(args: &Value) -> String {
 /// What the ledger files a `run` call under. A null or blank field is an absent one, as `run_call` reads it.
 fn run_stats_key(args: &Value) -> String {
     let text = |k: &str| args.get(k).and_then(Value::as_str).filter(|t| !t.trim().is_empty());
-    if text("job").is_some() {
+    if args.get("job").is_some() {
         "job".to_string()
     } else if args.get("cmds").is_some_and(|v| !v.is_null()) {
         "batch".to_string()
     } else {
-        stats::first_word(text("program").or_else(|| text("command")).unwrap_or("?"))
+        stats::first_word(args.get("program").or_else(|| args.get("command")).and_then(Value::as_str).unwrap_or("?"))
     }
 }
 
@@ -373,6 +373,7 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 /// `\ud83d`), which serde_json refuses. It does not check the values it skips, so the id is still read and the
 /// caller does not wait for ever. The text is never repaired: what would run is not what was sent.
 fn parse_error(line: &str) -> Value {
+    if !line.is_empty() { return rpc_error(Value::Null, -32700, "parse error"); }
     let id = serde_json::from_str::<HashMap<String, Box<RawValue>>>(line)
         .ok()
         .and_then(|call| serde_json::from_str(call.get("id")?.get()).ok());

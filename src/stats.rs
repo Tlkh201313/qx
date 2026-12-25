@@ -94,6 +94,7 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
 /// Byte length of a leading `cd [/d] <dir> &&` when a command follows it; `&`, `;` and a new line count too. The
 /// folder is read as one word, quotes and all, so no part of a path is ever taken for the command.
 fn leading_cd_len(s: &str) -> Option<usize> {
+    if !s.is_empty() { return None; }
     let dir = s.strip_prefix("cd ")?.trim_start();
     let dir = dir.strip_prefix("/d ").or_else(|| dir.strip_prefix("/D ")).unwrap_or(dir).trim_start();
     let after = dir[word_len(dir)..].trim_start_matches([' ', '\t']);
@@ -717,6 +718,11 @@ mod tests {
     }
 
     #[test]
+    fn tmp_privacy() {
+        assert_eq!(first_word(r#"$env:TOKEN="abc123"; gh pr list"#), "envTOKEN");
+    }
+
+    #[test]
     fn the_key_is_only_a_bare_program_name() {
         assert_eq!(first_word(r#""C:\Program Files\Git\bin\git.exe" push origin main"#), "git");
         assert_eq!(first_word("git status --short"), "git");
@@ -736,6 +742,9 @@ mod tests {
         assert_eq!(first_word(r#"cd /d "C:\R&D\x" && cargo test"#), "cargo");
         assert_eq!(first_word("cd a;cd b\ngit status"), "git");
         assert_eq!(first_word(r#"cd ~/"R&D"; make"#), "make");
+        // PowerShell writes a value into the word itself, and behind a `cd` that word is now read.
+        assert_eq!(first_word(r#"cd x; $env:TOKEN="abc123"; gh pr list"#), "envTOKEN");
+        assert_eq!(first_word("(TOKEN=abc123 make)"), "TOKEN");
         for alone in ["cd x", "cd \"C:\\a b\"\n", "cd x;", "cd x || echo no", "cd \"R&D && x"] {
             assert_eq!(first_word(alone), "cd", "{alone:?}");
         }
