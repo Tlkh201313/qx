@@ -60,14 +60,14 @@ def release(parked):
     for h in hs: k.CloseHandle(h)
     out = p.communicate()[0]; return (time.perf_counter() - t) * 1e3, out
 
-def etw(label, argv, d):
+def etw(label, argv, d, env=BASE):
     """One recording: DLLs, files opened, folders looked up, registry keys, against the clock of the process."""
     etl, xml, provs = TMP / "t.etl", TMP / "t.xml", TMP / "provs.txt"
     provs.write_text("Microsoft-Windows-Kernel-Process 0x70 5\nMicrosoft-Windows-Kernel-File 0x1ff0 5\nMicrosoft-Windows-Kernel-Registry 0xffff 5\n")
     for f in (etl, xml): f.unlink(missing_ok=True)
     r = subprocess.run(["logman", "start", "qxgit", "-pf", str(provs), "-o", str(etl), "-ets", "-bs", "1024", "-nb", "64", "256"], capture_output=True, text=True)
     if r.returncode: print("no ETW:", r.stdout, r.stderr); return
-    p = subprocess.Popen(argv, cwd=d, env=BASE, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW); p.communicate(); pid = p.pid
+    p = subprocess.Popen(argv, cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE); p.communicate(); pid = p.pid
     time.sleep(.5); subprocess.run(["logman", "stop", "qxgit", "-ets"], capture_output=True)
     subprocess.run(["tracerpt", str(etl), "-o", str(xml), "-of", "XML", "-y"], capture_output=True)
     ns = "{http://schemas.microsoft.com/win/2004/08/events/event}"; rows = []; started = {}
@@ -91,7 +91,30 @@ def etw(label, argv, d):
     files = [(a, x.get("FileName", "")) for a, kd, i, x in mine if kd == "File" and i in (12, 30)]
     short = lambda f: re.sub(r"^\\Device\\HarddiskVolume\d+", "", f).replace(str(d)[2:], "<repo>")
     print(f"{len(files)} files and folders opened or asked for; registry events {sum(kd == 'Registry' for _, kd, _, _ in mine)}, {Counter(i for _, kd, i, _ in mine if kd == 'Registry').most_common(5)}")
-    print("first 90: " + " | ".join(f"{a:.2f} {short(f)}" for a, f in files[:90]))
+    # Where it spends its time: the longest stretches without a registry call count as one step each.
+    keys = Counter(re.sub(r"[0-9a-fA-F-]{8,}", "#", x.get("RelativeName") or x.get("KeyName") or "") for _, kd, _, x in mine if kd == "Registry")
+    print("registry keys by name:", [kv for kv in keys.most_common(9)])
+    reg = [a for a, kd, _, _ in mine if kd == "Registry"]
+    if reg: print(f"registry from {reg[0]:.2f} to {reg[-1]:.2f}; events per ms:", dict(sorted(Counter(int(a) for a in reg).items())))
+    marks = [(a, short(x.get("ImageName") or x.get("FileName") or f"event {kd} {i}")[-60:]) for a, kd, i, x in mine if kd != "Registry"]
+    gaps = sorted(((b[0] - a[0], a, b) for a, b in zip(marks, marks[1:])), reverse=True)[:12]
+    for g, a, b in sorted(gaps, key=lambda x: x[1][0]): print(f"  {g:6.2f} ms between {a[0]:.2f} {a[1]} and {b[0]:.2f} {b[1]}")
+
+def same_answers(locales):
+    """Commands whose answer could depend on the character type of the locale, in every way to set it."""
+    d = TMP / "loc"; d.mkdir(); git(d, "init", "-q", "-b", "main"); git(d, "config", "user.name", "J\u00fcrg"); git(d, "config", "user.email", "t@t")
+    (d / ".gitattributes").write_text("*.c diff=cpp\n*.py diff=python\n"); words = "\u00c9t\u00e9 stra\u00dfe \u00fcber na\u00efve CAF\u00c9 caf\u00e9 \u0130 \u4e2d\n"
+    for f, enc in (("u.txt", "utf-8"), ("l.txt", "cp1252"), ("u.c", "utf-8"), ("l.c", "cp1252"), ("\u00c9t\u00e9.txt", "utf-8")):
+        body = (words if enc == "utf-8" else words[:-6]) + "int \u00e9t\u00e9(void)\n{\n" + "".join(f"  a{i} = \u00e9{i};\n" for i in range(20)) + "}\n"
+        (d / f).write_bytes(body.encode(enc))
+    git(d, "add", "."); git(d, "commit", "-qm", "\u00c9t\u00e9 \u00e0 la plage")
+    for f in ("u.txt", "l.txt", "u.c", "l.c"): (d / f).write_bytes((d / f).read_bytes().replace(b"a15 =", b"b15\xe9 =").replace(b"a16", b"a\xc3\xa916"))
+    asks = [["grep", "-i", "\u00c9T\u00c9"], ["grep", "-ic", "-E", "caf\u00c9"], ["grep", "-oE", "[[:alpha:]]+"], ["grep", "-ohE", r"\w+"], ["grep", "-ohP", r"\w+"], ["grep", "-ciP", "\u00c9"], ["grep", "-w", "t"], ["log", "-i", "--grep=\u00e9T\u00c9", "--oneline"],
+            ["log", "-G[[:upper:]]\u00c9", "--oneline"], ["log", "-i", "--author=J\u00dcRG", "--oneline"], ["diff"], ["diff", "--word-diff", "--word-diff-regex=[[:alnum:]]+"], ["diff", "--word-diff=porcelain", "--", "u.c", "l.c"], ["diff", "--stat"], ["status", "--short"], ["status"],
+            ["ls-files"], ["-c", "core.quotepath=off", "ls-files"], ["log", "-1", "--date=format:%A %B %x %X", "--format=%ad %an %s"], ["log", "-1", "--stat"], ["show", "--name-only"], ["nonsense"], ["log", "no-such-rev"], ["blame", "u.c"], ["shortlog", "-s", "HEAD"]]
+    ask = lambda a, e: (lambda r: (r.returncode, r.stdout, r.stderr))(subprocess.run([GIT, *a], cwd=d, env=dict(BASE, **e), stdin=subprocess.DEVNULL, capture_output=True))
+    want = [ask(a, {}) for a in asks]
+    for name, e in locales.items(): print(f"{name}: other answers in", [a for a, w in zip(asks, want) if ask(a, e) != w] or "none", f"of {len(asks)}")
 
 def anatomy(d):
     tiny = TMP / "tiny.rs"; tiny.write_text("fn main(){}"); exe = TMP / "tiny.exe"
@@ -102,7 +125,10 @@ try:
     small, large = repo("small", 60), repo("large", 6000)
     tiny = anatomy(small)
     print(subprocess.run([GIT, "--version"], capture_output=True, text=True).stdout.strip(), FLAVOR, os.cpu_count(), "threads", flush=True)
-    if TRACE: etw("git --version", [GIT, "--version"], small); etw("git status --short, 61 files", [GIT, "status", "--short"], small); sys.stdout.flush()
+    if TRACE: etw("git --version", [GIT, "--version"], small); etw("git status --short, 61 files", [GIT, "status", "--short"], small); etw("git --version, LC_CTYPE=C", [GIT, "--version"], small, dict(BASE, LC_CTYPE="C")); sys.stdout.flush()
+    name = C.create_unicode_buffer(85); k.GetUserDefaultLocaleName(name, 85); mine = name.value; print("the user's locale:", mine, "| in the environment:", {v: BASE[v] for v in BASE if v.startswith(("LC_", "LANG"))})
+    LOCALES = {f"{v}={x}": {v: x} for v, x in (("LC_CTYPE", "C"), ("LC_CTYPE", mine), ("LANG", mine), ("LANG", "en_US.UTF-8"), ("LC_ALL", "C"))}
+    same_answers(LOCALES)
     core = str(ROOT / FLAVOR / "libexec/git-core/git.exe"); win = os.environ["SystemRoot"]
     lean = {v: BASE[v] for v in BASE if v.upper() in ("SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH")}
     def with_(**e): return dict(BASE, **e)
@@ -118,15 +144,11 @@ try:
     ST, LOG, DIFF, VER = ["status", "--short"], ["log", "--oneline", "-5"], ["diff", "--stat"], ["--version"]
     for cn, d, a in (("--version", small, VER), ("status 61", small, ST), ("log 61", small, LOG), ("diff --stat 61", small, DIFF), ("status 6000", large, ST)):
         w = lambda name, exe=GIT, env=BASE, flags=NO_WINDOW, d=d, a=a: ways.__setitem__((name, cn), lambda: ms([exe, *a], d, env, flags))
-        w("bin/git.exe as qx starts it"); w("cmd/git.exe, the launcher", exe=str(ROOT / "cmd/git.exe"))
-        if os.path.isfile(core): w("libexec/git-core/git.exe", exe=core)
-        w("no console at all (DETACHED)", flags=DETACHED); w("the console of the caller", flags=0)
-        w("GIT_OPTIONAL_LOCKS=0", env=with_(GIT_OPTIONAL_LOCKS="0"))
-        w("PATH of 2 folders", env=with_(PATH=rf"{ROOT / FLAVOR / 'bin'};{win}\System32")); w("6 variables, no PATH", env=lean)
-        w("no system config (changes answers)", env=with_(GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1"))
+        w("a console of its own"); w("cmd/git.exe, the launcher", exe=str(ROOT / "cmd/git.exe"), flags=0)
+        w("no console at all (DETACHED)", flags=DETACHED); w("the caller's console, as qx starts it", flags=0)
+        for name, e in LOCALES.items(): w(f"the caller's console, {name}", env=with_(**e), flags=0)
         if d == large:
-            for name, v in (("core.fscache=false", conf(core_fscache="false")), ("core.preloadIndex=false", conf(core_preloadIndex="false"))): w(name, env=v)
-            for name, c in copies.items(): w(name, d=c)
+            for name, c in copies.items(): w(name + ", the caller's console", d=c, flags=0)
         def parked(d=d, a=a):
             g = park(d, a); ready.setdefault("ready", []).append(g[2]); return release(g)
         ways["PARKED: released to its end", cn] = parked
