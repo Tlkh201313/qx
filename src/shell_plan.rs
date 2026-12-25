@@ -903,9 +903,10 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
             }
             if stage_idx == 0 {
                 for a in &args {
-                    // An MSYS program expands a drive path once more, and there `\[a\]` and `{a}` are patterns.
-                    let twice = dialect == Dialect::Bash && a.text.get(1..2) == Some(":") && a.text.contains(['[', '{']);
-                    if a.has_unquoted_glob && (twice || !glob_syntax_safe(&a.text)) {
+                    // An MSYS program expands a drive path once more: also a quoted `*`, `\[a\]` and `{a}`.
+                    let kept = if a.has_unquoted_glob { ['[', '{'] } else { ['*', '?'] };
+                    let twice = dialect == Dialect::Bash && a.text.get(1..2) == Some(":") && a.text.contains(kept);
+                    if twice || (a.has_unquoted_glob && !glob_syntax_safe(&a.text)) {
                         return None;
                     }
                 }
@@ -1610,10 +1611,13 @@ mod tests {
             assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
         }
         assert!(parse_plan(r"echo a\.b", "bash").is_none());
-        // Unmatched, `C:/x/[a]*.txt` is a pattern to Git's `rm`, which Bash never meant.
-        assert!(parse_plan(r"rm C:/x/\[a\]*.txt", "bash").is_none());
-        assert!(parse_plan("rm C:/x/{a}*.txt", "bash").is_none());
-        assert!(parse_plan(r"rm x/\[a\]*.txt", "bash").is_some());
+        // Each is a pattern to Git's `rm`, and to Bash a name that holds `*` or `[`.
+        for line in [r"rm C:/x/\[a\]*.txt", "rm C:/x/{a}*.txt", "rm 'C:/x/*.txt'", "rm ~/'*.txt'"] {
+            assert!(parse_plan(line, "bash").is_none(), "expected None for: {line}");
+        }
+        for line in [r"rm x/\[a\]*.txt", "rm 'x/*.txt'", "cat 'C:/x/[id]/a.txt'"] {
+            assert!(parse_plan(line, "bash").is_some(), "expected plan for: {line}");
+        }
         assert!(parse_plan("echo hi", "cmd").is_none());
         assert!(parse_plan("echo hi", "powershell").is_none());
         // A comment ends the line, whatever it says.
