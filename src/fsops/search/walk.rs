@@ -519,6 +519,11 @@ pub(super) fn skip_dir(name: &str, all: bool) -> bool {
 }
 
 pub(in crate::fsops) fn fs_threads() -> usize {
+    // Several threads stop at the lowered cap at another file each time.
+    #[cfg(test)]
+    if crate::fsops::TEST_WALK_CAP.get().is_some() {
+        return 1;
+    }
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         std::env::var("QX_FS_THREADS")
