@@ -1,0 +1,22 @@
+name: census
+# A test exe that says how each line of a list would run, for use next to a private list of lines.
+on:
+  push:
+    branches: [qx/speed-use]
+    paths: [src/shell_plan.rs, .github/workflows/census.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo test --release --locked --no-run 2>&1 | tee build.txt
+          mkdir out && cp "$(grep -oE '[^( ]*deps.qx-[0-9a-f]+\.exe' build.txt | tail -1 | tr '\\' '/')" out/census.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: census, path: out/census.exe, retention-days: 1 }

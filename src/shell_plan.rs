@@ -1957,3 +1957,46 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 }
+
+#[cfg(test)]
+mod census {
+    /// How each line of a JSON list would run: judged from its text, none of them is run.
+    #[test]
+    #[ignore]
+    fn dump() {
+        let text = std::fs::read_to_string(std::env::var("QX_DUMP_IN").unwrap()).unwrap();
+        let lines: Vec<String> = serde_json::from_str(&text).unwrap();
+        let mut out = String::new();
+        for line in &lines {
+            let shell = crate::exec::pick_shell(line);
+            let row = if let Some(plan) = super::parse_plan_env(line, "auto", &[]) {
+                let steps: Vec<Vec<(String, bool)>> = plan
+                    .steps
+                    .iter()
+                    .map(|s| {
+                        s.stages
+                            .iter()
+                            .enumerate()
+                            .map(|(i, st)| {
+                                let inside = st.program.eq_ignore_ascii_case("cd")
+                                    || if i == 0 { crate::builtin::is_builtin(&st.program) } else { crate::builtin::is_filter_name(&st.program) };
+                                (st.program.clone(), inside)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                serde_json::json!(["plan", shell, steps])
+            } else {
+                let paths = crate::exec::bash_places_paths(line, "auto");
+                let (_, rest) = crate::exec::peel_env(line);
+                match crate::exec::split_simple(rest).filter(|_| !paths) {
+                    Some((p, _)) => serde_json::json!(["single", shell, [[(p.clone(), crate::builtin::is_builtin(&p))]]]),
+                    None => serde_json::json!(["shell", shell, []]),
+                }
+            };
+            out.push_str(&row.to_string());
+            out.push('\n');
+        }
+        std::fs::write(std::env::var("QX_DUMP_OUT").unwrap(), out).unwrap();
+    }
+}
