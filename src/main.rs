@@ -86,13 +86,42 @@ impl Default for RunOpts {
 }
 
 fn main() {
+    marks::mark("main");
     exec::seal_std_handles();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = {
         let _logs = Logs;
-        dispatch(&args)
+        let code = dispatch(&args);
+        marks::mark("done");
+        code
     };
+    marks::print();
     std::process::exit(code);
+}
+
+/// For scripts/parts.py: with `QX_QPC=1`, the performance counter at each stage of a start, on stderr.
+mod marks {
+    use std::sync::Mutex;
+
+    static AT: Mutex<Vec<(&str, i64)>> = Mutex::new(Vec::new());
+
+    pub fn mark(name: &'static str) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryPerformanceCounter(t: *mut i64) -> i32;
+        }
+        let mut t = 0;
+        // SAFETY: `t` is a live out-pointer.
+        unsafe { QueryPerformanceCounter(&mut t) };
+        AT.lock().unwrap().push((name, t));
+    }
+
+    pub fn print() {
+        if std::env::var_os("QX_QPC").is_some() {
+            mark("exit");
+            eprint!("{}", AT.lock().unwrap().iter().map(|(n, t)| format!("@{n} {t}\n")).collect::<String>());
+        }
+    }
 }
 
 /// Dropped when the command is done, also by a panic (`println!` into a closed pipe): writes what is still queued.
@@ -101,7 +130,9 @@ struct Logs;
 impl Drop for Logs {
     fn drop(&mut self) {
         history::flush();
+        marks::mark("history");
         stats::flush();
+        marks::mark("stats");
     }
 }
 
@@ -476,6 +507,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
         eprintln!("[qx guard] warning: {}", decision.summary());
     }
     guard::record("cli", &guard_command, &decision);
+    marks::mark("judged");
 
     // A repeat of a passing test/lint run in an unchanged git tree is answered from memory (QX_FRESH=1 runs
     // it for real). Only captured, uncut output is remembered: a terminal run, --raw, --head or --tail would
@@ -778,6 +810,7 @@ fn emit(out: exec::Outcome, o: &RunOpts, label: &str) -> i32 {
         eprintln!("[qx] redacted {redactions} secret(s)");
     }
     write_out("", &near);
+    marks::mark("reply");
 
     record_stat(label, out.elapsed.as_millis() as u64, out.code, bytes_in, bytes_out + near.len());
 

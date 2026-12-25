@@ -53,6 +53,8 @@ impl Limits {
 }
 
 pub fn serve() -> i32 {
+    crate::history::use_thread();
+    crate::stats::use_thread();
     // The server outlives its calls, so a parked PowerShell is ready for the next one.
     exec::keep_powershell_warm();
     #[cfg(not(test))]
