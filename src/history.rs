@@ -17,6 +17,7 @@
 //! runs and a pattern for `fs grep`/`fs glob`, so the two do not share keys in practice.
 
 use crate::compact::floor_boundary;
+use crate::stats::now_secs;
 use crate::writer::Writer;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -106,7 +107,7 @@ pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
     }
     let fp = fingerprint(&root, std::env::vars_os());
     if !fresh && fp.is_some() {
-        if let Some((code, text)) = replay_in(&dir(), &root, &rel, cmd, now(), fp.as_deref(), &CAPS) {
+        if let Some((code, text)) = replay_in(&dir(), &root, &rel, cmd, now_secs(), fp.as_deref(), &CAPS) {
             return Before::Replay(code, text);
         }
     }
@@ -120,13 +121,13 @@ pub fn record_output(cwd: &Path, cmd: &str, code: i32, ms: u64, stdout: &str, re
         return;
     }
     let hits = search_cmd(cmd).then(|| stdout.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("[qx]")).count() as u64);
-    LOG.send((cwd.to_path_buf(), Rec { cmd: cmd.into(), code, ms, reply: reply.into(), hits, fp, ts: now() }));
+    LOG.send((cwd.to_path_buf(), Rec { cmd: cmd.into(), code, ms, reply: reply.into(), hits, fp, ts: now_secs() }));
 }
 
 /// Note a finished `fs` `glob` or `grep`: the paths it showed and how many matches it counted.
 pub fn record_search(cwd: &Path, cmd: String, ms: u64, paths: String, hits: u64) {
     if enabled() {
-        LOG.send((cwd.to_path_buf(), Rec { cmd, code: 0, ms, reply: paths, hits: Some(hits), fp: None, ts: now() }));
+        LOG.send((cwd.to_path_buf(), Rec { cmd, code: 0, ms, reply: paths, hits: Some(hits), fp: None, ts: now_secs() }));
     }
 }
 
@@ -149,7 +150,7 @@ fn search_cmd(cmd: &str) -> bool {
 
 pub fn list(cwd: &Path, n: usize, grep: Option<&str>, searches: bool, brief: bool) -> String {
     LOG.settle();
-    list_at(&dir(), cwd, now(), &Query { n, grep, searches, brief, off: switched_off() })
+    list_at(&dir(), cwd, now_secs(), &Query { n, grep, searches, brief, off: switched_off() })
 }
 
 fn list_at(store: &Path, cwd: &Path, now: u64, q: &Query) -> String {
@@ -167,7 +168,7 @@ fn list_at(store: &Path, cwd: &Path, now: u64, q: &Query) -> String {
 pub fn show(cwd: &Path, key: &str) -> Option<String> {
     LOG.settle();
     let (root, _) = place(cwd)?;
-    show_in(&log_file(&dir(), &root), key, now())
+    show_in(&log_file(&dir(), &root), key, now_secs())
 }
 
 // ------------------------------------------------------------------- setup
@@ -186,12 +187,6 @@ fn dir() -> PathBuf {
     crate::stats::data_dir()
         .map(|d| d.join("history"))
         .unwrap_or_else(|| std::env::temp_dir().join("qx").join("history"))
-}
-
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Where the history of `cwd` is filed: under its repo root, or under the folder itself outside git.
