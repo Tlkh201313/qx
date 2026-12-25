@@ -330,6 +330,12 @@ fn fs_stats_key(args: &Value) -> String {
 
 /// `call_tool` as a message, plus one ledger line (see `stats`): tool, op or command's first word, time and sizes.
 fn call_logged(req: &Value, id: Option<Value>) -> Value {
+    // Not in `tools/list`, so the model never sees it: only a hook in the user's settings names it.
+    if req.pointer("/params/name").and_then(Value::as_str) == Some("hook") {
+        let said = crate::hook::answer(req.pointer("/params/arguments").unwrap_or(&Value::Null));
+        let text = said.map_or_else(|| "{}".to_string(), |v| v.to_string());
+        return ok(id, json!({ "content": [{ "type": "text", "text": text }] }));
+    }
     let started = std::time::Instant::now();
     let reply = call_tool(req, &id);
     if stats::enabled() {

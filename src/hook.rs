@@ -30,11 +30,22 @@ pub fn run(args: &[String]) -> i32 {
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return 0;
     }
-    let out = serde_json::from_str::<Value>(&input).ok().and_then(|e| respond(&e, Rules::load, qx_on_path));
+    let out = serde_json::from_str::<Value>(&input).ok().and_then(|e| answer(&e));
     if let Some(out) = out {
         println!("{out}");
     }
     0
+}
+
+/// What the hook prints for one event, if anything. Claude Code's `mcp_tool` hooks and mods ask the running
+/// server for it (`tools/call` with the unlisted name `hook`), which saves the process a command hook starts.
+/// There `tool_input` arrives as JSON text, since a hook's `input` holds only strings.
+pub(crate) fn answer(event: &Value) -> Option<Value> {
+    let mut event = event.clone();
+    if let Some(input) = event["tool_input"].as_str().and_then(|t| serde_json::from_str(t).ok()) {
+        event["tool_input"] = input;
+    }
+    respond(&event, Rules::load, qx_on_path)
 }
 
 fn usage() -> String {
