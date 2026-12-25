@@ -8,18 +8,40 @@ permissions:
   contents: read
   actions: read
 jobs:
-  bench:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: cargo build --release --locked && mkdir out && cp target/release/qx.exe out/append.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: exe-append, path: out }
+
+  test:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - run: "cargo test --locked -- stats:: history:: writer::"
+
+  bench:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: exe-append, path: dl/append }
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download 51726738837 -n exe-base -n exe-lean -D dl
           $qx = Get-ChildItem dl -Recurse -Filter *.exe | ForEach-Object { "$($_.BaseName)=$($_.FullName)" }
-          python -X utf8 -u scripts/closes.py 80 @qx
+          python -X utf8 -u scripts/closes.py 70 @qx
           $p = Get-MpPreference
           "exclusions: $($p.ExclusionPath) | $($p.ExclusionProcess) | $($p.ExclusionExtension)"
           if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
@@ -29,4 +51,4 @@ jobs:
           Start-Sleep 25
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled
           Get-MpPreference | Format-List DisableBehaviorMonitoring, MAPSReporting, CloudBlockLevel, DisableAsyncScanOnOpen, PerformanceModeStatus, EnableFileHashComputation
-          python -X utf8 -u scripts/closes.py 120 @qx
+          python -X utf8 -u scripts/closes.py 110 @qx

@@ -432,6 +432,13 @@ fn append_lines(dir: &Path, root: &Path, lines: &str, caps: &Caps) {
 /// Append `bytes`, compacting first when that would pass the per-repo cap. True when it compacted or began
 /// the file: both change what the whole folder holds, so its cap is due for a check.
 fn append_locked(path: &Path, bytes: &[u8], caps: &Caps) -> bool {
+    let Some(mut f) = crate::stats::open_to_append(path) else { return false };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    if len + bytes.len() as u64 <= caps.repo {
+        let _ = f.write_all(bytes);
+        return len == 0;
+    }
+    drop(f);
     let Some(mut f) = crate::stats::open_locked(path) else { return false };
     let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
     let mut check = len == 0;

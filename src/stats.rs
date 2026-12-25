@@ -125,10 +125,18 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
 /// another one has just appended. The ledger and the history logs share it. The folder is made when it is
 /// missing, not asked for at every call.
 pub(crate) fn open_locked(path: &std::path::Path) -> Option<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create(true);
+    open_when_free(path, std::fs::OpenOptions::new().read(true).write(true).create(true))
+}
+
+/// The same, to add lines at the end and nothing else. Every command ends with this: a virus scanner makes
+/// the close of a log opened for reading and writing wait for its scan (8 ms with Defender).
+pub(crate) fn open_to_append(path: &std::path::Path) -> Option<std::fs::File> {
+    open_when_free(path, std::fs::OpenOptions::new().append(true).create(true))
+}
+
+fn open_when_free(path: &std::path::Path, opts: &mut std::fs::OpenOptions) -> Option<std::fs::File> {
     // FILE_SHARE_READ: readers can still read while a writer holds the file.
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
+    std::os::windows::fs::OpenOptionsExt::share_mode(opts, 1);
     for _ in 0..200 {
         match opts.open(path) {
             Ok(f) => return Some(f),
@@ -154,15 +162,18 @@ fn append(path: &std::path::Path, text: &[u8]) {
 fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
     use std::io::{Read, Seek, SeekFrom};
     // `qx gain` can still read while this holds the file.
-    let Some(mut f) = open_locked(path) else { return };
+    let Some(mut f) = open_to_append(path) else { return };
     let Ok(len) = f.metadata().map(|m| m.len()) else { return };
-    let rotate = len >= rotate_at;
-    let side = read_sidecar(path);
-    let due = rotate || !side.as_ref().and_then(|s| s.at).is_some_and(|at| at <= len && len - at < TOTALS_EVERY);
-    if !due {
-        let _ = f.seek(SeekFrom::End(0)).and_then(|_| f.write_all(text));
+    let counted = read_sidecar(path).and_then(|s| s.at);
+    if len < rotate_at && counted.is_some_and(|at| at <= len && len - at < TOTALS_EVERY) {
+        let _ = f.write_all(text);
         return;
     }
+    drop(f);
+    // Looked at again: another process may have been here in between.
+    let Some(mut f) = open_locked(path) else { return };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return };
+    let (rotate, side) = (len >= rotate_at, read_sidecar(path));
     // The rows the sidecar does not count yet; all of them when there is none. A sidecar without `at` was
     // written by an older qx, which counts every row.
     let from = side.as_ref().map_or(0, |s| s.at.unwrap_or(len).min(len));
