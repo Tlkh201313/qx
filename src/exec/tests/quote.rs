@@ -19,6 +19,10 @@ fn percent_in_a_cmd_arg_cannot_expand_a_variable() {
 
 #[test]
 fn msys_tools_get_their_arguments_back_unchanged() {
+    // The caller's own pattern in a drive path is the tool's to expand; in a Bash line it is text.
+    for a in ["C:/x/*.txt", r"C:\x/?.txt", "C:/x/{a,b}.txt", "C:/x/[ab].txt"] {
+        assert!(msys_quote(a, false).is_none() && msys_quote(a, true).is_some(), "{a}");
+    }
     let msys_quote = |a| msys_quote(a, false);
     assert_eq!(msys_quote("abc"), None);
     assert_eq!(msys_quote(r"\d+"), None);
@@ -26,8 +30,6 @@ fn msys_tools_get_their_arguments_back_unchanged() {
     assert_eq!(msys_quote("s:a{2}:b:").as_deref(), Some(r#""s:a{2}:b:""#));
     // Inside quotes MSYS takes `\\` for `\`, in a drive path too.
     assert_eq!(msys_quote(r"C:\a b").as_deref(), Some(r#""C:\\a b""#));
-    // Only the caller's own `C:/x/*.txt` is left for the tool to expand.
-    assert_eq!(msys_quote("C:/x/*.txt"), None);
     assert_eq!(msys_quote(r#""n"\|x"#).as_deref(), Some(r#""\"n\"\\|x""#));
     let printf = Path::new(r"C:\Program Files\Git\usr\bin\printf.exe");
     if !printf.is_file() {
@@ -35,7 +37,7 @@ fn msys_tools_get_their_arguments_back_unchanged() {
     }
     let args = ["[%s]\\n", "a{2}", "don't", "f*.txt", "@x", r"a\\b c", r#""n"\|x"#, "~y", "(z)", "C:/x/[ab]{c}", "C:/don't", r"C:\a [b]\"];
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let out = build_command(&printf.to_string_lossy(), &args).unwrap().output().unwrap();
+    let out = build_command_in(&printf.to_string_lossy(), &args, None, &[], true).unwrap().output().unwrap();
     let want: String = args[1..].iter().map(|a| format!("[{a}]\n")).collect();
     assert_eq!(String::from_utf8_lossy(&out.stdout), want);
     // The line itself is such an argument, also one that starts with a drive path and holds a `*`.
