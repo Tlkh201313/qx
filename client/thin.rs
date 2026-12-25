@@ -50,6 +50,38 @@ struct ProcessInfo {
     ids: [u32; 2],
 }
 
+/// What the compiler expects of a C runtime. The volatile loops keep it from turning them into calls of themselves.
+mod runtime {
+    #[no_mangle]
+    static _fltused: i32 = 0;
+    #[no_mangle]
+    extern "C" fn __CxxFrameHandler3() {}
+    #[no_mangle]
+    unsafe extern "C" fn memset(to: *mut u8, v: i32, n: usize) -> *mut u8 {
+        for i in 0..n {
+            to.add(i).write_volatile(v as u8);
+        }
+        to
+    }
+    #[no_mangle]
+    unsafe extern "C" fn memcpy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
+        for i in 0..n {
+            to.add(i).write_volatile(*from.add(i));
+        }
+        to
+    }
+    #[no_mangle]
+    unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        for i in 0..n {
+            let (x, y) = (a.add(i).read_volatile(), b.add(i).read_volatile());
+            if x != y {
+                return i32::from(x) - i32::from(y);
+            }
+        }
+        0
+    }
+}
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { ExitProcess(125) }
@@ -66,7 +98,7 @@ unsafe fn session(process: Handle) -> Option<u64> {
 
 unsafe fn length(s: *const u16) -> usize {
     let mut n = 0;
-    while *s.add(n) != 0 {
+    while s.add(n).read_volatile() != 0 {
         n += 1;
     }
     n
