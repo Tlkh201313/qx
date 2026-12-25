@@ -1,0 +1,26 @@
+name: gitstart
+# Where the time of a git start goes, and which ways of starting the real git are faster, on a PC that is not the author's.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qx/speed-git-process']
+    paths: ['scripts/gitstart.py', '.github/workflows/gitstart.yml']
+permissions:
+  contents: read
+jobs:
+  start:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: As the runner comes (Defender off)
+        run: python -u scripts/gitstart.py 100 trace
+      - name: Defender on
+        shell: pwsh
+        run: |
+          $p = Get-MpPreference
+          if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          Start-Sleep 20
+          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled
+          python -u scripts/gitstart.py 100
