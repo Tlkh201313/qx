@@ -158,7 +158,7 @@ thread_local! {
     /// Which reading of the line is being judged.
     static READING: std::cell::Cell<Reading> = const { std::cell::Cell::new(Reading::Written) };
     /// `BUDGET` and `LOOP_BYTES` of the readings that wait. Each has its own, so that one takes nothing from another.
-    static SPARE: std::cell::Cell<[(usize, usize); 3]> = const { std::cell::Cell::new([(MAX_WORK, MAX_LOOP_BYTES); 3]) };
+    static SPARE: std::cell::Cell<[(usize, usize); READINGS]> = const { std::cell::Cell::new([(MAX_WORK, MAX_LOOP_BYTES); READINGS]) };
 }
 
 /// The line as written, and what is read after it and can only add to its verdict.
@@ -169,7 +169,11 @@ enum Reading {
     Added,
     /// Without its redirects.
     Plain,
+    /// With its words bound to parameters and lists as PowerShell does it.
+    Bound,
 }
+
+const READINGS: usize = Reading::Bound as usize + 1;
 
 /// An added reading, for as long as it lives; the outer one comes back after. One inside another spends what the
 /// outer one spends, unless it is a later kind.
@@ -240,7 +244,7 @@ impl Depth {
                     // a new top-level check
                     BUDGET.with(|b| b.set(MAX_WORK));
                     LOOP_BYTES.with(|b| b.set(MAX_LOOP_BYTES));
-                    SPARE.with(|s| s.set([(MAX_WORK, MAX_LOOP_BYTES); 3]));
+                    SPARE.with(|s| s.set([(MAX_WORK, MAX_LOOP_BYTES); READINGS]));
                     ORIGIN.with(|o| *o.borrow_mut() = abs_cwd(cwd));
                     forget_lookups();
                 }
@@ -342,6 +346,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     let cwd = base.as_deref();
 
     if let Some(lists) = ps_lists(args) {
+        let _bound = Added::enter(Reading::Bound);
         merge(&mut d, check_mode(m, program, &lists, cwd));
     }
 
@@ -374,6 +379,7 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
         }
         // Under PowerShell it is Start-Process.
         if shell() == Shell::Ps {
+            let _bound = Added::enter(Reading::Bound);
             merge(&mut d, check_mode(m, "start-process", args, cwd));
         }
         // Switches may come before and after the title: `start "x" /b cmd ..`.
@@ -390,7 +396,8 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     // payload, not the wrapper.
     let payloads = payloads(&name, args);
     if !payloads.is_empty() {
-        for (prog, rest) in payloads {
+        for (i, (prog, rest)) in payloads.into_iter().enumerate() {
+            let _bound = (i > 0).then(|| Added::enter(Reading::Bound));
             merge(&mut d, check_mode(m, &prog, &rest, cwd));
         }
         return finalize(m, d);

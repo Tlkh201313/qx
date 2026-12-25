@@ -84,6 +84,11 @@ fn powershell_named_and_colon_path_params_are_judged() {
     ] {
         assert!(denied(bad), "expected Deny for: {bad}");
     }
+    // The words cmd reads as switches, `/s`, are paths behind a parameter.
+    for bad in ["rd -Path:/Windows -Recurse -Force # clean up", "del -LiteralPath:/Windows/* -Force -Ex foo", "erase -PSPath:/ -Recurse -Fi *.log"] {
+        assert_eq!(check_shell_mode_for(Mode::Safe, bad, true, Some(Path::new(r"C:\work\proj"))).level, Level::Deny, "{bad}");
+        assert!(denied(&format!("powershell -NoProfile -Command \"{bad}\"")), "{bad}");
+    }
     for ok in [
         r"Copy-Item -Path C:\Windows\win.ini -Destination ./local.ini",
         r"Copy-Item -Destination ./out -Path ./a.txt",

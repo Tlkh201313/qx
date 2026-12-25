@@ -305,14 +305,14 @@ const EXPRESSION: &str = "delete target is an expression qx cannot evaluate; pas
 pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     // PowerShell reads `a,b` as a list of paths, and runs `rm`/`del`/`rd`/`rmdir`/`erase` as Remove-Item.
     let ps = matches!(name, "remove-item" | "ri") || shell() == Shell::Ps;
-    // cmd-style switches (/s /q /f) are not paths.
+    // cmd-style switches (/s /q /f) are not paths, but the value of a parameter is: `rd -Path:/Windows`.
     let switches = matches!(name, "del" | "erase" | "rd" | "rmdir");
-    let is_path = |a: &&str| !(switches && a.starts_with('/'));
+    let is_path = |(name, a): &(&str, &str)| !(switches && name.is_empty() && a.starts_with('/'));
     let names: &[(&str, usize)] = if ps { &[("path", 3), ("literalpath", 3), ("lp", 2), ("pspath", 6)] } else { &[] };
     // Each word by itself: which one is the value of another parameter is not certain.
-    let words = args.iter().flat_map(|a| ps_loose(std::slice::from_ref(a), names, &[], true)).map(|(_, a)| a).filter(is_path);
-    let words: Vec<&str> = words.collect();
-    let mut targets: Vec<&str> = if ps { ps_paths(args, &["path", "literalpath", "lp", "pspath"]).map(|(_, path)| path).filter(is_path).collect() } else { Vec::new() };
+    let words = args.iter().flat_map(|a| ps_loose(std::slice::from_ref(a), names, &[], true)).filter(is_path);
+    let words: Vec<&str> = words.map(|(_, a)| a).collect();
+    let mut targets: Vec<&str> = if ps { ps_paths(args, &["path", "literalpath", "lp", "pspath"]).filter(is_path).map(|(_, path)| path).collect() } else { Vec::new() };
 
     // `... | xargs rm -rf` or `... | Remove-Item -Exclude x`: the paths come from a pipe, so none can be checked.
     // `-Recurse,x` and `-Exclude"a b"` look like targets and are none.
