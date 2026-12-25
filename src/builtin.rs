@@ -78,6 +78,7 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "seq" => cmd_seq(args),
         "sleep" => cmd_sleep(args),
         "clear" | "cls" => Some(ok("\x1b[2J\x1b[H".to_string())),
+        "git" => crate::git::answer(args, cwd, envs),
         "test-path" => cmd_test_path(args, cwd),
         "remove-item" | "ri" => cmd_remove_item(args, cwd),
         "copy-item" | "cpi" => cmd_copy_item(args, cwd),
