@@ -253,6 +253,10 @@ impl Drop for Temp {
     }
 }
 
+/// `ReplaceFileW` moved the original away, and another program made a new file under its name before the new
+/// content was there. The original stays beside it as `<name>~RF<hex>.TMP`.
+const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
+
 /// `ReplaceFileW` keeps what belongs to the file rather than its bytes: alternate data streams
 /// (a download's `Zone.Identifier`), ACLs, attributes and creation time. Where it cannot (some
 /// file systems and shares), a plain replacing move still lands the new content.
@@ -278,10 +282,11 @@ fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let first = std::io::Error::last_os_error();
-    // Every failure leaves the replacement under its own name, and the target either as it was or
-    // gone; the move puts the new content in place either way. On a file another program holds it
-    // says "access denied", where the first error says "in use".
-    move_file(&old, &new, MOVEFILE_REPLACE_EXISTING).map_err(|e| if first.raw_os_error() == Some(32) { first } else { e })
+    // Every failure leaves the replacement under its own name, so the move can still put it in place. On a
+    // file another program holds it says "access denied"; the first error says "in use", or that the
+    // original is gone.
+    let telling = matches!(first.raw_os_error(), Some(32 | ERROR_UNABLE_TO_MOVE_REPLACEMENT_2));
+    move_file(&old, &new, MOVEFILE_REPLACE_EXISTING).map_err(|e| if telling { first } else { e })
 }
 
 /// The folder a mutation lands in, held open from its last check until the new file is in place.
@@ -359,27 +364,36 @@ fn atomic_replace(root: &Root, path: &Path, bytes: &[u8], expected: Version) -> 
 
     let refused = |code, why: &str| Err(FsError::new(code, format!("cannot modify \"{}\": {why}", shown(path))));
     // An editor, indexer or virus scanner may hold the file for a moment without delete sharing.
-    let mut attempt = 0;
+    let (mut attempt, mut gone) = (0, false);
     loop {
-        // Looked at before every try: whoever held the file may have written to it. Only a write between
-        // this look and the replace goes unseen.
+        // Looked at before every try: whoever held the file may have written to it. Only what is written
+        // after this look, until the replace is done, goes unseen.
         match fs::metadata(&target) {
+            // What stands there now is a file another program made since; to stop here would leave only that.
+            _ if gone => {}
             Ok(md) if md.len() != expected.len || md.modified().ok() != expected.modified => {
                 return refused("FS_STALE", "file changed since it was read");
             }
             // Read-only fails with the same error 5 a brief lock gives; say so instead of retrying for 600 ms.
             Ok(md) if md.permissions().readonly() => return refused("FS_IO", "the file is read-only"),
             Err(_) if attempt == 0 => return refused("FS_STALE", "file disappeared"),
-            // Gone after a try: a replace that failed half way removes it, and the temp file is then the only copy.
-            _ => {}
+            Err(_) => gone = true,
+            Ok(_) => {}
         }
-        match replace_file(&temp.path, &target) {
-            Ok(()) => return Ok(()),
-            Err(e) if attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
-            }
-            Err(e) => return Err(FsError::io(format!("cannot replace \"{}\"", shown(path)), e)),
+        let Err(e) = replace_file(&temp.path, &target) else { return Ok(()) };
+        gone |= e.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2);
+        if attempt < 5 && (gone || matches!(e.raw_os_error(), Some(5 | 32 | 33))) {
+            attempt += 1;
+            std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
+        } else if gone {
+            // A name of its own: `sweep_stale_temps` removes old temp files.
+            let mut kept = target.into_os_string();
+            kept.push(".qx-kept");
+            let kept = if move_noreplace(&temp.path, Path::new(&kept)).is_ok() { PathBuf::from(kept) } else { temp.path.clone() };
+            std::mem::forget(temp);
+            return refused("FS_STALE", &format!("another program made it anew during the replace and holds it; the whole new text is in \"{}\"", shown(&kept)));
+        } else {
+            return Err(FsError::io(format!("cannot replace \"{}\"", shown(path)), e));
         }
     }
 }
@@ -1016,6 +1030,43 @@ mod tests {
             assert!(r.is_error, "{}", r.text);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_made_anew_during_the_replace_does_not_cost_the_old_lines() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let old = "old line\n".repeat(200);
+        for lets_go in [true, false] {
+            let dir = tmp("made-anew");
+            let f = dir.join("log.csv");
+            fs::write(&f, format!("head,\n{old}")).unwrap();
+            // Windows leaves the original under such a name when it took it away and could not finish.
+            let taken_away = || fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("~RF"));
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let r = std::thread::scope(|s| {
+                // A program that opens its log for every row; one it had to make anew it holds for a while, or for good.
+                s.spawn(|| while !done.load(Ordering::Relaxed) {
+                    let Ok(mut log) = OpenOptions::new().append(true).create(true).share_mode(3).open(&f) else { continue };
+                    if log.metadata().is_ok_and(|m| m.len() == 0) {
+                        let _ = log.write_all(b"row\n");
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        while !lets_go && !done.load(Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                    }
+                });
+                let r = (0..200)
+                    .map(|_| invoke(&dir, "edit", json!({"path":"log.csv","old_string":"head,","new_string":"head,1"})))
+                    .find(|_| taken_away());
+                done.store(true, Ordering::Relaxed);
+                r.expect("nearly every edit meets it")
+            });
+            assert!(r.is_error || lets_go, "{}", r.text);
+            assert!(!r.is_error || r.text.contains("log.csv.qx-kept\""), "{}", r.text);
+            let at = if r.is_error { dir.join("log.csv.qx-kept") } else { f };
+            assert!(fs::read_to_string(at).unwrap().ends_with(&old), "{}", r.text);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
