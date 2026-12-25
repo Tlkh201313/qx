@@ -22,7 +22,9 @@ use schema::{fs_schema, run_schema};
 use crate::client::{Client, Structured};
 use crate::reply::Reply;
 use crate::{client, exec, stats};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -96,11 +98,11 @@ fn serve_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, out: W, limits
         // Parse once here: routing on the decoded method cannot be fooled by text that merely
         // mentions `tools/call` in its params.
         let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
-            send(&out, &rpc_error(Value::Null, -32700, "parse error"));
+            send(&out, &parse_error(&line));
             continue;
         };
         // Only a call runs long. ping, cancel and listing answer at once, even when every worker is busy.
-        if route(&req) == Route::Inline {
+        if !needs_worker(&req) {
             if let Some(resp) = respond_value(&req) {
                 send(&out, &resp);
             }
@@ -169,27 +171,16 @@ fn trace_calls() -> bool {
     *ON.get_or_init(|| std::env::var_os("QX_TRACE_CALLS").is_some())
 }
 
-/// Inline answers and worker answers differ only in where they run, never in content: this is the
-/// routing rule, so a `tools/call` notification is never handed to a worker.
-#[derive(Debug, PartialEq)]
-enum Route {
-    Inline,
-    Worker,
-}
-
+/// A `tools/call` that wants an answer: a notification is never handed to a worker.
 fn is_worker(req: &Value) -> bool {
     req.get("method").and_then(Value::as_str) == Some("tools/call") && req.get("id").is_some()
 }
 
-fn route(req: &Value) -> Route {
-    let worker = match req {
+/// Inline answers and worker answers differ only in where they run, never in content.
+fn needs_worker(req: &Value) -> bool {
+    match req {
         Value::Array(batch) => batch.iter().any(is_worker),
         one => is_worker(one),
-    };
-    if worker {
-        Route::Worker
-    } else {
-        Route::Inline
     }
 }
 
@@ -197,7 +188,7 @@ fn route(req: &Value) -> Route {
 /// items of a batch (ping, list, cancel) get their normal answer, so a batch stays a batch.
 fn send_all<W: Write>(out: &Mutex<W>, req: &Value, reply: &Reply) {
     let answer = |item: &Value| match item.get("id") {
-        Some(id) if is_worker(item) => Some(message(Some(id.clone()), reply.clone())),
+        Some(id) if is_worker(item) => Some(message(id.clone(), reply.clone())),
         _ => guarded(item),
     };
     match req {
@@ -240,7 +231,7 @@ impl Drop for Active {
 fn respond(line: &str) -> Option<Value> {
     match serde_json::from_str::<Value>(line) {
         Ok(req) => respond_value(&req),
-        Err(_) => Some(rpc_error(Value::Null, -32700, "parse error")),
+        Err(_) => Some(parse_error(line)),
     }
 }
 
@@ -263,7 +254,7 @@ fn guarded(req: &Value) -> Option<Value> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(req))).unwrap_or_else(|_| {
         let id = req.get("id").cloned()?;
         if req.get("method").and_then(Value::as_str) == Some("tools/call") {
-            return Some(message(Some(id), Reply::error("qx internal error: the command handler panicked")));
+            return Some(message(id, Reply::error("qx internal error: the command handler panicked")));
         }
         Some(rpc_error(id, -32603, "internal error"))
     })
@@ -312,11 +303,8 @@ fn handle(req: &Value) -> Option<Value> {
                 }
             }))
         }
-        "ping" => Some(ok(Some(id), json!({}))),
-        "tools/list" => Some(ok(
-            Some(id),
-            json!({ "tools": [run_schema(), fs_schema()] }),
-        )),
+        "ping" => Some(ok(id, json!({}))),
+        "tools/list" => Some(ok(id, json!({ "tools": [run_schema(), fs_schema()] }))),
         "tools/call" => Some(call_logged(req, Some(id))),
         _ => Some(rpc_error(id, -32601, "method not found")),
     }
@@ -330,32 +318,33 @@ fn fs_stats_key(args: &Value) -> String {
     if op.is_empty() { "?".to_string() } else { op }
 }
 
-/// `call_tool` as a message, plus one ledger line (see `stats`): tool, op or command's first word, time and sizes.
+/// What the ledger files a `run` call under. A null or blank field is an absent one, as `run_call` reads it.
+fn run_stats_key(args: &Value) -> String {
+    let text = |k: &str| args.get(k).and_then(Value::as_str).filter(|t| !t.trim().is_empty());
+    if text("job").is_some() {
+        "job".to_string()
+    } else if args.get("cmds").is_some_and(|v| !v.is_null()) {
+        "batch".to_string()
+    } else {
+        stats::first_word(text("program").or_else(|| text("command")).unwrap_or("?"))
+    }
+}
+
+/// `call_tool` as a message, plus one ledger line (see `stats`): tool, op or program, time and sizes.
 fn call_logged(req: &Value, id: Option<Value>) -> Value {
     let started = std::time::Instant::now();
     let reply = call_tool(req, &id);
     if stats::enabled() {
         log_call(req, &reply, started.elapsed());
     }
-    message(id, reply)
+    message(id.unwrap_or_default(), reply)
 }
 
 fn log_call(req: &Value, reply: &Reply, took: Duration) {
     let args = req.pointer("/params/arguments").unwrap_or(&Value::Null);
     let (tool, key) = match req.pointer("/params/name").and_then(Value::as_str) {
         Some("fs") => ("fs", fs_stats_key(args)),
-        Some("run") => (
-            "run",
-            if args.get("job").is_some() {
-                "job".to_string()
-            } else if args.get("cmds").is_some_and(|v| !v.is_null()) {
-                "batch".to_string()
-            } else {
-                stats::first_word(
-                    args.get("program").or_else(|| args.get("command")).and_then(Value::as_str).unwrap_or("?"),
-                )
-            },
-        ),
+        Some("run") => ("run", run_stats_key(args)),
         _ => return,
     };
     let sent = if reply.billed > 0 { reply.billed } else { reply.text.len() };
@@ -372,12 +361,22 @@ fn log_call(req: &Value, reply: &Reply, took: Duration) {
     });
 }
 
-fn ok(id: Option<Value>, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "result": result })
+fn ok(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// The reply to a line that is no JSON. A JavaScript client writes one for a string cut inside an emoji (a lone
+/// `\ud83d`), which serde_json refuses. It does not check the values it skips, so the id is still read and the
+/// caller does not wait for ever. The text is never repaired: what would run is not what was sent.
+fn parse_error(line: &str) -> Value {
+    let id = serde_json::from_str::<HashMap<String, Box<RawValue>>>(line)
+        .ok()
+        .and_then(|call| serde_json::from_str(call.get("id")?.get()).ok());
+    rpc_error(id.unwrap_or_default(), -32700, r"parse error: a string may hold half an emoji (a lone \ud83d); nothing ran")
 }
 
 /// Filesystem calls still running after their caller was cancelled and stopped waiting. Capped so
@@ -476,7 +475,7 @@ fn fs_error(text: impl Into<String>) -> Reply {
 }
 
 /// The JSON-RPC message for a tool's answer, in the shape this client reads.
-fn message(id: Option<Value>, reply: Reply) -> Value {
+fn message(id: Value, reply: Reply) -> Value {
     let mut structured = match reply.structured {
         // A key left out means its default. A null would break the output schema, and a client that
         // checks it then throws the whole reply away.

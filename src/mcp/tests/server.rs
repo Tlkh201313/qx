@@ -255,27 +255,12 @@ fn malformed_requests_get_json_rpc_errors() {
 
 #[test]
 fn route_is_by_method_not_by_text() {
-    assert_eq!(
-        route(&json!({"jsonrpc":"2.0","id":"tools/call","method":"ping"})),
-        Route::Inline
-    );
-    assert_eq!(
-        route(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"tools/call"}})),
-        Route::Inline
-    );
+    assert!(!needs_worker(&json!({"jsonrpc":"2.0","id":"tools/call","method":"ping"})));
+    assert!(!needs_worker(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"tools/call"}})));
     // A notification is never run, so it must never take a worker slot.
-    assert_eq!(
-        route(&json!({"jsonrpc":"2.0","method":"tools/call","params":{}})),
-        Route::Inline
-    );
-    assert_eq!(
-        route(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}})),
-        Route::Worker
-    );
-    assert_eq!(
-        route(&json!([{"jsonrpc":"2.0","id":4,"method":"ping"},{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{}}])),
-        Route::Worker
-    );
+    assert!(!needs_worker(&json!({"jsonrpc":"2.0","method":"tools/call","params":{}})));
+    assert!(needs_worker(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}})));
+    assert!(needs_worker(&json!([{"jsonrpc":"2.0","id":4,"method":"ping"},{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{}}])));
 }
 
 #[test]
@@ -492,6 +477,18 @@ fn calls_beyond_the_limit_get_busy() {
     assert!(text.contains("qx busy"), "over-limit text: {text}");
 }
 
+/// What `JSON.stringify` writes for a string cut inside an emoji is no JSON to serde_json.
+#[test]
+fn a_line_with_half_an_emoji_is_answered_with_its_id() {
+    let _server = server_lock();
+    let input = concat!(r#"{"jsonrpc":"2.0","id":500,"method":"tools/call","params":{"name":"fs","arguments":{"op":"stat","path":"\ud83d"}}}"#, "\n");
+    let sink = Sink::default();
+    let limits = Limits { workers: 1, queue: 0, drain: Duration::from_secs(3) };
+    serve_io(std::io::Cursor::new(input.as_bytes().to_vec()), sink.clone(), limits);
+    let reply = sink.reply(500).unwrap_or_else(|| panic!("no reply for the call: {:?}", sink.replies()));
+    assert_eq!(reply.pointer("/error/code"), Some(&json!(-32700)));
+}
+
 #[test]
 fn fs_stats_key_matches_inferred_ops() {
     assert_eq!(fs_stats_key(&json!({"ops": [{"path": "a.txt"}]})), "batch");
@@ -504,6 +501,19 @@ fn fs_stats_key_matches_inferred_ops() {
     assert_eq!(fs_stats_key(&json!({"pattern": "x", "path": "a.txt"})), "grep");
     assert_eq!(fs_stats_key(&json!({"op": ""})), "?");
     assert_eq!(fs_stats_key(&json!({"op": "grep", "pattern": "x"})), "grep");
+}
+
+#[test]
+fn run_stats_key_reads_a_null_or_blank_field_as_absent() {
+    for (args, key) in [
+        (json!({"command": "echo hi", "job": null}), "echo"),
+        (json!({"command": "echo hi", "job": " ", "program": null}), "echo"),
+        (json!({"command": "echo hi", "program": ""}), "echo"),
+        (json!({"job": "j1"}), "job"),
+        (json!({"cmds": ["pwd"], "command": null}), "batch"),
+    ] {
+        assert_eq!(run_stats_key(&args), key, "{args}");
+    }
 }
 
 #[test]

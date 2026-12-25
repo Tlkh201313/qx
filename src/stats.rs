@@ -1,7 +1,7 @@
 //! The call ledger: one JSON line per `run`/`fs` call in `%LOCALAPPDATA%\qx\stats.jsonl`, read back by
 //! `qx gain`. It exists so decisions about speed and tokens come from real calls, not guesses.
 //!
-//! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes,
+//! Private by construction: a line holds the tool, the op or the name of the program, timings and sizes,
 //! and the name of the client that called (`c`, absent when unknown). Never arguments, paths or output.
 //! In the server a thread of its own writes the lines (see `writer`), so a call never waits for the disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
@@ -23,7 +23,7 @@ static LEDGER: Writer<String> = Writer::new("qx-stats", |lines| {
 pub struct Entry {
     /// `run` or `fs` for the server, `cli` for `qx <cmd>`.
     pub tool: &'static str,
-    /// The `fs` op, or the first word of the command. Nothing after it.
+    /// The `fs` op, or the program the command ran (`first_word`). Nothing after it.
     pub key: String,
     pub ms: u64,
     pub code: i32,
@@ -45,23 +45,20 @@ pub fn enabled() -> bool {
 }
 
 pub(crate) fn data_dir() -> Option<PathBuf> {
-    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(base).join("qx"));
-    }
-    None
+    std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()).map(|base| PathBuf::from(base).join("qx"))
 }
 
 pub fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(base).join("qx").join("stats.jsonl"))
+    data_dir().map(|d| d.join("stats.jsonl"))
 }
 
-/// The first word of a command line, cut to a bare program name: no path, no `.exe`, no arguments.
+/// The program a command line runs, as a bare name: no path, no `.exe`, no arguments.
 pub fn first_word(line: &str) -> String {
     let mut rest = line.trim_start();
     // `NAME=value` words in front hold values (a token, a password) and are never the key,
     // including quoted values (`f="/c/Program Files/a.txt"; cmd`) and `&&`/`||`/`|` separators.
-    while let Some(len) = leading_assignment_len(rest) {
+    // A `cd <dir> &&` in front would hide which program ran.
+    while let Some(len) = leading_assignment_len(rest).or_else(|| leading_cd_len(rest)) {
         rest = rest[len..].trim_start();
         for sep in ["&&", "||", ";", "|", "&"] {
             if let Some(after) = rest.strip_prefix(sep) {
@@ -75,15 +72,16 @@ pub fn first_word(line: &str) -> String {
         Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
         _ => rest.split_whitespace().next().unwrap_or("?"),
     };
+    // `$env:NAME=value` is one word and no shell assignment: the value is not part of the name. After a path
+    // separator the `=` is the program's own.
+    let word = word.split_once('=').map(|(name, _)| name).filter(|name| !name.contains(['\\', '/'])).unwrap_or(word);
     let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
     let name = name.strip_suffix(".exe").unwrap_or(name);
     let key: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(32).collect();
     if key.is_empty() { "?".to_string() } else { key }
 }
 
-/// Byte length of a leading shell assignment (`NAME=val`, `NAME="a b"`, `NAME='a b'`), stopping
-/// before whitespace or shell separators outside quotes. An unclosed quote consumes the rest of
-/// the line so a secret value is never logged as a command key.
+/// Byte length of a leading shell assignment (`NAME=val`, `NAME="a b"`, `NAME='a b'`).
 fn leading_assignment_len(s: &str) -> Option<usize> {
     let eq = s.find('=')?;
     let name = &s[..eq];
@@ -93,7 +91,23 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
     {
         return None;
     }
-    let mut i = eq + 1;
+    Some(eq + 1 + word_len(&s[eq + 1..]))
+}
+
+/// Byte length of a leading `cd [/d] <dir> &&` when a command follows it; `&`, `;` and a new line count too. The
+/// folder is read as one word, quotes and all, so no part of a path is ever taken for the command.
+fn leading_cd_len(s: &str) -> Option<usize> {
+    let dir = s.strip_prefix("cd ")?.trim_start();
+    let dir = dir.strip_prefix("/d ").or_else(|| dir.strip_prefix("/D ")).unwrap_or(dir).trim_start();
+    let after = dir[word_len(dir)..].trim_start_matches([' ', '\t']);
+    let next = after.trim_start_matches(['&', ';', '\r', '\n', ' ', '\t']);
+    (next.len() < after.len() && !next.is_empty()).then(|| s.len() - next.len())
+}
+
+/// Byte length of the shell word `s` starts with: up to whitespace or a separator outside quotes. An unclosed quote
+/// takes the rest of the line, so a secret value is never logged as a command key.
+fn word_len(s: &str) -> usize {
+    let mut i = 0;
     let bytes = s.as_bytes();
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
@@ -118,7 +132,7 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
             _ => i += 1,
         }
     }
-    Some(i)
+    i
 }
 
 /// Open for read+write, denying other writers, so one process never compacts a stale copy over a line
@@ -201,12 +215,8 @@ fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
 }
 
 fn line(e: &Entry) -> String {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let mut v = serde_json::json!({
-        "ts": ts, "tool": e.tool, "cmd": e.key, "ms": e.ms, "code": e.code, "in": e.raw, "out": e.reply,
+        "ts": now_secs(), "tool": e.tool, "cmd": e.key, "ms": e.ms, "code": e.code, "in": e.raw, "out": e.reply,
     });
     if !e.flags.is_empty() {
         v["flags"] = serde_json::json!(e.flags);
@@ -539,7 +549,7 @@ pub enum Format {
     Clients,
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -729,6 +739,17 @@ mod tests {
         assert_eq!(first_word("FOO=a|cat"), "cat");
         assert_eq!(first_word(r#"f="/c/Program Files/LibreOffice/share/registry/main.xcd"; grep foo "$f""#), "grep");
         assert_eq!(first_word(r"sw=[System.Diagnostics.Stopwatch]::StartNew(); git status"), "git");
+        // `cd <dir> && x` ran x. The folder is one word: nothing of a path, quoted or not, becomes the key.
+        assert_eq!(first_word("cd . && echo hi"), "echo");
+        assert_eq!(first_word(r#"cd /d "C:\R&D\x" && cargo test"#), "cargo");
+        assert_eq!(first_word("cd a;cd b\ngit status"), "git");
+        assert_eq!(first_word(r#"cd ~/"R&D"; make"#), "make");
+        // PowerShell writes a value into the word itself, and behind a `cd` that word is now read.
+        assert_eq!(first_word(r#"cd x; $env:TOKEN="abc123"; gh pr list"#), "envTOKEN");
+        assert_eq!(first_word("(TOKEN=abc123 make)"), "TOKEN");
+        for alone in ["cd x", "cd \"C:\\a b\"\n", "cd x;", "cd x || echo no", "cd \"R&D && x"] {
+            assert_eq!(first_word(alone), "cd", "{alone:?}");
+        }
     }
 
     #[test]
