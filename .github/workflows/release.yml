@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release.yml'
+      - '.cargo/config.toml'
       - 'install.ps1'
 
 permissions:
@@ -20,9 +21,6 @@ jobs:
       fail-fast: false
       matrix:
         target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
-    env:
-      # Link the C runtime statically so qx.exe needs no VC++ redistributable.
-      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - name: Tag matches Cargo.toml
@@ -143,9 +141,14 @@ jobs:
             Write-Host '::endgroup::'
           }
 
+  # A tag publishes only what passes the checks of a pull request.
+  ci:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, smoke]
+    needs: [build, smoke, ci]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
