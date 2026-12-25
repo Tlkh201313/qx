@@ -216,6 +216,7 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
     if line.contains('\r') || (dialect == Dialect::Cmd && expands_percent(line, base_envs)) {
         return None;
     }
+    let carets = dialect != Dialect::Cmd || exec::caret_is_text(line);
     let bytes = line.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
@@ -367,7 +368,7 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                     text.push('~');
                     i += 1;
                 }
-                b'^' if dialect != Dialect::Cmd => {
+                b'^' if carets => {
                     text.push('^');
                     i += 1;
                 }
@@ -1708,6 +1709,7 @@ mod tests {
             ("bash", "x 'a\nb'", &["a\nb"]),
             // cmd: `\"` is a quote to the program, and the `|` after it is text.
             ("auto", r#"x "a|b=\"c|d\"" "C:\\e\f" "$1" 5%"#, &[r#"a|b="c|d""#, r"C:\\e\f", "$1", "5%"]),
+            ("auto", "x HEAD^ HEAD^^ HEAD^2~1 HEAD^{tree} HEAD^! ^main v1^..v2", &["HEAD^", "HEAD^^", "HEAD^2~1", "HEAD^{tree}", "HEAD^!", "^main", "v1^..v2"]),
             // The script of a named PowerShell is that PowerShell's to expand.
             ("auto", r#"powershell -Command "$_.Name -eq \"a\"""#, &["-Command", r#"$_.Name -eq "a""#]),
             ("auto", r#"sleep 1; powershell -c "\$_""#, &["1"]),
@@ -1728,6 +1730,8 @@ mod tests {
             ("auto", r#"x "a""b""#),
             ("bash", r#"x "`date`""#),
             ("auto", "x %PATH%"),
+            // cmd's escape.
+            ("auto", "x HEAD^ a^&b"),
             ("auto", r#"x "%PATH:~0,3%""#),
             ("auto", r#"powershell -c "a ""b"" c""#),
         ] {
