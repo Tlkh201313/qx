@@ -193,11 +193,11 @@ pub fn redact(input: &str) -> (String, usize) {
 
     while let Some(line) = lines.next() {
         let nl = if lines.peek().is_some() { "\n" } else { "" };
-        // `PRIVATE KEY BLOCK-----` is PGP's spelling; one scan rejects the clean lines.
-        let pk = contains_ci(line, "PRIVATE KEY")
-            && (contains_ci(line, "PRIVATE KEY-----") || contains_ci(line, "PRIVATE KEY BLOCK-----"));
-        let has_begin = pk && contains_ci(line, "-----BEGIN");
-        let has_end = pk && contains_ci(line, "-----END");
+        // One scan rejects the clean lines. `PRIVATE KEY BLOCK-----` is PGP's spelling.
+        let lower = if contains_ci(line, "PRIVATE KEY") { line.to_ascii_lowercase() } else { String::new() };
+        let pk = lower.contains("private key-----") || lower.contains("private key block-----");
+        let has_begin = pk && key_header(&lower, 0).is_some();
+        let has_end = pk && lower.contains("-----end");
 
         // A header inside an open block is shown too: a search for keys names every file.
         if let Some(n) = hidden.filter(|_| !has_begin) {
@@ -231,14 +231,18 @@ pub fn redact(input: &str) -> (String, usize) {
 
         if has_begin {
             // What stands around a key (a diff `+`, a `cat -n` number, the rest of a JSON object) stays, masked
-            // like any other text; every block goes, from its header to its END marker.
-            let lower = line.to_ascii_lowercase();
+            // like any other text; every key goes, from its header to its END marker.
             let mut at = 0;
-            while let Some(begin) = lower[at..].find("-----begin").map(|i| at + i) {
+            while let Some(begin) = key_header(&lower, at) {
                 let mut before = &line[at..begin];
-                if hidden.is_some() {
-                    // `cat a.pem b.pem` where a.pem is cut short: its last bytes stand before this header.
+                if lower[at..begin].contains("-----end") {
+                    hidden = None; // the open block ends before this header
+                } else if hidden.is_some() {
+                    // `cat a.pem b` where a.pem is cut short: its last bytes stand before this header, or before
+                    // the `{` of a JSON file.
                     before = before.trim_end_matches(is_base64_char);
+                    let json = before.trim_start_matches(is_base64_char);
+                    before = if json.starts_with('{') { json } else { before };
                 }
                 let (before, n) = mask_line(before);
                 out.push_str(&before);
@@ -270,6 +274,14 @@ pub fn redact(input: &str) -> (String, usize) {
         b64_key = opens_base64_key(line);
     }
     (out, count)
+}
+
+/// Where the next private-key header starts, from `at` on in a lowercased line. A certificate is no secret.
+fn key_header(lower: &str, at: usize) -> Option<usize> {
+    let private = |(i, header): &(usize, &str)| {
+        lower[at + i + header.len()..].split("-----").next().is_some_and(|label| label.contains("private key"))
+    };
+    lower[at..].match_indices("-----begin").find(private).map(|(i, _)| at + i)
 }
 
 /// The narrowest width wrapped base64 comes in (`base64` uses 76, `openssl base64` 64): a shorter
@@ -1646,7 +1658,7 @@ mod tests {
     /// `cat a.pem b.pem` where a.pem has no newline at its end, whole or cut short.
     #[test]
     fn a_key_that_starts_on_the_last_line_of_another_is_hidden() {
-        for last in ["-----END PRIVATE KEY-----", "MIIElast", "     3\tMIIElast+/="] {
+        for last in ["-----END PRIVATE KEY-----", "MIIElast", "     3\tMIIElast+/=", r#"MIIElast{"key":""#] {
             let (s, n) = redact(&format!(
                 "-----BEGIN PRIVATE KEY-----\nMIIEfirst\n{last}-----BEGIN PRIVATE KEY-----\nMIIEsecond\n-----END PRIVATE KEY-----\nafter\n"
             ));
@@ -1654,11 +1666,23 @@ mod tests {
         }
     }
 
+    /// `cat key.pem next` where key.pem has no newline at its end.
     #[test]
-    fn every_block_on_a_line_with_a_private_key_is_hidden() {
+    fn what_follows_the_end_of_a_key_on_its_line_hides_nothing() {
+        for (next, shown) in [
+            ("-----BEGIN CERTIFICATE-----\nMIICcert\n-----END CERTIFICATE-----", "\nMIICcert\n-----END CERTIFICATE-----"),
+            ("A -----BEGIN PRIVATE KEY----- line", "-----END PRIVATE KEY-----A [REDACTED PRIVATE KEY]"),
+        ] {
+            let (s, _) = redact(&format!("-----BEGIN PRIVATE KEY-----\nMIIEkey\n-----END PRIVATE KEY-----{next}\nafter\n"));
+            assert_eq!(s, format!("[REDACTED PRIVATE KEY]\n\n{shown}\nafter\n"));
+        }
+    }
+
+    #[test]
+    fn every_private_key_on_a_line_is_hidden() {
         let block = |kind: &str| format!("-----BEGIN {kind}-----\\nMIIE\\n-----END {kind}-----");
-        let line = format!(r#"{{"cert":"{}","key":"{}","old":"{}","n":1}}"#, block("CERTIFICATE"), block("PRIVATE KEY"), block("RSA PRIVATE KEY"));
+        let line = |key: &str, old: &str| format!(r#"{{"cert":"{}","key":"{key}","old":"{old}","n":1}}"#, block("CERTIFICATE"));
         let hidden = "[REDACTED PRIVATE KEY]";
-        assert_eq!(redact(&line), (format!(r#"{{"cert":"{hidden}","key":"{hidden}","old":"{hidden}","n":1}}"#), 3));
+        assert_eq!(redact(&line(&block("PRIVATE KEY"), &block("RSA PRIVATE KEY"))), (line(hidden, hidden), 2));
     }
 }
