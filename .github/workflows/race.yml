@@ -15,8 +15,8 @@ jobs:
       matrix:
         include:
           # base: the code as it was, with the clock marks only.
-          - { name: base, ref: 76c0562 }
-          - { name: z, ref: 76c0562, args: '--config profile.release.opt-level="z"' }
+          - { name: base, ref: 76c0562da4a04472d3165a4e6eee40e17743716b }
+          - { name: z, ref: 76c0562da4a04472d3165a4e6eee40e17743716b, args: '--config profile.release.opt-level="z"' }
           - { name: lean }
           - { name: leandyn, flags: '-C debuginfo=0' }
     env:
