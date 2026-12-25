@@ -61,7 +61,7 @@ fn smart_run_macros_verbs_and_batch_work_and_enforce_guard() {
         Some(json!(9508)),
     );
     let ltxt = lst.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
-    assert!(ltxt.contains("@verify") && ltxt.contains("@hi_sh") && ltxt.contains("@hi_dir"), "{ltxt}");
+    assert!(ltxt.contains("@verify") && ltxt.contains("@hi_sh") && ltxt.contains("@hi_dir") && ltxt.contains("@drop:<name>"), "{ltxt}");
 
     // Sequential `cmds` stops on first failure by default and keeps going when stop_on_error=false.
     let seq_stop = call_logged(

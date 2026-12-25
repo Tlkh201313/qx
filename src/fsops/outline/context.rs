@@ -313,7 +313,7 @@ pub(super) fn format_numbered_span(text: &str, lo: usize, hi: usize) -> String {
             out.push('\n');
         }
         let line = line.strip_suffix('\r').unwrap_or(line);
-        let _ = write!(out, "{n}: {line}");
+        let _ = write!(out, "{n}{}{line}", after_number());
     }
     out
 }

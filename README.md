@@ -710,6 +710,9 @@ right away returns the text too. Each agent, subagents included, keeps its own m
 
 Any other key is an error that lists the valid ones (a typo such as `cwdd` would otherwise run in the wrong place).
 
+`command` also takes a shortcut: `@list` prints them all, among them `@verify` (the project's own tests and lint),
+`@status`, and what a call with `save: "name"` kept as `@name`.
+
 `fs` (`cwd` is required only for a relative `write` or `edit`; a lone `pattern` with no `op` is `grep`, or `glob` when shaped like `**/*.rs`):
 
 | `op` | key fields | behavior |
@@ -720,6 +723,7 @@ Any other key is an error that lists the valid ones (a typo such as `cwdd` would
 | `glob` | `pattern`, `path?` | `*`, `**`, `?`, `[class]`, `{a,b}`; newest first; generated dirs skipped |
 | `grep` | `pattern`, `path?`, `include?`, `ignore_case?` | regex (`literal?` for text), grouped by file as `N: text`; `all?` also searches node_modules/target/build/dist/vendor and, in a git repo, the folders git ignores (the reply names what it skipped); an option no `fs` operation reads is named in an `ignored (not fs options)` line; scans files in parallel |
 | `list` / `stat` | `path?` | directory entries / one path's type, size, mtime |
+| `history` | `n?`, `grep?`, `searches?`, `show?` | the last commands run in this repo (20), those that contain a text, searches only, or one entry in full by its key; works, but the tool list does not name it |
 
 Agents should send the plain line in `command`, with no `pwsh -Command` or `bash -c` around it: qx runs most lines
 without a shell and picks the right one for the rest. Structured results also carry `stdout` and `stderr`, so Code
