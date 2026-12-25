@@ -229,6 +229,93 @@ fn brace_group(w: &str) -> Option<(&str, Vec<&str>, &str)> {
     None
 }
 
+/// `line` without its redirects, wherever they stand, so that `rd /s /q C:\x>nul` and `>nul rd ..` read like `rd /s /q C:\x`:
+/// with `'` as a quote, and where cmd may run it with `'` as text too. Nothing when it has none.
+pub(super) fn without_redirects(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for sq in [true, false] {
+        if sq || shell() == Shell::Cmd {
+            let plain = drop_redirects(line, sq);
+            if plain != line && !out.contains(&plain) {
+                out.push(plain);
+            }
+        }
+    }
+    out
+}
+
+fn drop_redirects(line: &str, sq: bool) -> String {
+    let ps = shell() == Shell::Ps;
+    let escape = if ps { '`' } else if sq { '\\' } else { '^' };
+    let quote = |c: char| c == '"' || sq && c == '\'';
+    let ends_word = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | ')' | '}');
+    let mut chars = line.chars().peekable();
+    let mut out = String::with_capacity(line.len());
+    let mut open = None;
+    let mut word = 0; // where in `out` the word begins
+    while let Some(c) = chars.next() {
+        if c == escape && open != Some('\'') && (sq || open.is_none()) {
+            out.push(c);
+            out.extend(chars.next());
+            continue;
+        }
+        if open.is_some() || quote(c) {
+            open = if open.is_none() { Some(c) } else { open.filter(|q| *q != c) };
+            out.push(c);
+            // To PowerShell the 2 in `'a'2>x` is the stream.
+            if ps && open.is_none() {
+                word = out.len();
+            }
+            continue;
+        }
+        // `<(..)` and `>(..)` are commands, not redirects.
+        if !matches!(c, '>' | '<') || chars.peek() == Some(&'(') {
+            out.push(c);
+            if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | '{' | '@') {
+                word = out.len();
+            }
+            continue;
+        }
+        // `>>x`, `>|x`, `>&2`, `<<<x`, `< <(x)`.
+        let mut operator = String::from(c);
+        for part in ["><|&", " \t", "><"] {
+            while let Some(c) = chars.next_if(|c| part.contains(*c)) {
+                operator.push(c);
+            }
+        }
+        // Without a target it is none: in the prose `f (a <b>) at 10` the `at` must not become a command.
+        if chars.peek().is_none_or(|c| ends_word(*c)) {
+            out.push_str(&operator);
+            continue;
+        }
+        // What stands in front: `2>x`, `*>x` in PowerShell, `&>x` in Bash.
+        if out[word..].bytes().all(|b| b.is_ascii_digit()) || ps && &out[word..] == "*" {
+            out.truncate(word);
+        }
+        if sq && out.ends_with('&') {
+            out.pop();
+        }
+        let mut depth = 0;
+        while let Some(c) = chars.next_if(|c| depth > 0 || open.is_some() || !ends_word(*c)) {
+            match c {
+                _ if open.is_some() => open = open.filter(|q| *q != c),
+                _ if quote(c) => open = Some(c),
+                '(' | '{' => depth += 1,
+                ')' | '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        // Nor in `f (a > 5) at 10`: what follows a `)` that stands alone is one.
+        if chars.peek() == Some(&')') {
+            out.truncate(out.trim_end().len());
+        } else {
+            out.push(' ');
+        }
+        word = out.len();
+    }
+    out
+}
+
 /// Commands of a shell line, each flagged when a single `|` feeds it from the one before.
 /// `( cmd )` groups split like `;`; a `(` after a word (`$(..)`, `f (x)`) stays inside its command.
 pub(super) fn split_segments(s: &str, sq: bool) -> Vec<(String, bool)> {
@@ -325,9 +412,8 @@ pub(super) const QUOTED_DASH: char = '\u{E001}';
 /// Stands for a `\"`, so that it splits no word; the words themselves get their `"` back.
 pub(super) const ESCAPED_QUOTE: &str = "\u{E002}";
 
-/// Words of a command; `sq` says whether `'` quotes (it does not in cmd.exe). With `marks`, a redirect starts a word
-/// of its own (`x>nul`), a quoted leading `-` becomes `QUOTED_DASH`, and with `literal` each single-quoted `$`
-/// becomes `LITERAL_DOLLAR`.
+/// Words of a command; `sq` says whether `'` quotes (it does not in cmd.exe). With `marks`, a quoted
+/// leading `-` becomes `QUOTED_DASH`, and with `literal` each single-quoted `$` becomes `LITERAL_DOLLAR`.
 pub(super) fn tokenize_with(s: &str, sq: bool, marks: bool, literal: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -361,17 +447,6 @@ pub(super) fn tokenize_with(s: &str, sq: bool, marks: bool, literal: bool) -> Ve
                         out.push(std::mem::take(&mut cur));
                     }
                     saw_quote = false;
-                }
-                // `2>x`, `(2>x`, `&>x` and `>>x` are whole, and so is `*>x` in PowerShell; the `&` of `x&>y` belongs
-                // to the redirect.
-                '>' if marks && cur == "*" && !saw_quote && shell() == Shell::Ps => cur.push(c),
-                '>' | '<' if marks && !cur.trim_start_matches(['(', '@', '{']).bytes().all(|b| b.is_ascii_digit()) && !cur.ends_with(['>', '<']) => {
-                    let start = if cur.ends_with('&') { cur.len() - 1 } else { cur.len() };
-                    let redirect = cur.split_off(start) + c.encode_utf8(&mut [0; 4]);
-                    if !cur.is_empty() || saw_quote {
-                        out.push(cur);
-                    }
-                    (cur, saw_quote) = (redirect, false);
                 }
                 _ => cur.push(c),
             },

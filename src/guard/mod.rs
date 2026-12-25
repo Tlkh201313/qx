@@ -31,7 +31,7 @@ use env::check_env_command;
 use file::file_rules;
 use fsutil::fsutil_rules;
 use launch::{after_start_switches, elevates, launch_rules, payloads};
-use lex::QUOTED_DASH;
+use lex::{QUOTED_DASH, without_redirects};
 use line::judge_text;
 use log::log_rules;
 use network::{is_network_program, network_rules, uploads_secret};
@@ -155,36 +155,48 @@ thread_local! {
     static ORIGIN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     /// The shell that parses the line being judged.
     static SHELL: std::cell::Cell<Shell> = const { std::cell::Cell::new(Shell::Cmd) };
-    /// The line being judged is one without its comments or heredocs, read after the line as written.
-    static ADDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// `BUDGET` and `LOOP_BYTES` of whichever of the two is waiting: those readings have their own, so they
-    /// take nothing from the line as written.
-    static SPARE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((MAX_WORK, MAX_LOOP_BYTES)) };
+    /// Which reading of the line is being judged.
+    static READING: std::cell::Cell<Reading> = const { std::cell::Cell::new(Reading::Written) };
+    /// `BUDGET` and `LOOP_BYTES` of the readings that wait. Each has its own, so that one takes nothing from another.
+    static SPARE: std::cell::Cell<[(usize, usize); 3]> = const { std::cell::Cell::new([(MAX_WORK, MAX_LOOP_BYTES); 3]) };
 }
 
-/// The added readings, for as long as it lives. One inside another spends what the outer one spends.
-struct Added;
+/// The line as written, and what is read after it and can only add to its verdict.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Reading {
+    Written,
+    /// Without its comments and heredocs, or what follows a loop.
+    Added,
+    /// Without its redirects.
+    Plain,
+}
+
+/// An added reading, for as long as it lives; the outer one comes back after. One inside another spends what the
+/// outer one spends, unless it is a later kind.
+struct Added(Reading);
 
 impl Added {
-    fn enter() -> Option<Added> {
-        (!ADDED.with(|a| a.replace(true))).then(|| {
-            swap_allowance();
-            Added
+    fn enter(reading: Reading) -> Option<Added> {
+        let outer = READING.with(std::cell::Cell::get);
+        (reading > outer).then(|| {
+            switch(reading);
+            Added(outer)
         })
     }
 }
 
 impl Drop for Added {
     fn drop(&mut self) {
-        swap_allowance();
-        ADDED.with(|a| a.set(false));
+        switch(self.0);
     }
 }
 
-fn swap_allowance() {
-    let (work, bytes) = SPARE.with(std::cell::Cell::get);
-    let other = (BUDGET.with(|b| b.replace(work)), LOOP_BYTES.with(|b| b.replace(bytes)));
-    SPARE.with(|s| s.set(other));
+fn switch(to: Reading) {
+    let from = READING.with(|r| r.replace(to));
+    let mut left = SPARE.with(std::cell::Cell::get);
+    let (work, bytes) = left[to as usize];
+    left[from as usize] = (BUDGET.with(|b| b.replace(work)), LOOP_BYTES.with(|b| b.replace(bytes)));
+    SPARE.with(|s| s.set(left));
 }
 
 /// The call's directory as an absolute, cleaned path. A relative `cwd` (a client sending ".") is
@@ -228,7 +240,7 @@ impl Depth {
                     // a new top-level check
                     BUDGET.with(|b| b.set(MAX_WORK));
                     LOOP_BYTES.with(|b| b.set(MAX_LOOP_BYTES));
-                    SPARE.with(|s| s.set((MAX_WORK, MAX_LOOP_BYTES)));
+                    SPARE.with(|s| s.set([(MAX_WORK, MAX_LOOP_BYTES); 3]));
                     ORIGIN.with(|o| *o.borrow_mut() = abs_cwd(cwd));
                     forget_lookups();
                 }
@@ -301,7 +313,7 @@ fn too_deep() -> Decision {
 /// as written is judged without it.
 fn gave_up(reason: &str) -> Decision {
     let mut d = Decision::allow();
-    if !ADDED.with(std::cell::Cell::get) {
+    if READING.with(std::cell::Cell::get) == Reading::Written {
         d.deny(reason);
     }
     d
@@ -421,10 +433,13 @@ pub fn check_shell_mode(m: Mode, command: &str, cwd: Option<&Path>) -> Decision 
         return finalize(m, too_deep());
     };
     let mut d = judge_text(m, command, cwd);
-    // These readings only add to the verdict on the line as written.
-    let texts = without_unrun_text(command);
-    if !texts.is_empty() {
-        let _added = Added::enter();
+    let unrun = without_unrun_text(command);
+    // `rd /s /q C:\Windows>nul`: a redirect glued to a word hides it.
+    let mut plain: Vec<String> = std::iter::once(command).chain(unrun.iter().map(String::as_str)).flat_map(without_redirects).collect();
+    plain.sort();
+    plain.dedup();
+    for (reading, texts) in [(Reading::Added, unrun), (Reading::Plain, plain)] {
+        let _added = Added::enter(reading);
         for text in texts {
             merge(&mut d, judge_text(m, &text, cwd));
         }

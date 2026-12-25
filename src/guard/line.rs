@@ -8,7 +8,7 @@ use super::network::{check_ps_exfil, has_secret_ref, is_download, is_network_pro
 use super::path::{absolutize, deny_if_protected, peel};
 use super::script::{FOR_VALUE, bash_bodies, bind_loop_var, for_loops, function_calls};
 use super::vars::{record_assignment, substitute_assigned};
-use super::{Added, BUDGET, DEPTH, Decision, LOOP_BYTES, Mode, Shell, abs_cwd, base_name, check_mode, check_nested, check_shell_mode, gave_up, merge, shell, spend, too_deep};
+use super::{Added, BUDGET, DEPTH, Decision, LOOP_BYTES, Mode, Reading, Shell, abs_cwd, base_name, check_mode, check_nested, check_shell_mode, gave_up, merge, shell, spend, too_deep};
 use std::path::{Path, PathBuf};
 
 /// Every reading of one text of a line.
@@ -65,7 +65,7 @@ pub(super) fn judge_text(m: Mode, command: &str, cwd: Option<&Path>) -> Decision
     let (bodies, following) = bash_bodies(command);
     judge_bodies(m, &bodies, cwd, &mut d);
     if !following.is_empty() {
-        let _added = Added::enter();
+        let _added = Added::enter(Reading::Added);
         judge_bodies(m, &following, cwd, &mut d);
     }
     d
@@ -206,10 +206,7 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
         if !piped {
             (net, secret, download) = (false, false, false);
         }
-        // `cmd /q >nul` reads its commands from the pipe too, and in `copy x.bat C:\Windows >nul` the last word is not
-        // the destination.
-        let plain = Some(without_redirects(words)).filter(|plain| !plain.is_empty() && plain.len() < words.len());
-        let (prog, args) = innermost(plain.as_ref().unwrap_or(words));
+        let (prog, args) = innermost(words);
         let name = base_name(&prog);
         // `echo "rm -rf C:\" | sh`, `'Remove-Item ..' | powershell`: the text fed to a shell is a command line.
         if *piped && i > 0 && is_shell(&name) && reads_stdin(&name, &args) {
@@ -239,15 +236,11 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
             d.deny("command can upload credentials to the network");
         }
         merge(&mut d, check_mode(m, &words[0], &words[1..], here.as_deref()));
-        // A shell reads its redirects with the line it is given. Judging both would double the work at every level.
-        if let Some(plain) = plain.as_ref().filter(|_| !(is_shell(&name) && is_shell(&base_name(&innermost(words).0)))) {
-            merge(&mut d, check_mode(m, &plain[0], &plain[1..], here.as_deref()));
-        }
         if lost && empties_cwd(&name, &args) {
             d.deny("deleting everything after a cd to a directory qx cannot resolve; pass an explicit path");
         }
         // Later segments run where `cd C:\` left the shell, so `cd C:\ ; rm -rf *` is judged at C:\.
-        match cd_target(plain.as_ref().unwrap_or(words), here.as_deref()) {
+        match cd_target(words, here.as_deref()) {
             Some(Some(dir)) => (here, lost) = (Some(dir), false),
             Some(None) => lost = true, // `cd $D`, `cd $(..)`: the shell moved somewhere unknown
             None => {}
@@ -271,10 +264,10 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
 /// How many words a redirect that starts at `word` takes: a bare operator has its target in the next word, `>nul` and
 /// `2>&1` carry theirs. 0 for any other word.
 fn redirect_len(word: &str) -> usize {
-    let op = word.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '&' | '*'));
+    let op = word.trim_start_matches(|c: char| c.is_ascii_digit());
     match op.trim_start_matches(['>', '<']) {
         target if target.len() == op.len() => 0,
-        "" | "&" => 2,
+        "" => 2,
         _ => 1,
     }
 }
@@ -285,21 +278,6 @@ pub(super) fn strip_leading_redirects(w: &mut Vec<String>) {
     while let Some(n) = w.first().map(|first| redirect_len(first)).filter(|n| *n > 0) {
         w.drain(..n.min(w.len()));
     }
-}
-
-/// A command without its redirections, wherever they stand.
-pub(super) fn without_redirects(words: &[String]) -> Vec<String> {
-    let mut words = words.iter();
-    std::iter::from_fn(|| {
-        loop {
-            let word = words.next()?;
-            match redirect_len(word) {
-                0 => return Some(word.clone()),
-                n => words.by_ref().take(n - 1).for_each(drop),
-            }
-        }
-    })
-    .collect()
 }
 
 /// cmd's echo-off `@` and a grouping `(` glued to the command word.
@@ -379,7 +357,16 @@ fn cd_target(words: &[String], here: Option<&Path>) -> Option<Option<PathBuf>> {
     if words[1..].iter().any(|a| a == "-") {
         return Some(None); // `cd -` returns to a directory qx never saw
     }
-    let Some(arg) = words[1..].iter().find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d")) else {
+    // Flags and redirects (`cd 2>/dev/null C:\`) stand in front of the folder.
+    let mut rest = &words[1..];
+    while let Some(first) = rest.first() {
+        let n = if first.starts_with('-') || first.eq_ignore_ascii_case("/d") { 1 } else { redirect_len(first) };
+        if n == 0 {
+            break;
+        }
+        rest = &rest[n.min(rest.len())..];
+    }
+    let Some(arg) = rest.first() else {
         // A bare `cd` goes home in a POSIX shell; PowerShell 5.1 stays put, so read it as home to be safe.
         return matches!(name.as_str(), "cd" | "chdir").then(|| Some(absolutize("~", here)));
     };

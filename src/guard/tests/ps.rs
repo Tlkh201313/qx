@@ -46,7 +46,8 @@ fn a_common_parameter_does_not_hide_the_target() {
         r"Get-Content l.txt | xargs rmdir -p -v",
         "Get-Location; git ls-files | xargs rm -f --",
         r"Get-ChildItem C:\Windows -Name | xargs rm -rf -- -1",
-        r"Get-ChildItem C:\Windows -Name | xargs rm -rf -Path:build",
+        r"Get-ChildItem C:\Windows -Recurse | Remove-Item -Fi:* -Recurse -Force",
+        r"Get-ChildItem C:\Windows -Recurse | Remove-Item -Recurse -Fil:x",
         r#"Get-ChildItem C:\Windows | Remove-Item -Recurse -Exclude"a b""#,
         r"Get-ChildItem C:\Windows | Remove-Item -Recurse,x",
         r#"powershell -NoProfile -Command "git ls-files | xargs rm -f -r""#,
@@ -188,7 +189,7 @@ fn a_pattern_to_delete_by_is_a_wildcard() {
     all_warned("wildcard deletion", &[r"Remove-Item .\src -Include *.log -Recurse", r"Remove-Item .\build -Filter * -Recurse"]);
 }
 
-/// Each of these fools `ps_values`, and PowerShell opens the protected path in most of them.
+/// Most of these fool `ps_values`, and PowerShell opens the protected path in most of them.
 #[test]
 fn a_word_that_can_be_read_two_ways_is_judged_both_ways() {
     all_denied("the Windows directory", &[
@@ -237,7 +238,7 @@ fn a_delete_under_powershell_may_be_the_program() {
     for bad in [r"rm.exe -r build -iv 'C:\Windows' -f", r"rm.exe build -rf -iv C:\Windows", r"rm build, '-ov' ,C:\Windows", r"rm -Path:C:\Windows -Recurse"] {
         assert!(!under_powershell(bad).allowed(), "{bad}");
     }
-    for ok in ["rm build -Recurse -Force -ErrorAction SilentlyContinue", "rm a.txt, b.txt", "rm -fr build", "rd build"] {
+    for ok in ["rm -Path:build -Recurse", "rm build -Recurse -Force -ErrorAction SilentlyContinue", "rm a.txt, b.txt", "rm -fr build", "rd build"] {
         assert_eq!(under_powershell(ok).level, Level::Allow, "{ok}: {}", under_powershell(ok).summary());
     }
 }

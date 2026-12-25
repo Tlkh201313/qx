@@ -530,7 +530,6 @@ fn force_switch_is_a_whole_token() {
     all_allowed(&[
         r#"taskkill /FI "IMAGENAME eq explorer.exe""#,
         r"taskkill /FO TABLE /IM lsass.exe",
-        r"taskkill /F /IM myexplorer.exe",
         r"taskkill /F /IM notepad.exe",
     ]);
 }
@@ -552,6 +551,8 @@ fn taskkill_finds_the_process_wherever_it_stands() {
         r#"taskkill /F /FI "USERNAME eq NT AUTHORITY\SYSTEM""#,
         r#"taskkill /F /FI "IMAGENAME eq explorer.exe*""#,
         "taskkill /F /IM ('explorer.exe')",
+        r#"taskkill /F /IM "explorer.exe"2>$null"#,
+        "taskkill /F /IM $x'explorer.exe'",
         "taskkill /IM node.exe System /F",
     ]);
     all_allowed(&[

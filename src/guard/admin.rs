@@ -199,8 +199,8 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             let words: Vec<&str> = line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))).filter(|w| !w.is_empty()).collect();
             // Inside a filter `system` is also a plain word: a window title, or the user it spares.
             let system = |i| matches!(words[i..], ["username" | "imagename", "eq", "system", ..] | ["username", "eq", "nt", "authority", "system", ..]);
-            let critical = |i| system(i) || words[i].strip_suffix(".exe").is_some_and(|name| CRITICAL.contains(&name));
-            if says(args, &["system"]) || (0..words.len()).any(critical) {
+            let named = CRITICAL.iter().any(|name| line.contains(&format!("{name}.exe")));
+            if named || says(args, &["system"]) || (0..words.len()).any(system) {
                 d.deny("force-killing a critical Windows process");
             }
         }

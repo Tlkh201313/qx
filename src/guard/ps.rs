@@ -54,7 +54,7 @@ pub(super) fn ps_values<'a>(args: &'a [String], names: &'static [&'static str]) 
     })
 }
 
-/// Parameters of every cmdlet that take a value, for `ps_loose`.
+/// The value parameters every file rule knew before `ps_values`, for `ps_loose`. Each one more would hide the word after it.
 pub(super) const COMMON: &[&str] = &[
     "credential", "ea", "erroraction", "errorvariable", "ev", "informationaction", "outvariable", "ov", "pipelinevariable", "pv", "wa",
     "warningaction",
@@ -110,10 +110,11 @@ pub(super) fn ps_items(value: &str) -> impl Iterator<Item = &str> {
     value.split(',').filter(|item| !item.is_empty())
 }
 
-/// The paths a cmdlet is given: positional words, and the values of its path parameters.
-pub(super) fn ps_paths(args: &[String]) -> impl Iterator<Item = (&'static str, &str)> {
+/// The paths a cmdlet is given: positional words, and the values of its path parameters. Those are `names`: `-Fi` is
+/// `-FilePath` to Out-File and `-Filter` to Remove-Item.
+pub(super) fn ps_paths<'a>(args: &'a [String], names: &'static [&'static str]) -> impl Iterator<Item = (&'static str, &'a str)> {
     // `Remove-Item -Path (Join-Path ..)` is cut at the parenthesis: a path that is not here is no path.
-    ps_values(args, &["path", "literalpath", "lp", "pspath", "filepath"]).filter(|(name, value)| name.is_empty() || !value.is_empty())
+    ps_values(args, names).filter(|(name, value)| name.is_empty() || !value.is_empty())
 }
 
 /// The cmdlet behind a short name that is a program of its own outside PowerShell.

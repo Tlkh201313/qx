@@ -1,7 +1,7 @@
 //! Programs that run another program or a line of text, and finding what they run.
 
-use super::lex::{split_segments, tokenize};
-use super::line::{strip_control, strip_sigils, without_redirects};
+use super::lex::{split_segments, tokenize, without_redirects};
+use super::line::{strip_control, strip_leading_redirects, strip_sigils};
 use super::network::check_ps_exfil;
 use super::ps::{ps_loose, ps_values};
 use super::vars::replace_ci;
@@ -326,15 +326,20 @@ pub(super) fn line_runs_stdin(line: &str) -> bool {
     // Both readings mostly agree, and reading a segment twice at every level would double the work each time.
     segments.sort();
     segments.dedup();
-    segments.into_iter().any(|(segment, _)| {
-        let mut words = tokenize(&segment);
+    let starts_one = |text: &str| {
+        let mut words = tokenize(text);
         words.drain(..words.iter().take_while(|w| crate::exec::assignment_word(w)).count());
-        // `bash 2>&1`, `bash <<< ls`: a redirection is not a script to run.
-        words = without_redirects(&words);
+        strip_leading_redirects(&mut words);
         strip_control(&mut words);
         strip_sigils(&mut words);
+        // `bash 2>&1`, `bash <<< ls`: a redirection and what follows it are not a script to run.
+        let redirect = |w: &String| w.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&').starts_with(['<', '>']);
+        if let Some(i) = words.iter().position(redirect) {
+            words.truncate(i);
+        }
         runs_stdin(&words)
-    })
+    };
+    segments.iter().any(|(segment, _)| starts_one(segment) || without_redirects(segment).iter().any(|plain| starts_one(plain)))
 }
 
 pub(super) fn launch_rules(call: &Call, d: &mut Decision) {

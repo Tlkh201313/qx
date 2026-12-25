@@ -84,12 +84,12 @@ fn check_copy_move_item(name: &str, args: &[String], cwd: Option<&Path>, d: &mut
         &["path", "literalpath", "lp", "pspath", "destination"]
     };
     let bound = ps_values(args, names).filter(|(_, value)| !value.is_empty());
-    let names: &[(&str, usize)] = if rename {
+    let loose_names: &[(&str, usize)] = if rename {
         &[("path", 3), ("literalpath", 3), ("lp", 2), ("pspath", 6), ("destination", 3), ("newname", 7)]
     } else {
         &[("path", 3), ("literalpath", 3), ("lp", 2), ("pspath", 6), ("destination", 3)]
     };
-    let loose = ps_loose(args, names, &[COMMON, &["exclude", "filter", "fromsession", "include", "tosession"]], true);
+    let loose = ps_loose(args, loose_names, &[COMMON, &["exclude", "filter", "fromsession", "include", "tosession"]], true);
     let mut readings = vec![ps_copy_move_operands(bound, rename), ps_copy_move_operands(loose, rename)];
     readings.dedup();
     for (srcs, dsts) in readings {
@@ -303,24 +303,25 @@ const EXPRESSION: &str = "delete target is an expression qx cannot evaluate; pas
 
 pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     // PowerShell reads `a,b` as a list of paths, and runs `rm`/`del`/`rd`/`rmdir`/`erase` as Remove-Item.
-    let cmdlet = matches!(name, "remove-item" | "ri");
-    let ps = cmdlet || shell() == Shell::Ps;
+    let ps = matches!(name, "remove-item" | "ri") || shell() == Shell::Ps;
     // cmd-style switches (/s /q /f) are not paths.
     let switches = matches!(name, "del" | "erase" | "rd" | "rmdir");
     let is_path = |a: &&str| !(switches && a.starts_with('/'));
-    let words = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).filter(is_path);
-    let mut targets: Vec<&str> = if ps { ps_paths(args).map(|(_, path)| path).filter(is_path).collect() } else { Vec::new() };
+    let names: &[(&str, usize)] = if ps { &[("path", 3), ("literalpath", 3), ("lp", 2), ("pspath", 6)] } else { &[] };
+    // Each word by itself: which one is the value of another parameter is not certain.
+    let words = args.iter().flat_map(|a| ps_loose(std::slice::from_ref(a), names, &[], true)).map(|(_, a)| a).filter(is_path);
+    let words: Vec<&str> = words.collect();
+    let mut targets: Vec<&str> = if ps { ps_paths(args, &["path", "literalpath", "lp", "pspath"]).map(|(_, path)| path).filter(is_path).collect() } else { Vec::new() };
 
     // `... | xargs rm -rf` or `... | Remove-Item -Exclude x`: the paths come from a pipe, so none can be checked.
-    // `-Recurse,x` and `-Exclude"a b"` look like targets and are none, and to `rm.exe` the `-Path:x` of a cmdlet is no path.
-    let from_pipe = ps && targets.iter().all(|t| t.starts_with('-')) || !cmdlet && words.clone().next().is_none();
+    // `-Recurse,x` and `-Exclude"a b"` look like targets and are none.
+    let from_pipe = words.is_empty() || ps && targets.iter().all(|t| t.starts_with('-'));
     // `-Credential:(New-Object A b)`: the rest of the expression looks like a target.
     let cut = |a: &String| a.starts_with('-') && a.matches(['(', '[']).count() > a.matches([')', ']']).count();
     if ps && args.iter().any(cut) {
         d.deny(EXPRESSION);
         return;
     }
-    // The value of another parameter is judged with them: which word is one is not certain.
     targets.extend(words);
     if from_pipe || targets.contains(&"{}") {
         d.deny("delete takes its targets from a pipe; qx cannot check them, pass explicit paths");
@@ -450,7 +451,7 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 _ => {}
             }
             // Only the path may be a list, named or else the first word: in `a.csv 'x,C:\y'` the second one is text.
-            let mut values: Vec<_> = ps_paths(args).collect();
+            let mut values: Vec<_> = ps_paths(args, &["path", "literalpath", "lp", "pspath", "filepath"]).collect();
             values.sort_by_key(|(name, _)| name.is_empty());
             let list = values.first().into_iter().flat_map(|(_, value)| ps_items(value));
             for path in list.chain(values.iter().map(|(_, value)| *value)) {
