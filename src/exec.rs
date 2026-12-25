@@ -907,6 +907,34 @@ pub fn slash_windows_paths<'a>(line: &'a str, cwd: Option<&Path>) -> std::borrow
     Cow::Owned(out)
 }
 
+/// Whether each unquoted `^` of `line` is text (`HEAD^`, `HEAD^{tree}`, `^main`) and none is cmd's escape (`^&`).
+pub(crate) fn caret_is_text(line: &str) -> bool {
+    line.contains('^') && {
+        let code = Scan::of(line).code;
+        let mut after = code.split('^').skip(1).peekable();
+        after.peek().is_some() && after.all(|rest| !rest.starts_with(['&', '|', '<', '>', '(', ')', '%', '"', '\n']))
+    }
+}
+
+/// `line` for cmd.exe, which drops a `^` in front of text: `git show HEAD^` would answer for HEAD. Quotes keep it, also
+/// in a pipe, where cmd reads the line twice.
+fn quote_carets(line: &str) -> std::borrow::Cow<'_, str> {
+    if !caret_is_text(line) {
+        return line.into();
+    }
+    let ends_word = |c: char| c.is_whitespace() || "&|<>()".contains(c);
+    let mut quoted = false;
+    let words = line.split_inclusive(|c: char| {
+        quoted ^= c == '"';
+        !quoted && ends_word(c)
+    });
+    let quote = |word: &str| {
+        let text = word.trim_end_matches(ends_word);
+        if text.contains('^') && !text.contains('"') { format!("\"{text}\"{}", &word[text.len()..]) } else { word.to_string() }
+    };
+    words.map(quote).collect::<String>().into()
+}
+
 pub fn build_shell(command: &str, shell: &str) -> Result<Command, String> {
     build_shell_in(command, shell, None)
 }
@@ -933,7 +961,9 @@ pub fn build_shell_in(command: &str, shell: &str, cwd: Option<&Path>) -> Result<
             if command.trim_end().contains('\n') {
                 return Err("cmd.exe runs only the first line of a multi-line command; use shell=powershell or one line".to_string());
             }
-            let mut c = cmd_exe(command)?;
+            // Who asks for cmd by name gets cmd's `^`.
+            let by_name = ["cmd", "cmd.exe"].iter().any(|name| shell.trim().eq_ignore_ascii_case(name));
+            let mut c = cmd_exe(&if by_name { command.into() } else { quote_carets(command) })?;
             prepare(&mut c);
             let windows_twin = segments(&Scan::of(command).code).iter().flat_map(|seg| seg.split('&')).any(|seg| {
                 let words: Vec<String> = seg.split_whitespace().map(str::to_string).collect();
@@ -3125,6 +3155,25 @@ mod tests {
             assert!(e.is_empty() && r == s, "{s}");
         }
         assert_eq!(peel_env("A=é ls"), (vec![("A".into(), "é".into())], "ls"));
+    }
+
+    #[test]
+    fn a_caret_that_is_text_reaches_the_program_through_cmd() {
+        for (line, want) in [
+            ("cd /d d && git show HEAD^", r#"cd /d d && git show "HEAD^""#),
+            ("(git log ^main HEAD^2>nul) & x", r#"(git log "^main" "HEAD^2">nul) & x"#),
+            (r#"git show "a b^c" HEAD^ |find "^""#, r#"git show "a b^c" "HEAD^" |find "^""#),
+            // cmd's own escape, and nothing to do.
+            ("echo a^&b HEAD^", "echo a^&b HEAD^"),
+            (r#"find "^x" f"#, r#"find "^x" f"#),
+        ] {
+            assert_eq!(quote_carets(line), want);
+        }
+        // Git refuses a branch name with a `^` in it: exit 1. `cd /d` leaves the line to cmd.exe.
+        let code = |line: &str, shell: &str| run_shell(line, shell, &[], &None, None).unwrap().code;
+        assert_eq!(code("cd /d . && git check-ref-format refs/heads/x^", "auto"), 1);
+        assert_eq!(code("git check-ref-format refs/heads/x^ | find /v \"\" && git check-ref-format refs/heads/x^", "auto"), 1);
+        assert_eq!(code("git check-ref-format refs/heads/x^", "cmd"), 0);
     }
 
     #[test]
