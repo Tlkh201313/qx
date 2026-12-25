@@ -168,6 +168,54 @@ fn qx_npm_run_plain_script_end_to_end() {
 }
 
 #[test]
+fn a_del_handed_to_cmd_takes_only_the_files_it_names() {
+    // Runs real children, so it must not overlap a server test that sets `SHUTDOWN`.
+    let _server = server_lock();
+    let root = std::env::temp_dir().join(format!("qx-mcp-del-{}", std::process::id()));
+    // The call runs in `in`. Read by cmd's own rules, `work/q`, `./q` and `../q` empty the folder before
+    // the `/q`, and the one file `a;b` or `x,y` is two other files.
+    // A folder cmd's `del` is handed asks `Are you sure`, and nobody answers: `work/q/rw` stays.
+    const FILES: [&str; 18] = [
+        "keep", "q", "in/keep", "in/q", "in/ro", "in/a", "in/b", "in/a;b", "in/x", "in/y", "in/x,y", "in/work/keep", "in/work/q/ro",
+        "in/work/q/rw", "in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f",
+    ];
+    // What each call removes: nothing but what it names.
+    let cases: [(Value, &[&str]); 8] = [
+        (json!({"program":"del","args":["-r","work/q"]}), &[]),
+        (json!({"command":"del -r work/q"}), &[]),
+        (json!({"program":"del","args":["ro","other/q"]}), &["in/other/q"]),
+        (json!({"program":"del","args":["./q"]}), &[]),
+        (json!({"program":"del","args":["../q"]}), &[]),
+        (json!({"program":"del","args":["a;b"]}), &[]),
+        (json!({"program":"del","args":["x,y","ro"]}), &["in/x,y"]),
+        (json!({"program":"rmdir","args":["/s","/q","spare/q"]}), &["in/spare/q/f"]),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (mut args, gone)) in cases.into_iter().enumerate() {
+        let d = root.join(i.to_string());
+        for f in FILES {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        for f in ["q", "in/q", "in/ro", "in/a;b", "in/work/q/ro"] {
+            let mut p = std::fs::metadata(d.join(f)).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(d.join(f), p).unwrap();
+        }
+        args["cwd"] = json!(d.join("in").to_string_lossy());
+        args["timeout_ms"] = json!(60_000);
+        args["kill_on_timeout"] = json!(true);
+        let r = client::scoped(Client::Dsh, || call(args));
+        let lost: Vec<&str> = FILES.into_iter().filter(|f| !d.join(f).exists()).collect();
+        if lost != gone {
+            wrong.push(format!("case {i} lost {lost:?}, not {gone:?}: {r}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
 fn a_declined_builtin_reaches_git_coreutils() {
     // Runs a real child, so it must not overlap a server test that sets `SHUTDOWN`.
     let _server = server_lock();

@@ -83,7 +83,19 @@ pub fn build_command_in(
         let mut line = program.to_string();
         for a in args {
             line.push(' ');
-            line.push_str(&cmd_quote(a));
+            if a.starts_with('/') {
+                line.push_str(&cmd_quote(a));
+                continue;
+            }
+            // Anything else is one path. cmd takes a `/` inside it for a switch (`del work/q` empties
+            // `work`) and, unless it is quoted, splits it at `,`, `;` and `=`.
+            let path = a.replace('/', "\\");
+            let quoted = cmd_quote(&path);
+            if path.contains([',', ';', '=']) && !quoted.starts_with('"') {
+                line.push_str(&format!("\"{path}\""));
+            } else {
+                line.push_str(&quoted);
+            }
         }
         let mut c = cmd_exe(&line)?;
         prepare(&mut c);

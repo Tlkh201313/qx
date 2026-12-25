@@ -144,8 +144,9 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    A recursive scan visits the whole tree the way GNU grep does, `.git` and
    `node_modules` included; `fs grep` is the call that skips them.
    `dir type del erase copy move` run through `cmd.exe` when no executable of that
-   name exists, or when a `/switch` is given. `where` is always the real
-   `where.exe`; `which` prints the first PATH hit.
+   name exists, or when a `/switch` is given. There, and for `rmdir /s`, any other
+   argument is one path: its `/` becomes `\`, and `,`, `;` or `=` do not split it.
+   `where` is always the real `where.exe`; `which` prints the first PATH hit.
    `rm` refuses drive roots, your home directory, and the current directory.
    When a built-in declines and no `name.exe` is on PATH, qx resolves the name
    from Git for Windows' `usr\bin` (`wc`, `grep`, `sed`, `awk`, `find`, `sort`,
