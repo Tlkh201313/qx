@@ -56,12 +56,13 @@ pub fn path() -> Option<PathBuf> {
     Some(PathBuf::from(base).join("qx").join("stats.jsonl"))
 }
 
-/// The first word of a command line, cut to a bare program name: no path, no `.exe`, no arguments.
+/// The program a command line runs, as a bare name: no path, no `.exe`, no arguments.
 pub fn first_word(line: &str) -> String {
     let mut rest = line.trim_start();
     // `NAME=value` words in front hold values (a token, a password) and are never the key,
     // including quoted values (`f="/c/Program Files/a.txt"; cmd`) and `&&`/`||`/`|` separators.
-    while let Some(len) = leading_assignment_len(rest) {
+    // A `cd <dir> &&` in front would hide which program ran.
+    while let Some(len) = leading_assignment_len(rest).or_else(|| leading_cd_len(rest)) {
         rest = rest[len..].trim_start();
         for sep in ["&&", "||", ";", "|", "&"] {
             if let Some(after) = rest.strip_prefix(sep) {
@@ -81,9 +82,7 @@ pub fn first_word(line: &str) -> String {
     if key.is_empty() { "?".to_string() } else { key }
 }
 
-/// Byte length of a leading shell assignment (`NAME=val`, `NAME="a b"`, `NAME='a b'`), stopping
-/// before whitespace or shell separators outside quotes. An unclosed quote consumes the rest of
-/// the line so a secret value is never logged as a command key.
+/// Byte length of a leading shell assignment (`NAME=val`, `NAME="a b"`, `NAME='a b'`).
 fn leading_assignment_len(s: &str) -> Option<usize> {
     let eq = s.find('=')?;
     let name = &s[..eq];
@@ -93,7 +92,23 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
     {
         return None;
     }
-    let mut i = eq + 1;
+    Some(eq + 1 + word_len(&s[eq + 1..]))
+}
+
+/// Byte length of a leading `cd [/d] <dir> &&` when a command follows it; `&`, `;` and a new line count too. The
+/// folder is read as one word, quotes and all, so no part of a path is ever taken for the command.
+fn leading_cd_len(s: &str) -> Option<usize> {
+    let dir = s.strip_prefix("cd ")?.trim_start();
+    let dir = dir.strip_prefix("/d ").or_else(|| dir.strip_prefix("/D ")).unwrap_or(dir).trim_start();
+    let after = dir[word_len(dir)..].trim_start_matches([' ', '\t']);
+    let next = after.trim_start_matches(['&', ';', '\r', '\n', ' ', '\t']);
+    (next.len() < after.len() && !next.is_empty()).then(|| s.len() - next.len())
+}
+
+/// Byte length of the shell word `s` starts with: up to whitespace or a separator outside quotes. An unclosed quote
+/// takes the rest of the line, so a secret value is never logged as a command key.
+fn word_len(s: &str) -> usize {
+    let mut i = 0;
     let bytes = s.as_bytes();
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
@@ -118,7 +133,7 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
             _ => i += 1,
         }
     }
-    Some(i)
+    i
 }
 
 /// Open for read+write, denying other writers, so one process never compacts a stale copy over a line
@@ -724,6 +739,14 @@ mod tests {
         assert_eq!(first_word("FOO=a|cat"), "cat");
         assert_eq!(first_word(r#"f="/c/Program Files/LibreOffice/share/registry/main.xcd"; grep foo "$f""#), "grep");
         assert_eq!(first_word(r"sw=[System.Diagnostics.Stopwatch]::StartNew(); git status"), "git");
+        // `cd <dir> && x` ran x. The folder is one word: nothing of a path, quoted or not, becomes the key.
+        assert_eq!(first_word("cd . && echo hi"), "echo");
+        assert_eq!(first_word(r#"cd /d "C:\R&D\x" && cargo test"#), "cargo");
+        assert_eq!(first_word("cd a;cd b\ngit status"), "git");
+        assert_eq!(first_word(r#"cd ~/"R&D"; make"#), "make");
+        for alone in ["cd x", "cd \"C:\\a b\"\n", "cd x;", "cd x || echo no", "cd \"R&D && x"] {
+            assert_eq!(first_word(alone), "cd", "{alone:?}");
+        }
     }
 
     #[test]
