@@ -707,26 +707,13 @@ fn classify(p: PathBuf) -> Target {
     }
 }
 
-/// Git for Windows ships cmd\*.exe launchers that re-exec the real binaries in
-/// mingw64\bin. Going straight there removes one process creation.
+/// Git for Windows ships launchers in `cmd` and `bin` that start the real programs in `mingw64\bin`. Going straight
+/// there saves a process. Told by the folders, not by the name `Git`: Scoop and a portable Git call theirs otherwise.
 fn de_trampoline(p: &Path) -> Option<Target> {
-    let s = p.to_string_lossy().to_ascii_lowercase();
-    if s.contains("\\git\\cmd\\") {
-        let name = p.file_name()?;
-        let real = p
-            .parent()?
-            .parent()?
-            .join("mingw64")
-            .join("bin")
-            .join(name);
-        if real.is_file() {
-            return Some(Target::Direct {
-                exe: real,
-                prefix: Vec::new(),
-            });
-        }
-    }
-    None
+    let dir = p.parent()?;
+    let launchers = dir.file_name().is_some_and(|d| d.eq_ignore_ascii_case("cmd") || d.eq_ignore_ascii_case("bin"));
+    let real = dir.parent()?.join("mingw64").join("bin").join(p.file_name()?);
+    (launchers && real.is_file()).then(|| Target::Direct { exe: real, prefix: Vec::new() })
 }
 
 /// npm/npx/pnpm/yarn are .cmd trampolines that spawn cmd.exe then node.exe.
@@ -1029,6 +1016,27 @@ mod tests {
                 assert_eq!(find_in_dir(dir, name, &exts), stat_dir(dir, name, &exts), "{name} in {}", dir.display());
             }
         }
+    }
+
+    #[test]
+    fn a_git_launcher_is_skipped_in_any_install_folder() {
+        let root = tmp("launcher").join("current");
+        for dir in ["cmd", "bin", "mingw64/bin", "usr/bin"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("git.exe"), "x").unwrap();
+        }
+        fs::write(root.join("bin").join("bash.exe"), "x").unwrap();
+        let real = |p: &str| match de_trampoline(&root.join(p)) {
+            Some(Target::Direct { exe, .. }) => Some(exe),
+            _ => None,
+        };
+        for launcher in ["cmd/git.exe", "bin/git.exe", "CMD/git.exe"] {
+            assert_eq!(real(launcher), Some(root.join("mingw64").join("bin").join("git.exe")), "{launcher}");
+        }
+        for program in ["mingw64/bin/git.exe", "usr/bin/git.exe", "bin/bash.exe"] {
+            assert_eq!(real(program), None, "{program}");
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
