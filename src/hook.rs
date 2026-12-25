@@ -1170,7 +1170,8 @@ fn managed_dir() -> Option<PathBuf> {
 /// Claude Code reads as managed settings; `None` when one exists but cannot be read.
 fn registry_policies() -> Option<Vec<String>> {
     use std::ffi::c_void;
-    #[link(name = "advapi32")]
+    // Answered by kernelbase, which every process has: advapi32.dll would be loaded at every start.
+    #[link(name = "api-ms-win-core-registry-l1-1-0", kind = "raw-dylib")]
     extern "system" {
         fn RegGetValueW(
             key: isize,

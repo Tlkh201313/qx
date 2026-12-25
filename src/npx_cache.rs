@@ -397,24 +397,32 @@ fn npx_dir_name(spec: &str) -> Option<String> {
 }
 
 fn sha512(data: &[u8]) -> Option<[u8; 64]> {
-    #[link(name = "bcrypt")]
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
     extern "system" {
-        fn BCryptHash(
-            algorithm: usize,
-            secret: *const u8,
-            secret_len: u32,
-            input: *const u8,
-            input_len: u32,
-            output: *mut u8,
-            output_len: u32,
-        ) -> i32;
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     }
+    type BCryptHash = unsafe extern "system" fn(usize, *const u8, u32, *const u8, u32, *mut u8, u32) -> i32;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    // Loaded here, not named in the exe's import table: only this function needs it, and it would cost every start.
+    let name: Vec<u16> = "bcrypt.dll\0".encode_utf16().collect();
+    // SAFETY: both names end in a NUL; the DLL stays loaded, so the address stays good.
+    let found = unsafe {
+        let dll = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if dll.is_null() { dll } else { GetProcAddress(dll, c"BCryptHash".as_ptr().cast()) }
+    };
+    if found.is_null() {
+        return None;
+    }
+    // SAFETY: BCryptHash as bcrypt.h declares it.
+    let hash = unsafe { std::mem::transmute::<*mut c_void, BCryptHash>(found) };
     // BCRYPT_SHA512_ALG_HANDLE: a pseudo-handle Windows 10 and later take without opening a provider.
     const SHA512: usize = 0x61;
     let mut out = [0u8; 64];
     let len = u32::try_from(data.len()).ok()?;
     // SAFETY: input and output are live buffers of the lengths given; no secret.
-    let status = unsafe { BCryptHash(SHA512, std::ptr::null(), 0, data.as_ptr(), len, out.as_mut_ptr(), 64) };
+    let status = unsafe { hash(SHA512, std::ptr::null(), 0, data.as_ptr(), len, out.as_mut_ptr(), 64) };
     (status == 0).then_some(out)
 }
 

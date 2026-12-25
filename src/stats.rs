@@ -3,7 +3,7 @@
 //!
 //! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes,
 //! and the name of the client that called (`c`, absent when unknown). Never arguments, paths or output.
-//! A thread of its own writes the lines (see `writer`), so a call never waits for the disk.
+//! In the server a thread of its own writes the lines (see `writer`), so a call never waits for the disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
 
 use crate::writer::Writer;
@@ -11,12 +11,12 @@ use std::io::Write;
 use std::path::PathBuf;
 
 const ROTATE_AT: u64 = 8 * 1024 * 1024;
+/// The sidecar of totals is written again once the ledger has grown this much past it, some 700 calls. Writing
+/// it takes a flush to the disk, and every `qx <cmd>` waits for its log before it ends.
+const TOTALS_EVERY: u64 = 64 * 1024;
 
 static LEDGER: Writer<String> = Writer::new("qx-stats", |lines| {
     let Some(path) = path() else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     append(&path, lines.concat().as_bytes());
 });
 
@@ -122,17 +122,28 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
 }
 
 /// Open for read+write, denying other writers, so one process never compacts a stale copy over a line
-/// another one has just appended. The ledger and the history logs share it.
+/// another one has just appended. The ledger and the history logs share it. The folder is made when it is
+/// missing, not asked for at every call.
 pub(crate) fn open_locked(path: &std::path::Path) -> Option<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create(true);
+    open_when_free(path, std::fs::OpenOptions::new().read(true).write(true).create(true))
+}
+
+/// The same, to add lines at the end and nothing else. Every command ends with this: with
+/// Defender on, a changed log takes 6 ms to open for reading and writing, 0.15 ms to open for appending.
+pub(crate) fn open_to_append(path: &std::path::Path) -> Option<std::fs::File> {
+    open_when_free(path, std::fs::OpenOptions::new().append(true).create(true))
+}
+
+fn open_when_free(path: &std::path::Path, opts: &mut std::fs::OpenOptions) -> Option<std::fs::File> {
     // FILE_SHARE_READ: readers can still read while a writer holds the file.
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
+    std::os::windows::fs::OpenOptionsExt::share_mode(opts, 1);
     for _ in 0..200 {
         match opts.open(path) {
             Ok(f) => return Some(f),
             // ERROR_SHARING_VIOLATION: another qx process is appending; it holds the file for moments.
             Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            // ERROR_PATH_NOT_FOUND: the first log of this user, or the folder was removed.
+            Err(e) if e.raw_os_error() == Some(3) => std::fs::create_dir_all(path.parent()?).ok()?,
             Err(_) => return None,
         }
     }
@@ -146,41 +157,45 @@ fn append(path: &std::path::Path, text: &[u8]) {
     append_limited(path, text, ROTATE_AT);
 }
 
-/// `append` with the rotation size as a parameter. Also keeps the totals sidecar current while the
-/// ledger handle is held, which is what makes the read-modify-write of the sidecar safe across processes.
+/// `append` with the rotation size as a parameter. Also brings the totals sidecar up to date when it is due,
+/// while the ledger handle is held: that makes the read-modify-write of the sidecar safe across processes.
 fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
     use std::io::{Read, Seek, SeekFrom};
     // `qx gain` can still read while this holds the file.
+    let Some(mut f) = open_to_append(path) else { return };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return };
+    let counted = read_sidecar(path).and_then(|s| s.at);
+    if len < rotate_at && counted.is_some_and(|at| at <= len && len - at < TOTALS_EVERY) {
+        let _ = f.write_all(text);
+        return;
+    }
+    drop(f);
+    // Looked at again: another process may have been here in between.
     let Some(mut f) = open_locked(path) else { return };
-    let mut totals = read_totals(path);
-    let rotate = f.metadata().is_ok_and(|m| m.len() >= rotate_at);
-    // The ledger is read whole only when it must be: to cut it, or to seed missing totals from it.
-    if rotate || totals.is_none() {
-        let mut data = Vec::new();
-        if f.read_to_end(&mut data).is_ok() {
-            if totals.is_none() {
-                totals = Some(scan(&String::from_utf8_lossy(&data), 0, true).t);
-            }
-            if rotate {
-                let from = data.len() / 2;
-                let start = data[from..].iter().position(|&b| b == b'\n').map_or(data.len(), |i| from + i + 1);
-                let kept = &data[start..];
-                let _ = f
-                    .seek(SeekFrom::Start(0))
-                    .and_then(|_| f.write_all(kept))
-                    .and_then(|_| f.set_len(kept.len() as u64));
-            }
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return };
+    let (rotate, side) = (len >= rotate_at, read_sidecar(path));
+    // The rows the sidecar does not count yet; all of them when there is none.
+    let from = side.as_ref().map_or(0, |s| s.at.unwrap_or(len).min(len));
+    let mut totals = side.map(|s| s.t).unwrap_or_default();
+    let mut data = Vec::new();
+    let start = if rotate { 0 } else { from };
+    if f.seek(SeekFrom::Start(start)).and_then(|_| f.read_to_end(&mut data)).is_err() {
+        let _ = f.seek(SeekFrom::End(0)).and_then(|_| f.write_all(text));
+        return;
+    }
+    totals.add_rows(&data[((from - start) as usize).min(data.len())..]);
+    let mut kept_len = len;
+    if rotate {
+        let half = data.len() / 2;
+        let cut = data[half..].iter().position(|&b| b == b'\n').map_or(data.len(), |i| half + i + 1);
+        let kept = &data[cut..];
+        if f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(kept)).and_then(|_| f.set_len(kept.len() as u64)).is_ok() {
+            kept_len = kept.len() as u64;
         }
     }
     if f.seek(SeekFrom::End(0)).and_then(|_| f.write_all(text)).is_ok() {
-        if let Some(mut t) = totals {
-            for l in String::from_utf8_lossy(text).lines() {
-                if let Some(r) = Row::parse(l) {
-                    t.add(&r);
-                }
-            }
-            write_totals(path, &t);
-        }
+        totals.add_rows(text);
+        write_totals(path, &totals, kept_len + text.len() as u64);
     }
 }
 
@@ -209,6 +224,11 @@ pub fn record(e: Entry) {
     if enabled() {
         LEDGER.send(line(&e));
     }
+}
+
+/// The server lives on: a thread writes its lines.
+pub fn use_thread() {
+    LEDGER.use_thread();
 }
 
 /// Write what is queued. Call once when the process ends; a later `record` is dropped.
@@ -272,7 +292,7 @@ impl Row {
     }
 }
 
-/// Running totals of the whole ledger. Also the sidecar file `stats.totals.json`, which keeps all-time
+/// Running totals of the whole ledger. Also the sidecar file `stats.counted.json`, which keeps all-time
 /// figures across rotation (the ledger itself only keeps its newest half).
 #[derive(Default, Clone, PartialEq, Debug)]
 struct Totals {
@@ -353,6 +373,12 @@ impl Split {
         side.add(r);
     }
 
+    fn add_rows(&mut self, lines: &[u8]) {
+        for r in String::from_utf8_lossy(lines).lines().filter_map(Row::parse) {
+            self.add(&r);
+        }
+    }
+
     /// The figures `qx gain` shows: agent traffic, plus the bench rows with `--all`.
     fn shown(&self, all: bool) -> Totals {
         let mut t = self.agents.clone();
@@ -423,6 +449,12 @@ fn scan(data: &str, floor: u64, all: bool) -> Scan {
 }
 
 fn sidecar(ledger: &std::path::Path) -> PathBuf {
+    ledger.with_extension("counted.json")
+}
+
+/// The sidecar of an older qx, which adds each row of its own to it and knows nothing of `at`. Read once, for the
+/// first totals; beside this qx it misses the rows of this one.
+fn older_sidecar(ledger: &std::path::Path) -> PathBuf {
     ledger.with_extension("totals.json")
 }
 
@@ -431,29 +463,54 @@ fn sidecar(ledger: &std::path::Path) -> PathBuf {
 /// apart from the rest, which a version 2 sidecar mixes.
 const TOTALS_V: u64 = 3;
 
-fn read_totals(ledger: &std::path::Path) -> Option<Split> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar(ledger)).ok()?).ok()?;
+/// What the sidecar holds: the totals of the first `at` bytes of the ledger and of all rows rotated away.
+struct Sidecar {
+    t: Split,
+    /// `None`: an older qx wrote it, when no other had written to the ledger yet, and counted every row.
+    at: Option<u64>,
+}
+
+fn read_sidecar(ledger: &std::path::Path) -> Option<Sidecar> {
+    let text = std::fs::read(sidecar(ledger)).or_else(|_| std::fs::read(older_sidecar(ledger))).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&text).ok()?;
     if v["v"] != TOTALS_V {
         return None;
     }
-    let mut t = Split::from_json(&v)?;
+    let (mut t, at) = (Split::from_json(&v)?, v["at"].as_u64());
     // A sidecar an older qx wrote has no `tool_errors`. The rows still in the ledger supply them; rebuilding
     // the whole sidecar instead would lose the all-time figures of the rows rotated away.
     if v["tool_errors"].is_null() {
-        let kept = scan(&std::fs::read_to_string(ledger).unwrap_or_default(), 0, true).t;
+        let data = std::fs::read(ledger).unwrap_or_default();
+        let counted = at.map_or(data.len(), |at| data.len().min(at as usize));
+        let kept = scan(&String::from_utf8_lossy(&data[..counted]), 0, true).t;
         t.agents.tool_errors = kept.agents.tool_errors.min(t.agents.failed);
         t.bench.tool_errors = kept.bench.tool_errors.min(t.bench.failed);
+    }
+    Some(Sidecar { t, at })
+}
+
+/// The sidecar's totals and the rows written since.
+fn read_totals(ledger: &std::path::Path) -> Option<Split> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Sidecar { mut t, at } = read_sidecar(ledger)?;
+    if let Some(at) = at {
+        let mut rows = Vec::new();
+        let read = std::fs::File::open(ledger).and_then(|mut f| f.seek(SeekFrom::Start(at)).and_then(|_| f.read_to_end(&mut rows)));
+        if read.is_ok() {
+            t.add_rows(&rows);
+        }
     }
     Some(t)
 }
 
 /// Write the sidecar through a temp file and a rename, so a reader never sees half of it. Errors are
 /// ignored: totals are a convenience, never a reason to fail a call.
-fn write_totals(ledger: &std::path::Path, t: &Split) {
+fn write_totals(ledger: &std::path::Path, t: &Split, at: u64) {
     let side = sidecar(ledger);
     let tmp = side.with_extension("tmp");
     let mut v = t.to_json();
     v["v"] = TOTALS_V.into();
+    v["at"] = at.into();
     if let Ok(body) = serde_json::to_vec(&v) {
         let written = std::fs::File::create(&tmp).and_then(|mut f| {
             use std::io::Write;
@@ -746,6 +803,49 @@ mod tests {
         append(&p, ledger_row("fs", 300, 30, "unchanged", 3).as_bytes());
         let t = read_totals(&p).unwrap().shown(true);
         assert_eq!((t.calls, t.raw_bytes, t.reply_bytes, t.cmd_raw_bytes, t.stub_reads), (3, 600, 60, 300, 1));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_call_adds_its_line_only_and_the_totals_still_count_it() {
+        let p = temp_ledger("due");
+        let row = ledger_row("run", 100, 10, "", 1);
+        append(&p, row.as_bytes());
+        let first = std::fs::read(sidecar(&p)).unwrap();
+        append(&p, row.as_bytes());
+        assert_eq!(std::fs::read(sidecar(&p)).unwrap(), first, "the sidecar was written for one more call");
+        assert_eq!(read_totals(&p).unwrap().shown(true).calls, 2);
+        // Past TOTALS_EVERY it is written again, and no row is counted twice.
+        append(&p, row.repeat(TOTALS_EVERY as usize / row.len() + 1).as_bytes());
+        append(&p, row.as_bytes());
+        assert_ne!(std::fs::read(sidecar(&p)).unwrap(), first);
+        append(&p, row.as_bytes());
+        let rows = std::fs::read_to_string(&p).unwrap().lines().count() as u64;
+        assert_eq!(read_totals(&p).unwrap().shown(true).calls, rows);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn no_row_is_missed_beside_an_older_qx() {
+        let p = temp_ledger("older");
+        let row = ledger_row("run", 100, 10, "", 1);
+        // It has counted 5000 rows and its ledger is cut since. Each call appends its row and adds it to its totals.
+        let mut theirs = Split::default();
+        theirs.agents.calls = 5000;
+        let mut older_call = || {
+            std::fs::OpenOptions::new().append(true).create(true).open(&p).unwrap().write_all(row.as_bytes()).unwrap();
+            theirs.add_rows(row.as_bytes());
+            let mut v = theirs.to_json();
+            v["v"] = TOTALS_V.into();
+            std::fs::write(older_sidecar(&p), v.to_string()).unwrap();
+        };
+        for round in 1..=5 {
+            older_call();
+            for _ in 0..3 {
+                append(&p, row.as_bytes());
+            }
+            assert_eq!(read_totals(&p).unwrap().shown(true).calls, 5000 + 4 * round);
+        }
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
