@@ -1035,7 +1035,7 @@ mod tests {
             fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
             fs::write(root.join(file), "x").unwrap();
         };
-        ["cmd/git.exe", "bin/git.exe", "bin/bash.exe", "usr/bin/git.exe", "mingw64/bin/git.exe"].map(put);
+        ["cmd/git.exe", "bin/git.exe", "bin/bash.exe", "usr/bin/git.exe"].into_iter().for_each(put);
         let real = |p: &str| match de_trampoline(&root.join(p)) {
             Some(Target::Direct { exe, .. }) => Some(exe),
             _ => None,
