@@ -11,7 +11,7 @@ D = Path(tempfile.mkdtemp(prefix=f"qxfuzz{SEED}_")).resolve(); HOME = D / "home"
 ENV = {n: v for n, v in os.environ.items() if not n.upper().startswith("GIT_")}
 ENV.update(HOME=str(HOME), QX_STATS="off", QX_HISTORY="off", QX_RUN_MEMORY="off", QX_FRESH="1", QX_CLIENT="bench", QX_WARM="off", QX_PS_WARM="off", QX_PARK_STATS="1", QX_GIT_PARK="off" if CONTROL else "all")
 (HOME / ".gitconfig").write_text("[user]\n name = t\n email = t@t\n[core]\n autocrlf = false\n[protocol \"file\"]\n allow = always\n[advice]\n detachedHead = false\n")
-GIT = shutil.which("git"); done = Counter(); differ = []; own = []
+GIT = shutil.which("git"); done = Counter(); differ = []; own = []; last = []
 
 def git(d, *a, ok=False):
     r = subprocess.run([GIT, *a], cwd=d, env=ENV, stdin=subprocess.DEVNULL, capture_output=True)
@@ -106,6 +106,9 @@ while time.time() < end and not differ:
     for _ in range(R.choice([0, 1, 1, 1, 2, 5])): repo.change([parked, plain])
     d = R.choice(repo.trees); d = d / "sub" if R.random() < .1 and (d / "sub").is_dir() else d
     q = R.choice(QUESTIONS)
+    if last and R.random() < .8: (d, q) = R.choice(last)   # the question a parked git waits for
+    if not d.is_dir(): last = [x for x in last if x[0].is_dir()]; continue
+    last = [x for x in last if x != (d, q)][-1:] + [(d, q)]
     pair = [parked, plain]; R.random() < .5 and pair.reverse()
     for _ in range(3):   # `3 seconds ago` may tick between two questions
         got = {id(s): s.run(d, q) for s in pair}
@@ -140,6 +143,6 @@ kids = lambda: subprocess.run(["powershell", "-NoProfile", "-Command", f"@(Get-C
 alive = kids(); k.p.kill(); k.p.wait(); time.sleep(.5); left = kids()
 print(f"seed {SEED}: {done['answers compared']} answers compared, {len(differ)} different; with parking {said[0]}; without {said[1]}; handles {at0} after 200 answers, {handles} at the end; parked gits of a killed server: {alive} before, {left} after")
 hits = int((said[0].split() + ["", "", "0"])[2]) if said[0] else 0
-if not CONTROL and (hits < done["answers compared"] / 5 or alive == "0"): differ.append(f"the test tested nothing: {hits} hits, {alive} parked gits")
+if not CONTROL and (hits < done["answers compared"] / 4 or alive == "0"): differ.append(f"the test tested nothing: {hits} hits, {alive} parked gits")
 print(dict(done.most_common())); [print("DIFFERENT:", x) for x in differ]
 shutil.rmtree(D, ignore_errors=True); sys.exit(bool(differ) or left != "0")

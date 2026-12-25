@@ -56,6 +56,8 @@ pub fn git_cmd(cwd: &Path) -> std::process::Command {
     c.arg("-C")
         .arg(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // Spares git the search for the user's locale, see `exec::git_locale`. qx reads no text of these that depends on it.
+        .env("LC_CTYPE", "C")
         .stdin(std::process::Stdio::null());
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
     c
