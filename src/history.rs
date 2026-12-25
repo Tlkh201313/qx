@@ -20,6 +20,7 @@ use crate::compact::floor_boundary;
 use crate::writer::Writer;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -103,7 +104,7 @@ pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
         // Before the fingerprint: an edit made during the wait must not pass for the tree that was tested.
         LOG.settle();
     }
-    let fp = fingerprint(&root);
+    let fp = fingerprint(&root, std::env::vars_os());
     if !fresh && fp.is_some() {
         if let Some((code, text)) = replay_in(&dir(), &root, &rel, cmd, now(), fp.as_deref(), &CAPS) {
             return Before::Replay(code, text);
@@ -304,7 +305,7 @@ const FP_MAX_ENTRIES: usize = 5000;
 
 /// Hash of HEAD, the porcelain status, and (len, mtime) of every path it lists. Any error, or more than
 /// `FP_MAX_ENTRIES` entries: `None`.
-fn fingerprint(root: &Path) -> Option<String> {
+fn fingerprint(root: &Path, env: impl IntoIterator<Item = (OsString, OsString)>) -> Option<String> {
     let head = read_head_oid(root).or_else(|| git(root, &["rev-parse", "HEAD"]))?;
     // `all`, not `normal`: with `normal` an untracked dir is one entry, so an edit inside it is invisible.
     let status = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
@@ -788,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fingerprint_moves_with_edits_new_files_and_commits_only() {
+    fn the_fingerprint_moves_with_edits_new_files_commits_and_variables_only() {
         if !have_git() {
             return;
         }
@@ -796,19 +797,26 @@ mod tests {
         git(&repo, &["init", "-q"]).unwrap();
         std::fs::write(repo.join("a.txt"), "one").unwrap();
         commit(&repo);
-        let base = fingerprint(&repo).unwrap();
-        assert_eq!(fingerprint(&repo).unwrap(), base);
+        // A made-up environment: other tests change this process's own while this one runs.
+        let with = |vars: &[(&str, &str)]| fingerprint(&repo, vars.iter().map(|(k, v)| (k.into(), v.into()))).unwrap();
+        let fp = || with(&[("A", "1"), ("B", "2")]);
+        let base = fp();
+        assert_eq!(fp(), base);
+        let shells_own = [("B", "2"), ("_", "x"), ("PWD", "x"), ("OLDPWD", "x"), ("SHLVL", "3"), ("QX_FRESH", "1"), ("A", "1")];
+        assert_eq!(with(&shells_own), base);
+        assert_ne!(with(&[("A", "1"), ("B", "2"), ("UPDATE_SNAPSHOTS", "1")]), base);
+        assert_ne!(with(&[("A", "1"), ("B", "3")]), base);
         std::fs::write(repo.join("a.txt"), "one two").unwrap();
-        let edited = fingerprint(&repo).unwrap();
+        let edited = fp();
         assert_ne!(edited, base);
         std::fs::write(repo.join("b.txt"), "new").unwrap();
-        let untracked = fingerprint(&repo).unwrap();
+        let untracked = fp();
         assert_ne!(untracked, edited);
-        assert_eq!(fingerprint(&repo).unwrap(), untracked);
+        assert_eq!(fp(), untracked);
         commit(&repo);
-        let committed = fingerprint(&repo).unwrap();
+        let committed = fp();
         assert_ne!(committed, untracked);
-        assert_eq!(fingerprint(&repo).unwrap(), committed);
+        assert_eq!(fp(), committed);
     }
 
     #[test]
@@ -822,9 +830,9 @@ mod tests {
         commit(&repo);
         std::fs::create_dir(repo.join("new")).unwrap();
         std::fs::write(repo.join("new").join("f.txt"), "one").unwrap();
-        let before = fingerprint(&repo).unwrap();
+        let before = fingerprint(&repo, []).unwrap();
         std::fs::write(repo.join("new").join("f.txt"), "one two").unwrap();
-        assert_ne!(fingerprint(&repo).unwrap(), before);
+        assert_ne!(fingerprint(&repo, []).unwrap(), before);
     }
 
     #[test]
@@ -924,6 +932,10 @@ mod tests {
             "curl http://x",
             "find . -delete",
             "FOO=1 ls",
+            r#"npm test -- "-u""#,
+            r#"npm test -- -"u""#,
+            r#"npm test -- "--updateSnapshot=a b""#,
+            r#"mypy "--html-report=my dir" ."#,
             "tail -f log",
             "",
         ] {

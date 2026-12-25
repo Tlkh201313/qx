@@ -724,6 +724,14 @@ mod tests {
         assert_eq!(first_word("FOO=a|cat"), "cat");
         assert_eq!(first_word(r#"f="/c/Program Files/LibreOffice/share/registry/main.xcd"; grep foo "$f""#), "grep");
         assert_eq!(first_word(r"sw=[System.Diagnostics.Stopwatch]::StartNew(); git status"), "git");
+        // `cd <dir> && x` ran x. The folder is one word: nothing of a path, quoted or not, becomes the key.
+        assert_eq!(first_word("cd . && echo hi"), "echo");
+        assert_eq!(first_word(r#"cd /d "C:\R&D\x" && cargo test"#), "cargo");
+        assert_eq!(first_word("cd a;cd b\ngit status"), "git");
+        assert_eq!(first_word(r#"cd ~/"R&D"; make"#), "make");
+        for alone in ["cd x", "cd \"C:\\a b\"\n", "cd x;", "cd x || echo no", "cd \"R&D && x"] {
+            assert_eq!(first_word(alone), "cd", "{alone:?}");
+        }
     }
 
     #[test]
