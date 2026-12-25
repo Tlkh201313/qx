@@ -1,6 +1,6 @@
 //! Unified shell-free command plan & in-process pipeline engine.
 //!
-//! Parses safe command lines (quotes, `;`/`&&`/`||` chains, several lines, `cd <dir>`, `*`/`?` globs,
+//! Parses safe command lines (quotes, `;`/`&&`/`||` chains, several lines, `cd <dir>`, `~/`, `*`/`?` globs,
 //! `2>/dev/null`, `2>&1`, `> file`, `<<'EOF'` bodies and `|` pipelines into in-process filters) and
 //! runs them without spawning `bash.exe`, `cmd.exe` or `powershell.exe`.
 //!
@@ -45,7 +45,7 @@ struct Word {
     text: String,
     has_unquoted_glob: bool,
     was_quoted: bool,
-    /// True when this word expanded `HOME`/`TEMP`/`TMP` on Windows (MSYS2 rewrites those to
+    /// True when this word expanded `~` or `HOME`/`TEMP`/`TMP` on Windows (MSYS2 rewrites those to
     /// POSIX paths like `/c/Users/...` or `/tmp`), so only file-path built-ins may consume it.
     used_msys_env: bool,
 }
@@ -144,12 +144,16 @@ fn resolve_safe_env(name: &str, base_envs: &[(String, String)]) -> Option<String
     if !SAFE_ENV_VARS.contains(&name) {
         return None;
     }
-    let val = base_envs
-        .iter()
-        .rev()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var(name).ok())?;
+    let get = |name: &str| {
+        let own = base_envs.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name));
+        own.map(|(_, v)| v.clone()).or_else(|| std::env::var(name).ok())
+    };
+    // Git Bash looks for an unset `HOME` in this order.
+    let home = || {
+        let drive = get("HOMEDRIVE").zip(get("HOMEPATH")).map(|(d, p)| d + &p);
+        drive.filter(|h| Path::new(h).is_dir()).or_else(|| get("USERPROFILE"))
+    };
+    let val = get(name).or_else(|| if name == "HOME" { home() } else { None })?;
     if val.is_empty() || val.contains(['\0', '\r', '\n']) {
         return None;
     }
@@ -362,6 +366,15 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                     used_msys_env |= msys;
                     text.push_str(&val);
                     i = end;
+                }
+                b'~' if dialect == Dialect::Bash
+                    && text.is_empty()
+                    && !had_quote
+                    && (bytes.get(i + 1) == Some(&b'/') || is_tok_boundary(&line[i..], 1)) =>
+                {
+                    text = resolve_safe_env("HOME", base_envs)?.replace('\\', "/");
+                    used_msys_env = true;
+                    i += 1;
                 }
                 // `HEAD~1`; `~` first in a word, or after `=` or `:`, is a home folder.
                 b'~' if i > start_i && !matches!(bytes[i - 1], b'=' | b':') => {
@@ -1552,6 +1565,8 @@ mod tests {
             r#"grep -rn "native(" src --include=*.rs | grep -v "fn native" | cut -c1-170"#,
             r#"FOO=bar echo ok"#,
             "echo a\necho b",
+            "cd ~/x && ls",
+            "git diff > ~/x.txt",
             "echo a; git status # and a note",
             "cat a.txt | findstr x",
             "git diff > out.txt",
@@ -1562,6 +1577,9 @@ mod tests {
         }
         for decline in [
             "echo $HOME",
+            "echo ~/x",
+            "ls ~other/x",
+            "dir ~",
             "echo \"hi $USER\"",
             "echo $(pwd)",
             "grep x a.txt > out.txt",
@@ -1740,6 +1758,10 @@ mod tests {
         ] {
             assert_eq!(args_of(line, shell), None, "{line}");
         }
+        let home = [("HOME".to_string(), r"C:\a b".to_string())];
+        let p = parse_plan_env("ls ~ ~/x/*.md '~/y' z~; cd ~&& ls", "bash", &home).unwrap();
+        assert_eq!(p.steps[0].stages[0].plain_args(), ["C:/a b", "C:/a b/x/*.md", "~/y", "z~"]);
+        assert_eq!(p.steps[1].stages[0].plain_args(), ["C:/a b"]);
         let p = parse_plan(r#"sleep 1; powershell -c "\$_""#, "auto").unwrap();
         assert_eq!(p.steps[1].stages[0].plain_args(), ["-c", "$_"]);
     }
