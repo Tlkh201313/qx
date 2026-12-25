@@ -308,7 +308,8 @@ fn move_item_cmdlet_matches_powershell_semantics_in_process() {
     fs::write(d.join("keep.txt"), "k\n").unwrap();
     assert_eq!(run_mi("Move-Item", &["-Force", "keep.txt", "nodir/x.txt"]).unwrap().code, 1);
     assert!(d.join("keep.txt").exists());
-    // Onto a file named as a folder PowerShell refuses, -Force or not; a rename would replace the file.
+    // Onto a file named as a folder PowerShell answers: it refuses a name ending in a slash, -Force or not,
+    // and decides `\.` itself. A rename here would replace the file.
     fs::write(d.join("under"), "u\n").unwrap();
     fs::create_dir(d.join("folder")).unwrap();
     for args in [&["keep.txt", r"under\"][..], &["-Force", "keep.txt", "under/"], &["-Force", "folder", r"under\"], &["-Force", "keep.txt", r"under\."]] {
