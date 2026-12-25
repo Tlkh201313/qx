@@ -2206,6 +2206,23 @@ pub fn run_captured(cmd: Command, timeout: Option<Duration>) -> std::io::Result<
 
 /// Run `cmd` with its streams where `io` says; what is captured comes back in the `Outcome`.
 pub fn run_io(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Result<Outcome> {
+    use crate::gitmem::{ask, Asked, Body, Reader};
+    let err = io.err;
+    let captured = io.stdin.is_none() && matches!(io.out, OutTo::Capture);
+    let pending = match if captured { ask(&cmd, Reader::Reply, err) } else { Asked::No } {
+        Asked::Hit(o, Body::Text(stdout)) => return Ok(Outcome { stdout, ..o }),
+        Asked::Miss(p) => Some(p),
+        _ => None,
+    };
+    let o = run_io_now(cmd, io, timeout)?;
+    if let Some(p) = pending {
+        p.keep(&o, Body::Text(o.stdout.clone()), err);
+    }
+    Ok(o)
+}
+
+/// `run_io` that always starts the program.
+pub(crate) fn run_io_now(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Result<Outcome> {
     let begun = Instant::now();
     if io.stdin.is_none() && matches!(io.out, OutTo::Capture) && io.err == ErrTo::Capture {
         if let Some((child, job)) = warm::take(&cmd) {
@@ -2226,6 +2243,23 @@ pub fn run_io(cmd: Command, io: Io, timeout: Option<Duration>) -> std::io::Resul
 /// With `lines` it is `cmd | head -n <lines>`: the pipe closes after that many. As in a shell, the program
 /// then ends at its next write, and one that has other work left finishes it.
 pub fn run_piped(cmd: Command, io: Io, lines: Option<usize>, timeout: Option<Duration>) -> std::io::Result<(Outcome, Option<Vec<u8>>)> {
+    use crate::gitmem::{ask, Asked, Body, Reader};
+    let err = io.err;
+    let captured = io.stdin.is_none() && matches!(io.out, OutTo::Capture);
+    let pending = match if captured { ask(&cmd, Reader::Pipe(lines), err) } else { Asked::No } {
+        Asked::Hit(o, Body::Bytes(b)) => return Ok((o, Some(b))),
+        Asked::Miss(p) => Some(p),
+        _ => None,
+    };
+    let (o, bytes) = run_piped_now(cmd, io, lines, timeout)?;
+    if let Some((p, b)) = pending.zip(bytes.as_ref()) {
+        p.keep(&o, Body::Bytes(b.clone()), err);
+    }
+    Ok((o, bytes))
+}
+
+/// `run_piped` that always starts the program.
+pub(crate) fn run_piped_now(cmd: Command, io: Io, lines: Option<usize>, timeout: Option<Duration>) -> std::io::Result<(Outcome, Option<Vec<u8>>)> {
     let begun = Instant::now();
     let started = start(cmd, io)?;
     let (o, bytes, cut) = collect_bytes(started, PIPE_CAP, lines, timeout.map(|t| t.saturating_sub(begun.elapsed())), begun)?;
