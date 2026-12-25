@@ -157,10 +157,6 @@ pub(super) fn cmd_ls(args: &[String], cwd: Option<&Path>, full: bool) -> Option<
             }
             list_recursive(&path, p, &opts, &mut out, &mut walk, 0)?;
         }
-        // Whoever needs every entry, like the next program in a pipe, gets them from the real `ls`.
-        if full && (walk.capped || walk.depth_capped) {
-            return None;
-        }
         if walk.capped {
             let _ = writeln!(out, "[qx] -R capped at {LS_R_LINE_CAP} displayed entries");
         }
