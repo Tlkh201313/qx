@@ -22,6 +22,7 @@ const LOW_MAX_EDGE: u32 = 768;
 const FULL_MAX_EDGE: u32 = 1568;
 const MIN_EDGE: u32 = 128;
 const SHEET_MAX_IMAGES: usize = 9;
+const SHEET_KEEP_EDGE: u32 = 2560;
 const DIFF_THUMB_EDGE: u32 = 512;
 const DIFF_PAD_PX: u32 = 48;
 /// PNG stays lossless for sharp UI text up to this encoded size; heavy photos switch to JPEG q=88.
@@ -191,7 +192,7 @@ fn make_thumb(img: &DynamicImage) -> (u32, u32, Vec<u8>) {
     let rgb = if (tw, th) == (w, h) {
         to_rgb_composited(img)
     } else {
-        to_rgb_composited(&img.resize_exact(tw, th, FilterType::Triangle))
+        to_rgb_composited(&img.thumbnail_exact(tw, th))
     };
     (tw, th, rgb.into_raw())
 }
@@ -730,9 +731,9 @@ fn view_contact_sheet(root: &Root, raw_paths: &[Value], args: &Value) -> Result<
             None => (false, String::new(), 0),
         };
 
-        // Pre-cap huge 4K/8K screenshots to `FULL_MAX_EDGE` immediately so holding up to 9 tiles
-        // never keeps 9 full-resolution RGBA buffers live in RAM at once.
-        let bounded = if orig_w.max(orig_h) > FULL_MAX_EDGE {
+        // Shrink 4K and 8K screenshots at once, so that 9 tiles never hold 9 of their full buffers.
+        // Smaller ones wait for their cell size and are resized once.
+        let bounded = if orig_w.max(orig_h) > SHEET_KEEP_EDGE {
             let (bw, bh) = fit_dims(orig_w, orig_h, FULL_MAX_EDGE);
             decoded.resize_exact(bw, bh, FilterType::Triangle)
         } else {
@@ -1142,7 +1143,7 @@ mod tests {
         let r1 = invoke(&dir, "image", json!({ "path": "hi.png" }));
         assert_eq!(r1.images.len(), 1);
 
-        // 1-pixel change at 1600x1200 averages to 0 in a 512px Triangle thumb, yet full pixel hash catches it.
+        // 1-pixel change at 1600x1200 averages to 0 in a 512px thumb, yet full pixel hash catches it.
         write_test_png(&file, 1600, 1200, [20, 20, 25], Some((100, 100, 1, 1, [24, 24, 29])));
         let r2 = invoke(&dir, "image", json!({ "path": "hi.png" }));
         assert!(!r2.is_error, "{}", r2.text);
