@@ -137,13 +137,13 @@ pub fn check_shell_mode_for(m: Mode, command: &str, powershell: bool, cwd: Optio
 /// refuses: each level recurses, and a hostile line must not be able to overflow the server's stack.
 const MAX_DEPTH: usize = 24;
 
-/// How many line readings one top-level check may spend. Each level is judged under up to four
-/// readings (and again without its comments and heredocs, which have an allowance of their own) and
-/// recurses into its `$(..)` and `-c` payloads, so without a shared budget the work
-/// doubles per nesting level even though the depth stays under `MAX_DEPTH`.
+/// How many line readings one top-level check may spend on each kind of `Reading`. Each level is judged
+/// up to four ways and recurses into its `$(..)` and `-c` payloads, so without a shared budget the
+/// work doubles per nesting level even though the depth stays under `MAX_DEPTH`.
 const MAX_WORK: usize = 2_000;
 
-/// How many bytes of Bash loop bodies and `case` arms one top-level check reads beyond the line as written.
+/// How many bytes of Bash loop bodies and `case` arms one top-level check reads beyond the line as written, for each
+/// kind of `Reading`.
 const MAX_LOOP_BYTES: usize = 8 * 1024;
 
 thread_local! {

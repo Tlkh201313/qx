@@ -84,6 +84,7 @@ fn check_copy_move_item(name: &str, args: &[String], cwd: Option<&Path>, d: &mut
         &["path", "literalpath", "lp", "pspath", "destination"]
     };
     let bound = ps_values(args, names).filter(|(_, value)| !value.is_empty());
+    // The old reading took `-Destination` for a path in Rename-Item too, and refuses what it refused.
     let loose_names: &[(&str, usize)] = if rename {
         &[("path", 3), ("literalpath", 3), ("lp", 2), ("pspath", 6), ("destination", 3), ("newname", 7)]
     } else {
