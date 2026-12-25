@@ -884,10 +884,15 @@ fn powershell_target(stmt: &str) -> Option<&str> {
     let lower = name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     // cmd reads its line raw, and the arguments qx gets have lost their inner quotes. A line the
-    // guard refuses still goes to qx, so that it is refused.
+    // guard refuses still goes to qx. The guard takes `""` for the end of a string, so a path with a
+    // space in it is only whole when the inner quotes are single ones.
+    let refused = |line: &str| {
+        crate::guard::check_shell_mode_for(crate::guard::mode(), line, true, None).level == crate::guard::Level::Deny
+    };
     let raw = stem == "cmd"
         && args.iter().any(|a| a.matches('"').count() > if a.starts_with('"') { 2 } else { 0 })
-        && crate::guard::check_shell_mode_for(crate::guard::mode(), line, true, None).level != crate::guard::Level::Deny;
+        && !refused(line)
+        && !refused(&line.replace("\"\"", "'"));
     let ok = plain_name(name)
         && !raw
         && !name.contains('-')
@@ -1471,6 +1476,7 @@ mod tests {
         // The guard still sees what it refuses.
         assert_eq!(powershell_target(r#"cmd /c 'rd /s /q "C:\Windows"'"#), Some("cmd"));
         assert_eq!(powershell_target(r#"cmd /c "rd /s /q ""C:\Windows""""#), Some("cmd"));
+        assert_eq!(powershell_target(r#"cmd /c "rd /s /q ""C:\Program Files""""#), Some("cmd"));
     }
 
     #[test]
