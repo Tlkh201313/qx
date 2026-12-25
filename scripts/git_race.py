@@ -35,7 +35,7 @@ def run(argv, d, want=None):
     return ms
 posix = lambda p: "/" + str(p)[0].lower() + str(p)[2:].replace("\\", "/")
 small, large = repo("small", 60), repo("large", 6000); got = {}; rounds = 0; n = 0
-serve = {(e, d.name): Mcp(x, d) for e, x in (("base", BASE), ("new", NEW)) for d in (small, large)}
+serve = {(e, d.name): Mcp(x, d, **v) for e, x, v in (("base", BASE, {}), ("locale only", NEW, {"QX_GIT_PARK": "off"}), ("parked", NEW, {})) for d in (small, large)}
 know, hang = T / "know", T / "hang"; shutil.copytree(small, know); shutil.copytree(small, hang); [git(d, "status") for d in (know, hang)]
 fakes = [Mcp(NEW, know, QX_ASK_FAKE=str(know)), Mcp(NEW, hang, QX_ASK_FAKE=str(hang), QX_ASK_HANG="1")]; time.sleep(1)
 ST = "git status --short"; ways = {}
@@ -43,12 +43,12 @@ for d in (small, large):
     for line in (ST, "git log --oneline -5", "git diff --stat"):
         key = f"{line}, {d.name}"
         ways[key, "git itself"] = lambda d=d, a=line.split()[1:]: run([GIT, *a], d); ways[key, "Git Bash"] = lambda d=d, l=line: run([BASH, "-c", l], d)
-        for e in ("base", "new"): ways[key, f"{e} mcp"] = lambda e=e, d=d, l=line: (time.sleep(GAP), serve[e, d.name].call(l))[1]
-        for e in ("base", "new"): ways[key, f"{e} mcp, no pause"] = lambda e=e, d=d, l=line: serve[e, d.name].call(l)
+        for e in ("base", "locale only", "parked"): ways[key, f"{e} mcp"] = lambda e=e, d=d, l=line: (time.sleep(GAP), serve[e, d.name].call(l))[1]
+        for e in ("base", "parked"): ways[key, f"{e} mcp, no pause"] = lambda e=e, d=d, l=line: serve[e, d.name].call(l)
 def fresh(e):
     global n; n += 1; time.sleep(GAP); return serve[e, "small"].call(f"git log --oneline -{100 + n}")
 key = "git log -<another number>, small"
-for e in ("base", "new"): ways[key, f"{e} mcp"] = lambda e=e: fresh(e)
+for e in ("base", "locale only", "parked"): ways[key, f"{e} mcp"] = lambda e=e: fresh(e)
 A = ["git", "status", "--short"]; key = f"{ST}, command line"
 for name, exe, d, a in (("base", BASE, small, A), ("no server", NEW, small, A), ("server has the answer", NEW, know, A), ("server has another one", NEW, know, ["git", "status", "-s"]), ("server hangs", NEW, hang, A), ("floor: qx echo", NEW, small, ["echo", "hi"])):
     ways[key, name] = lambda exe=exe, d=d, a=a: run([exe, *a], d); ways[key + " in bash -c", name] = lambda exe=exe, d=d, a=a: run([BASH, "-c", f"{posix(exe)} {' '.join(a)}"], d)

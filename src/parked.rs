@@ -30,6 +30,9 @@ const READS: &[&str] = &["status", "log", "diff", "show", "rev-parse", "ls-files
 const GATE: [&str; 3] = ["| version ", "| start ", "windows/ancestry"];
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// `QX_GIT_PARK=all` parks every command of `READS`, for tests. Counted over 2420 of them in real use: a `status` is
+/// asked again in the same folder 9 times in 10, a `log` or `diff` 1 time in 10, and a git nobody asks is a start for nothing.
+static ALL: AtomicBool = AtomicBool::new(false);
 static PARKED: Mutex<Vec<Parked>> = Mutex::new(Vec::new());
 /// Hits, misses, gits that did not stop where they must.
 pub static COUNTS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
@@ -62,7 +65,9 @@ extern "system" {
 }
 
 pub fn enable() {
-    ENABLED.store(std::env::var("QX_GIT_PARK").ok().as_deref() != Some("off"), Ordering::SeqCst);
+    let set = std::env::var("QX_GIT_PARK").unwrap_or_default();
+    ALL.store(set == "all", Ordering::SeqCst);
+    ENABLED.store(set != "off", Ordering::SeqCst);
 }
 
 /// `cmd` as a question a parked git can answer. `None`: not a plain reading git command of a server.
@@ -72,7 +77,8 @@ pub fn question(cmd: &Command) -> Option<Question> {
     }
     let program = Path::new(cmd.get_program());
     let verb = cmd.get_args().next()?.to_str()?;
-    if !READS.contains(&verb) || !program.is_absolute() || !program.file_name()?.eq_ignore_ascii_case("git.exe") {
+    let kept = verb == "status" || ALL.load(Ordering::Relaxed) && READS.contains(&verb);
+    if !kept || !program.is_absolute() || !program.file_name()?.eq_ignore_ascii_case("git.exe") {
         return None;
     }
     // `--output=<file>` writes, and git takes a shortened `--out` for it.

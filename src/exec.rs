@@ -624,6 +624,9 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
                 // The program was reached past the launcher in Git\cmd, which would have set this PATH.
                 prepend_paths(&mut c, &dirs);
             }
+            if let Some(locale) = git_locale(&exe, args, envs) {
+                c.env("LC_CTYPE", locale);
+            }
             apply_child_defaults(&mut c, npmish);
             Ok(c)
         }
@@ -665,6 +668,31 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
             Ok(c)
         }
         Target::Missing => Err(not_found(program)),
+    }
+}
+
+/// The value of `LC_CTYPE` that spares git a search. At every start git takes over the character type of the user's locale,
+/// and the C runtime finds a locale named by its language by asking the registry about all 913 that Windows knows: 10 to
+/// 13 of the 23 ms of a `git --version`. `.ACP` names the same locale by its code page, without the search.
+/// Only for commands that read: a hook would inherit it, and Perl warns about a name it does not know. `status` alone can
+/// start one (`core.fsmonitor`), so it gets `C`, which every program knows; it matches no text, so its answer is the same.
+fn git_locale(exe: &Path, args: &[String], envs: &[(String, String)]) -> Option<&'static str> {
+    const READS: &[&str] = &[
+        "--version", "log", "diff", "show", "grep", "blame", "rev-parse", "rev-list", "ls-files", "ls-tree", "merge-base", "describe",
+        "cat-file", "for-each-ref", "show-ref", "diff-tree", "shortlog",
+    ];
+    if !exe.file_name()?.eq_ignore_ascii_case("git.exe") || std::env::var("QX_GIT_LOCALE").is_ok_and(|v| v == "off") {
+        return None;
+    }
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"];
+    if locale.iter().any(|k| std::env::var_os(k).is_some() || envs.iter().any(|(e, _)| e.eq_ignore_ascii_case(k))) {
+        return None;
+    }
+    match args.first()?.as_str() {
+        // With `-v` it prints a diff, whose headings are found by patterns.
+        "status" if !args.iter().any(|a| a.starts_with("-v") || a.starts_with("--v")) => Some("C"),
+        verb if READS.contains(&verb) => Some(".ACP"),
+        _ => None,
     }
 }
 
@@ -3341,6 +3369,26 @@ mod tests {
             apply_child_defaults(&mut theirs, false);
             assert_eq!(vars(ours, &envs), vars(theirs, &envs), "{envs:?}");
         }
+    }
+
+    #[test]
+    fn only_a_reading_git_is_told_its_locale_and_no_locale_of_the_user_is_replaced() {
+        let of = |exe: &str, args: &[&str], envs: &[(&str, &str)]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let envs: Vec<(String, String)> = envs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            git_locale(Path::new(exe), &args, &envs)
+        };
+        if ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|k| std::env::var_os(k).is_some()) {
+            return; // the user's own, kept
+        }
+        let git = r"C:\Git\ucrt64\bin\git.exe";
+        assert_eq!(of(git, &["status", "--short"], &[]), Some("C"));
+        assert_eq!(of(git, &["log", "-3"], &[]), Some(".ACP"));
+        for args in [&["status", "-v"][..], &["commit", "-m", "x"], &["checkout", "main"], &["-c", "a=b", "status"], &["push"], &[]] {
+            assert_eq!(of(git, args, &[]), None, "{args:?}");
+        }
+        assert_eq!(of(git, &["log"], &[("lang", "de_DE")]), None);
+        assert_eq!(of(r"C:\x\rg.exe", &["log"], &[]), None);
     }
 
     #[test]

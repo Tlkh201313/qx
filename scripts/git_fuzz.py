@@ -1,16 +1,17 @@
-"""git_fuzz.py <qx.exe> <seconds> <seed>: tries to get a wrong or stale answer out of a parked git.
+"""git_fuzz.py <qx.exe> <seconds> <seed> [cache] [control]: tries to get a wrong or stale answer out of a parked git.
 Random repositories in a folder it makes itself, random changes by qx, by git and by this program, and after each one the same question to a
-server with parked gits, to a server without (`QX_GIT_PARK=off`) and to git itself. Every difference ends the run with exit 1."""
+server with parked gits, to a server without (`QX_GIT_PARK=off`) and to git itself. Every difference ends the run with exit 1, and so does a run in which no parked git answered.
+`cache` lets the changes turn on git's own core.untrackedCache; `control` parks nothing, so that git is compared with git: what differs there is not qx's."""
 import ctypes, json, os, random, shutil, subprocess, sys, tempfile, threading, time
 from collections import Counter
 from pathlib import Path
 
-EXE, LIMIT, SEED = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]); R = random.Random(SEED)
+EXE, LIMIT, SEED = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]); CACHE, CONTROL = "cache" in sys.argv, "control" in sys.argv; R = random.Random(SEED)
 D = Path(tempfile.mkdtemp(prefix=f"qxfuzz{SEED}_")).resolve(); HOME = D / "home"; HOME.mkdir()
 ENV = {n: v for n, v in os.environ.items() if not n.upper().startswith("GIT_")}
-ENV.update(HOME=str(HOME), QX_STATS="off", QX_HISTORY="off", QX_RUN_MEMORY="off", QX_FRESH="1", QX_CLIENT="bench", QX_WARM="off", QX_PS_WARM="off", QX_PARK_STATS="1")
+ENV.update(HOME=str(HOME), QX_STATS="off", QX_HISTORY="off", QX_RUN_MEMORY="off", QX_FRESH="1", QX_CLIENT="bench", QX_WARM="off", QX_PS_WARM="off", QX_PARK_STATS="1", QX_GIT_PARK="off" if CONTROL else "all")
 (HOME / ".gitconfig").write_text("[user]\n name = t\n email = t@t\n[core]\n autocrlf = false\n[protocol \"file\"]\n allow = always\n[advice]\n detachedHead = false\n")
-GIT = shutil.which("git"); done = Counter(); differ = []
+GIT = shutil.which("git"); done = Counter(); differ = []; own = []
 
 def git(d, *a, ok=False):
     r = subprocess.run([GIT, *a], cwd=d, env=ENV, stdin=subprocess.DEVNULL, capture_output=True)
@@ -38,7 +39,7 @@ TIMED = "%ar"
 NAMES = ["a.txt", "b.txt", "c d.txt", "\u00e9t\u00e9.txt", "x.log", "sub/a.txt", "sub/deep/b.txt", "sub/x.log", "build/out.bin", "dir/one.c", "dir/two.c", "\u4e2d.md"]
 CONFIG = [("status.showUntrackedFiles", ["no", "normal", "all"]), ("status.relativePaths", ["true", "false"]), ("status.branch", ["true", "false"]), ("status.short", ["true", "false"]), ("color.status", ["always", "auto"]), ("color.ui", ["always", "auto"]),
           ("core.quotepath", ["true", "false"]), ("core.autocrlf", ["true", "false", "input"]), ("diff.renames", ["true", "false", "copies"]), ("log.abbrevCommit", ["true", "false"]), ("core.fileMode", ["true", "false"]), ("core.ignoreCase", ["true", "false"]),
-          ("core.untrackedCache", ["true", "false"]), ("index.version", ["2", "4"]), ("diff.noprefix", ["true", "false"]), ("core.preloadIndex", ["true", "false"]), ("log.showSignature", ["false"]), ("diff.mnemonicPrefix", ["true", "false"])]
+          *([("core.untrackedCache", ["true", "false"])] if CACHE else []), ("index.version", ["2", "4"]), ("diff.noprefix", ["true", "false"]), ("core.preloadIndex", ["true", "false"]), ("log.showSignature", ["false"]), ("diff.mnemonicPrefix", ["true", "false"])]
 
 class Repo:
     def __init__(s, k):
@@ -99,7 +100,7 @@ def same(q, d, a, b, how):
     if a != b: differ.append(f"{how} git {q} in {d.name}:\n--- parked\n{a[:1500]}\n--- git\n{b[:1500]}")
 
 sub = D / "r_sub"; sub.mkdir(); git(sub, "init", "-q", "-b", "main", ok=True); (sub / "s.txt").write_text("s\n"); git(sub, "add", ".", ok=True); git(sub, "commit", "-qm", "s", ok=True)
-parked, plain = Server(), Server(QX_GIT_PARK="off"); repos = [Repo(k) for k in range(2)]; end = time.time() + LIMIT; at0 = None
+parked, plain = Server(), Server(QX_GIT_PARK="off", QX_GIT_LOCALE="off"); repos = [Repo(k) for k in range(2)]; end = time.time() + LIMIT; at0 = None
 while time.time() < end and not differ:
     repo = R.choice(repos)
     for _ in range(R.choice([0, 1, 1, 1, 2, 5])): repo.change([parked, plain])
@@ -109,7 +110,12 @@ while time.time() < end and not differ:
     for _ in range(3):   # `3 seconds ago` may tick between two questions
         got = {id(s): s.run(d, q) for s in pair}
         if got[id(parked)] == got[id(plain)] or TIMED not in str(q): break
-    same(q, d, got[id(parked)], got[id(plain)], "after " + str(done.most_common(3)))
+    if got[id(parked)] != got[id(plain)]:
+        # Nothing changes any more: what does git say now, and what without its cache of untracked files?
+        again = [git(d, *q).stdout.decode("utf-8", "replace") for _ in range(3)]; bare = git(d, "-c", "core.untrackedCache=false", *q).stdout.decode("utf-8", "replace")
+        cache = git(d, "config", "core.untrackedCache").stdout; first = "parked" if pair[0] is parked else "plain"; says = lambda s: bare.strip() in got[id(s)].replace("\r\n", "\n")
+        own.append(f"asked first: {first}; core.untrackedCache={cache}; git agrees with itself {len(set(again)) == 1}, with itself without the cache {again[-1] == bare}; without the cache it says what parked said {says(parked)}, what plain said {says(plain)}")
+    same(q, d, got[id(parked)], got[id(plain)], own[-1] if own else "")
     if done["answers compared"] % 5 == 0 and TIMED not in str(q):
         r = git(d, *q); out = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n").strip()
         if r.returncode == 0 and not r.stderr and "\x1b" not in out:
@@ -133,5 +139,7 @@ k = Server(); [k.run(repos[0].d, q) for q in (["status"], ["log"], ["diff"])]; t
 kids = lambda: subprocess.run(["powershell", "-NoProfile", "-Command", f"@(Get-CimInstance Win32_Process -Filter \"ParentProcessId={k.p.pid} and Name='git.exe'\").Count"], capture_output=True, text=True).stdout.strip()
 alive = kids(); k.p.kill(); k.p.wait(); time.sleep(.5); left = kids()
 print(f"seed {SEED}: {done['answers compared']} answers compared, {len(differ)} different; with parking {said[0]}; without {said[1]}; handles {at0} after 200 answers, {handles} at the end; parked gits of a killed server: {alive} before, {left} after")
+hits = int((said[0].split() + ["", "", "0"])[2]) if said[0] else 0
+if not CONTROL and (hits < done["answers compared"] / 5 or alive == "0"): differ.append(f"the test tested nothing: {hits} hits, {alive} parked gits")
 print(dict(done.most_common())); [print("DIFFERENT:", x) for x in differ]
 shutil.rmtree(D, ignore_errors=True); sys.exit(bool(differ) or left != "0")
