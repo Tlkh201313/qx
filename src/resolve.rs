@@ -132,18 +132,25 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
 /// Whether PATH lacks `name`. A search reads PATH folder by folder (2.7 ms for 76 of them) and picking a shell asks
 /// about the same few tools on every line, so the answer is kept for the life of the process: "found" as long as that
 /// file is there, "missing" for good. Only for a choice where a tool installed later may go unnoticed; anything that
-/// starts a program asks `find_on_path`.
+/// starts a program asks `resolve`.
 pub fn missing_from_path(name: &str) -> bool {
-    static KNOWN: Mutex<Vec<(String, Option<PathBuf>)>> = Mutex::new(Vec::new());
-    let known = KNOWN.lock().ok().and_then(|list| list.iter().find(|(n, _)| n == name).map(|(_, at)| at.clone()));
-    match known {
+    static KNOWN: Places = Mutex::new(Vec::new());
+    missing(&KNOWN, name, find_on_path)
+}
+
+/// Where each tool was found, `None` for nowhere.
+type Places = Mutex<Vec<(String, Option<PathBuf>)>>;
+
+fn missing(known: &Places, name: &str, search: impl Fn(&str) -> Option<PathBuf>) -> bool {
+    let last = known.lock().ok().and_then(|list| list.iter().find(|(n, _)| n == name).map(|(_, at)| at.clone()));
+    match last {
         Some(None) => return true,
         Some(Some(at)) if at.is_file() => return false,
         _ => {}
     }
-    let at = find_on_path(name);
+    let at = search(name);
     let missing = at.is_none();
-    if let Ok(mut list) = KNOWN.lock() {
+    if let Ok(mut list) = known.lock() {
         list.retain(|(n, _)| n != name);
         list.push((name.to_string(), at));
     }
@@ -1366,6 +1373,25 @@ default_toolchain = "stable-x86_64-pc-windows-msvc"
         assert!(proxy_of(&bin.join("cargo.exe"), &bin));
         assert!(!proxy_of(&bin.join("rustc.exe"), &bin));
         let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn a_tool_is_searched_for_again_only_when_its_file_is_gone() {
+        let dir = tmp("missing");
+        let tool = dir.join("ls.exe");
+        fs::write(&tool, "x").unwrap();
+        let searches = std::cell::Cell::new(0);
+        let known: Places = Mutex::new(Vec::new());
+        let ask = || {
+            missing(&known, "ls", |_| {
+                searches.set(searches.get() + 1);
+                tool.is_file().then(|| tool.clone())
+            })
+        };
+        assert_eq!((ask(), ask(), searches.get()), (false, false, 1));
+        fs::remove_file(&tool).unwrap();
+        assert_eq!((ask(), ask(), searches.get()), (true, true, 2));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
