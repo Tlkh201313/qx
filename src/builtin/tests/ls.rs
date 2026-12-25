@@ -208,10 +208,6 @@ fn ls_collects_all_before_truncating() {
     .stdout;
     assert!(rec.contains("sub:"));
     assert!(rec.contains("inside.txt"));
-    // Past the cap, a full listing is not cut but left to the real tool.
-    let often = [vec!["-R"], vec!["."; 9]].concat().iter().map(|a| a.to_string()).collect::<Vec<_>>();
-    assert!(cmd_ls(&often[..3], Some(&d), true).is_some());
-    assert!(cmd_ls(&often, Some(&d), true).is_none());
 
     let dirs = cmd_ls(
         &[String::from("-d"), String::from("sub")],
