@@ -63,7 +63,9 @@ class Api(http.server.BaseHTTPRequestHandler):
             if k < len(A.plan):
                 tool = A.tool if A.tool in names else "Bash"
                 block, stop = {"type": "tool_use", "id": f"toolu_{k:04d}", "name": tool, "input": {"command": A.plan[k]}}, "tool_use"
-                if tool == "Bash": block["input"]["description"] = "one step"
+                if A.plan[k].startswith("EDIT "):  # `EDIT file|old|new`, in the copy: may Claude edit a file it has only seen through Bash?
+                    f, old, new = A.plan[k][5:].split("|"); block["name"] = "Edit"; block["input"] = {"file_path": str(WORK / f), "old_string": old, "new_string": new}
+                elif tool == "Bash": block["input"]["description"] = "one step"
             else:
                 block, stop = {"type": "text", "text": "done"}, "end_turn"
             A.names = names
