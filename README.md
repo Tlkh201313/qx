@@ -893,12 +893,12 @@ would change, and `qx doctor` says whether cargo reads the block.
   nothing; the raw form also keeps quoted executable paths working.
 - npm/npx acceleration is deliberately fail-closed: if the package shape or
   arguments are not fully understood, qx runs real npm/npx instead of guessing.
-- Stats are on by default and stay on this PC, in `%LOCALAPPDATA%\qx\stats.jsonl`: the first word of each
-  command, its time, exit code, output sizes and the client's name, never its arguments. `QX_STATS=off` turns
-  them off.
+- Stats are on by default and stay on this PC, in `%LOCALAPPDATA%\qx\stats.jsonl`: the program each command
+  runs (a leading `cd <dir> &&` is stepped over), its time, exit code, output sizes and the client's name, never
+  its arguments. `QX_STATS=off` turns them off.
 - `qx history` keeps each command with its exit code, time and the first 4 KB of its reply, secrets masked, in
   `%LOCALAPPDATA%\qx\history` (one file per repo, 64 MB in all). `QX_HISTORY=off` turns it off, and with it the
-  replay of an unchanged test run.
+  replay of a passing test run, which needs the same tree and the same environment variables.
 - No reply waits for the logs: the server has a thread for each, and a `qx <cmd>` writes them after its output, before
   it ends. Only a listing and a test or lint run that may be replayed wait for the history.
 
