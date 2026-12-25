@@ -332,6 +332,18 @@ fn fs_stats_key(args: &Value) -> String {
     if op.is_empty() { "?".to_string() } else { op }
 }
 
+/// What the ledger files a `run` call under. A null or blank field is an absent one, as `run_call` reads it.
+fn run_stats_key(args: &Value) -> String {
+    let text = |k: &str| args.get(k).and_then(Value::as_str).filter(|t| !t.trim().is_empty());
+    if text("job").is_some() {
+        "job".to_string()
+    } else if args.get("cmds").is_some_and(|v| !v.is_null()) {
+        "batch".to_string()
+    } else {
+        stats::first_word(text("program").or_else(|| text("command")).unwrap_or("?"))
+    }
+}
+
 /// `call_tool` as a message, plus one ledger line (see `stats`): tool, op or command's first word, time and sizes.
 fn call_logged(req: &Value, id: Option<Value>) -> Value {
     let started = std::time::Instant::now();
@@ -346,18 +358,7 @@ fn log_call(req: &Value, reply: &Reply, took: Duration) {
     let args = req.pointer("/params/arguments").unwrap_or(&Value::Null);
     let (tool, key) = match req.pointer("/params/name").and_then(Value::as_str) {
         Some("fs") => ("fs", fs_stats_key(args)),
-        Some("run") => (
-            "run",
-            if args.get("job").is_some() {
-                "job".to_string()
-            } else if args.get("cmds").is_some_and(|v| !v.is_null()) {
-                "batch".to_string()
-            } else {
-                stats::first_word(
-                    args.get("program").or_else(|| args.get("command")).and_then(Value::as_str).unwrap_or("?"),
-                )
-            },
-        ),
+        Some("run") => ("run", run_stats_key(args)),
         _ => return,
     };
     let sent = if reply.billed > 0 { reply.billed } else { reply.text.len() };
