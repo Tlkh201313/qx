@@ -1,5 +1,5 @@
 //! What `tools/list` tells the model about `run` and `fs`. Every request pays for this text, so what agents do not use
-//! (`@verify` and the other built-in shortcuts, `op=history`) works but is not listed.
+//! (`op=history`, and `@verify` and the others that `@list` names) works but is not listed.
 
 use super::jobs::human;
 use crate::client::{Client, Native, Structured};
