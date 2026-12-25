@@ -19,8 +19,6 @@ const KEYS: &[&str] = &[
     "api-key",
     "access_key",
     "access-key",
-    "client_secret",
-    "client-secret",
     "private_key",
     "connectionstring",
     // Joined and hyphenated spellings (`SecretAccessKey`, `privateKey`, `--secret-key`).
@@ -259,15 +257,9 @@ pub fn redact(input: &str) -> (String, usize) {
             continue;
         }
 
-        // Bearer first: masking the word "Bearer" as a key value would hide the
-        // anchor and leave the actual token exposed. (Inline: a clean line allocates nothing.)
         let (masked, n0) = mask_netrc(line, &mut netrc);
-        let (masked, n1) = mask_auth(&masked);
-        let (masked, n5) = mask_cookies(&masked);
-        let (masked, n2) = mask_conn_strings(&masked);
-        let (masked, n3) = mask_key_values(&masked);
-        let (masked, n4) = mask_tokens(&masked);
-        count += n0 + n1 + n2 + n3 + n4 + n5;
+        let (masked, n) = mask_line(&masked);
+        count += n0 + n;
         out.push_str(&masked);
         out.push_str(nl);
         b64_key = opens_base64_key(line);
@@ -289,14 +281,19 @@ fn opens_base64_key(line: &str) -> bool {
     t.rfind("LS0tLS1CRUdJTi").is_some_and(|i| t.len() - i >= B64_WRAP && is_base64(&t[i..]))
 }
 
-/// The same rules as the main loop, for the text before a private-key header.
-fn mask_line(line: &str) -> (String, usize) {
-    let (masked, n1) = mask_auth(line);
-    let (masked, n5) = mask_cookies(&masked);
-    let (masked, n2) = mask_conn_strings(&masked);
-    let (masked, n3) = mask_key_values(&masked);
-    let (masked, n4) = mask_tokens(&masked);
-    (masked.into_owned(), n1 + n2 + n3 + n4 + n5)
+/// The rules that need one line only. Bearer first: masking the word "Bearer" as a key value would hide
+/// the anchor and leave the actual token exposed.
+fn mask_line(line: &str) -> (Cow<'_, str>, usize) {
+    let mut out = Cow::Borrowed(line);
+    let mut count = 0usize;
+    for rule in [mask_auth, mask_cookies, mask_conn_strings, mask_key_values, mask_tokens] {
+        let (masked, n) = rule(&out);
+        if n > 0 {
+            out = Cow::Owned(masked.into_owned());
+            count += n;
+        }
+    }
+    (out, count)
 }
 
 /// `.netrc`: `machine host login u password p` on one line, or one keyword per line after `machine host`.
