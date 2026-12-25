@@ -129,6 +129,11 @@ pub fn record_search(cwd: &Path, cmd: String, ms: u64, paths: String, hits: u64)
     }
 }
 
+/// The server lives on: a thread writes its commands.
+pub fn use_thread() {
+    LOG.use_thread();
+}
+
 /// Write what is queued. Call once when the process ends; a later command is not kept.
 pub fn flush() {
     LOG.close();
@@ -423,26 +428,30 @@ fn encode(rel: &str, rec: &Rec) -> String {
 }
 
 fn append_lines(dir: &Path, root: &Path, lines: &str, caps: &Caps) {
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
     let file = log_file(dir, root);
-    // A new repo file adds to the total just as a compaction does: check the cap for both.
-    let created = !file.exists();
-    if append_locked(&file, lines.as_bytes(), caps) || created {
+    if append_locked(&file, lines.as_bytes(), caps) {
         enforce_total(dir, &file, caps.total);
     }
 }
 
-/// Append `bytes`, compacting first when that would pass the per-repo cap. True when it compacted.
+/// Append `bytes`, compacting first when that would pass the per-repo cap. True when it compacted or began
+/// the file: both change what the whole folder holds, so its cap is due for a check.
 fn append_locked(path: &Path, bytes: &[u8], caps: &Caps) -> bool {
+    let Some(mut f) = crate::stats::open_to_append(path) else { return false };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    if len + bytes.len() as u64 <= caps.repo {
+        let _ = f.write_all(bytes);
+        return len == 0;
+    }
+    drop(f);
     let Some(mut f) = crate::stats::open_locked(path) else { return false };
-    let mut compacted = false;
-    if f.metadata().is_ok_and(|m| m.len() + bytes.len() as u64 > caps.repo) {
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    let mut check = len == 0;
+    if len + bytes.len() as u64 > caps.repo {
         let mut data = Vec::new();
         if f.read_to_end(&mut data).is_ok() {
             let kept = compact(&data, caps.kept);
-            compacted = f
+            check |= f
                 .seek(SeekFrom::Start(0))
                 .and_then(|_| f.write_all(&kept))
                 .and_then(|_| f.set_len(kept.len() as u64))
@@ -450,7 +459,7 @@ fn append_locked(path: &Path, bytes: &[u8], caps: &Caps) -> bool {
         }
     }
     let _ = f.seek(SeekFrom::End(0)).and_then(|_| f.write_all(bytes));
-    compacted
+    check
 }
 
 fn run_count(v: &Value) -> u64 {
