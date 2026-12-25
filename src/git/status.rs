@@ -35,7 +35,7 @@ fn look(repo: &Repo, want_untracked: bool) -> Option<Found> {
         return None;
     }
     let mut read = Reads::default();
-    let facts = facts(repo, &index, &walk.seen);
+    let facts = facts(&repo.top, &index, &walk.seen);
     for ((entry, seen), fact) in index.entries.iter().zip(&walk.seen).zip(facts) {
         let how = match fact {
             Some(fact) if changed(repo, &index, entry, fact, &mut read)? => 'M',
@@ -70,13 +70,13 @@ struct Fact {
 
 /// Size and times of the files that were seen, asked of each file. The folder's listing has them too, but
 /// from when the file was last closed: a program that writes and keeps it open would go unseen.
-fn facts(repo: &Repo, index: &Index, seen: &[bool]) -> Vec<Option<Fact>> {
+fn facts(top: &Path, index: &Index, seen: &[bool]) -> Vec<Option<Fact>> {
     let mut out = vec![None; seen.len()];
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let part = seen.len().div_ceil(threads).max(150);
     let ask = |out: &mut [Option<Fact>], from: usize| {
         for (at, fact) in out.iter_mut().enumerate().filter(|(at, _)| seen[from + at]) {
-            *fact = fact_of(&repo.top.join(&index.entries[from + at].path));
+            *fact = fact_of(&top.join(&index.entries[from + at].path));
         }
     };
     std::thread::scope(|s| {
