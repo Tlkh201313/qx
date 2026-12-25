@@ -626,11 +626,6 @@ fn plain_text(b: &[u8]) -> Option<&str> {
     std::str::from_utf8(b).ok().filter(|t| !t.contains('\0'))
 }
 
-fn is_grep_pattern_flag(program: &str, word: &str) -> bool {
-    program.eq_ignore_ascii_case("grep")
-        && (word.starts_with("--include=") || word.starts_with("--exclude="))
-}
-
 fn glob_syntax_safe(pat: &str) -> bool {
     if pat.contains("**") || pat.starts_with(['/', '\\']) {
         return false;
@@ -670,8 +665,7 @@ fn simple_glob_match(pat: &str, name: &str) -> bool {
 }
 
 /// Expand a `*`/`?` glob against `cwd`, one path part at a time, sorted in POSIX lexicographical order.
-/// Returns `None` when 0 entries match (caller falls back to real shell before side effects, or
-/// preserves the literal word per POSIX default after earlier steps have run).
+/// Returns `None` when nothing matches.
 fn expand_glob(cwd: Option<&Path>, pat: &str) -> Option<Vec<String>> {
     let at = |p: &str| match cwd {
         Some(c) => c.join(p),
@@ -896,7 +890,9 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
             }
             if stage_idx == 0 {
                 for a in &args {
-                    if a.has_unquoted_glob && !glob_syntax_safe(&a.text) {
+                    // An MSYS program expands a drive path once more, and there `\[a\]` and `{a}` are patterns.
+                    let twice = dialect == Dialect::Bash && a.text.get(1..2) == Some(":") && a.text.contains(['[', '{']);
+                    if a.has_unquoted_glob && (twice || !glob_syntax_safe(&a.text)) {
                         return None;
                     }
                 }
@@ -1196,12 +1192,15 @@ pub fn try_run(command: &str, ctx: &RunContext<'_>) -> Option<Result<(exec::Outc
             if w.has_unquoted_glob {
                 match expand_glob(cur_cwd.as_deref(), &w.text) {
                     Some(hits) => s0_args.extend(hits),
-                    // Unmatched `--include=*.ext` / `--exclude=*.ext` stays literal in POSIX (no
-                    // file named `--include=...` exists in practice).
-                    None if is_grep_pattern_flag(&stage0.program, &w.text) => s0_args.push(w.text.clone()),
-                    // Before any side effect, let real bash apply its unmatched-glob rules; after
-                    // an earlier step ran, keep literal per POSIX default.
-                    None if !any_ran => return None,
+                    // cmd and PowerShell match the names for `dir` and `del` themselves, in any case.
+                    None if !any_ran
+                        && plan.dialect != Dialect::Bash
+                        && builtin::is_builtin(&stage0.program)
+                        && !w.text.starts_with('-') =>
+                    {
+                        return None;
+                    }
+                    // Unmatched, a shell passes the word on as it is.
                     None => s0_args.push(w.text.clone()),
                 }
             } else {
@@ -1593,6 +1592,10 @@ mod tests {
             assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
         }
         assert!(parse_plan(r"echo a\.b", "bash").is_none());
+        // Unmatched, `C:/x/[a]*.txt` is a pattern to Git's `rm`, which Bash never meant.
+        assert!(parse_plan(r"rm C:/x/\[a\]*.txt", "bash").is_none());
+        assert!(parse_plan("rm C:/x/{a}*.txt", "bash").is_none());
+        assert!(parse_plan(r"rm x/\[a\]*.txt", "bash").is_some());
         assert!(parse_plan("echo hi", "cmd").is_none());
         assert!(parse_plan("echo hi", "powershell").is_none());
         // A comment ends the line, whatever it says.
@@ -1878,6 +1881,10 @@ mod tests {
         fs::create_dir(d.join("g/c")).unwrap();
         let (out, src) = run_in("ls g/*/x.txt; cat g/*/*.txt | wc -l", &d).unwrap();
         assert_eq!((src, out.stdout.as_str()), ("builtin", "g/a/x.txt\ng/b/x.txt\n3\n"));
+        // One that matches nothing stays as typed. cmd's own `dir` has yet to match it, in any case.
+        let (out, src) = run_in("echo *.nosuch g/*/*.TXT | cat", &d).unwrap();
+        assert_eq!((src, out.stdout.as_str()), ("builtin", "*.nosuch g/*/*.TXT\n"));
+        assert!(run_in("dir *.PY", &d).is_none());
 
         let _ = fs::remove_dir_all(&d);
     }
