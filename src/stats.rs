@@ -1,7 +1,7 @@
 //! The call ledger: one JSON line per `run`/`fs` call in `%LOCALAPPDATA%\qx\stats.jsonl`, read back by
 //! `qx gain`. It exists so decisions about speed and tokens come from real calls, not guesses.
 //!
-//! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes,
+//! Private by construction: a line holds the tool, the op or the name of the program, timings and sizes,
 //! and the name of the client that called (`c`, absent when unknown). Never arguments, paths or output.
 //! In the server a thread of its own writes the lines (see `writer`), so a call never waits for the disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
@@ -23,7 +23,7 @@ static LEDGER: Writer<String> = Writer::new("qx-stats", |lines| {
 pub struct Entry {
     /// `run` or `fs` for the server, `cli` for `qx <cmd>`.
     pub tool: &'static str,
-    /// The `fs` op, or the first word of the command. Nothing after it.
+    /// The `fs` op, or the program the command ran (`first_word`). Nothing after it.
     pub key: String,
     pub ms: u64,
     pub code: i32,
@@ -72,6 +72,9 @@ pub fn first_word(line: &str) -> String {
         Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
         _ => rest.split_whitespace().next().unwrap_or("?"),
     };
+    // `$env:NAME=value` is one word and no shell assignment: the value is not part of the name. After a path
+    // separator the `=` is the program's own.
+    let word = word.split_once('=').map(|(name, _)| name).filter(|name| !name.contains(['\\', '/'])).unwrap_or(word);
     let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
     let name = name.strip_suffix(".exe").unwrap_or(name);
     let key: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(32).collect();
@@ -741,6 +744,9 @@ mod tests {
         assert_eq!(first_word(r#"cd /d "C:\R&D\x" && cargo test"#), "cargo");
         assert_eq!(first_word("cd a;cd b\ngit status"), "git");
         assert_eq!(first_word(r#"cd ~/"R&D"; make"#), "make");
+        // PowerShell writes a value into the word itself, and behind a `cd` that word is now read.
+        assert_eq!(first_word(r#"cd x; $env:TOKEN="abc123"; gh pr list"#), "envTOKEN");
+        assert_eq!(first_word("(TOKEN=abc123 make)"), "TOKEN");
         for alone in ["cd x", "cd \"C:\\a b\"\n", "cd x;", "cd x || echo no", "cd \"R&D && x"] {
             assert_eq!(first_word(alone), "cd", "{alone:?}");
         }
