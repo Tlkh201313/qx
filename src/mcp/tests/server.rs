@@ -229,6 +229,9 @@ fn tools_list_carries_run_and_fs() {
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
     assert_eq!(names, vec!["run", "fs"]);
+    // They work, and the list does not spend tokens on them.
+    let list = res["result"]["tools"].to_string();
+    assert!(!list.contains("history") && !list.contains("@verify"), "{list}");
 }
 
 #[test]

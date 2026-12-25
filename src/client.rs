@@ -74,7 +74,8 @@ pub struct Spec {
     natives: [&'static str; 6],
     pub structured: Structured,
     pub shared: Shared,
-    /// A read without the tag frame: the call already names the path, and a batch header repeats it.
+    /// A read without the tag frame, a tab after each line number: the call already names the path, and a batch header
+    /// repeats it.
     pub lean_reads: bool,
     /// A foreground call is answered within this time; a command still running then becomes a background job.
     pub wait_ms: u64,
