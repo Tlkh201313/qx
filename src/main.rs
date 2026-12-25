@@ -21,6 +21,7 @@ mod mcp;
 mod near;
 mod npm;
 mod npx_cache;
+mod park;
 mod python;
 mod redact;
 mod reply;
@@ -134,6 +135,7 @@ fn dispatch(args: &[String]) -> i32 {
         "gain" => gain(&args[1..]),
         "history" => history_cmd(&args[1..]),
         "mcp" | "serve" => mcp::serve(),
+        "_park" => park::serve(&args[1..]),
         "which" => which(&args[1..]),
         "check" | "policy" => check_cmd(&args[1..]),
         "audit" => audit_cmd(&args[1..]),

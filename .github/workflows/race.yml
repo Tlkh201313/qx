@@ -12,9 +12,6 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release --locked
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
       - name: The published v1.0.0
         shell: pwsh
         env:
@@ -22,19 +19,38 @@ jobs:
         run: |
           gh release download v1.0.0 -p 'qx-x86_64*' -D v1
           Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x
+      - name: The thin client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          mkdir x | Out-Null
+          foreach ($tag in 'park', 'loop', 'cold') {
+            $env:QX_TAG = $tag
+            rustc --edition 2021 -O -C panic=abort -C strip=symbols client/thin.rs -o x/$tag.exe -C link-args="/ENTRY:start /SUBSYSTEM:CONSOLE /NODEFAULTLIB kernel32.lib ntdll.lib"
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          'fn main() { println!("x"); }' | Set-Content x/tiny.rs
+          rustc -O -C strip=symbols -C target-feature=+crt-static x/tiny.rs -o x/tiny.exe
+      - run: cargo build --release --locked
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Same answers
+        shell: pwsh
+        run: |
+          Copy-Item target/release/qx.exe x/qx.exe; Copy-Item target/release/qx.exe x/qx-full.exe; Copy-Item v1/x/qx.exe x/v1.exe
+          Get-ChildItem x/*.exe | Format-Table Name, Length
+          python -u scripts/client_race.py 0 x --answers
       - name: Race
         shell: pwsh
         run: |
-          $qx = "v1=$PWD/v1/x/qx.exe", "new=$PWD/target/release/qx.exe"
           foreach ($scan in 'as the runner comes', 'Defender on') {
             if ($scan -eq 'Defender on') {
               $p = Get-MpPreference
               if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
-              Set-MpPreference -DisableRealtimeMonitoring $false
+              Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false
               Start-Sleep 20
             }
             "## $scan"
             Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMServiceEnabled
-            python -u scripts/starts.py 30 @qx
-            python -u scripts/race.py 60 @qx
+            python -u scripts/client_race.py 150 x
           }

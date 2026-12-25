@@ -152,6 +152,11 @@ fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
     use std::io::{Read, Seek, SeekFrom};
     // `qx gain` can still read while this holds the file.
     let Some(mut f) = open_locked(path) else { return };
+    // Prototype for the race: only the row, no totals file (its rewrite waits for the disk).
+    if std::env::var_os("QX_PROTO_LEAN").is_some() {
+        let _ = f.seek(SeekFrom::End(0)).and_then(|_| f.write_all(text));
+        return;
+    }
     let mut totals = read_totals(path);
     let rotate = f.metadata().is_ok_and(|m| m.len() >= rotate_at);
     // The ledger is read whole only when it must be: to cut it, or to seed missing totals from it.
