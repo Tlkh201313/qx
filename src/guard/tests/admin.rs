@@ -75,6 +75,7 @@ fn colon_switch_still_names_the_process() {
         "Stop-Process -Name notepad",
         "Stop-Process -Name:notepad",
         "Stop-Process -Id 1000",
+        "Stop-Process -Id 1000 -Force -ea 0",
         "Stop-Process -Id:1000",
     ]);
 }

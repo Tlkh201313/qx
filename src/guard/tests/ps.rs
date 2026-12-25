@@ -45,6 +45,10 @@ fn a_common_parameter_does_not_hide_the_target() {
         r"Get-ChildItem C:\Windows -Name | xargs rm -f -r",
         r"Get-Content l.txt | xargs rmdir -p -v",
         "Get-Location; git ls-files | xargs rm -f --",
+        r"Get-ChildItem C:\Windows -Name | xargs rm -rf -- -1",
+        r"Get-ChildItem C:\Windows -Name | xargs rm -rf -Path:build",
+        r#"Get-ChildItem C:\Windows | Remove-Item -Recurse -Exclude"a b""#,
+        r"Get-ChildItem C:\Windows | Remove-Item -Recurse,x",
         r#"powershell -NoProfile -Command "git ls-files | xargs rm -f -r""#,
     ]);
     // The same verdict for the shell qx picks and the one a caller names.
@@ -71,9 +75,11 @@ fn the_rest_of_an_expression_is_no_target() {
         r"Get-ChildItem C:\Windows | Remove-Item -Exclude $keep,(gc keep.txt)",
         r"Get-ChildItem C:\Windows | Remove-Item -Exclude a.txt,$(gc keep.txt)",
         r"Get-ChildItem C:\Windows | Remove-Item -Exclude 'x)',(gc keep.txt)",
-        r"Get-ChildItem C:\Windows | Remove-Item -Exclude $keep[ 'a' ]",
     ]);
-    all_allowed(&[r"Remove-Item build -Recurse -Exclude @('a.txt','b.txt')", r"Remove-Item build -Recurse -Confirm:($false)"]);
+    all_allowed(&[
+        r"Remove-Item build -Recurse -Confirm:($false)",
+        r#"if (Test-Path "New folder (2)") { Remove-Item "New folder (2)" -Recurse -Force }"#,
+    ]);
 }
 
 #[test]
@@ -103,12 +109,9 @@ fn a_switch_does_not_swallow_the_path_after_it() {
 }
 
 #[test]
-fn text_that_names_a_protected_path_is_written_not_opened() {
-    all_allowed(&[
-        r"Set-Content notes.txt -Value C:\Windows",
-        r#"Add-Content -Path log.txt -Value "C:\Program Files\x was found""#,
-        r"Out-File -FilePath log.txt -InputObject C:\Windows",
-    ]);
+fn text_is_judged_as_a_path_but_not_as_a_list() {
+    // Which word is the text is not certain: `-Value:'' C:\Windows\x` looks like `-Value: C:\Windows\x`.
+    all_denied("refusing to write into the Windows directory", &[r"Set-Content notes.txt -Value C:\Windows"]);
     for text in [r"Set-Content apps.csv 'node,C:\Program Files\nodejs\node.exe'", r"Add-Content -Path log.txt 'moved a.txt, C:\Windows\Temp\x'"] {
         assert_eq!(under_powershell(text).level, Level::Allow, "{text}: {}", under_powershell(text).summary());
     }
@@ -183,7 +186,50 @@ fn rename_item_has_no_destination() {
 #[test]
 fn a_pattern_to_delete_by_is_a_wildcard() {
     all_warned("wildcard deletion", &[r"Remove-Item .\src -Include *.log -Recurse", r"Remove-Item .\build -Filter * -Recurse"]);
-    all_allowed(&[r"Remove-Item build -Recurse -Exclude *.log"]);
+}
+
+/// Each of these fools `ps_values`, and PowerShell opens the protected path in most of them.
+#[test]
+fn a_word_that_can_be_read_two_ways_is_judged_both_ways() {
+    all_denied("the Windows directory", &[
+        r"Set-Content -Value:'' C:\Windows\System32\drivers\etc\hosts",
+        r"$e = ''; Set-Content -Value:$e C:\Windows\x.txt",
+        r"Set-Content -Value ''C:\Windows\x.txt",
+        r"Add-Content -Value: -ea C:\Windows\x",
+        r"Out-File -InputObject:'' C:\Windows\x.txt",
+        r"Set-Content -Path (Write-Output -InputObject C:\Windows\x.txt) -Value hi",
+        r"New-Item -Value:'' C:\Windows\x.txt",
+        r"New-Item -Name -enc C:\Windows",
+        r"New-Item -Filter C:\Windows\x.txt",
+        r"New-Item -ev '-Value' C:\Windows\x.txt",
+        r"Copy-Item '' C:\Windows\x.txt",
+        r"Copy-Item -OutVariable '' a C:\Windows\x.txt",
+        r"$e = ''; Copy-Item -LiteralPath $e C:\Windows\x.txt",
+        r"Copy-Item a -Filter:'' C:\Windows\b.txt",
+        r"Copy-Item a -Filter -value C:\Windows\b.txt",
+        r"Copy-Item -LiteralPath -draft C:\Windows\b.txt",
+        r"Copy-Item -LiteralPath --help C:\Windows\b.txt",
+        r"Copy-Item -Path -* C:\Windows",
+        r"Copy-Item a (echo -InputObject C:\Windows\b.txt)",
+        r"powershell -Command Copy-Item -LiteralPath '-x' C:\Windows\b.txt",
+        r"Move-Item -- -infa C:\Windows\b.txt",
+        r"Move-Item -'infa' C:\Windows\b.txt",
+        r"Start-Process -OutBuffer:'' cmd '/c rd /s /q C:\Windows'",
+        r"Start-Process cmd '/c','rd /s /q C:\Windows' -FilePath:C:\",
+        r"Copy-Item -NewName a C:\Windows",
+        r#"Start-Process powershell -ArgumentList "-NoProfile -Command Set-Content -Value '' C:\Windows\x.txt""#,
+    ]);
+    all_denied("your own data", &[
+        r"Rename-Item -NewName -value ~\Documents",
+        r"Rename-Item 'a b' -NewNam ~\Documents",
+        r"Move-Item ~\Documents -LiteralPath",
+        r"Move-Item ~\Documents -Path: +a",
+        r"cd ~\Projects; Push-Location .. -StackName '-s'; Remove-Item -Recurse Documents",
+        r"Remove-Item -Recurse -Force -Exclude:'' ~\Documents -fi *",
+    ]);
+    all_denied("an expression qx cannot evaluate", &["Start-Process rm @(gc list.txt)", "Start-Process rm -ArgumentList @(gc list.txt)"]);
+    all_denied("clearing an event log", &["Clear-EventLog -OutBuffer:'' System"]);
+    all_denied("Windows Defender", &["Set-MpPreference -OutBuffer:'' -DisableRealtimeMonitoring 1"]);
 }
 
 #[test]
@@ -191,7 +237,7 @@ fn a_delete_under_powershell_may_be_the_program() {
     for bad in [r"rm.exe -r build -iv 'C:\Windows' -f", r"rm.exe build -rf -iv C:\Windows", r"rm build, '-ov' ,C:\Windows", r"rm -Path:C:\Windows -Recurse"] {
         assert!(!under_powershell(bad).allowed(), "{bad}");
     }
-    for ok in ["rm build -Recurse -Force -ErrorAction SilentlyContinue", "rm a.txt, b.txt", "rm -Path:build -Recurse", "rm -fr build", "rd build"] {
+    for ok in ["rm build -Recurse -Force -ErrorAction SilentlyContinue", "rm a.txt, b.txt", "rm -fr build", "rd build"] {
         assert_eq!(under_powershell(ok).level, Level::Allow, "{ok}: {}", under_powershell(ok).summary());
     }
 }

@@ -13,7 +13,7 @@ pub(super) fn log_rules(call: &Call, d: &mut Decision) {
     match name {
         "wevtutil" => check_wevtutil(args, cwd, d),
         "clear-eventlog" | "limit-eventlog" if only_reports(args) => {}
-        "clear-eventlog" if ps_values(args, &["logname", "computername"]).any(|(name, _)| name != "computername") => {
+        "clear-eventlog" if args.iter().any(|a| !a.starts_with('-')) || ps_values(args, &["logname"]).next().is_some() => {
             d.deny("clearing an event log");
         }
         "limit-eventlog" if ps_values(args, LIMITS).any(|(name, _)| !name.is_empty()) => d.warn("changing an event log"),

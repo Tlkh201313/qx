@@ -30,7 +30,7 @@ use dev::dev_rules;
 use env::check_env_command;
 use file::file_rules;
 use fsutil::fsutil_rules;
-use launch::{after_start_switches, elevates, launch_rules, unwrap_wrapper};
+use launch::{after_start_switches, elevates, launch_rules, payloads};
 use lex::QUOTED_DASH;
 use line::judge_text;
 use log::log_rules;
@@ -376,8 +376,11 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
 
     // `env`, `xargs`, `timeout`, `nohup`, `sudo`, `wsl`, `command` are transparent wrappers: judge the
     // payload, not the wrapper.
-    if let Some((prog, rest)) = unwrap_wrapper(&name, args) {
-        merge(&mut d, check_mode(m, &prog, &rest, cwd));
+    let payloads = payloads(&name, args);
+    if !payloads.is_empty() {
+        for (prog, rest) in payloads {
+            merge(&mut d, check_mode(m, &prog, &rest, cwd));
+        }
         return finalize(m, d);
     }
 

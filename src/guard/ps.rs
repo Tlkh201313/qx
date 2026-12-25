@@ -54,6 +54,44 @@ pub(super) fn ps_values<'a>(args: &'a [String], names: &'static [&'static str]) 
     })
 }
 
+/// Parameters of every cmdlet that take a value, for `ps_loose`.
+pub(super) const COMMON: &[&str] = &[
+    "credential", "ea", "erroraction", "errorvariable", "ev", "informationaction", "outvariable", "ov", "pipelinevariable", "pv", "wa",
+    "warningaction",
+];
+
+/// The values in `args` read a second way. Without its quotes `-Filter:'' x` looks like `-Filter: x`, and the value `'-x'`
+/// like a switch, so `ps_values` can be wrong about a word. Here `-Name:` never takes the next word, and `-Name` always
+/// does. `names` has the fewest letters that stand for each parameter. Only those in `skipped`, by their whole name, hide
+/// a value, and `-Name:value` counts only if `joined`. A rule that lets some of the words pass judges both readings.
+pub(super) fn ps_loose<'a>(
+    args: &'a [String],
+    names: &'static [(&'static str, usize)],
+    skipped: &'static [&'static [&'static str]],
+    joined: bool,
+) -> impl Iterator<Item = (&'static str, &'a str)> {
+    let mut words = args.iter().map(String::as_str);
+    std::iter::from_fn(move || {
+        loop {
+            let word = words.next()?;
+            let Some(flag) = word.strip_prefix('-') else {
+                return Some(("", word));
+            };
+            let (flag, glued) = flag.split_once(':').map_or((flag, None), |(flag, value)| (flag, Some(value)));
+            let flag = flag.to_ascii_lowercase();
+            let name = names.iter().find(|(name, fewest)| flag.len() >= *fewest && name.starts_with(&flag)).map(|(name, _)| *name);
+            let value = match glued {
+                Some(value) => Some(value).filter(|value| joined && !value.is_empty()),
+                None if name.is_some() || skipped.iter().any(|names| names.contains(&flag.as_str())) => words.next(),
+                None => None,
+            };
+            if let (Some(name), Some(value)) = (name, value) {
+                return Some((name, value));
+            }
+        }
+    })
+}
+
 /// `args` with each list in one word, as PowerShell reads `a, b` and `a ,b`; `None` when that changes nothing. A quoted
 /// `'a,'` looks the same here and is no list, so the words as written are to be judged too.
 pub(super) fn ps_lists(args: &[String]) -> Option<Vec<String>> {
@@ -76,11 +114,6 @@ pub(super) fn ps_items(value: &str) -> impl Iterator<Item = &str> {
 pub(super) fn ps_paths(args: &[String]) -> impl Iterator<Item = (&'static str, &str)> {
     // `Remove-Item -Path (Join-Path ..)` is cut at the parenthesis: a path that is not here is no path.
     ps_values(args, &["path", "literalpath", "lp", "pspath", "filepath"]).filter(|(name, value)| name.is_empty() || !value.is_empty())
-}
-
-/// Whether PowerShell may run a cmdlet by this name: `Verb-Noun`, or a short name the rules know.
-pub(super) fn is_cmdlet(name: &str) -> bool {
-    name.contains('-') || ps_alias(name).is_some() || matches!(name, "ac" | "clc" | "cpi" | "mi" | "ni" | "rni" | "saps" | "spps" | "start" | "tee")
 }
 
 /// The cmdlet behind a short name that is a program of its own outside PowerShell.

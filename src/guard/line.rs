@@ -6,7 +6,6 @@ use super::launch::{TOO_DEEP, cmd_reads_stdin, innermost, is_shell, reads_code, 
 use super::lex::{ESCAPED_QUOTE, LITERAL_DOLLAR, QUOTED_DASH, drop_substitutions, paren_aware, split_blocks, split_parens, split_segments, strip_escapes, substitutions, tokenize, tokenize_with};
 use super::network::{check_ps_exfil, has_secret_ref, is_download, is_network_program, is_url};
 use super::path::{absolutize, deny_if_protected, peel};
-use super::ps::is_cmdlet;
 use super::script::{FOR_VALUE, bash_bodies, bind_loop_var, for_loops, function_calls};
 use super::vars::{record_assignment, substitute_assigned};
 use super::{Added, BUDGET, DEPTH, Decision, LOOP_BYTES, Mode, Shell, abs_cwd, base_name, check_mode, check_nested, check_shell_mode, gave_up, merge, shell, spend, too_deep};
@@ -181,13 +180,9 @@ fn judge_line(m: Mode, command: &str, cwd: Option<&Path>, sq: bool) -> Decision 
                 // its words to a shell that reads them again (`bash -c '..$HOME..'`).
                 let name = base_name(&seg[0]);
                 let keep_dollar = DELETES.contains(&name.as_str());
-                // A quoted dash word is a value only to a cmdlet: bash and cmd strip the quotes, so `rm "-rf"` is a
-                // flag. PowerShell rejects a quoted name (`saps "-FilePath" cmd`), but it says what the line is after,
-                // so a cmdlet that deletes nothing is judged both ways.
+                // Likewise a quoted dash word is a target only to PowerShell's own delete: bash and cmd strip the
+                // quotes, so `rm "-rf"` is a flag.
                 let keep_dash = matches!(name.as_str(), "remove-item" | "ri");
-                if !keep_dash && is_cmdlet(&name) && seg.iter().any(|t| t.contains(QUOTED_DASH)) {
-                    segments.push((seg.iter().map(|t| t.replace(LITERAL_DOLLAR, "$")).collect(), piped));
-                }
                 for t in seg.iter_mut() {
                     if !keep_dollar && t.contains(LITERAL_DOLLAR) {
                         *t = t.replace(LITERAL_DOLLAR, "$");

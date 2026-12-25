@@ -2,10 +2,11 @@
 
 use super::lex::{QUOTED_DASH, braces};
 use super::path::{absolutize, allowed_root, deny_hardlink, deny_if_protected, deny_move, is_drive_root, norm, peel, protected, under};
-use super::ps::{ps_items, ps_paths, ps_values};
+use super::ps::{COMMON, ps_items, ps_loose, ps_paths, ps_values};
 use super::registry::is_reg_hive;
 use super::vars::unresolved_var;
 use super::{Call, Decision, Shell, base_name, only_reports, origin, shell};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// A cmd.exe switch such as `/Y`, `/-Y` or `/Nu`: a slash and one or two letters, optionally after a `-`.
@@ -53,15 +54,9 @@ fn gnu_operands<'a>(name: &str, args: &'a [String]) -> (Vec<&'a str>, Vec<&'a St
 }
 
 /// Sources and destinations of PowerShell `Copy-Item`, `Move-Item` and `Rename-Item` calls.
-fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<&str>, Vec<&str>) {
+fn ps_copy_move_operands<'a>(values: impl Iterator<Item = (&'static str, &'a str)>, rename: bool) -> (Vec<&'a str>, Vec<&'a str>) {
     let (mut srcs, mut dsts, mut pos) = (Vec::new(), Vec::new(), Vec::new());
-    // `-d` is a path only where there is a `-Destination`: to Rename-Item it is `-Debug`.
-    let names: &[&str] = if rename {
-        &["path", "literalpath", "lp", "pspath", "newname"]
-    } else {
-        &["path", "literalpath", "lp", "pspath", "destination"]
-    };
-    for (name, value) in ps_values(args, names).filter(|(_, value)| !value.is_empty()) {
+    for (name, value) in values {
         match name {
             "" => pos.push(value),
             "destination" | "newname" => dsts.push(value),
@@ -78,6 +73,35 @@ fn ps_copy_move_operands(args: &[String], rename: bool) -> (Vec<&str>, Vec<&str>
         dsts.extend(pos);
     }
     (srcs, dsts)
+}
+
+fn check_copy_move_item(name: &str, args: &[String], cwd: Option<&Path>, d: &mut Decision) {
+    let rename = matches!(name, "rename-item" | "rni");
+    // `-d` is a path only where there is a `-Destination`: to Rename-Item it is `-Debug`.
+    let names: &[&str] = if rename {
+        &["path", "literalpath", "lp", "pspath", "newname"]
+    } else {
+        &["path", "literalpath", "lp", "pspath", "destination"]
+    };
+    let bound = ps_values(args, names).filter(|(_, value)| !value.is_empty());
+    let names: &[(&str, usize)] = if rename {
+        &[("path", 3), ("literalpath", 3), ("lp", 2), ("pspath", 6), ("destination", 3), ("newname", 7)]
+    } else {
+        &[("path", 3), ("literalpath", 3), ("lp", 2), ("pspath", 6), ("destination", 3)]
+    };
+    let loose = ps_loose(args, names, &[COMMON, &["exclude", "filter", "fromsession", "include", "tosession"]], true);
+    let mut readings = vec![ps_copy_move_operands(bound, rename), ps_copy_move_operands(loose, rename)];
+    readings.dedup();
+    for (srcs, dsts) in readings {
+        for dst in dsts {
+            deny_if_protected(dst, cwd, d);
+        }
+        if !matches!(name, "copy-item" | "cpi") {
+            for s in srcs.into_iter().flat_map(ps_items) {
+                deny_move(s, cwd, d);
+            }
+        }
+    }
 }
 
 /// `find ... -delete` and `find ... -exec rm` remove every match: warn, and deny from a root or system dir.
@@ -165,10 +189,9 @@ fn check_mklink(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
     }
 }
 
-fn check_new_item(args: &[String], cwd: Option<&Path>, d: &mut Decision) {
+fn check_new_item<'a>(values: impl Iterator<Item = (&'static str, &'a str)>, cwd: Option<&Path>, d: &mut Decision) {
     let (mut paths, mut names, mut targets, mut hardlink) = (Vec::new(), Vec::new(), Vec::new(), false);
-    let known = &["path", "literalpath", "lp", "pspath", "name", "itemtype", "type", "value", "target"];
-    for (name, value) in ps_values(args, known).filter(|(_, value)| !value.is_empty()) {
+    for (name, value) in values.filter(|(_, value)| !value.is_empty()) {
         match name {
             "name" => names.push(value),
             "itemtype" | "type" => hardlink |= value.eq_ignore_ascii_case("hardlink"),
@@ -286,36 +309,25 @@ pub(super) fn destructive(name: &str, args: &[String], cwd: Option<&Path>, d: &m
     let switches = matches!(name, "del" | "erase" | "rd" | "rmdir");
     let is_path = |a: &&str| !(switches && a.starts_with('/'));
     let words = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).filter(is_path);
-    let mut targets: Vec<&str> = if ps { ps_paths(args).map(|(_, path)| path).filter(is_path).collect() } else { words.clone().collect() };
+    let mut targets: Vec<&str> = if ps { ps_paths(args).map(|(_, path)| path).filter(is_path).collect() } else { Vec::new() };
 
-    // `... | xargs rm -rf` or `... | Remove-Item`: the paths come from a pipe, so none can be checked.
-    if targets.is_empty() || targets.contains(&"{}") {
-        d.deny("delete takes its targets from a pipe; qx cannot check them, pass explicit paths");
-        return;
-    }
-    // `-Exclude a,(gc keep.txt)`: the rest of an expression looks like a target, and the real ones may come from a pipe.
-    let cut = |a: &String| {
-        let open = a.chars().fold(0usize, |open, c| match c {
-            '(' | '[' => open + 1,
-            ')' | ']' => open.saturating_sub(1),
-            _ => open,
-        });
-        open > 0
-    };
+    // `... | xargs rm -rf` or `... | Remove-Item -Exclude x`: the paths come from a pipe, so none can be checked.
+    // `-Recurse,x` and `-Exclude"a b"` look like targets and are none, and to `rm.exe` the `-Path:x` of a cmdlet is no path.
+    let from_pipe = ps && targets.iter().all(|t| t.starts_with('-')) || !cmdlet && words.clone().next().is_none();
+    // `-Credential:(New-Object A b)`: the rest of the expression looks like a target.
+    let cut = |a: &String| a.starts_with('-') && a.matches(['(', '[']).count() > a.matches([')', ']']).count();
     if ps && args.iter().any(cut) {
         d.deny(EXPRESSION);
         return;
     }
-    if ps && !cmdlet {
-        // `rm.exe` may be meant, whose flags take no value.
-        targets.extend(words);
+    // The value of another parameter is judged with them: which word is one is not certain.
+    targets.extend(words);
+    if from_pipe || targets.contains(&"{}") {
+        d.deny("delete takes its targets from a pipe; qx cannot check them, pass explicit paths");
+        return;
     }
-    if ps {
-        for (_, pattern) in ps_values(args, &["filter", "include"]).filter(|(name, value)| !name.is_empty() && value.contains(['*', '?'])) {
-            d.warn(format!("wildcard deletion: {pattern}"));
-        }
-    }
-
+    let mut seen = HashSet::new();
+    targets.retain(|t| seen.insert(*t));
     let targets: Vec<String> = targets
         .iter()
         .flat_map(|t| braces(&t.replace(QUOTED_DASH, "-")))
@@ -427,18 +439,7 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
                 }
             }
         }
-        "copy-item" | "cpi" | "move-item" | "mi" | "rename-item" | "rni" => {
-            let rename = matches!(name, "rename-item" | "rni");
-            let (srcs, dsts) = ps_copy_move_operands(args, rename);
-            for dst in dsts {
-                deny_if_protected(dst, cwd, d);
-            }
-            if !matches!(name, "copy-item" | "cpi") {
-                for s in srcs.into_iter().flat_map(ps_items) {
-                    deny_move(s, cwd, d);
-                }
-            }
-        }
+        "copy-item" | "cpi" | "move-item" | "mi" | "rename-item" | "rni" => check_copy_move_item(name, args, cwd, d),
         "ln" => check_ln(args, cwd, d),
         "mklink" if !args.iter().any(|a| a.trim_matches('"') == "/?") => check_mklink(args, cwd, d),
         "set-content" | "add-content" | "ac" | "out-file" | "tee" | "tee-object" | "set-acl" | "clear-content" | "clc" => {
@@ -455,12 +456,19 @@ pub(super) fn file_rules(call: &Call, d: &mut Decision) {
             for path in list.chain(values.iter().map(|(_, value)| *value)) {
                 deny_if_protected(path, cwd, d);
             }
-            // The program of that name has no parameters: `tee -- -infa FILE` writes FILE.
-            for path in args.iter().filter(|a| name == "tee" && !a.starts_with('-')) {
+            // Text may name a protected path too, but which word is the text is not certain.
+            for path in args.iter().filter(|a| !a.starts_with('-')) {
                 deny_if_protected(path, cwd, d);
             }
         }
-        "new-item" | "ni" => check_new_item(args, cwd, d),
+        "new-item" | "ni" => {
+            const NAMES: &[&str] = &["path", "literalpath", "lp", "pspath", "name", "itemtype", "type", "value", "target"];
+            check_new_item(ps_values(args, NAMES), cwd, d);
+            const LOOSE: &[(&str, usize)] = &[
+                ("path", 2), ("literalpath", 3), ("lp", 2), ("pspath", 6), ("name", 1), ("itemtype", 2), ("type", 2), ("value", 3), ("target", 3),
+            ];
+            check_new_item(ps_loose(args, LOOSE, &[COMMON, &["warningvariable", "wv"]], true), cwd, d);
+        }
         "xcopy" | "robocopy" => {
             let paths: Vec<&String> = args
                 .iter()

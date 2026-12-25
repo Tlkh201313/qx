@@ -1,9 +1,9 @@
 //! Programs that run another program or a line of text, and finding what they run.
 
-use super::lex::{QUOTED_DASH, split_segments, tokenize};
+use super::lex::{split_segments, tokenize};
 use super::line::{strip_control, strip_sigils, without_redirects};
 use super::network::check_ps_exfil;
-use super::ps::ps_values;
+use super::ps::{ps_loose, ps_values};
 use super::vars::replace_ci;
 use super::{Call, Decision, Depth, MAX_DEPTH, Shell, base_name, check_nested, merge, op};
 
@@ -25,7 +25,7 @@ pub(super) fn elevates(name: &str, args: &[String]) -> bool {
 pub(super) fn innermost(words: &[String]) -> (String, Vec<String>) {
     let (mut prog, mut args) = (words[0].clone(), words[1..].to_vec());
     for _ in 0..MAX_DEPTH {
-        match unwrap_wrapper(&base_name(&prog), &args) {
+        match payloads(&base_name(&prog), &args).into_iter().next() {
             Some((p, a)) => (prog, args) = (p, a),
             None => return (prog, args),
         }
@@ -203,8 +203,52 @@ pub(super) fn after_start_switches(args: &[String], mut i: usize) -> usize {
     i
 }
 
-/// Peel transparent launchers so `env rm -rf /` is judged as `rm -rf /`.
-pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+/// What a transparent launcher runs, so `env rm -rf /` is judged as `rm -rf /`: a command for each way to read its words.
+pub(super) fn payloads<'a>(name: &str, args: &'a [String]) -> Vec<(String, Vec<String>)> {
+    if !matches!(name, "start-process" | "saps") {
+        return unwrap_wrapper(name, args).into_iter().collect();
+    }
+    const NAMES: &[&str] = &[
+        "filepath", "argumentlist", "args", "workingdirectory", "windowstyle", "verb", "environment",
+        "redirectstandardoutput", "redirectstandarderror", "redirectstandardinput",
+    ];
+    const LOOSE: &[(&str, usize)] = &[("filepath", 8), ("argumentlist", 12), ("args", 4)];
+    const SKIPPED: &[&str] = &[
+        "credential", "redirectstandarderror", "redirectstandardinput", "redirectstandardoutput", "verb", "windowstyle", "workingdirectory",
+    ];
+    // `@('/c','rd ..')` is the list `'/c','rd ..'`, but `@(gc list.txt)` is what a command prints.
+    let bare = |value: &'a str| value.strip_prefix("@(").map_or(value, |list| list.strip_suffix(')').unwrap_or(list));
+    let bound = ps_values(args, NAMES).map(|(name, value)| (name, bare(value)));
+    let mut readings: Vec<_> = [started(ps_loose(args, LOOSE, &[SKIPPED], false)), started(bound)].into_iter().flatten().collect();
+    readings.dedup();
+    readings
+}
+
+/// The program and the arguments of `Start-Process cmd -ArgumentList '/c','..'`, which runs `cmd /c ..`.
+fn started<'a>(values: impl Iterator<Item = (&'static str, &'a str)>) -> Option<(String, Vec<String>)> {
+    // `-ArgumentList '/c','rd ..'` is a comma list; `-ArgumentList "/c rd .."` is one string the program splits
+    // itself.
+    let split = |v: &str| {
+        let parts = v.split(',').map(|s| s.trim().trim_matches(['\'', '"']).to_string()).collect::<Vec<_>>();
+        match parts.as_slice() {
+            [one] if one.contains(char::is_whitespace) => tokenize(one),
+            _ => parts,
+        }
+    };
+    let (mut prog, mut list) = (None, Vec::new());
+    for (name, value) in values.filter(|(_, value)| !value.is_empty()) {
+        match name {
+            "filepath" => prog = Some(value.to_string()),
+            "argumentlist" | "args" => list = split(value),
+            "" if prog.is_none() => prog = Some(value.to_string()),
+            "" if list.is_empty() => list = split(value),
+            _ => {}
+        }
+    }
+    Some((prog?, list))
+}
+
+fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec<String>)> {
     match name {
         "env" => env_parse(args).prog,
         "xargs" => after_flags(
@@ -217,35 +261,6 @@ pub(super) fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec
             let i = after_start_switches(args, 0);
             let prog = args.get(i)?.clone();
             Some((prog, args[i + 1..].to_vec()))
-        }
-        // PowerShell: `Start-Process cmd -ArgumentList '/c','..'` runs `cmd /c ..`.
-        "start-process" | "saps" => {
-            // `-ArgumentList '/c','rd ..'` is a comma list; `-ArgumentList "/c rd .."` is one string
-            // the program splits itself. `@('/c','rd ..')` is the same list.
-            let split = |v: &str| {
-                let v = v.replace(QUOTED_DASH, "-");
-                let v = v.strip_prefix("@(").map_or(v.as_str(), |list| list.strip_suffix(')').unwrap_or(list));
-                let parts = v.split(',').map(|s| s.trim().trim_matches(['\'', '"']).to_string()).collect::<Vec<_>>();
-                match parts.as_slice() {
-                    [one] if one.contains(char::is_whitespace) => tokenize(one),
-                    _ => parts,
-                }
-            };
-            const NAMES: &[&str] = &[
-                "filepath", "argumentlist", "args", "workingdirectory", "windowstyle", "verb", "environment",
-                "redirectstandardoutput", "redirectstandarderror", "redirectstandardinput",
-            ];
-            let (mut prog, mut list) = (None, Vec::new());
-            for (name, value) in ps_values(args, NAMES).filter(|(_, value)| !value.is_empty()) {
-                match name {
-                    "filepath" => prog = Some(value.to_string()),
-                    "argumentlist" | "args" => list = split(value),
-                    "" if prog.is_none() => prog = Some(value.to_string()),
-                    "" if list.is_empty() => list = split(value),
-                    _ => {}
-                }
-            }
-            Some((prog?, list))
         }
         "timeout" => {
             let (_duration, rest) = after_flags(args, &["-s", "--signal", "-k", "--kill-after"], &["--"])?;

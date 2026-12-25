@@ -84,7 +84,14 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             const PROTECTIONS: &[&str] = &["disablerealtimemonitoring", "disableioavprotection", "disablebehaviormonitoring"];
             // `$false` and `0` leave protection on. Any other value, or none, is treated as turning it off.
             let keeps = |v: &str| matches!(v.trim_matches(['"', '\'', '$']).to_ascii_lowercase().as_str(), "false" | "0");
-            if ps_values(args, PROTECTIONS).any(|(name, value)| !name.is_empty() && !keeps(value)) {
+            let turns_off = |(i, word): (usize, &String)| {
+                let Some(flag) = word.trim_matches('"').strip_prefix('-').map(str::to_ascii_lowercase) else {
+                    return false;
+                };
+                let (name, value) = flag.split_once(':').unwrap_or((&flag, args.get(i + 1).map_or("", String::as_str)));
+                !name.is_empty() && PROTECTIONS.iter().any(|p| p.starts_with(name)) && !keeps(value)
+            };
+            if args.iter().enumerate().any(turns_off) {
                 d.deny("disabling Windows Defender protection");
             } else {
                 d.warn("changing Defender preferences");
@@ -174,13 +181,15 @@ pub(super) fn admin_rules(call: &Call, d: &mut Decision) {
             }
         }
         "stop-process" | "spps" => {
-            let mut values = ps_values(args, &["name", "processname", "id", "processid"]).flat_map(|(_, value)| ps_items(value));
-            let critical = |v: &str| {
-                let v = v.trim_matches('"').to_ascii_lowercase();
-                // System, Idle and the kernel's own pids: stopping them takes the machine down.
-                CRITICAL.contains(&v.trim_end_matches(".exe")) || v.parse::<u32>().is_ok_and(|pid| pid <= 4)
-            };
-            if values.any(critical) {
+            // A name counts whatever parameter it belongs to; the 0 of `-ErrorAction 0` is no process.
+            let mut names = args.iter().flat_map(|a| match a.split_once(':') {
+                Some((flag, value)) if flag.trim_matches('"').starts_with('-') => ps_items(value),
+                _ => ps_items(a),
+            });
+            let mut ids = ps_values(args, &["name", "processname", "id", "processid"]).flat_map(|(_, value)| ps_items(value));
+            let critical = |v: &str| CRITICAL.contains(&v.trim_matches('"').to_ascii_lowercase().trim_end_matches(".exe"));
+            // System, Idle and the kernel's own pids: stopping them takes the machine down.
+            if names.any(critical) || ids.any(|v| v.trim_matches('"').parse::<u32>().is_ok_and(|pid| pid <= 4)) {
                 d.deny("stopping a critical Windows process");
             }
         }
