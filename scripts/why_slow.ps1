@@ -43,7 +43,7 @@ try {
     $git = (Get-Command git -CommandType Application)[0].Source
     $gitRoot = Split-Path (Split-Path $git)
     $bash = @("$gitRoot\bin\bash.exe", "$env:ProgramFiles\Git\bin\bash.exe", "$env:LOCALAPPDATA\Programs\Git\bin\bash.exe" | Where-Object { Test-Path $_ })[0]
-    $realGit = @("$gitRoot\mingw64\bin\git.exe", $git | Where-Object { Test-Path $_ })[0]
+    $realGit = @("$gitRoot\ucrt64\bin\git.exe", "$gitRoot\mingw64\bin\git.exe", $git | Where-Object { Test-Path $_ })[0]
 
     '## This PC'
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1

@@ -10,6 +10,7 @@ D = Path(tempfile.mkdtemp(prefix="qxrace_")); (D / "f.txt").write_text("".join(f
 ENV = dict(os.environ, QX_STATS="off", QX_CLIENT="bench", QX_FRESH="1", QX_RUN_MEMORY="off")
 for a in (["init", "-q"], ["add", "."]): subprocess.run(["git", *a], cwd=D, check=True, capture_output=True)
 CMDS = {"echo hi": None, "ls": None, "cat f.txt": None, "grep needle f.txt": None, "cat f.txt | grep needle | wc -l": None,
+        "for i in 1 2 3; do echo $i; done": None,
         "git --version": 1, "git status --short": 1, "python -c pass": 1, "node -e 1": 1}
 def run(argv, **k):
     t = time.perf_counter(); r = subprocess.run(argv, cwd=D, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, **k); ms = (time.perf_counter() - t) * 1e3
@@ -44,7 +45,7 @@ def ways(line, prog):
     if prog: w["direct"] = lambda: run(line.split())
     w["bash -c"] = lambda: run([str(BASH), "-c", line]); w["open bash"] = lambda: sh.call(line)
     for n, e in QX.items():
-        plain = "|" not in line; q = f'-c "{line}"' if not plain else line
+        plain = not set("|;$") & set(line); q = line if plain else f"-c '{line}'"
         w[f"{n} cli"] = (lambda e=e: run([e, *line.split()])) if plain else (lambda e=e: run([e, "-c", line]))
         w[f"{n} open bash"] = lambda n=n, q=q: sh.call(f"{posix[n]} {q}")
         w[f"{n} bash -c"] = lambda n=n, q=q: run([str(BASH), "-c", f"{posix[n]} {q}"])
