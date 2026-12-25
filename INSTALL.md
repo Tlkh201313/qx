@@ -169,6 +169,13 @@ cargo install --git https://github.com/Tlkh201313/qx --tag v1.0.0 --locked
 cargo install --git https://github.com/Tlkh201313/qx --rev <commit> --locked
 ```
 
+`cargo install` does not read the repository's `.cargo/config.toml`, so it links the C runtime as a DLL. The
+release build has it inside `qx.exe`, starts about 0.6 ms faster and needs no VC++ redistributable. To get the same:
+
+```powershell
+cargo --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']" install --git https://github.com/Tlkh201313/qx --locked
+```
+
 cargo puts `qx.exe` straight into `%USERPROFILE%\.cargo\bin`, so there is no `deploy` step. If a
 `qx.exe` from another install method is already there, cargo stops with
 `binary qx.exe already exists in destination`; add `--force` to replace it.

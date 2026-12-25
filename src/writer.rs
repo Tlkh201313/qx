@@ -1,5 +1,7 @@
-//! Logs written by a thread of their own, so that a call never waits for the disk.
+//! Logs written after the reply: by a thread of their own in a server, so that a call never waits for the disk,
+//! and by the process itself, as the last thing it does, in a `qx <cmd>` that ends right after its reply.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -7,16 +9,18 @@ use std::thread::JoinHandle;
 /// Entries waiting for the disk. When it stalls and this many wait, new ones are dropped.
 const QUEUE: usize = 1024;
 
-/// A log and the thread that writes it, which starts with the first entry.
+/// A log and, once `threaded`, the thread that writes it, which starts with the first entry.
 pub(crate) struct Writer<T: 'static> {
     name: &'static str,
     /// Writes a batch, oldest entry first.
     write: fn(Vec<T>),
+    threaded: AtomicBool,
     state: Mutex<State<T>>,
 }
 
 enum State<T> {
-    Unused,
+    /// No thread: what waits for `settle` or `close`.
+    Held(Vec<T>),
     Open(SyncSender<Message<T>>, JoinHandle<()>),
     Closed,
 }
@@ -29,13 +33,24 @@ enum Message<T> {
 
 impl<T: Send> Writer<T> {
     pub(crate) const fn new(name: &'static str, write: fn(Vec<T>)) -> Self {
-        Writer { name, write, state: Mutex::new(State::Unused) }
+        Writer { name, write, threaded: AtomicBool::new(false), state: Mutex::new(State::Held(Vec::new())) }
+    }
+
+    /// This process lives on after a reply: from now on a thread writes the log.
+    pub(crate) fn use_thread(&self) {
+        self.threaded.store(true, Ordering::Relaxed);
     }
 
     /// Queues an entry. Never waits.
     pub(crate) fn send(&self, entry: T) {
         let mut state = self.state();
-        if matches!(*state, State::Unused) {
+        if let State::Held(held) = &mut *state {
+            if !self.threaded.load(Ordering::Relaxed) {
+                if held.len() < QUEUE {
+                    held.push(entry);
+                }
+                return;
+            }
             let ((tx, rx), write) = (sync_channel(QUEUE), self.write);
             let thread = std::thread::Builder::new().name(self.name.into()).spawn(move || write_all(&rx, write));
             // Refused for lack of memory: this entry is lost, and the next one tries again.
@@ -46,15 +61,16 @@ impl<T: Send> Writer<T> {
         if let State::Open(tx, _) = &*state {
             // A panic ended the thread: the next entry starts a new one.
             if let Err(TrySendError::Disconnected(_)) = tx.try_send(Message::Entry(entry)) {
-                *state = State::Unused;
+                *state = State::Held(Vec::new());
             }
         }
     }
 
     /// Waits until every entry sent so far is written. Call it before reading the log.
     pub(crate) fn settle(&self) {
-        let tx = match &*self.state() {
+        let tx = match &mut *self.state() {
             State::Open(tx, _) => tx.clone(),
+            State::Held(held) if !held.is_empty() => return (self.write)(std::mem::take(held)),
             _ => return,
         };
         let (done, wait) = sync_channel(1);
@@ -63,12 +79,16 @@ impl<T: Send> Writer<T> {
         }
     }
 
-    /// Writes what is queued and ends the thread. Call it once, when the process ends: later entries are dropped.
+    /// Writes what is queued and ends the thread, if there is one. Call it once, when the process ends: later entries are dropped.
     pub(crate) fn close(&self) {
         let state = std::mem::replace(&mut *self.state(), State::Closed);
-        if let State::Open(tx, thread) = state {
-            drop(tx);
-            let _ = thread.join();
+        match state {
+            State::Open(tx, thread) => {
+                drop(tx);
+                let _ = thread.join();
+            }
+            State::Held(held) if !held.is_empty() => (self.write)(held),
+            _ => {}
         }
     }
 
@@ -107,6 +127,7 @@ mod tests {
             WRITTEN.lock().unwrap().extend(entries);
         });
         let written = || WRITTEN.lock().unwrap().clone();
+        LOG.use_thread();
         LOG.settle();
         for i in 0..100 {
             LOG.send(i);
@@ -121,6 +142,24 @@ mod tests {
     }
 
     #[test]
+    fn a_process_that_ends_writes_its_log_itself() {
+        static WRITTEN: Mutex<Vec<(u32, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+        static LOG: Writer<u32> = Writer::new("qx-test-held", |entries| {
+            WRITTEN.lock().unwrap().extend(entries.into_iter().map(|e| (e, std::thread::current().id())));
+        });
+        let me = std::thread::current().id();
+        LOG.send(1);
+        assert!(WRITTEN.lock().unwrap().is_empty());
+        LOG.settle();
+        assert_eq!(*WRITTEN.lock().unwrap(), [(1, me)]);
+        LOG.send(2);
+        LOG.close();
+        LOG.send(3);
+        LOG.settle();
+        assert_eq!(*WRITTEN.lock().unwrap(), [(1, me), (2, me)]);
+    }
+
+    #[test]
     fn a_stalled_disk_holds_up_no_call_and_the_queue_does_not_grow() {
         static DISK: Mutex<()> = Mutex::new(());
         static WRITTEN: Mutex<usize> = Mutex::new(0);
@@ -128,6 +167,7 @@ mod tests {
             let _disk = DISK.lock().unwrap();
             *WRITTEN.lock().unwrap() += entries.len();
         });
+        LOG.use_thread();
         let stalled = DISK.lock().unwrap();
         for i in 0..10 * QUEUE {
             LOG.send(i);
@@ -145,6 +185,7 @@ mod tests {
             assert!(!entries.contains(&0));
             WRITTEN.lock().unwrap().extend(entries);
         });
+        LOG.use_thread();
         for i in 0..100 {
             LOG.send(i);
             LOG.settle();
