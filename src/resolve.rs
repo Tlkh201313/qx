@@ -138,7 +138,7 @@ pub fn missing_from_path(name: &str) -> bool {
     let known = KNOWN.lock().ok().and_then(|list| list.iter().find(|(n, _)| n == name).map(|(_, at)| at.clone()));
     match known {
         Some(None) => return true,
-        Some(Some(at)) if at.is_file() => return false,
+        Some(Some(_)) => return false,
         _ => {}
     }
     let at = find_on_path(name);
@@ -1062,6 +1062,24 @@ mod tests {
         assert!(matches!(first, Target::Direct { .. }));
         let second = resolve("cmd", None);
         assert!(matches!(second, Target::Direct { .. }));
+    }
+
+    #[test]
+    fn gate181_timing() {
+        fn median(mut f: impl FnMut()) -> f64 {
+            let mut v: Vec<f64> = (0..201).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).collect();
+            v.sort_by(f64::total_cmp);
+            v[100]
+        }
+        let ls = find_on_path("ls");
+        let at = ls.clone().unwrap();
+        let place = path_dirs().iter().position(|d| at.parent() == Some(d));
+        let search = median(|| { std::hint::black_box(find_on_path("ls")); });
+        let miss = median(|| { std::hint::black_box(find_on_path("no-such-tool")); });
+        let look = median(|| { std::hint::black_box(at.is_file()); });
+        let text: String = (0..60).map(|i| format!("-rw-r--r-- 1 user group {:>8} Dec 25 08:32 src/core/engine/token_{i}.rs\n", i * 977)).collect();
+        let mask = median(|| { std::hint::black_box(crate::redact::redact(&text)); });
+        panic!("GATE ls at {at:?}, folder {place:?} of {}; search {search:.3} ms, miss {miss:.3} ms, one look {look:.4} ms, masking {} bytes {mask:.4} ms", path_dirs().len(), text.len());
     }
 
     #[test]
