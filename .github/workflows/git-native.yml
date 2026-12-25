@@ -23,7 +23,7 @@ jobs:
           cargo build --release --locked
           mkdir exe
           cp target/release/qx.exe exe/new.exe
-          git worktree add ../base aac37799
+          git worktree add ../base aac3779452e7f9dbb106361b27cd6a7c32d7022b
           cd ../base
           cargo build --release --locked --target-dir $env:GITHUB_WORKSPACE/target
           cp $env:GITHUB_WORKSPACE/target/release/qx.exe $env:GITHUB_WORKSPACE/exe/base.exe

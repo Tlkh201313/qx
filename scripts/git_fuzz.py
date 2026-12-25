@@ -192,6 +192,15 @@ class World:
     def hardlink(s):
         p = s.any_file()
         if p and not (s.dir / "hard").exists(): os.link(p, s.dir / "hard")
+    def write_link(s):
+        h = s.dir / "hard"
+        if h.exists(): h.write_bytes(s.text())
+    def hold(s):
+        """A program writes and keeps the file open: the folder's listing then still has the old size and time."""
+        p = s.any_file()
+        if p and not getattr(s, "held", None): s.held = open(p, "ab"); s.held.write(b"held\n"); s.held.flush()
+    def let_go(s):
+        if getattr(s, "held", None): s.held.close(); s.held = None
     def sparse(s): git(s.top, "sparse-checkout", *R.choice([["set", "src"], ["disable"]]))
     def wait(s): time.sleep(R.choice([.01, .1, 1.05]))
     def refresh(s): git(s.top, "status")
@@ -201,7 +210,7 @@ class World:
 
 STEPS = dict(write=9, write_qx=9, edit_same_size=9, edit_hidden=2, append=7, touch=4, replace=5, delete=5, rename=4, rename_dir=2, rename_case=1, swap_kind=1, mkdir=1, ignore=4, exclude=1, attributes=1, add=8, add_all=6,
     commit=7, commits=2, branch=3, checkout=4, checkout_file=3, detach=1, merge=3, undo_merge=3, rebase=1, stash=2, unstash=2, reset=4, rm_cached=1, mv=1, odd_entry=1, pack=3, tag=1, config=3, unconfig=4, config_text=1, remote=2, fetch=1, upstream=1,
-    worktree=1, other=2, clone=1, nested=.3, submodule=.1, replace_ref=.2, junction=.3, hardlink=.3, sparse=.1, wait=1.5, refresh=3, lock=.2, unlock=1)
+    worktree=1, other=2, clone=1, nested=.3, submodule=.1, replace_ref=.2, junction=.3, hardlink=.4, write_link=.6, hold=.7, let_go=3, sparse=.1, wait=1.5, refresh=3, lock=.2, unlock=1)
 
 
 def compare(w, how_many):
@@ -269,6 +278,7 @@ def main():
             try: getattr(w, name)()
             except (OSError, UnicodeError) as e: steps.append(type(e).__name__)
             compare(w, R.choice([1, 2, 2, 3]))
+        w.let_go()
         if R.random() < .25: while_it_changes(w)
         if time.time() - last > 60: last = time.time(); print(f"{n} repositories, {dict(count)}, {len(bad)} different", flush=True)
     print(f"\nseed {SEED}: {n} repositories, answers: {dict(count)}, {len(bad)} different {dict(Counter(bad))}")
