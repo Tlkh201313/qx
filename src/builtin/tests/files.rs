@@ -241,6 +241,25 @@ fn rm_f_removes_a_dangling_link_and_cp_r_leaves_linked_trees_alone() {
 }
 
 #[test]
+fn mv_moves_a_folder_link_as_the_link() {
+    let d = scratch("mv-dirlink");
+    fs::create_dir(d.join("real")).unwrap();
+    fs::write(d.join("b"), "B").unwrap();
+    if std::os::windows::fs::symlink_dir(d.join("real"), d.join("dlnk")).is_ok() {
+        // As GNU mv: a name that asks for a folder takes no link, a file's own name does.
+        for to in ["b/", "new/"] {
+            assert_eq!(run("mv", &["dlnk", to], &d).unwrap().code, 1, "{to}");
+            assert_eq!(fs::read_to_string(d.join("b")).unwrap(), "B", "{to}");
+            assert!(d.join("dlnk").is_symlink() && !d.join("new").exists(), "{to}");
+        }
+        let o = run("mv", &["dlnk", "b"], &d).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(d.join("b").is_symlink() && d.join("real").is_dir());
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn mv_and_cp_refuse_what_would_lose_a_file() {
     let d = scratch("mv-loses");
     fs::write(d.join("a"), "A").unwrap();
