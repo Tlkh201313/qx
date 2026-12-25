@@ -608,6 +608,8 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
         || program == "qx"
         || WRAPPERS.contains(&program)
         || crate::SUBCOMMANDS.contains(&program)
+        // Git's own print `/c/x` and the bare user name, qx's built-ins `C:\x` and `pc\user`.
+        || matches!(program, "realpath" | "whoami")
         || long_running(program, &args)
     {
         return None;
@@ -852,7 +854,8 @@ fn powershell_statements(cmd: &str) -> Option<Vec<Range<usize>>> {
 }
 
 /// The program of a PowerShell statement that is one plain native command, else `None`: no
-/// pipeline, redirect but a final `2>&1`, call operator, array or cmdlet.
+/// pipeline, redirect but a final `2>&1`, call operator, array or cmdlet, and no `cmd` line with
+/// quotes inside its quotes.
 fn powershell_target(stmt: &str) -> Option<&str> {
     let line = stmt.trim();
     let line = line.strip_suffix("2>&1").map_or(line, str::trim_end);
@@ -880,7 +883,13 @@ fn powershell_target(stmt: &str) -> Option<&str> {
     let (&name, args) = words.split_first()?;
     let lower = name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    // cmd reads its line raw, and the arguments qx gets have lost their inner quotes. A line the
+    // guard refuses still goes to qx, so that it is refused.
+    let raw = stem == "cmd"
+        && args.iter().any(|a| a.matches('"').count() > if a.starts_with('"') { 2 } else { 0 })
+        && crate::guard::check_shell_mode_for(crate::guard::mode(), line, true, None).level != crate::guard::Level::Deny;
     let ok = plain_name(name)
+        && !raw
         && !name.contains('-')
         && !POWERSHELL_WORDS.contains(&stem)
         && !WRAPPERS.contains(&stem)
@@ -1349,6 +1358,9 @@ mod tests {
             ("./build.sh", None),
             ("./python_run.sh x", None),
             ("./v/python3.12.exe a.py", Some("qx ./v/python3.12.exe a.py")),
+            // Git's own print `/c/x` and the bare user name.
+            ("realpath a.txt", None),
+            ("whoami", None),
             ("'unterminated", None),
             // A pipe continued on the next line still feeds the next stage.
             ("cat a |\n  tail -5", None),
@@ -1450,6 +1462,15 @@ mod tests {
         assert_eq!(rewrite_powershell("Set-Alias git x; git status", None), None);
         assert_eq!(powershell_target("which git"), None);
         assert_eq!(powershell_target("nohup.exe git status"), None);
+        // cmd reads its line raw; qx has only the arguments, which have lost the inner quotes.
+        assert_eq!(powershell_target(r#"cmd /c "python a.py ""b c""""#), None);
+        assert_eq!(powershell_target(r#"cmd.exe /c 'python a.py "b c"'"#), None);
+        assert_eq!(powershell_target(r#"cmd /c 'del "b c.txt"'"#), None);
+        assert_eq!(powershell_target(r#"cmd /c python a.py "b c""#), Some("cmd"));
+        assert_eq!(powershell_target(r#"git commit -m 'say "b c"'"#), Some("git"));
+        // The guard still sees what it refuses.
+        assert_eq!(powershell_target(r#"cmd /c 'rd /s /q "C:\Windows"'"#), Some("cmd"));
+        assert_eq!(powershell_target(r#"cmd /c "rd /s /q ""C:\Windows""""#), Some("cmd"));
     }
 
     #[test]
