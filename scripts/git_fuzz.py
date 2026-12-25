@@ -97,6 +97,10 @@ class Repo:
 
 def same(q, d, a, b, how):
     done["answers compared"] += 1
+    if a != b:
+        # Git warns about line endings when it reads a file, and the first command to do so notes in the index that it did.
+        plain = lambda t: "\n".join(l for l in t.replace("[stdout]\n", "").replace("[stderr]", "").splitlines() if l.strip() and not l.startswith("warning: in the working copy of"))
+        if plain(a) == plain(b): done[f"only line-ending warnings differ, more of them in {'parked' if len(a) > len(b) else 'plain'}, {how.split(';')[0]}"] += 1; return
     if a != b: differ.append(f"{how} git {q} in {d.name}:\n--- parked\n{a[:1500]}\n--- git\n{b[:1500]}")
 
 sub = D / "r_sub"; sub.mkdir(); git(sub, "init", "-q", "-b", "main", ok=True); (sub / "s.txt").write_text("s\n"); git(sub, "add", ".", ok=True); git(sub, "commit", "-qm", "s", ok=True)
@@ -126,14 +130,20 @@ while time.time() < end and not differ:
             if out not in got[id(parked)].replace("\r\n", "\n"): differ.append(f"not what git says: {q} in {d}: {out[:800]!r} not in {got[id(parked)][:800]!r}")
     if done["answers compared"] == 200: at0 = parked.handles()
 # Changes while the command runs: all that was there before the question must be in the answer.
+KEPT = 1500   # a reply holds 30,000 characters
 live = D / "live"; live.mkdir(); git(live, "init", "-q", "-b", "main", ok=True); count = 0; stop = False
 def writer():
     global count
-    while not stop: (live / f"n{count:06d}").write_text(""); count += 1; time.sleep(.0005 * R.random())
+    while not stop:
+        (live / f"n{count:06d}").write_text("")
+        if count >= KEPT: (live / f"n{count - KEPT:06d}").unlink()
+        count += 1; time.sleep(.0005 * R.random())
 w = threading.Thread(target=writer); git(live, "config", "--global", "status.showUntrackedFiles", "all"); git(live, "config", "--global", "status.short", "false"); w.start(); end = time.time() + min(30, LIMIT / 4)
 while time.time() < end and not differ:
-    before = count; text = parked.run(live, ["status", "--porcelain"]); seen = text.count("?? n"); done["answers during a stream of changes"] += 1
-    if seen < before: differ.append(f"{before} files were there before the question, {seen} in the answer")
+    before = count; text = parked.run(live, ["status", "--porcelain"]); after = count; done["answers during a stream of changes"] += 1
+    seen = {int(l[4:]) for l in text.splitlines() if l.startswith("?? n")}; must = range(max(0, after + 2 - KEPT), before)
+    done["files looked for in them"] += len(must)
+    if gone := [i for i in must if i not in seen]: differ.append(f"files {gone[:9]} of {before} were there before the question and are not in the answer")
     time.sleep(.06)
 stop = True; w.join()
 handles = parked.handles(); said = parked.close(), plain.close(); left = 0

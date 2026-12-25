@@ -29,15 +29,18 @@ class Mcp:
         t = time.perf_counter(); r = s.ask("tools/call", {"name": "run", "arguments": {"command": line, "cwd": str(s.d)}}); ms = (time.perf_counter() - t) * 1e3
         if r.get("isError"): sys.exit(f"{line}: {r}")
         return ms
-def run(argv, d, want=None):
+hits = {}
+def run(argv, d, tag=None):
     t = time.perf_counter(); r = subprocess.run([str(a) for a in argv], cwd=d, env=ENV, stdin=subprocess.DEVNULL, capture_output=True); ms = (time.perf_counter() - t) * 1e3
     if r.returncode: sys.exit(f"{argv}: {r}")
+    if tag: hits.setdefault(tag, []).append(b"later" not in r.stdout)
     return ms
 posix = lambda p: "/" + str(p)[0].lower() + str(p)[2:].replace("\\", "/")
 small, large = repo("small", 60), repo("large", 6000); got = {}; rounds = 0; n = 0
 serve = {(e, d.name): Mcp(x, d, **v) for e, x, v in (("base", BASE, {}), ("locale only", NEW, {"QX_GIT_PARK": "off"}), ("parked", NEW, {})) for d in (small, large)}
 know, hang = T / "know", T / "hang"; shutil.copytree(small, know); shutil.copytree(small, hang); [git(d, "status") for d in (know, hang)]
 fakes = [Mcp(NEW, know, QX_ASK_FAKE=str(know)), Mcp(NEW, hang, QX_ASK_FAKE=str(hang), QX_ASK_HANG="1")]; time.sleep(1)
+(know / "later").write_text("only git sees this one: the answer the server holds is older\n")
 ST = "git status --short"; ways = {}
 for d in (small, large):
     for line in (ST, "git log --oneline -5", "git diff --stat"):
@@ -51,7 +54,7 @@ key = "git log -<another number>, small"
 for e in ("base", "locale only", "parked"): ways[key, f"{e} mcp"] = lambda e=e: fresh(e)
 A = ["git", "status", "--short"]; key = f"{ST}, command line"
 for name, exe, d, a in (("base", BASE, small, A), ("no server", NEW, small, A), ("server has the answer", NEW, know, A), ("server has another one", NEW, know, ["git", "status", "-s"]), ("server hangs", NEW, hang, A), ("floor: qx echo", NEW, small, ["echo", "hi"])):
-    ways[key, name] = lambda exe=exe, d=d, a=a: run([exe, *a], d); ways[key + " in bash -c", name] = lambda exe=exe, d=d, a=a: run([BASH, "-c", f"{posix(exe)} {' '.join(a)}"], d)
+    ways[key, name] = lambda exe=exe, d=d, a=a, t=name: run([exe, *a], d, d == know and t + ", direct"); ways[key + " in bash -c", name] = lambda exe=exe, d=d, a=a, t=name: run([BASH, "-c", f"{posix(exe)} {' '.join(a)}"], d, d == know and t + ", in bash")
 ways[key + " in bash -c", "git itself"] = lambda: run([BASH, "-c", ST], small)
 for f in ways.values(): f()
 end = time.time() + LIMIT
@@ -61,5 +64,6 @@ while time.time() < end or rounds < 5:
 print(f"{rounds} rounds, median / p10 ms, {os.cpu_count()} threads, pause {GAP * 1e3:.0f} ms")
 for cmd in dict.fromkeys(c for c, _ in ways):
     print(f"{cmd}\n    " + "\n    ".join(f"{w:26} {statistics.median(v):6.1f} / {sorted(v)[len(v) // 10]:.1f}" for (c, w), v in got.items() if c == cmd))
+print("answers that came from the server:", {t: f"{sum(h)} of {len(h)}" for t, h in hits.items()})
 for s in [*serve.values(), *fakes]: s.p.stdin.close()
 time.sleep(1); shutil.rmtree(T, ignore_errors=True)

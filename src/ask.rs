@@ -102,7 +102,8 @@ pub fn ask(args: &[String], dir: &Path) -> Option<Outcome> {
         return None;
     }
     let question = Question::of(args, dir)?.0.to_string();
-    let mut talk = Talk { pipe: &pipe, until: begun + PATIENCE, spin: PATIENCE };
+    // The clock starts now: finding git in a long PATH, which running it needs too, can take the two milliseconds alone.
+    let mut talk = Talk { pipe: &pipe, until: Instant::now() + PATIENCE, spin: PATIENCE };
     talk.send(question.as_bytes())?;
     let reply: Value = serde_json::from_slice(&talk.receive()?).ok()?;
     let text = |i: usize| reply.get(i).and_then(Value::as_str).map(str::to_string);
