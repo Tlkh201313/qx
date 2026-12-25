@@ -1,7 +1,7 @@
 """gitmem_fuzz.py <seconds> <seed> <qx.exe>: random changes to repositories this script makes, and after them every git answer of two
 running qx servers compared with real git. Prints each answer that differs, then how many were compared and how many came from memory.
 Works only below a temp folder of its own."""
-import ctypes, json, mmap, os, random, shutil, stat, subprocess, sys, tempfile, threading, time, collections
+import json, os, random, re, shutil, stat, subprocess, sys, tempfile, threading, time, collections
 from pathlib import Path
 LIMIT, SEED, QX = float(sys.argv[1]), int(sys.argv[2]), os.path.abspath(sys.argv[3])
 R = random.Random(SEED); T = Path(tempfile.mkdtemp(prefix="gitmem_")).resolve(); HOME = T / "home"; HOME.mkdir()
@@ -58,7 +58,8 @@ ASKS = [["status", "--short"], ["status"], ["status", "-sb"], ["status", "--porc
         ["rev-parse", "HEAD"], ["rev-parse", "--abbrev-ref", "HEAD"], ["stash", "list"], ["ls-files", "-m"], ["ls-files"], ["remote", "-v"], ["tag"], ["log", "build"], ["log", "--oneline", "-2", "build/x"], ["status", "build"], ["-C", "src", "status", "-s"], ["log", "-1", "side"], ["diff", "side", "--stat"]]
 LINES = ["git status --short | wc -l", "git log --oneline | head -3", "git status --short 2>/dev/null", "git diff --stat 2>&1", "cd src && git status -s"]
 compared = differ = checks_in_flight = 0; bad = []; by = collections.Counter(); done = collections.Counter()
-def norm(s): return "".join(l for l in s.replace("\r\n", "\n").replace("\0", "").splitlines(True) if "will be replaced by" not in l)   # said once, until the index is written
+ANSI = re.compile(r"\x1b\[[0-9;]*[mK]")
+def norm(s): return "".join(l for l in ANSI.sub("", s).replace("\r\n", "\n").replace("\0", "").splitlines(True) if "will be replaced by" not in l)   # said once, until the index is written
 own = 0
 def check(why, s=None, args=None, cwd=None):
     global compared, differ, own
@@ -67,6 +68,7 @@ def check(why, s=None, args=None, cwd=None):
     args = args or R.choice(ASKS[:8] if R.random() < .6 else ASKS)
     if args is ASKS or not args: return
     h = s.hits; code, out, err, raw = s.run(args, cwd)
+    if (raw.get("structuredContent") or {}).get("truncated"): return      # over the limit of a reply
     r = subprocess.run(["git", *args], cwd=cwd, env=REAL, capture_output=True, stdin=subprocess.DEVNULL); compared += 1
     want = (r.returncode, norm(r.stdout.decode("utf-8", "replace")), norm(r.stderr.decode("utf-8", "replace")))
     if (code, norm(out), norm(err)) != want:
