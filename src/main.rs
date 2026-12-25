@@ -19,6 +19,7 @@ mod hook;
 mod index;
 mod mcp;
 mod near;
+mod needles;
 mod npm;
 mod npx_cache;
 mod python;
@@ -96,33 +97,27 @@ fn main() {
         code
     };
     marks::print();
-    leave(code)
+    std::process::exit(code);
 }
 
-/// Ends the process at once. All output and logs are written by now, and no DLL of qx has anything to do at
-/// the end: `ExitProcess` would still stop the threads and call into each of them first.
-fn leave(code: i32) -> ! {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn TerminateProcess(process: isize, code: u32) -> i32;
-    }
-    const THIS_PROCESS: isize = -1;
-    let _ = std::io::stdout().flush();
-    // SAFETY: ends this process only; nothing runs after it.
-    unsafe { TerminateProcess(THIS_PROCESS, code as u32) };
-    std::process::exit(code)
-}
-
-/// For scripts/parts.py: with `QX_QPC=1`, the performance counter at each stage of a start, on stderr.
+/// For scripts/after.py: with `QX_QPC=1`, the performance counter at each stage of a command, on stderr.
 mod marks {
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     static AT: Mutex<Vec<(&str, i64)>> = Mutex::new(Vec::new());
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("QX_QPC").is_some())
+    }
 
     pub fn mark(name: &'static str) {
         #[link(name = "kernel32")]
         extern "system" {
             fn QueryPerformanceCounter(t: *mut i64) -> i32;
+        }
+        if !on() {
+            return;
         }
         let mut t = 0;
         // SAFETY: `t` is a live out-pointer.
@@ -130,10 +125,12 @@ mod marks {
         AT.lock().unwrap().push((name, t));
     }
 
+    /// All marks so far, once each.
     pub fn print() {
-        if std::env::var_os("QX_QPC").is_some() {
+        if on() {
             mark("exit");
-            eprint!("{}", AT.lock().unwrap().iter().map(|(n, t)| format!("@{n} {t}\n")).collect::<String>());
+            let all = std::mem::take(&mut *AT.lock().unwrap());
+            eprint!("{}", all.iter().map(|(n, t)| format!("@{n} {t}\n")).collect::<String>());
         }
     }
 }

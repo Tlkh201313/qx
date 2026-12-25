@@ -4,6 +4,7 @@
 //! or a compiler error in the middle of a long log). `compact` rescues lines that
 //! look diagnostic before it truncates.
 
+use crate::needles::{Needles, Word};
 use std::borrow::Cow;
 
 /// Remove ANSI escape sequences (colors, cursor moves, OSC titles).
@@ -63,7 +64,7 @@ pub fn strip_ansi(s: &str) -> String {
 pub(crate) const MAX_LINE_CHARS: usize = 4000;
 
 /// Markers that usually mean "the agent needs this line even if it is buried".
-const IMPORTANT_MARKERS: &[&str] = &[
+const IMPORTANT_MARKERS: [&str; 20] = [
     "error",
     "panic",
     "exception",
@@ -86,17 +87,18 @@ const IMPORTANT_MARKERS: &[&str] = &[
     "undefined",
 ];
 
-pub fn interesting(line: &str) -> bool {
-    // One lowercase buffer per thread: this runs on every line of a long log.
-    thread_local! {
-        static LOWER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+static IMPORTANT: Needles<20> = Needles::new({
+    let mut all = [Word { text: "", exact: false }; 20];
+    let mut n = 0;
+    while n < all.len() {
+        all[n].text = IMPORTANT_MARKERS[n];
+        n += 1;
     }
-    LOWER.with(|cell| {
-        let mut l = cell.borrow_mut();
-        l.clear();
-        l.extend(line.chars().map(|c| c.to_ascii_lowercase()));
-        IMPORTANT_MARKERS.iter().any(|m| l.contains(m))
-    })
+    all
+});
+
+pub fn interesting(line: &str) -> bool {
+    IMPORTANT.any(line.as_bytes(), |_, _| true)
 }
 
 /// Appends the line, cut at `MAX_LINE_CHARS`; true when it was cut (the caller spools the original).
@@ -242,27 +244,35 @@ fn shorten(text: &str, cwd: &str) -> (Option<String>, usize) {
     (cur, total)
 }
 
-/// Save the uncut output (already redacted) so a truncation never loses facts:
-/// the agent can grep the file. Keeps the newest 40, and anything younger than 10 minutes (the folder is
-/// shared by every qx process, so one noisy run must not evict another session's `full_output`);
+/// Save the uncut output (already redacted) so a truncation never loses facts: the agent can grep the file.
+/// About one call in 16 clears the folder up to the newest 40 files, leaving anything younger than 10 minutes (the
+/// folder is shared by every qx process, so one noisy run must not evict another session's `full_output`).
 /// None on any I/O error.
 pub fn spool(stdout: &str, stderr: &str) -> Option<std::path::PathBuf> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU32, Ordering};
     static SEQ: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join("qx-spool");
-    std::fs::create_dir_all(&dir).ok()?;
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    prune_spool(&dir, ms, 39, 10 * 60 * 1000);
     let path = dir.join(format!("{ms:015}-{}-{}.log", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    // The folder is nearly always there: opening the file tells, for free.
+    let mut f = std::fs::File::create(&path)
+        .or_else(|_| std::fs::create_dir_all(&dir).and_then(|()| std::fs::File::create(&path)))
+        .ok()?;
+    crate::marks::mark("p_created");
     // Written piece by piece: joining them first would copy a 16 MiB log once more.
-    let mut f = std::fs::File::create(&path).ok()?;
     f.write_all(stdout.as_bytes()).ok()?;
     if !stderr.is_empty() {
         f.write_all(b"\n[stderr]\n").ok()?;
         f.write_all(stderr.as_bytes()).ok()?;
+    }
+    crate::marks::mark("p_written");
+    drop(f);
+    crate::marks::mark("p_closed");
+    if ms % 16 == 0 {
+        prune_spool(&dir, ms, 40, 10 * 60 * 1000);
     }
     Some(path)
 }
@@ -513,6 +523,19 @@ pub fn floor_boundary(s: &str, max: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marker_is_found_in_any_case_and_anywhere() {
+        for m in IMPORTANT_MARKERS {
+            for line in [m.to_string(), m.to_ascii_uppercase(), format!("é{m}"), format!("xx {m} yy"), format!("{0}{m}", &m[..m.chars().next().unwrap().len_utf8()])] {
+                assert!(interesting(&line), "{line}");
+            }
+            let mut cut = m.to_string();
+            cut.pop();
+            assert_eq!(interesting(&cut), IMPORTANT_MARKERS.iter().any(|m| cut.contains(m)), "{cut}");
+        }
+        assert!(!interesting("") && !interesting("ok") && !interesting("progress line 7 done"));
+    }
 
     #[test]
     fn progress_frames_keep_the_last_frame_and_problems() {

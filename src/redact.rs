@@ -145,6 +145,7 @@ const PREFIXES: &[(&str, usize, Body)] = &[
     ("dckr_pat_", 20, Body::Word),
 ];
 
+use crate::needles::{Needles, Word};
 use std::borrow::Cow;
 
 /// What `QX_REDACT`, the owner's switch, asks for.
@@ -180,8 +181,90 @@ fn contains_ci(line: &str, needle: &str) -> bool {
 /// A key block that never closes (a source line that merely mentions the header) stops hiding output after this many lines.
 const KEY_BLOCK_CAP: usize = 200;
 
-/// Hot path: runs on every captured line, so a clean line allocates nothing.
+/// What a word of `TRIGGERS` needs around it before a rule can apply.
+#[derive(Clone, Copy, PartialEq)]
+enum Needs {
+    Nothing,
+    /// A key name: only a separator, a closing quote or blanks may follow.
+    Separator,
+    /// A token prefix: it starts at a word edge.
+    Edge,
+    /// `://`: an `@` in the line.
+    At,
+    /// The first word of a `.netrc` entry.
+    LineStart,
+}
+
+/// The words no rule can do without, besides `KEYS` and `PREFIXES`: (word, exact case, needs).
+const ANCHORS: &[(&str, bool, Needs)] = &[
+    ("private key-----", false, Needs::Nothing),
+    ("private key block-----", false, Needs::Nothing),
+    ("LS0tLS1CRUdJTi", true, Needs::Nothing),
+    ("authorization", false, Needs::Nothing),
+    ("bearer ", false, Needs::Nothing),
+    ("cookie", false, Needs::Separator),
+    ("\"auth", false, Needs::Separator),
+    ("?sig", false, Needs::Separator),
+    ("&sig", false, Needs::Separator),
+    ("://", true, Needs::At),
+    ("machine", true, Needs::LineStart),
+    ("default", true, Needs::LineStart),
+];
+
+const TRIGGER_COUNT: usize = ANCHORS.len() + KEYS.len() + PREFIXES.len();
+
+static TRIGGERS: Needles<TRIGGER_COUNT> = Needles::new({
+    let mut all = [Word { text: "", exact: true }; TRIGGER_COUNT];
+    let mut n = 0;
+    while n < TRIGGER_COUNT {
+        all[n] = if n < ANCHORS.len() {
+            Word { text: ANCHORS[n].0, exact: ANCHORS[n].1 }
+        } else if n < ANCHORS.len() + KEYS.len() {
+            Word { text: KEYS[n - ANCHORS.len()], exact: false }
+        } else {
+            Word { text: PREFIXES[n - ANCHORS.len() - KEYS.len()].0, exact: true }
+        };
+        n += 1;
+    }
+    all
+});
+
+/// False only for a line that every rule leaves as it is: nearly all lines, told in one pass instead of eight.
+/// In doubt true. A rule that looks for a new word needs that word in `ANCHORS` (`the_gate_hides_no_line_a_rule_changes`).
+fn may_hold_secret(line: &str) -> bool {
+    let b = line.as_bytes();
+    let at_sign = std::cell::LazyCell::new(|| b.contains(&b'@'));
+    let flags = std::cell::LazyCell::new(|| has_flags(line));
+    TRIGGERS.any(b, |n, i| {
+        let (word, needs) = match n.checked_sub(ANCHORS.len()) {
+            None => (ANCHORS[n].0, ANCHORS[n].2),
+            Some(k) if k < KEYS.len() => (KEYS[k], Needs::Separator),
+            Some(k) => (PREFIXES[k - KEYS.len()].0, Needs::Edge),
+        };
+        match needs {
+            Needs::Nothing => true,
+            Needs::At => *at_sign,
+            Needs::Edge => token_edge(b, i),
+            Needs::LineStart => b[..i].iter().all(u8::is_ascii_whitespace),
+            Needs::Separator => match b.get(i + word.len()) {
+                Some(b'=' | b':' | b'"' | b'\'' | b'\\') => true,
+                Some(b' ' | b'\t') => {
+                    let next = b[i + word.len()..].iter().find(|c| !matches!(c, b' ' | b'\t'));
+                    matches!(next, Some(b'=' | b':' | b'"' | b'\'' | b'\\')) || *flags
+                }
+                _ => false,
+            },
+        }
+    })
+}
+
 pub fn redact(input: &str) -> (String, usize) {
+    redact_lines(input, may_hold_secret)
+}
+
+/// Hot path: runs on every captured line, so a clean line allocates nothing. The rules see the lines `ask` says yes to,
+/// and those inside a secret that spans lines.
+fn redact_lines(input: &str, ask: fn(&str) -> bool) -> (String, usize) {
     let mut out = String::with_capacity(input.len());
     let mut count = 0usize;
     let mut hidden: Option<usize> = None; // lines swallowed so far inside an open key block
@@ -191,6 +274,11 @@ pub fn redact(input: &str) -> (String, usize) {
 
     while let Some(line) = lines.next() {
         let nl = if lines.peek().is_some() { "\n" } else { "" };
+        if hidden.is_none() && !b64_key && !netrc && !ask(line) {
+            out.push_str(line);
+            out.push_str(nl);
+            continue;
+        }
         // `PRIVATE KEY BLOCK-----` is PGP's spelling; one scan rejects the clean lines.
         let pk = contains_ci(line, "PRIVATE KEY")
             && (contains_ci(line, "PRIVATE KEY-----") || contains_ci(line, "PRIVATE KEY BLOCK-----"));
@@ -493,8 +581,7 @@ fn value_is_path(v: &[u8]) -> bool {
 fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
     let b = line.as_bytes();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
-    // A flag word opens with `-` after a space or quote (`--password x`, PowerShell's `-Password x`).
-    let flags = line.contains("--") || b.windows(2).any(|w| matches!(w[0], b' ' | b'\t' | b'"' | b'\'') && w[1] == b'-');
+    let flags = has_flags(line);
     // Linear time on hostile lines: separators inside an already-masked value belong to it, a
     // run of spaces is one flag separator, and an unquoted run is scanned once.
     let mut skip_until = 0usize;
@@ -602,6 +689,11 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
     }
 
     mask_ranges(line, ranges)
+}
+
+/// A flag word opens with `-` after a space or quote (`--password x`, PowerShell's `-Password x`).
+fn has_flags(line: &str) -> bool {
+    line.contains("--") || line.as_bytes().windows(2).any(|w| matches!(w[0], b' ' | b'\t' | b'"' | b'\'') && w[1] == b'-')
 }
 
 /// `--auth-token x`, `-Password x`: the key ends a word that starts with `-` (not `mytoken x` after some flag).
@@ -735,10 +827,8 @@ fn mask_tokens(line: &str) -> (Cow<'_, str>, usize) {
 
     while i < bytes.len() {
         if is_prefix_start(bytes[i]) {
-            // `risk-assessment` is not an `sk-` key: a token starts at a word edge.
-            let edge = i == 0 || !is_name_byte(bytes[i - 1]) || escaped_break(bytes, i);
             // The table scan is the costly part: run it only at a word edge.
-            if let Some((plen, min, body)) = if edge { prefix_at(bytes, i) } else { None } {
+            if let Some((plen, min, body)) = if token_edge(bytes, i) { prefix_at(bytes, i) } else { None } {
                 let from = i + plen;
                 let slot = body.run_slot();
                 if !(runs[slot].0 <= from && from <= runs[slot].1) {
@@ -775,6 +865,11 @@ fn mask_tokens(line: &str) -> (Cow<'_, str>, usize) {
     }
     out.push_str(&line[copied..]);
     (Cow::Owned(out), count)
+}
+
+/// `risk-assessment` is not an `sk-` key: a token starts at a word edge.
+fn token_edge(b: &[u8], i: usize) -> bool {
+    i == 0 || !is_name_byte(b[i - 1]) || escaped_break(b, i)
 }
 
 fn prefix_at(bytes: &[u8], i: usize) -> Option<(usize, usize, Body)> {
@@ -859,6 +954,47 @@ fn mask_auth(line: &str) -> (Cow<'_, str>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines put together from every word the rules look for and what may stand around one: the gate may cost a
+    /// line its shortcut, never its mask.
+    #[test]
+    fn the_gate_hides_no_line_a_rule_changes() {
+        let words: Vec<&str> = ANCHORS.iter().map(|a| a.0).chain(KEYS.iter().copied()).chain(PREFIXES.iter().map(|p| p.0)).collect();
+        let around = [
+            " ", "  ", "\t", "=", ":", ": ", " = ", "\"", "'", "\\\"", "\\n", "\\", "-", "--", " --", " -", "_", "/", "@", "://", "a", "Zz9x", "?", "&", ",", ";",
+            "\n", "\r\n", "login", " password ", "basic ", "set-", "-----BEGIN ", "-----END ", "PRIVATE KEY", "-----", "é", "日本", "\u{b}", "db",
+            "abcdefgh1jklmnopqrstuvwxyzABCDEFGHIJ0123456789", "abcdefgh1jklmnopqrstuvwxyzABCDEFGHIJ0123456789abcdefgh1jklmnopqrstuvwxyz.e30.x", "hunter2xyz",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut masked, mut skipped, mut lines) = (0, 0, 0);
+        for _ in 0..60_000 {
+            let mut text = String::new();
+            for _ in 0..1 + below(10) {
+                if below(3) == 0 {
+                    let w = words[below(words.len())];
+                    match below(4) {
+                        0 => text.push_str(&w.to_ascii_uppercase()),
+                        1 => text.push_str(&format!("{}{}", w[..1].to_ascii_uppercase(), &w[1..])),
+                        _ => text.push_str(w),
+                    }
+                } else {
+                    text.push_str(around[below(around.len())]);
+                }
+            }
+            let all = redact_lines(&text, |_| true);
+            assert_eq!(redact(&text), all, "{text:?}");
+            masked += usize::from(all.1 > 0);
+            lines += text.split('\n').count();
+            skipped += text.split('\n').filter(|l| !may_hold_secret(l)).count();
+        }
+        assert!(masked > 5_000 && skipped > 5_000 && skipped < lines, "{masked} masked, {skipped} of {lines} lines skipped");
+    }
 
     #[test]
     fn masks_api_keys() {

@@ -23,6 +23,7 @@ pub(super) fn render(outcome: exec::Outcome, source: &str, ctx: &RunCtx, prefix:
     let (full, cwd, guard_warning) = (ctx.full, ctx.cwd.as_deref(), ctx.guard_warning.clone());
     let label = ctx.label.as_str();
     let raw = outcome.stdout.len() + outcome.stderr.len();
+    crate::marks::mark("c_woke");
     let strip = |s: String| if s.contains('\x1b') { compact::strip_ansi(&s) } else { s };
     let mut so = strip(outcome.stdout);
     let mut se = strip(outcome.stderr);
@@ -36,6 +37,7 @@ pub(super) fn render(outcome: exec::Outcome, source: &str, ctx: &RunCtx, prefix:
         se = b;
         redactions += n;
     }
+    crate::marks::mark("c_masked");
     // Before a digest or a cut can drop the message that names the path.
     let near = crate::near::notes(label, cwd, outcome.code, &[&so, &se]);
     let mut truncated = outcome.cut;
@@ -64,7 +66,9 @@ pub(super) fn render(outcome: exec::Outcome, source: &str, ctx: &RunCtx, prefix:
             original = (std::mem::replace(&mut so, a), std::mem::replace(&mut se, b));
             truncated |= cut | cut_err;
         }
+        crate::marks::mark("c_digested");
         digest::shorten_paths(profile, label, &mut so, &mut se, cwd);
+        crate::marks::mark("c_shortened");
         // Long lines (minified code, a JSON blob) pass the line budget yet not the client's reply cap.
         let (cap_so, cap_se) = stream_caps(so.len(), se.len());
         truncated |= cap_text(&mut so, cap_so);
@@ -92,6 +96,7 @@ pub(super) fn render(outcome: exec::Outcome, source: &str, ctx: &RunCtx, prefix:
         }
     }
 
+    crate::marks::mark("c_spooled");
     // The prefix and the cwd note are about this call, not the command: history records the text without them.
     let mut text = String::new();
     if let Some(w) = &guard_warning {

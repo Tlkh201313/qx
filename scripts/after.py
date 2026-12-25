@@ -27,16 +27,15 @@ G("init", "-q", "-b", "main"); G("config", "core.autocrlf", "false"); G("fast-im
 top = Path(shutil.which("git")).resolve().parents[1]
 GIT = next(p for r in (top, top.parent) for m in ("mingw64", "ucrt64", "clang64") if (p := r / m / "bin/git.exe").is_file())
 BASH = next(p for p in (top / "bin/bash.exe", top.parent / "bin/bash.exe") if p.is_file())
-CMDS = ["git log --stat -n 100", "git log -p -n 60", "git log --oneline -n 20", "git status", "ls -laR .", "echo hi"]
+CMDS = ["git log --stat -n 100", "git log -p -n 60", "git grep -n parse", "git status", "ls -laR .", "echo hi"]
 LAST = list(QX)[-1]
 def env_for(name, **k):
     home = D / "home" / name; (home / "tmp").mkdir(parents=True, exist_ok=True)
     e = dict(os.environ, QX_QPC="1", QX_CLIENT="bench", QX_RUN_MEMORY="off", LOCALAPPDATA=str(home), TEMP=str(home / "tmp"), TMP=str(home / "tmp"), **k)
     e.pop("CLAUDECODE", None); return e
 ENV = {n: env_for(n) for n in ["plain", *QX]}
-OFF = {"no history": ({"QX_HISTORY": "off"}, []), "no stats": ({"QX_STATS": "off"}, []), "no logs": ({"QX_HISTORY": "off", "QX_STATS": "off"}, []), "no redact": ({"QX_REDACT": "off"}, []),
-       "no digest": ({"QX_DIGEST": "off"}, []), "--raw": ({}, ["--raw"]), "--stream": ({}, ["--stream"])}
-MARKS = ("main", "judged", "before", "built", "spawned", "exited", "drained", "masked", "digested", "spooled", "shaped", "reply", "done", "history", "stats", "exit")
+OFF = {"no logs": ({"QX_HISTORY": "off", "QX_STATS": "off"}, []), "no redact": ({"QX_REDACT": "off"}, []), "--raw": ({}, ["--raw"]), "--stream": ({}, ["--stream"])}
+MARKS = ("main", "judged", "before", "built", "spawned", "exited", "drained", "masked", "digested", "p_created", "p_written", "p_closed", "spooled", "shaped", "reply", "done", "history", "stats", "exit")
 def once(argv, env):
     t0 = now(); r = subprocess.run(argv, cwd=W, env=env, stdin=subprocess.DEVNULL, capture_output=True); t = now()
     if r.returncode: raise SystemExit(f"{argv}: exit {r.returncode} {r.stderr[:300]}")
@@ -46,8 +45,8 @@ def once(argv, env):
     if m: out["end"] = t - prev
     return {k: v / FREQ for k, v in out.items()}
 class Mcp:
-    def __init__(s, exe, env):
-        s.p = subprocess.Popen([exe, "mcp"], cwd=W, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL); s.n = 0
+    def __init__(s, exe, env, err=subprocess.DEVNULL):
+        s.p = subprocess.Popen([exe, "mcp"], cwd=W, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err); s.n = 0
         s.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "bench", "version": "0"}}); s.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
     def send(s, m): s.p.stdin.write(json.dumps(m).encode() + b"\n"); s.p.stdin.flush()
     def ask(s, method, params):
@@ -96,6 +95,17 @@ if FILES:
     shutil.rmtree(D, ignore_errors=True); sys.exit()
 
 servers = {n: Mcp(e, ENV[n]) for n, e in QX.items()}
+CALL = ("c_start", "c_judged", "c_ready", "c_thread", "c_ran", "c_woke", "c_masked", "c_digested", "c_shortened", "p_created", "p_written", "p_closed", "c_spooled", "exit")
+def call_parts(line):
+    """One call through a server of the last qx that says after each call where its time went."""
+    t0 = now(); parts.call(line); t = now(); m = {}
+    while "exit" not in m:
+        k = re.match(rb"@(\w+) (\d+)", parts.p.stderr.readline())
+        if k: m[k[1].decode()] = int(k[2])
+    out, prev = {"total": t - t0}, t0
+    for k in CALL:
+        if k in m: out[k] = m[k] - prev; prev = m[k]
+    return {k: v / FREQ for k, v in (out | {"sent": t - prev}).items()}
 table = {(c, n): f for c in CMDS for n, f in ways(c).items()}; got = {k: [] for k in table}
 for f in table.values(): f()
 end = time.time() + LIMIT; k = 0; order = list(table)
@@ -110,5 +120,10 @@ for c in CMDS:
     print(f"\n### `{c}`\n| way | bytes | p10 | median | " + " | ".join(F) + " |\n" + "|---" * (4 + len(F)) + "|")
     for (cc, n), rows in got.items():
         if cc == c: print(f"| {n} | {q(rows, 'bytes').split('.')[0]} | {q(rows, 'total', .1)} | **{q(rows, 'total')}** | " + " | ".join(q(rows, f) for f in F) + " |")
+parts = Mcp(QX[LAST], ENV[LAST], subprocess.PIPE); F = CALL + ("sent",)
+print(f"\n### one call through the server of {LAST}, median ms of 60\n| command | total | " + " | ".join(F) + " |\n" + "|---" * (2 + len(F)) + "|")
+for c in CMDS:
+    rows = [call_parts(c) for _ in range(61)][1:]; print(f"| `{c}` | **{q(rows, 'total')}** | " + " | ".join(q(rows, f) for f in F) + " |")
+servers["parts"] = parts
 for s in servers.values(): s.p.stdin.close()
 time.sleep(.5); shutil.rmtree(D, ignore_errors=True)

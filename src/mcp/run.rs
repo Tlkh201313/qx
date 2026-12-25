@@ -73,11 +73,15 @@ pub(super) fn stopped_reply(why: &str, source: Option<&str>) -> Reply {
 }
 
 pub(super) fn run_call(id: &Option<Value>, args: &Value, batch: Option<&BatchCtx>) -> Reply {
+    crate::marks::mark("c_start");
     let mut note = None;
     let mut reply = run_call_noting(id, args, batch, &mut note).unwrap_or_else(Reply::error);
     // Here, so no early return can forget it. Only a command that ran has said it already.
     if let Some(n) = note.filter(|n| !reply.text.contains(n)) {
         reply.text.insert_str(0, &n.replacen("ran in", "used", 1));
+    }
+    if batch.is_none() {
+        crate::marks::print();
     }
     reply
 }
@@ -221,6 +225,7 @@ fn run_command(id: &Option<Value>, args: &Value, batch: Option<&BatchCtx>, call:
     let text = cmd.text();
     let decision = judge(&cmd, cwd.as_deref(), &env);
     guard::record("mcp", &text, &decision);
+    crate::marks::mark("c_judged");
     if !decision.allowed() {
         return blocked_reply(&decision);
     }
@@ -288,7 +293,13 @@ fn run_command(id: &Option<Value>, args: &Value, batch: Option<&BatchCtx>, call:
         history,
         repeat_hint,
     };
-    let rec = spawn_runner(ctx, move || execute(cmd, env, cwd, window, hard));
+    crate::marks::mark("c_ready");
+    let rec = spawn_runner(ctx, move || {
+        crate::marks::mark("c_thread");
+        let done = execute(cmd, env, cwd, window, hard);
+        crate::marks::mark("c_ran");
+        done
+    });
 
     // `background` still gives a command that ends at once a plain answer.
     let wait = if background { Duration::from_millis(300) } else { window + Duration::from_millis(400) };

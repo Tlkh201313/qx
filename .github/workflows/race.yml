@@ -16,7 +16,7 @@ jobs:
         include:
           # base: master with clock marks. lean: the start and the ledger made short (qx/speed-start). after: this commit.
           - { name: base, ref: 76c0562da4a04472d3165a4e6eee40e17743716b }
-          - { name: lean, ref: f138ff47e405654e420597e136f63eb9ca015955 }
+          - { name: lean, ref: 68a0bbc908cee9032297c5f685c7cd765dca40f8 }
           - { name: after }
     env:
       RUSTFLAGS: -C target-feature=+crt-static
