@@ -1,7 +1,7 @@
 //! Python tracebacks and other runtime errors.
 
-use super::keep_stderr;
 use super::paths::ends_with_line_number;
+use super::{bound, keep_stderr};
 use crate::compact;
 
 pub(super) fn traceback(text: &str) -> Option<(String, usize, bool)> {
@@ -78,20 +78,10 @@ pub(super) fn traceback(text: &str) -> Option<(String, usize, bool)> {
             clipped = true;
         }
     }
-    let mut out = String::new();
-    let mut kept = 0usize;
-    for i in 0..lines.len() {
-        if keep[i] {
-            if kept < 160 {
-                out.push_str(lines[i]);
-                out.push('\n');
-                kept += 1;
-            } else {
-                clipped = true;
-            }
-        }
-    }
-    Some((out, lines.len().saturating_sub(kept), clipped))
+    let kept = || lines.iter().zip(&keep).filter(|(_, k)| **k).map(|(l, _)| *l);
+    // Through compaction, which keeps both ends: the exception is the last line.
+    let (out, cut) = bound(kept().flat_map(|l| [l, "\n"]).collect(), 160);
+    Some((out, lines.len() - kept().count(), clipped || cut))
 }
 
 fn is_exception(t: &str) -> bool {

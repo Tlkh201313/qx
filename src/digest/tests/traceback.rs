@@ -71,3 +71,12 @@ fn a_log_line_before_a_python_traceback_is_kept() {
     assert!(clipped, "a cut that is not flagged is never spooled");
     assert!(e.lines().count() < 100, "{}", e.lines().count());
 }
+
+#[test]
+fn a_traceback_too_long_to_show_keeps_the_exception_and_the_last_frame() {
+    let frames: String = (0..60).map(|i| format!("  File \"C:\\p\\m{i}.py\", line {i}, in f{i}\n    return g(x)\n           ^^^^\n")).collect();
+    let raw = format!("Traceback (most recent call last):\n{frames}KeyError: 'customer_id'\n");
+    let (out, _, clipped) = traceback(&raw).unwrap();
+    assert_has(&out, &["m0.py", "m59.py", "KeyError: 'customer_id'", "lines omitted"]);
+    assert!(clipped && out.lines().count() < 160, "{out}");
+}

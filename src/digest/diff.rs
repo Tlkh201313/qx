@@ -136,6 +136,16 @@ fn fold_whole_file(folded: &[String], lines: &[&str], at: usize) -> Option<(Vec<
     Some((rep, end))
 }
 
+/// The file whose `diff --git` line is `lines[i]`: what to print for its header block, or for all of it when
+/// `fold_whole_file` shrinks it, the index of the first line after that, and whether it was shrunk.
+fn file_start(lines: &[&str], i: usize) -> (Vec<String>, usize, bool) {
+    let (folded, next) = fold_diff_header(lines, i);
+    match fold_whole_file(&folded, lines, next) {
+        Some((shown, end)) => (shown, end, true),
+        None => (folded, next, false),
+    }
+}
+
 /// A diff short enough to show whole: only its headers are folded, every hunk header, context, `+` and
 /// `-` line stays, except a whole-file body that `fold_whole_file` shrinks. `None` when there is nothing
 /// to fold or the diff has merge-conflict columns. The flag says a whole-file body was folded, so the
@@ -150,14 +160,8 @@ pub(super) fn trim_diff_headers(text: &str) -> Option<(String, bool)> {
     let mut folded_whole = false;
     while i < lines.len() {
         if lines[i].starts_with("diff --git ") {
-            let (folded, next) = fold_diff_header(&lines, i);
-            let (shown, end) = match fold_whole_file(&folded, &lines, next) {
-                Some(f) => {
-                    folded_whole = true;
-                    f
-                }
-                None => (folded, next),
-            };
+            let (shown, end, whole) = file_start(&lines, i);
+            folded_whole |= whole;
             for l in shown {
                 out.push_str(&l);
                 out.push('\n');
@@ -201,15 +205,9 @@ pub(super) fn git_diff(text: &str) -> Option<(String, usize, bool)> {
         i += 1;
         if line.starts_with("diff --git ") {
             in_message = false;
-            let (folded, next) = fold_diff_header(&lines, i - 1);
-            let (shown, end) = match fold_whole_file(&folded, &lines, next) {
-                Some((rep, end)) => {
-                    changed += 1;
-                    folded_whole = true;
-                    (rep, end)
-                }
-                None => (folded, next),
-            };
+            let (shown, end, whole) = file_start(&lines, i - 1);
+            folded_whole |= whole;
+            changed += usize::from(whole);
             omitted += (end - (i - 1)).saturating_sub(shown.len());
             for l in shown {
                 out.push_str(&l);

@@ -21,7 +21,7 @@ fn pytest_failure_keeps_source_line_and_frames() {
     assert!(out.contains("test_boom:") && !out.contains("____"), "{out}");
     assert!(out.contains("> return 1 / x") && out.contains("E ZeroDivisionError"), "{out}");
     assert!(out.contains("test_fail.py:14:") && out.contains("test_fail.py:13: ZeroDivisionError"));
-    assert!(!out.contains("DeprecationWarning: old api")); // indented warning path is noise
+    assert!(out.contains("DeprecationWarning: old api"), "{out}");
     assert!(!out.contains("def inner"));
 }
 
@@ -98,6 +98,27 @@ fn rustc_warnings_keep_every_marked_line_and_a_changed_line_suggestion() {
     let raw = "warning: this `if` statement can be collapsed\n --> src/main.rs:4:5\n  |\n4 | /     if a {\n5 | |         if b {}\n6 | |     }\n  | |_____^\n  |\n  = help: for further information visit https://rust-lang.github.io/x#collapsible_if\n  = note: `#[warn(clippy::collapsible_if)]` on by default\nhelp: collapse nested if block\n  |\n4 ~     if a\n5 ~         && b {}\n  |\n";
     let (out, _, _) = diagnostic(raw, 0, true).unwrap();
     assert_has(&out, &["help: collapse nested if block", "4 ~     if a", "5 ~         && b {}"]);
+}
+
+#[test]
+fn rustc_warnings_keep_their_lines_when_the_line_numbers_are_padded() {
+    for (a, b) in [(8, 9), (9, 10), (99, 100)] {
+        let w = b.to_string().len();
+        let p = " ".repeat(w);
+        let label = format!("warning: unreachable statement\n{p}--> src/main.rs:{b}:5\n{p} |\n{a:<w$} |     return;\n{p} |     ------ any code following this expression is unreachable\n{b} |     foo();\n{p} |     ^^^^^^ unreachable statement\n{p} |\n{p} = note: `#[warn(unreachable_code)]` on by default\n");
+        let (out, _, _) = diagnostic(&label, 0, true).unwrap();
+        assert_has(&out, &[&format!("{a:<w$} |     return;"), "any code following", &format!("{b} |     foo();")]);
+        let fix = format!("warning: this `if` statement can be collapsed\n{p}--> src/main.rs:{a}:5\n{p} |\n{a:<w$} | /     if x {{\n{b} | |         if y {{}}\n{p} | |_____^\n{p} |\nhelp: collapse nested if block\n{p} |\n{a:<w$} ~     if x\n{b} ~         && y {{}}\n{p} |\n");
+        let (out, _, _) = diagnostic(&fix, 0, true).unwrap();
+        assert_has(&out, &["help: collapse nested if block", &format!("{a:<w$} ~     if x"), &format!("{b} ~         && y {{}}")]);
+    }
+}
+
+#[test]
+fn rustc_warnings_name_the_second_file_of_a_block() {
+    let raw = "warning: field `b` is never read\n --> src/lib.rs:9:5\n  |\n7 | struct A {\n  |        - field in this struct\n9 |     b: u8,\n  |     ^\n  |\n ::: src/other.rs:3:1\n  |\n3 | use_a!();\n  | -------- in this macro invocation\n  |\n  = note: `#[warn(dead_code)]` on by default\n";
+    let (out, _, _) = diagnostic(raw, 0, true).unwrap();
+    assert_has(&out, &["::: src/other.rs:3:1\n3 | use_a!();\n", "in this macro invocation"]);
 }
 
 #[test]
@@ -331,12 +352,55 @@ fn mocha_dotnet_and_maven_failures_keep_names_counts_and_places() {
 #[test]
 fn a_red_run_keeps_a_line_nobody_taught_the_digest_to_recognise() {
     // A made-up runner: the only line it knows is `FAILED`, yet the line naming the cause must stay.
-    let raw = "Compiling x v0.1.0\nrunning 2 tests\nFAILED t1\nlib.rs:9:5: left != right (3, 4)\nconnection to db:5432 refused\n\tdetail: error code 7\n";
+    let raw = "   Compiling x v0.1.0\nrunning 2 tests\nFAILED t1\nlib.rs:9:5: left != right (3, 4)\nconnection to db:5432 refused\n\tdetail: error code 7\n";
     let (out, _, _) = diagnostic(raw, 3, false).unwrap();
     for want in ["lib.rs:9:5: left != right", "connection to db:5432 refused", "error code 7"] {
         assert!(out.contains(want), "{want}: {out}");
     }
     assert!(!out.contains("Compiling x"), "{out}");
+}
+
+#[test]
+fn a_script_line_that_starts_like_a_status_word_stays() {
+    let raw = "\n> app@1.0.0 build\n> node build.mjs\n\nRunning codegen for schema.graphql\nUpdating client in src/gen (3 files)\nChecking database schema ... ok\nTests for the plugin are disabled: PLUGIN_TESTS is unset\nerror: expected an indented block\n";
+    let (out, _, _) = diagnostic(raw, 1, true).unwrap();
+    assert_has(&out, &["Running codegen", "Updating client", "Checking database schema ... ok", "Tests for the plugin"]);
+    for l in [
+        "   Compiling x v0.1.0", " Downloading crates ...", "  Installing qx v1.0.0", "   Doc-tests qx", "Downloading x-1.whl (3 kB)",
+        "Installing collected packages: x", "test a ... ok", "Tests:       1 passed, 1 total", "      Tests  4 passed (5)",
+    ] {
+        assert!(routine_line(l), "{l}");
+    }
+}
+
+#[test]
+fn a_cut_of_a_few_lines_is_shown_instead() {
+    let no_run = "   Compiling qx v1.0.0 (C:\\p\\qx)\n    Finished `test` profile [optimized] target(s) in 17.92s\n  Executable unittests src\\main.rs (target\\debug\\deps\\qx-4b1f.exe)\n";
+    let esbuild = "\n> app@0.0.0 build\n> node build.mjs\n\n\u{2718} [ERROR] Could not resolve \"foo\"\n\n    src/index.ts:1:16:\n      1 \u{2502} import foo from \"foo\";\n        \u{2575}                 ~~~~~\n\n1 error\nerror: script \"build\" exited with code 1\n";
+    let script = "   Compiling openssl-sys v0.9.99\nerror: failed to run custom build command for `openssl-sys v0.9.99`\n\nCaused by:\n  process didn't exit successfully: `build-script-main` (exit code: 101)\n  --- stdout\n  OPENSSL_DIR unset\n\n  --- stderr\n  Could not find directory of OpenSSL installation, and this `-sys` crate cannot\n  proceed without this knowledge.\n";
+    for (raw, code, build, wants) in [
+        (no_run, 0, false, &["qx-4b1f.exe"][..]),
+        (esbuild, 1, true, &["src/index.ts:1:16:", "import foo from"]),
+        (script, 101, true, &["OPENSSL_DIR unset", "Could not find directory of OpenSSL installation"]),
+    ] {
+        let (out, omitted, clipped) = diagnostic(raw, code, build).unwrap();
+        assert_has(&out, wants);
+        assert!(!clipped && omitted == 0 && !out.contains("omitted"), "{out}");
+    }
+    // A longer cut is made, and says so: many lines, or one of minified code.
+    for (lines, n) in [("  detail\n".repeat(21), 21), (format!("  {}\n", "z".repeat(5_000)), 1)] {
+        let (out, omitted, clipped) = diagnostic(&(lines + "error: boom\n"), 1, true).unwrap();
+        assert_eq!((out, omitted, clipped), (format!("error: boom\n[qx] {n} diagnostic lines omitted\n"), n, true));
+    }
+}
+
+#[test]
+fn the_progress_rows_of_a_quiet_cargo_test_are_routine() {
+    let dots = ".".repeat(86);
+    let raw = format!("\nrunning 433 tests\n{dots}i 87/433\n{dots}. 174/433\n..i.\ntest result: ok. 431 passed; 0 failed; 2 ignored\n");
+    let (out, omitted, clipped) = diagnostic(&raw, 0, false).unwrap();
+    assert_eq!((out.as_str(), omitted, clipped), ("test result: ok. 431 passed; 0 failed; 2 ignored\n", 0, false));
+    assert!(!routine_line("i") && !routine_line("step 3/4"));
 }
 
 #[test]
