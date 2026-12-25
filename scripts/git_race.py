@@ -20,7 +20,8 @@ def repo(files, commits):
         p = d / f"dir{i // 20 % 25}" / f"sub{i // 20 // 25}" / f"file{i}.txt"; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(b"line %d\n" % i * (i % 90 + 1))
     (d / ".gitignore").write_text("*.log\n/target/\nnode_modules/\n*.py[cod]\n"); (d / "target").mkdir(); (d / "target/x.bin").write_text("x")
     git(d, "add", "."); git(d, "commit", "-q", "-m", "first")
-    feed = "".join(f"commit refs/heads/main\ncommitter T <t@example.com> {1_600_000_000 + i * 60} +0000\ndata 12\nchange {i:5}\n{f'from refs/heads/main^0' if i == 0 else ''}\nM 100644 inline dir0/sub0/file1.txt\ndata 6\n{i:5}\n\n" for i in range(commits))
+    start = "from refs/heads/main^0\n"
+    feed = "".join(f"commit refs/heads/main\ncommitter T <t@example.com> {2_000_000_000 + i * 60} +0000\ndata 12\nchange {i:04}\n{start if i == 0 else ''}M 100644 inline dir0/sub0/file1.txt\ndata 5\n{i:04}\n\n" for i in range(commits))
     subprocess.run([str(REAL), "fast-import", "--quiet", "--force"], cwd=d, input=feed.encode(), check=True, capture_output=True)
     git(d, "reset", "-q", "--hard"); git(d, "repack", "-adq"); time.sleep(1.1); git(d, "status")
     return d
@@ -53,8 +54,8 @@ def run(argv, d):
 
 repos = {n: repo(n, c) for n, c in ((300, 400), (3000, 400), (20000, 400))}
 servers = {n: Mcp(e) for n, e in QX.items()}
-ONE = ["git rev-parse HEAD", "git branch --show-current", "git log --oneline -10", "git diff --stat", "git status --short", "git status"]
-rows = [(repos[300], q, "clean") for q in ONE] + [(repos[n], q, "clean") for n in (3000, 20000) for q in ONE[2:5]]
+ONE = ["git rev-parse HEAD", "git branch --show-current", "git log --oneline -10", "git status --short", "git status"]
+rows = [(repos[300], q, "clean") for q in ONE] + [(repos[n], q, "clean") for n in (3000, 20000) for q in ONE[2:4]]
 def times(rows, limit):
     got, via = {}, {}
     ways = {"git": lambda q, d: run([str(REAL), *q.split()[1:]], d), "bash -c": lambda q, d: run([str(BASH), "-c", q], d)}
@@ -74,7 +75,7 @@ def times(rows, limit):
         print(f"| {row[0].name[1:]} | {row[2]} | `{row[1]}` | " + " | ".join(cells) + " | " + via[row, f"{list(QX)[-1]} mcp"] + " |", flush=True)
 times(rows, LIMIT)
 for d in repos.values(): soil(d)
-rows = [(repos[300], q, "dirty") for q in ("git status --short", "git status", "git diff --stat")] + [(repos[n], "git status --short", "dirty") for n in (3000, 20000)]
+rows = [(repos[300], q, "dirty") for q in ("git status --short", "git status")] + [(repos[n], "git status --short", "dirty") for n in (3000, 20000)]
 times(rows, LIMIT / 2)
 # What a question costs that is left to git: known at once, at the first setting, and only after all files were looked at.
 d = repos[3000]

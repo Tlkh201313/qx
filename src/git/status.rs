@@ -17,45 +17,30 @@ const MAX_READ: (usize, u64) = (24, 4 << 20);
 const MAX_TREES: usize = 500;
 const MAX_WALK: usize = 200;
 
-#[derive(Clone, Copy)]
-pub(super) struct Want {
-    pub staged: bool,
-    pub unstaged: bool,
-    pub untracked: bool,
-}
-
-pub(super) struct Found {
+struct Found {
     /// What is staged and what is not, by path: `A`, `M`, `D` or a space.
-    pub changes: BTreeMap<String, (char, char)>,
+    changes: BTreeMap<String, (char, char)>,
     /// Folders with nothing tracked in them stand for their files, with a `/` at their end.
-    pub untracked: Vec<String>,
+    untracked: Vec<String>,
 }
 
-pub(super) fn look(repo: &Repo, want: Want) -> Option<Found> {
+fn look(repo: &Repo, want_untracked: bool) -> Option<Found> {
     let index = Index::read(&repo.dir.join("index"))?;
-    let mut changes = BTreeMap::new();
-    if want.staged {
-        for (path, how) in staged(repo, &index)? {
-            changes.insert(path, (how, ' '));
-        }
+    let mut changes: BTreeMap<String, (char, char)> = staged(repo, &index)?.into_iter().map(|(path, how)| (path, (how, ' '))).collect();
+    let mut walk = Walk::new(repo, &index, want_untracked)?;
+    walk.folder(&mut String::new(), 0..index.entries.len(), false)?;
+    for (entry, state) in index.entries.iter().zip(&walk.state) {
+        let how = match state {
+            State::Same => continue,
+            State::Changed => 'M',
+            // On the disk after all: under a name in other letters, or made just now.
+            State::Missing if there(repo.top.join(&entry.path)) => return None,
+            State::Missing => 'D',
+        };
+        changes.entry(entry.path.clone()).or_insert((' ', ' ')).1 = how;
     }
-    let mut untracked = Vec::new();
-    if want.unstaged || want.untracked {
-        let mut walk = Walk::new(repo, &index, want.untracked)?;
-        walk.folder(&mut String::new(), 0..index.entries.len(), false)?;
-        for (entry, state) in index.entries.iter().zip(&walk.state) {
-            let how = match state {
-                State::Same => continue,
-                State::Changed => 'M',
-                // On the disk after all: under a name in other letters, or made just now.
-                State::Missing if there(repo.top.join(&entry.path)) => return None,
-                State::Missing => 'D',
-            };
-            changes.entry(entry.path.clone()).or_insert((' ', ' ')).1 = how;
-        }
-        untracked = walk.untracked;
-        untracked.sort_unstable();
-    }
+    let mut untracked = walk.untracked;
+    untracked.sort_unstable();
     Some(Found { changes, untracked })
 }
 
@@ -348,6 +333,11 @@ pub(super) fn print(repo: &Repo, ask: StatusAsk) -> Option<String> {
     if repo.config.has("status.") || (long && repo.config.has("advice.status")) {
         return None;
     }
+    // With this, as Git for Windows is installed, git too takes sizes and times from the folders' listings. Without
+    // it git asks file by file, which also shows what a program has written to a file it still holds open.
+    if repo.config.last("core.fscache") != Some("true") {
+        return None;
+    }
     if long {
         // A merge, rebase, cherry-pick, revert or bisect under way has its own text.
         let under_way = ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer", "MERGE_AUTOSTASH"];
@@ -359,7 +349,7 @@ pub(super) fn print(repo: &Repo, ask: StatusAsk) -> Option<String> {
     if long || ask.branch {
         head_line(repo, long, &mut out)?;
     }
-    let found = look(repo, Want { staged: true, unstaged: true, untracked: !ask.no_untracked })?;
+    let found = look(repo, !ask.no_untracked)?;
     let prefix = if ask.style == Style::Porcelain { "" } else { &repo.prefix };
     let name = |path: &str| shown(repo, prefix, path, !long);
     if !long {

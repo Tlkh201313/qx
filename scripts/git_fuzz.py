@@ -13,7 +13,7 @@ ENV = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
 ENV |= dict(HOME=str(HOME), QX_STATS="off", QX_CLIENT="bench", QX_HISTORY="off", QX_RUN_MEMORY="off", QX_REDACT="off", LANG="C")
 ASK = ["status --short"] * 6 + ["status"] * 4 + ["status --porcelain", "status -sb", "status --short --branch", "status -s -uno", "status --porcelain -b",
     "log --oneline -5", "log --oneline -30", "log -n 3 --oneline", "rev-parse HEAD", "rev-parse --short HEAD", "rev-parse --abbrev-ref HEAD",
-    "rev-parse --show-toplevel", "branch --show-current", "diff --stat", "diff --name-only", "diff HEAD", "diff --cached", "diff --stat -- a", "--no-pager status --short"]
+    "rev-parse --show-toplevel", "branch --show-current", "--no-pager status --short"]
 
 
 class Mcp:
@@ -35,7 +35,7 @@ class Mcp:
 
 
 mcp = Mcp()
-bad, count, by_ask = [], Counter(), {}
+bad, unseen, count, by_ask = [], [], Counter(), {}
 steps = []
 
 
@@ -225,9 +225,20 @@ def compare(w, how_many):
         else:
             via, code, text = mcp.run("git " + q, cwd); got = (code, text)
         want = first or real(); count[via] += 1; c = by_ask.setdefault(q, Counter()); c[via] += 1
-        if got != want:
+        # What git ran for went through qx as every command does, colours taken out: not the question here.
+        if got != want and via != "direct":
             again = real()
+            if blind(w, got[1], want[1]): unseen.append(q); continue
             bad.append(q); print(f"\nDIFFERENT #{len(bad)} seed {SEED} git {q} in {cwd.relative_to(w.top).as_posix()} via {via}\n--- qx {got[0]}\n{got[1][:1500]}--- git {want[0]}\n{want[1][:1500]}--- git again {'same' if again == want else again}\nsteps: {' '.join(steps[-25:])}\nconfig: {out(git(cwd, 'config', '--list', '--show-scope').stdout)[-900:]}", flush=True)
+
+
+def blind(w, qx, git_says):
+    """Whether qx only names files more that did change and that git takes for unchanged: same size and a time that was set back."""
+    a, b = qx.splitlines(), git_says.splitlines(); more = [l for l in a if l not in b]
+    names = [l[3:] if l.startswith(" M ") else l.split("modified:   ")[1] if "\tmodified:   " in l else None for l in more]
+    if "edit_hidden" not in steps or not more or None in names or [l for l in b if l not in a]: return False
+    fact = lambda n: out(git(w.top, "hash-object", "--", n).stdout) != out(git(w.top, "rev-parse", ":" + n).stdout)
+    return all('"' not in n and "../" not in n and (w.top / n).is_file() and fact(n) for n in names)
 
 
 def while_it_changes(w):
@@ -236,7 +247,7 @@ def while_it_changes(w):
     if git(top, "rev-parse", "-q", "--verify", "HEAD~1").returncode: return
     was = out(git(top, "rev-parse", "HEAD").stdout).strip()
     git(top, "checkout", "-q", "-f", "-B", "flip"); f = top / "flip.txt"; f.write_bytes(b"1\n"); git(top, "add", "-f", "flip.txt"); git(top, "commit", "-qm", "flip")
-    states = [(b"1\n", None), (b"22\n", None)]; asked = ["status --short", "diff --stat"]; want = {q: set() for q in asked}
+    states = [(b"1\n", None), (b"22\n", None)]; asked = ["status --short", "status"]; want = {q: set() for q in asked}
     for data, _ in states:
         f.write_bytes(data)
         for q in asked: want[q].add(out(git(top, *q.split()).stdout))
@@ -281,7 +292,7 @@ def main():
         w.let_go()
         if R.random() < .25: while_it_changes(w)
         if time.time() - last > 60: last = time.time(); print(f"{n} repositories, {dict(count)}, {len(bad)} different", flush=True)
-    print(f"\nseed {SEED}: {n} repositories, answers: {dict(count)}, {len(bad)} different {dict(Counter(bad))}")
+    print(f"\nseed {SEED}: {n} repositories, answers: {dict(count)}, {len(bad)} different {dict(Counter(bad))}, {len(unseen)} where git missed a change that qx names")
     for q, c in sorted(by_ask.items()): print(f"  {q}: {dict(c)}")
     mcp.p.stdin.close()
     sys.exit(1 if bad else 0)

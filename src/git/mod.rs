@@ -6,7 +6,7 @@
 //! Nothing is written either; git, when it runs, is what refreshes the index.
 //!
 //! Answered: `status` (long, `--short`, `--porcelain`, `--branch`), `log --oneline -<n>`, `rev-parse` of
-//! `HEAD` and the root, `branch --show-current`, and a `diff` that has nothing to show.
+//! `HEAD` and the root, and `branch --show-current`.
 
 mod ignore;
 mod index;
@@ -56,8 +56,6 @@ enum Ask {
     /// The branch name; `for_abbrev_ref` is how `rev-parse --abbrev-ref HEAD` spells it.
     Branch { for_abbrev_ref: bool },
     Top,
-    /// `git diff`, answered only when it prints nothing.
-    NoDiff { staged: bool, unstaged: bool },
 }
 
 #[derive(Debug, PartialEq, Default, Clone, Copy)]
@@ -123,24 +121,6 @@ impl Ask {
                 _ => None,
             },
             "branch" => (args == ["--show-current"]).then_some(Ask::Branch { for_abbrev_ref: false }),
-            "diff" => {
-                let (mut staged, mut unstaged) = (false, true);
-                let (flags, paths) = match args.iter().position(|a| *a == "--") {
-                    Some(at) => (&args[..at], &args[at + 1..]),
-                    None => (args, &[][..]),
-                };
-                for a in flags {
-                    match *a {
-                        "--cached" | "--staged" => (staged, unstaged) = (true, false),
-                        "HEAD" if !staged => staged = true,
-                        "--stat" | "--shortstat" | "--numstat" | "--name-only" | "--name-status" | "-w" | "--check" => {}
-                        _ => return None,
-                    }
-                }
-                // Any path inside the repository shows nothing of nothing; one outside it is an error.
-                let inside = |p: &&str| !p.is_empty() && !p.contains("..") && !p.starts_with(['/', '\\', ':']) && p.find(':').is_none();
-                paths.iter().all(inside).then_some(Ask::NoDiff { staged, unstaged })
-            }
             _ => None,
         }
     }
@@ -165,10 +145,6 @@ impl Ask {
                 (None, true) => repo.head_oid().map(|_| "HEAD\n".to_string()),
             },
             Ask::Top => repo::is_real(&repo.top).then(|| Some(format!("{}\n", slashed(&repo.top)?)))?,
-            Ask::NoDiff { staged, unstaged } => {
-                let found = status::look(&repo, status::Want { staged, unstaged, untracked: false })?;
-                found.changes.is_empty().then(String::new)
-            }
         }
     }
 }

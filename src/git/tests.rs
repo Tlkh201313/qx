@@ -4,7 +4,6 @@ use std::process::Command;
 const ASKED: &[&str] = &[
     "status", "status --short", "status --porcelain", "status -sb", "status --short -uno", "log --oneline -3", "log -n 20 --oneline",
     "rev-parse HEAD", "rev-parse --short HEAD", "rev-parse --abbrev-ref HEAD", "rev-parse --show-toplevel", "branch --show-current",
-    "diff --stat", "diff --cached --stat", "diff HEAD", "diff --name-only -- src",
 ];
 
 struct Scratch(PathBuf);
@@ -89,7 +88,7 @@ fn every_answer_is_the_one_git_gives() {
     seen.push(("detached", s.check("detached")));
     eprintln!("answered, of {}: {seen:?}", ASKED.len() * 2);
     if std::env::var_os("CI").is_some() {
-        assert!(seen.iter().all(|(_, n)| *n >= 18), "{seen:?}");
+        assert!(seen.iter().all(|(_, n)| *n >= 16), "{seen:?}");
     }
 }
 
@@ -107,7 +106,7 @@ fn what_is_not_known_is_left_to_git() {
         let envs: Vec<(String, String)> = envs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         answer(&args, Some(&s.0), &envs).is_some()
     };
-    for line in ["status --short --ignored", "status -z", "log -1", "log --oneline", "log --oneline -2 HEAD~1", "rev-parse HEAD~1", "branch", "diff --stat main", "stash", "commit -m x"] {
+    for line in ["status --short --ignored", "status -z", "log -1", "log --oneline", "log --oneline -2 HEAD~1", "rev-parse HEAD~1", "branch", "diff --stat", "stash", "commit -m x"] {
         assert!(!asks(line, &[]), "{line}");
     }
     for env in [("GIT_DIR", "x"), ("GIT_WORK_TREE", "x"), ("LANG", "de_DE"), ("HOME", "x"), ("QX_GIT", "off")] {
