@@ -230,30 +230,35 @@ pub fn redact(input: &str) -> (String, usize) {
         }
 
         if has_begin {
-            // What precedes the header (a diff `+`, a `cat -n` number, a JSON key) stays, masked
-            // like any other text; everything from the header on goes.
+            // What stands around a key (a diff `+`, a `cat -n` number, the rest of a JSON object) stays, masked
+            // like any other text; every block goes, from its header to its END marker.
             let lower = line.to_ascii_lowercase();
-            let at = lower.find("-----begin").unwrap_or(0);
-            // An inline key (JSON) ends on this line: the text after its END marker stays.
-            let tail = lower[at..].find("-----end").and_then(|e| {
-                let e = at + e + 8;
-                lower[e..].find("-----").map(|d| e + d + 5)
-            });
-            let (prefix, n) = mask_line(&line[..at]);
-            out.push_str(&prefix);
-            out.push_str("[REDACTED PRIVATE KEY]");
-            count += 1 + n;
-            if let Some(t) = tail {
-                let (suffix, n) = mask_line(&line[t..]);
-                out.push_str(&suffix);
-                count += n;
+            let mut at = 0;
+            while let Some(begin) = lower[at..].find("-----begin").map(|i| at + i) {
+                let mut before = &line[at..begin];
+                if hidden.is_some() {
+                    // `cat a.pem b.pem` where a.pem is cut short: its last bytes stand before this header.
+                    before = before.trim_end_matches(is_base64_char);
+                }
+                let (before, n) = mask_line(before);
+                out.push_str(&before);
+                out.push_str("[REDACTED PRIVATE KEY]");
+                count += 1 + n;
+                let end = lower[begin..].find("-----end").and_then(|e| {
+                    let e = begin + e + 8;
+                    lower[e..].find("-----").map(|d| e + d + 5)
+                });
+                // A JSON-encoded key keeps BEGIN and END on one line; a PEM dump
+                // spreads them across lines and must stay suppressed until END. A header that
+                // is only quoted in source code does not own the lines after it, nor does it end an open block.
+                let open = end.is_none() && (hidden.is_some() || starts_block(line, lines.peek().copied()));
+                hidden = open.then_some(0);
+                at = end.unwrap_or(line.len());
             }
-            // A JSON-encoded key keeps BEGIN and END on one line; a PEM dump
-            // spreads them across lines and must stay suppressed until END. A header that
-            // is only quoted in source code does not own the lines after it, nor does it end an open block.
-            let open = tail.is_none() && (hidden.is_some() || starts_block(line, lines.peek().copied()));
-            hidden = open.then_some(0);
+            let (after, n) = mask_line(&line[at..]);
+            out.push_str(&after);
             out.push_str(nl);
+            count += n;
             continue;
         }
 
@@ -271,8 +276,12 @@ pub fn redact(input: &str) -> (String, usize) {
 /// line ends the run.
 const B64_WRAP: usize = 60;
 
+fn is_base64_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
+}
+
 fn is_base64(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    !s.is_empty() && s.chars().all(is_base64_char)
 }
 
 /// A line that ends in a full-width base64 run beginning with `-----BEGIN` encoded.
@@ -1634,10 +1643,22 @@ mod tests {
         assert!(!s.contains("short") && !s.contains("lines"), "{s}");
     }
 
-    /// `cat a.pem b.pem` where a.pem has no newline at its end.
+    /// `cat a.pem b.pem` where a.pem has no newline at its end, whole or cut short.
     #[test]
-    fn a_key_that_starts_on_the_end_line_of_another_is_hidden() {
-        let (s, n) = redact("-----BEGIN PRIVATE KEY-----\nMIIEfirst\n-----END PRIVATE KEY----------BEGIN PRIVATE KEY-----\nMIIEsecond\n-----END PRIVATE KEY-----\nafter\n");
-        assert!(n == 2 && !s.contains("MIIE") && s.ends_with("after\n"), "{s}");
+    fn a_key_that_starts_on_the_last_line_of_another_is_hidden() {
+        for last in ["-----END PRIVATE KEY-----", "MIIElast", "     3\tMIIElast+/="] {
+            let (s, n) = redact(&format!(
+                "-----BEGIN PRIVATE KEY-----\nMIIEfirst\n{last}-----BEGIN PRIVATE KEY-----\nMIIEsecond\n-----END PRIVATE KEY-----\nafter\n"
+            ));
+            assert!(n == 2 && !s.contains("MIIE") && s.ends_with("after\n"), "{s}");
+        }
+    }
+
+    #[test]
+    fn every_block_on_a_line_with_a_private_key_is_hidden() {
+        let block = |kind: &str| format!("-----BEGIN {kind}-----\\nMIIE\\n-----END {kind}-----");
+        let line = format!(r#"{{"cert":"{}","key":"{}","old":"{}","n":1}}"#, block("CERTIFICATE"), block("PRIVATE KEY"), block("RSA PRIVATE KEY"));
+        let hidden = "[REDACTED PRIVATE KEY]";
+        assert_eq!(redact(&line), (format!(r#"{{"cert":"{hidden}","key":"{hidden}","old":"{hidden}","n":1}}"#), 3));
     }
 }
