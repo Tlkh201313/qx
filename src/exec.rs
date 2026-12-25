@@ -723,7 +723,8 @@ fn cmd_internal(program: &str) -> bool {
 }
 
 /// Git Bash with `args`, for a call that will also get `envs`. `bin\bash.exe` is a launcher that sets a few variables
-/// and starts `usr\bin\bash.exe`; doing that here saves a process.
+/// and starts `usr\bin\bash.exe`; doing that here saves a process. The launcher's own options (`--cd=`, `--no-cd`, ..), made
+/// for shortcuts on the desktop, are not read here: Bash refuses them.
 fn git_bash<S: AsRef<std::ffi::OsStr> + AsRef<str>>(args: &[S], envs: &[(String, String)]) -> Option<Command> {
     let launcher = resolve::git_bash()?;
     let root = launcher.parent()?.parent()?;
@@ -753,9 +754,9 @@ fn git_dirs_of(cmd: &Command) -> Option<[PathBuf; 2]> {
     if named(folder, "usr") {
         return Some(resolve::git_dirs(root));
     }
-    // An MSYS2 toolchain has such a folder too, without Git in it. Its `make` must not find `sh` on this PATH: it would
-    // run a Makefile written for cmd with it.
-    let git = resolve::GIT_FLAVORS.iter().any(|f| named(folder, f)) && bin.join("git.exe").is_file();
+    // An MSYS2 toolchain has such a folder too. Its `make` must not find `sh` on this PATH: it would run a Makefile
+    // written for cmd with it.
+    let git = resolve::GIT_FLAVORS.iter().any(|f| named(folder, f) && resolve::is_git_flavor(root, f));
     git.then(|| [bin.to_path_buf(), root.join("usr").join("bin")])
 }
 
@@ -2691,6 +2692,13 @@ pub fn apply_envs(cmd: &mut Command, envs: &[(String, String)]) {
         cmd.env_remove("NODE_COMPILE_CACHE");
     }
     cmd.envs(envs.iter().map(|(k, v)| (k, v)));
+    // Git, reached past its launcher, finds no `sh` for an alias or a hook on a PATH of the call's own. The launcher
+    // puts Git's folders in front of that one too.
+    let own_path = envs.iter().rfind(|(k, _)| k.eq_ignore_ascii_case("PATH"));
+    let git = own_path.and_then(|_| git_dirs_of(cmd)).filter(|[bin, _]| Path::new(cmd.get_program()).starts_with(bin));
+    if let (Some((_, path)), Some([bin, usr])) = (own_path, git) {
+        cmd.env("PATH", format!("{};{};{path}", bin.display(), usr.display()));
+    }
 }
 
 /// An env prefix `npm::direct` cannot honour, so the command goes to real npm: it reads npm_*
@@ -3338,14 +3346,28 @@ mod tests {
         let root = std::env::temp_dir().join(format!("qx-git-dirs-{}", std::process::id()));
         let dirs = |file: &str| git_dirs_of(&Command::new(root.join(file)));
         let usr = root.join("usr").join("bin");
+        let launcher = root.join("cmd").join("git.exe");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
         for flavor in resolve::GIT_FLAVORS {
             let bin = root.join(flavor).join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            // A toolchain of MSYS2 is not Git's.
+            // A toolchain of MSYS2 is not Git's, with and without a Git package of its own.
             assert_eq!(dirs(&format!("{flavor}/bin/make.exe")), None);
             std::fs::write(bin.join("git.exe"), "x").unwrap();
-            assert_eq!(dirs(&format!("{flavor}/bin/curl.exe")), Some([bin, usr.clone()]));
+            assert_eq!(dirs(&format!("{flavor}/bin/make.exe")), None);
+            std::fs::write(&launcher, "x").unwrap();
+            assert_eq!(dirs(&format!("{flavor}/bin/curl.exe")), Some([bin.clone(), usr.clone()]));
+            // A PATH of the call's own comes after them for Git, and stays as it is for a tool in usr\bin.
+            let path = |program: PathBuf| {
+                let mut c = Command::new(program);
+                apply_envs(&mut c, &[("Path".to_string(), "x".to_string())]);
+                c.get_envs().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).and_then(|(_, v)| v.map(OsString::from))
+            };
+            assert_eq!(path(bin.join("git.exe")), Some(format!("{};{};x", bin.display(), usr.display()).into()));
+            assert_eq!(path(usr.join("env.exe")), Some("x".into()));
+            std::fs::remove_file(&launcher).unwrap();
         }
+        std::fs::write(&launcher, "x").unwrap();
         // The coreutils fallback runs from usr\bin and needs the same PATH.
         assert_eq!(dirs("usr/bin/wc.exe"), Some([root.join("ucrt64").join("bin"), usr]));
         assert_eq!(dirs("bin/git.exe"), None);

@@ -1775,8 +1775,10 @@ mod tests {
         // Git for Windows keeps its programs in `ucrt64` since 2.56.1.windows.2.
         let git = std::env::temp_dir().join(format!("qx-ucrt-{}", std::process::id()));
         let bin = git.join("ucrt64").join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("git.exe"), "x").unwrap();
+        for dir in [&bin, &git.join("cmd")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("git.exe"), "x").unwrap();
+        }
         let got = msys_env(&git, &none, cwd, "node", false);
         let _ = std::fs::remove_dir_all(&git);
         assert_eq!(value(&got, "MSYSTEM").as_deref(), Some("UCRT64"));

@@ -231,10 +231,15 @@ fn msys_exe(name: &str) -> Option<PathBuf> {
 /// `clangarm64` and `mingw32` on other processors. Upper case, the name is also the `MSYSTEM` of its Bash.
 pub const GIT_FLAVORS: [&str; 4] = ["ucrt64", "mingw64", "clangarm64", "mingw32"];
 
-/// The one of `GIT_FLAVORS` that holds Git in `root`. A new Git installed over an old one leaves both folders, and an
-/// MSYS2 toolchain has the same folders without a Git in them.
+/// Whether `root` is a Git for Windows that keeps its programs in `flavor`. MSYS2 has the same folders, and a `git.exe`
+/// in them with its own Git package, but no launcher in `cmd`.
+pub fn is_git_flavor(root: &Path, flavor: &str) -> bool {
+    root.join(flavor).join("bin").join("git.exe").is_file() && root.join("cmd").join("git.exe").is_file()
+}
+
+/// The one of `GIT_FLAVORS` that Git runs from. A new Git installed over an old one leaves both folders.
 fn flavor_with_git(root: &Path) -> Option<&'static str> {
-    GIT_FLAVORS.into_iter().find(|f| root.join(f).join("bin").join("git.exe").is_file())
+    GIT_FLAVORS.into_iter().find(|f| is_git_flavor(root, f))
 }
 
 pub fn git_flavor(root: &Path) -> &'static str {
@@ -247,6 +252,7 @@ pub fn git_dirs(root: &Path) -> [PathBuf; 2] {
 }
 
 /// The variables Git's launchers read or replace. One that a call sets itself is for the launcher to work on.
+/// `PLINK_PROTOCOL` is not one of them: a call's own value wins either way.
 pub const LAUNCHER_VARS: [&str; 8] = ["PATH", "HOME", "HOMEDRIVE", "HOMEPATH", "USERPROFILE", "MSYSTEM", "MSYS", "EXEPATH"];
 
 /// What the launchers in `cmd` and `bin` of the Git for Windows at `git` set for the program they start, on top of the
@@ -1096,7 +1102,7 @@ mod tests {
             fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
             fs::write(root.join(file), "x").unwrap();
         };
-        ["cmd/git.exe", "bin/git.exe", "bin/bash.exe", "usr/bin/git.exe"].into_iter().for_each(put);
+        ["bin/git.exe", "bin/bash.exe", "usr/bin/git.exe"].into_iter().for_each(put);
         let real = |p: &str| match de_trampoline(&root.join(p)) {
             Some(Target::Direct { exe, .. }) => Some(exe),
             _ => None,
@@ -1104,6 +1110,10 @@ mod tests {
         // A toolchain with two programs of one name and no Git: they are two programs.
         ["bin/gdb.exe", "mingw64/bin/gdb.exe"].into_iter().for_each(put);
         assert_eq!(real("bin/gdb.exe"), None);
+        // MSYS2 with its own Git package.
+        put("clangarm64/bin/git.exe");
+        assert_eq!(real("bin/git.exe"), None);
+        put("cmd/git.exe");
         for flavor in ["mingw64", "ucrt64"] {
             // The second time it is a new Git over the old one.
             put(&format!("{flavor}/bin/git.exe"));
