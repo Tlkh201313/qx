@@ -493,10 +493,14 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
     // run of spaces is one flag separator, and an unquoted run is scanned once.
     let mut skip_until = 0usize;
     let mut word = (0usize, 0usize);
-    // `pass=1024 fail=3` counts tests; `login failed: pass=1024` does not.
+    // `pass=1024 fail=3` counts tests; `login failed: pass=1024`, `fail2ban` and `max_fail=3` do not.
     let counts = std::cell::LazyCell::new(|| {
-        let after_fail = |r: &str| r.trim_start_matches(['"', ':', '=', ' ']).starts_with(|c: char| c.is_ascii_digit());
-        line.to_ascii_lowercase().split("fail").skip(1).any(after_fail)
+        let number = |after: &str| {
+            let v = after.trim_start_matches(['"', ':', '=', ' ']);
+            v.len() < after.len() && v.starts_with(|c: char| c.is_ascii_digit())
+        };
+        let low = line.to_ascii_lowercase();
+        low.match_indices("fail").any(|(i, w)| (i == 0 || !is_name_byte(b[i - 1])) && number(&low[i + w.len()..]))
     });
 
     for (p, &sep) in b.iter().enumerate() {
@@ -544,18 +548,20 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
         let Some(key_at) = key_at else {
             continue;
         };
+        let name_at = name_start(b, key_at);
         // `auth::token::parses` is a path; in `::set-output name=token::x` the name follows a `=`.
-        if sep == b':' && b.get(p + 1) == Some(&b':') && !b[..name_start(b, key_at)].ends_with(b"=") {
+        if sep == b':' && b.get(p + 1) == Some(&b':') && !b[..name_at].ends_with(b"=") {
             continue;
         }
         let arrow = b[p..].starts_with(b"=>");
+        // `db_pass=1024` is no count.
+        let tally = |v: &[u8]| name_at == key_at && ends_with(b"pass") && v.iter().all(u8::is_ascii_digit);
         let harmless = |v: &[u8]| {
-            let digits = v.iter().filter(|c| c.is_ascii_digit()).count();
             no_secret(v, if arrow { b':' } else { sep })
-                || (digits == v.len() && ends_with(b"pass") && *counts)
+                || (tally(v) && *counts)
                 // `unrecognized token: "@name"`: a parser quotes source. With a digit it may be a server naming a login token.
-                || (digits == 0
-                    && sep == b':'
+                || (sep == b':'
+                    && !v.iter().any(u8::is_ascii_digit)
                     && [&b"unexpected token"[..], b"unrecognized token", b"unknown token", b"found token"].iter().any(|w| ends_with(w)))
         };
         // A capitalised `Pass:` / `PASS:` is a test runner's verdict (`--- PASS: TestX`, `Pass: true`);
@@ -568,8 +574,9 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
         let escaped = |k: usize| b[k..].starts_with(b"\\\"");
         let opens_quote = |k: usize| escaped(k) || matches!(b.get(k), Some(b'"' | b'\''));
         let mut j = blank(p + 1);
-        // `"password" => "x"` (Ruby, PHP), `password := "x"` (Go). Without a quote it is code: `token => token.id`.
-        if (arrow || b[p..].starts_with(b":=")) && opens_quote(blank(p + 2)) {
+        // `"password" => "x"` (Ruby, PHP), `password := "x"` (Go). Without a quote or after a path it is code:
+        // `token => token.id`, `Kind::Token => "identifier"`.
+        if (arrow || b[p..].starts_with(b":=")) && opens_quote(blank(p + 2)) && !b[..name_at].ends_with(b"::") {
             j = blank(p + 2);
         }
         // `PWD=/c/Users/x`: the shell's working folder.
@@ -605,8 +612,8 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
             word = (start, j);
         }
         // `DB_PASSWORD=ab,cd`: on a line of an .env file or a shell only white space ends the value. The keys in
-        // the rest are still judged: `TOKEN=ab;PASSWORD="c d"`.
-        let env_line = sep == b'=' && start == p + 1 && matches!(&b[..name_start(b, key_at)], b"" | b"export " | b"set ");
+        // the rest are still judged: `TOKEN=ab;PASSWORD="c d"`. `pass=12,fail=3` is a list of counts.
+        let env_line = sep == b'=' && start == p + 1 && matches!(&b[..name_at], b"" | b"export " | b"set ") && !tally(&b[start..j]);
         let end = if env_line { j + b[j..].iter().take_while(|c| !c.is_ascii_whitespace()).count() } else { j };
         // The classifier looks at the start of the value only: scanning all of a long run again for
         // every separator inside it is what made a hostile line quadratic.
@@ -648,11 +655,12 @@ fn no_secret(v: &[u8], sep: u8) -> bool {
         );
     // No digit: `$UMMER2024` is a password.
     let caps = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_uppercase() || c == b'_');
-    // Text of its own may be the secret: `${X:-abc}`, `${X}abc`, `{{ x | default('abc') }}`, `$(echo abc)`.
-    let text = v.find(['-', '=', '\'', '"', '}']).is_some_and(|i| i + 1 < v.len());
+    // Text of its own may be the secret, so braces may hold names only: not `${X:abc}`, `${X:-abc}`, `${X}abc` or
+    // `{{ x | default('abc') }}`. Nor is `$(echo abc)` or `$(cat x)abc` a mere reference.
+    let names = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_. |".contains(&c));
     let reference = v.starts_with("$env:")
-        || (v.starts_with("$(") && !low.contains("echo") && !low.contains("printf"))
-        || (!text && (v.starts_with("${") || v.starts_with("{{")))
+        || (v.starts_with("$(") && !v.contains(')') && !low.contains("echo") && !low.contains("printf"))
+        || ((v.starts_with("${") || v.starts_with("{{")) && names(v.trim_start_matches(['$', '{']).trim_end_matches([':', '-'])))
         || v.strip_prefix('$').is_some_and(caps)
         || v.strip_prefix('%').and_then(|s| s.strip_suffix('%')).is_some_and(caps);
     // `--token TEXT`, `<your-key>`. A base32 key has 16 capitals or more, and a log prints `<hunter2>`.
@@ -1535,6 +1543,8 @@ mod tests {
             "pass: 1024 fail: 3",
             "PASS=1024 FAIL=3",
             r#"{"fail":3,"pass":1024,"skip":0}"#,
+            "pass=1024;fail=3",
+            "pass=12,failed=3,skip=1",
             // Paths.
             "test auth::token::parses ... FAILED",
             "use crate::secret::Store;",
@@ -1560,12 +1570,19 @@ mod tests {
             (r#"password: "{{ db_password | default('hunter2xyz') }}""#, "hunter2xyz"),
             (r#"SECRET="$(echo hunter2xyz | base64)""#, "hunter2xyz"),
             (r#"SECRET="${PREFIX}hunter2xyz""#, "hunter2xyz"),
+            (r#"SECRET="$(cat prefix)hunter2xyz""#, "hunter2xyz"),
+            ("spring.datasource.password=${DB_PASSWORD:hunter2xyz}", "hunter2xyz"),
+            (r#"password: "${DB_PASSWORD:hunter2xyz}""#, "hunter2xyz"),
+            ("password: ${DB_PASSWORD+hunter2xyz}", "hunter2xyz"),
             ("PASSWORD=$UMMER2024", "UMMER2024"),
             // 16 capitals are a base32 key, not a placeholder.
             ("mytool --secret ABCDEFGHIJKLMNOP", "ABCDEFGH"),
             // Not a parser, a count or a path.
             ("401: unknown token: abcd1234wxyz", "abcd1234wxyz"),
             ("login failed: user=bob pass=12345678", "12345678"),
+            ("fail2ban: user=bob pass=12345678", "12345678"),
+            ("db_pass: 12345678 # fail 3", "12345678"),
+            (r#"{"pass":"12345678","max_fail":3}"#, "12345678"),
             ("::set-output name=token::abcd1234wxyz", "abcd1234wxyz"),
         ]);
     }
@@ -1581,7 +1598,7 @@ mod tests {
             ("PASSWORD=>hunter2xyz", "hunter2xyz"),
             ("API_KEY:=abcd1234wxyz", "abcd1234wxyz"),
         ]);
-        assert_untouched(&["token => token.id", "token := newToken(ctx, id)", "'password' => 'required',", r#"Tok::Secret => "secret","#]);
+        assert_untouched(&["token => token.id", "token := newToken(ctx, id)", "'password' => 'required',", r#"Kind::Password => "user-entry","#]);
     }
 
     #[test]
