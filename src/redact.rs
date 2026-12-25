@@ -1646,7 +1646,7 @@ mod tests {
     /// `cat a.pem b.pem` where a.pem has no newline at its end, whole or cut short.
     #[test]
     fn a_key_that_starts_on_the_last_line_of_another_is_hidden() {
-        for last in ["-----END PRIVATE KEY-----", "MIIElast", "     3\tMIIElast+/="] {
+        for last in ["-----END PRIVATE KEY-----", "MIIElast", "     3\tMIIElast+/=", r#"MIIElast{"key":""#] {
             let (s, n) = redact(&format!(
                 "-----BEGIN PRIVATE KEY-----\nMIIEfirst\n{last}-----BEGIN PRIVATE KEY-----\nMIIEsecond\n-----END PRIVATE KEY-----\nafter\n"
             ));
@@ -1654,11 +1654,23 @@ mod tests {
         }
     }
 
+    /// `cat key.pem next` where key.pem has no newline at its end.
     #[test]
-    fn every_block_on_a_line_with_a_private_key_is_hidden() {
+    fn what_follows_the_end_of_a_key_on_its_line_hides_nothing() {
+        for (next, shown) in [
+            ("-----BEGIN CERTIFICATE-----\nMIICcert\n-----END CERTIFICATE-----", "\nMIICcert\n-----END CERTIFICATE-----"),
+            ("A -----BEGIN PRIVATE KEY----- line", "-----END PRIVATE KEY-----A [REDACTED PRIVATE KEY]"),
+        ] {
+            let (s, _) = redact(&format!("-----BEGIN PRIVATE KEY-----\nMIIEkey\n-----END PRIVATE KEY-----{next}\nafter\n"));
+            assert_eq!(s, format!("[REDACTED PRIVATE KEY]\n\n{shown}\nafter\n"));
+        }
+    }
+
+    #[test]
+    fn every_private_key_on_a_line_is_hidden() {
         let block = |kind: &str| format!("-----BEGIN {kind}-----\\nMIIE\\n-----END {kind}-----");
-        let line = format!(r#"{{"cert":"{}","key":"{}","old":"{}","n":1}}"#, block("CERTIFICATE"), block("PRIVATE KEY"), block("RSA PRIVATE KEY"));
+        let line = |key: &str, old: &str| format!(r#"{{"cert":"{}","key":"{key}","old":"{old}","n":1}}"#, block("CERTIFICATE"));
         let hidden = "[REDACTED PRIVATE KEY]";
-        assert_eq!(redact(&line), (format!(r#"{{"cert":"{hidden}","key":"{hidden}","old":"{hidden}","n":1}}"#), 3));
+        assert_eq!(redact(&line(&block("PRIVATE KEY"), &block("RSA PRIVATE KEY"))), (line(hidden, hidden), 2));
     }
 }
