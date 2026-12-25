@@ -6,7 +6,8 @@ from pathlib import Path
 import pe
 
 LIMIT, FRESH = float(sys.argv[1]), int(sys.argv[2]); QX = dict(a.split("=", 1) for a in sys.argv[3:])
-D = Path(tempfile.mkdtemp(prefix="qxparts_")); (D / "fresh").mkdir(); (D / "cwd/.git").mkdir(parents=True)
+SHORT = Path(tempfile.mkdtemp(prefix="qxparts_")); D = SHORT.resolve()   # %TEMP% may be an 8.3 name, which costs a start 2 ms
+(D / "fresh").mkdir(); (D / "cwd/.git").mkdir(parents=True)
 K = ctypes.WinDLL("kernel32"); _t = ctypes.c_int64(); K.QueryPerformanceFrequency(ctypes.byref(_t)); FREQ = _t.value / 1e3
 def now(): K.QueryPerformanceCounter(ctypes.byref(_t)); return _t.value
 
@@ -59,11 +60,11 @@ def signed_pair(name, exe, dlls=()):
     for d in dlls: shutil.copy2(d, D); shutil.copy2(d, D / "fresh")
     a, b = D / f"{name}_signed.exe", D / f"{name}_plain.exe"; shutil.copyfile(exe, a); pe.unsign(a, b)
     add(f"{name} signed", [a, "--version"]); add(f"{name} unsigned", [b, "--version"])
-if real: signed_pair("git", real, list(real.parent.glob("*.dll")))
-if shutil.which("gh"): signed_pair("gh", shutil.which("gh"))
+if real and FRESH: signed_pair("git", real, list(real.parent.glob("*.dll")))
+if FRESH and shutil.which("gh"): signed_pair("gh", shutil.which("gh"))
 # Every exe in one folder: where an exe lies changes what its start costs. The same qx in other places, to see how much.
 for n, e in QX.items(): shutil.copyfile(e, D / f"{n}.exe"); QX[n] = str(D / f"{n}.exe"); add(f"{n} --version", [QX[n], "--version"]); add(f"{n} echo", [QX[n], "echo", "hi"])
-home, one = Path.home(), next(iter(QX)); places = {"~/.cargo/bin": home / ".cargo/bin", "C:/qxplace": Path("C:/qxplace"), "~/qxplace": home / "qxplace", "%LOCALAPPDATA%": home / "AppData/Local/qxplace", "%TEMP%, long name": D.resolve(), "D:": Path("D:/qxplace")}
+home, one = Path.home(), next(iter(QX)); places = {"~/.cargo/bin": home / ".cargo/bin", "an 8.3 path": SHORT, "D:": Path("D:/qxplace")}
 if os.environ.get("CI"):
     for p, d in places.items():
         if Path(d.anchor).exists(): d.mkdir(parents=True, exist_ok=True); shutil.copyfile(QX[one], d / "qxplace.exe"); add(f"{one} in {p}", [d / "qxplace.exe", "--version"])

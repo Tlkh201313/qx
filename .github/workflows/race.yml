@@ -16,10 +16,11 @@ jobs:
         include:
           # base: the code as it was, with the clock marks only.
           - { name: base, ref: 76c0562da4a04472d3165a4e6eee40e17743716b }
-          - { name: z, ref: 76c0562da4a04472d3165a4e6eee40e17743716b, args: '--config profile.release.opt-level="z"' }
-          - { name: lean1, ref: 52e494c365cf808ccb6e66155eb6ccaef9f3482e }
+          # lean2: before the short way out. lean: this commit, then with bcrypt.dll in the import table, and with a manifest inside.
+          - { name: lean2, ref: 304ec6a30ef2089c85c6e02043b0e6a004cea42b }
           - { name: lean }
-          - { name: leandyn, flags: '-C debuginfo=0' }
+          - { name: leanbcrypt, old: src/npx_cache.rs }
+          - { name: leanmanifest, flags: '-C target-feature=+crt-static -C link-arg=/MANIFEST:EMBED' }
     env:
       RUSTFLAGS: ${{ matrix.flags || '-C target-feature=+crt-static' }}
     steps:
@@ -27,6 +28,7 @@ jobs:
         with: { ref: "${{ matrix.ref || github.sha }}" }
       - shell: bash
         run: |
+          if [ -n "${{ matrix.old }}" ]; then git fetch -q --depth 1 origin 76c0562da4a04472d3165a4e6eee40e17743716b && git checkout -q FETCH_HEAD -- ${{ matrix.old }}; fi
           cargo build --release --locked $(echo '${{ matrix.args }}')
           mkdir out && cp target/release/qx.exe out/${{ matrix.name }}.exe
       - uses: actions/upload-artifact@v4
@@ -37,7 +39,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: "cargo test --locked -- stats:: npx_cache:: writer:: hook::"
+      - run: "cargo test --locked -- stats:: npx_cache:: writer:: hook:: history:: tests::"
 
   bench:
     needs: build
@@ -65,7 +67,7 @@ jobs:
         run: |
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMProductVersion
           Get-Volume | Format-Table DriveLetter, FileSystemType, Size; fltmc filters; fltmc instances
-          python -X utf8 -u scripts/parts.py 190 12 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
+          python -X utf8 -u scripts/parts.py 150 0 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
       - name: Defender on, with behaviour monitoring and cloud lookups as on a home PC
         shell: pwsh
         run: |
@@ -78,14 +80,4 @@ jobs:
           Start-Sleep 25
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled
           Get-MpPreference | Format-List DisableBehaviorMonitoring, MAPSReporting, CloudBlockLevel, DisableAsyncScanOnOpen, PerformanceModeStatus, EnableFileHashComputation
-          python -X utf8 -u scripts/parts.py 190 12 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
-      - name: What Defender scans while qx starts 40 times
-        shell: powershell
-        run: |
-          $dir = "$env:LOCALAPPDATA\qxplace"; New-Item -ItemType Directory -Force $dir | Out-Null
-          foreach ($n in 'base', 'signed', 'lean') { Copy-Item "exe\$n.exe" "$dir\mp_$n.exe" }
-          $rec = Start-Job { New-MpPerformanceRecording -RecordTo "$env:RUNNER_TEMP\mp.etl" -Seconds 40 }
-          Start-Sleep 15
-          foreach ($i in 1..40) { foreach ($n in 'base', 'signed', 'lean') { & "$dir\mp_$n.exe" echo hi | Out-Null } }
-          Wait-Job $rec | Out-Null; Receive-Job $rec
-          Get-MpPerformanceReport -Path "$env:RUNNER_TEMP\mp.etl" -TopFiles 15 -TopProcesses 8 -TopScansPerFile 4 | Out-String -Width 250
+          python -X utf8 -u scripts/parts.py 150 0 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })

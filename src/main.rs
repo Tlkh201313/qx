@@ -96,7 +96,21 @@ fn main() {
         code
     };
     marks::print();
-    std::process::exit(code);
+    leave(code)
+}
+
+/// Ends the process at once. All output and logs are written by now, and no DLL of qx has anything to do at
+/// the end: `ExitProcess` would still stop the threads and call into each of them first.
+fn leave(code: i32) -> ! {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn TerminateProcess(process: isize, code: u32) -> i32;
+    }
+    const THIS_PROCESS: isize = -1;
+    let _ = std::io::stdout().flush();
+    // SAFETY: ends this process only; nothing runs after it.
+    unsafe { TerminateProcess(THIS_PROCESS, code as u32) };
+    std::process::exit(code)
 }
 
 /// For scripts/parts.py: with `QX_QPC=1`, the performance counter at each stage of a start, on stderr.
