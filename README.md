@@ -519,7 +519,8 @@ Bash and PowerShell tools run through qx without the model typing `qx`:
 straight back to the model gets `qx` when qx resolves its program. A part that feeds a
 pipe, a file, a loop, a subshell or a group gets `qx --stream` (output passed through
 untouched), and only where qx starts the program faster than the shell: Python,
-npm/npx/pnpm scripts, rustup tools, PowerShell. `timeout N` becomes `--timeout N`.
+npm/npx/pnpm scripts, rustup tools, PowerShell. `timeout N` becomes `--timeout N`,
+or the tool's own limit when that is shorter.
 Shell builtins, servers and watchers, background calls, the commands inside
 `$(...)`, and arguments Git Bash would rewrite for its own tools (`sed -n '/x/p'`) stay
 as written, and so do lines that define functions or aliases (`eval`, `source`,
