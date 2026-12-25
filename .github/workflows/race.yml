@@ -13,36 +13,23 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - run: cargo build --release --locked
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-      - name: The published v1.0.0
-        shell: pwsh
+      - name: The same sources without the prototypes
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          RUSTFLAGS: -C target-feature=+crt-static
         run: |
-          gh release download v1.0.0 -p 'qx-x86_64*' -D v1
-          Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x
+          git worktree add base $(git log --format=%h --grep='race the speed branches too' -1)
+          cd base && cargo build --release --locked --target-dir ../target-base
       - name: What qx puts into the context
         shell: pwsh
         run: |
           pip install -q tiktoken
-          python -u scripts/tokens.py "v1=$PWD/v1/x/qx.exe" "new=$PWD/target/release/qx.exe"
-      - name: Tests of the read replies
-        run: cargo test --release --locked read
+          python -u scripts/tokens.py "base=$PWD/target-base/release/qx.exe" "new=$PWD/target/release/qx.exe"
+      - name: The whole suite
+        run: cargo test --release --locked
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-      - name: Small questions
-        shell: pwsh
-        run: |
-          $qx = "v1=$PWD/v1/x/qx.exe", "new=$PWD/target/release/qx.exe"
-          foreach ($scan in 'as the runner comes', 'Defender on') {
-            if ($scan -eq 'Defender on') {
-              $p = Get-MpPreference
-              if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
-              Set-MpPreference -DisableRealtimeMonitoring $false
-              Start-Sleep 20
-            }
-            "## $scan"
-            python -u scripts/asks.py 90 @qx
-          }
