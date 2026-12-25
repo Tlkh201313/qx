@@ -490,11 +490,14 @@ const KNOWN_KEYS: &[&str] = &[
     "detail", "max_edge", "crop", "diff_crop", "changed_only",
 ];
 
-/// The keys of the call (and of each `ops` item) that no operation reads, in first-seen order.
+/// The keys of the call, its `ops` items and their `edits` that no operation reads, in first-seen order.
 fn unknown_keys(args: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let items = args.get("ops").and_then(Value::as_array).into_iter().flatten();
-    for obj in std::iter::once(args).chain(items).filter_map(Value::as_object) {
+    // `v` and the objects in its list `key`.
+    fn with<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+        std::iter::once(v).chain(v.get(key).and_then(Value::as_array).into_iter().flatten())
+    }
+    for obj in with(args, "ops").flat_map(|c| with(c, "edits")).filter_map(Value::as_object) {
         for k in obj.keys() {
             if !KNOWN_KEYS.contains(&k.as_str()) && !out.contains(k) {
                 out.push(k.clone());
@@ -1231,6 +1234,8 @@ mod tests {
             // The edit before the item with the key does not run either.
             ("append", json!({"ops":[edit, {"op":"write","path":"new.md","content":"x","append":true}]})),
             ("dry_run", json!({"dry_run":true,"ops":[edit]})),
+            ("regex", json!({"op":"edit","path":"log.md","edits":[{"old_string":"day 1","new_string":"x","regex":true}]})),
+            ("regex", json!({"ops":[{"op":"edit","path":"log.md","edits":[{"old_string":"day 1","new_string":"x","regex":true}]}]})),
         ] {
             args["cwd"] = json!(dir);
             let r = call(&args);
