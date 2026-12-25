@@ -22,7 +22,9 @@ use schema::{fs_schema, run_schema};
 use crate::client::{Client, Structured};
 use crate::reply::Reply;
 use crate::{client, exec, stats};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -96,7 +98,7 @@ fn serve_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, out: W, limits
         // Parse once here: routing on the decoded method cannot be fooled by text that merely
         // mentions `tools/call` in its params.
         let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
-            send(&out, &rpc_error(Value::Null, -32700, "parse error"));
+            send(&out, &parse_error(&line));
             continue;
         };
         // Only a call runs long. ping, cancel and listing answer at once, even when every worker is busy.
@@ -240,7 +242,7 @@ impl Drop for Active {
 fn respond(line: &str) -> Option<Value> {
     match serde_json::from_str::<Value>(line) {
         Ok(req) => respond_value(&req),
-        Err(_) => Some(rpc_error(Value::Null, -32700, "parse error")),
+        Err(_) => Some(parse_error(line)),
     }
 }
 
@@ -378,6 +380,16 @@ fn ok(id: Option<Value>, result: Value) -> Value {
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// The reply to a line that is no JSON. A JavaScript client writes one for a string cut inside an emoji (a lone
+/// `\ud83d`), which serde_json refuses. It does not check the values it skips, so the id is still read and the
+/// caller does not wait for ever. The text is never repaired: what would run is not what was sent.
+fn parse_error(line: &str) -> Value {
+    let id = serde_json::from_str::<HashMap<String, Box<RawValue>>>(line)
+        .ok()
+        .and_then(|call| serde_json::from_str(call.get("id")?.get()).ok());
+    rpc_error(id.unwrap_or_default(), -32700, r"parse error: a string may hold half an emoji (a lone \ud83d); nothing ran")
 }
 
 /// Filesystem calls still running after their caller was cancelled and stopped waiting. Capped so
