@@ -903,10 +903,7 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
             }
             if stage_idx == 0 {
                 for a in &args {
-                    // An MSYS program expands a drive path once more: also a quoted `*`, `\[a\]` and `{a}`.
-                    let kept = if a.has_unquoted_glob { ['[', '{'] } else { ['*', '?'] };
-                    let twice = dialect == Dialect::Bash && a.text.get(1..2) == Some(":") && a.text.contains(kept);
-                    if twice || (a.has_unquoted_glob && !glob_syntax_safe(&a.text)) {
+                    if a.has_unquoted_glob && !glob_syntax_safe(&a.text) {
                         return None;
                     }
                 }
@@ -1611,11 +1608,7 @@ mod tests {
             assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
         }
         assert!(parse_plan(r"echo a\.b", "bash").is_none());
-        // Each is a pattern to Git's `rm`, and to Bash a name that holds `*` or `[`.
-        for line in [r"rm C:/x/\[a\]*.txt", "rm C:/x/{a}*.txt", "rm 'C:/x/*.txt'", "rm ~/'*.txt'"] {
-            assert!(parse_plan(line, "bash").is_none(), "expected None for: {line}");
-        }
-        for line in [r"rm x/\[a\]*.txt", "rm 'x/*.txt'", "cat 'C:/x/[id]/a.txt'"] {
+        for line in [r"rm C:/x/\[a\]*.txt", "rm ~/'*.txt'", "sed 's:lp*h:x:' a.txt", "python a.py 'C:/x/*.txt'"] {
             assert!(parse_plan(line, "bash").is_some(), "expected plan for: {line}");
         }
         assert!(parse_plan("echo hi", "cmd").is_none());
@@ -1834,6 +1827,30 @@ mod tests {
         let (out, src) = run_in("tar --version | head -1", &d).unwrap();
         assert_eq!(src, "direct");
         assert!(out.stdout.contains("GNU tar"), "{}", out.stdout);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gits_tools_do_not_expand_the_names_of_a_bash_line_again() {
+        if resolve::git_tool("stat").is_none() {
+            return;
+        }
+        let d = scratch("ho'me");
+        fs::create_dir(d.join("x")).unwrap();
+        for f in ["a.txt", "b.txt", "[ab].txt", "don't.md", "it's.md", "z.md", "{s}.tsx", "s.tsx"] {
+            fs::write(d.join("x").join(f), "1\n").unwrap();
+        }
+        let home = [("HOME".to_string(), d.to_string_lossy().into_owned())];
+        for (line, want) in [
+            ("wc -l ~/x/*.md | tail -1", "3 total"),
+            ("stat -c %n ~/x/*.md ~/x/*.tsx | sed 's:.*/::'", "don't.md\nit's.md\nz.md\ns.tsx\n{s}.tsx"),
+            ("stat -c %n ~/x/'[ab].txt' | sed 's:.*/::'", "[ab].txt"),
+            ("stat -c %n ~/x/'*.txt' || echo none", "none"),
+            (r"stat -c %n ~/x/\[z\]*.md || echo none", "none"),
+        ] {
+            let (o, src) = run_with(&home, line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
+            assert_eq!((src, o.stdout.trim()), ("direct", want), "{line}: {}", o.stderr);
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

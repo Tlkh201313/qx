@@ -101,7 +101,7 @@ fn direct_step(f: &Fast, s: &Step) -> Option<Command> {
     if !matches!(target, crate::resolve::Target::Direct { .. }) {
         return None;
     }
-    let mut c = crate::exec::command_for(&program, target, &args, &[]).ok()?;
+    let mut c = crate::exec::command_for(&program, target, &args, &[], false).ok()?;
     decorate(&mut c, f, s);
     Some(c)
 }
