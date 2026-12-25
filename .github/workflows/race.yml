@@ -1,75 +1,83 @@
 name: race
-# What qx does around a command besides running it: every build in a job of its own, all of them timed on one machine.
+# The claims of the client and after studies, asked another way (scripts/check/c1.py).
 on:
   workflow_dispatch:
   push:
-    branches: ['qx/speed-*']
+    branches: [qx/speed-check-1]
 permissions:
   contents: read
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          # base: master with clock marks. lean: the start and the ledger made short (qx/speed-start). after: this commit.
-          - { name: base, ref: 76c0562da4a04472d3165a4e6eee40e17743716b }
+          # base: master. start: the start study as it stands now. lean and after: the pair the after study compared.
+          - { name: base, ref: cd514c15b586f98cb6a48ae02b820ec13f26cf84 }
+          - { name: start, ref: 5e76cd0 }
           - { name: lean, ref: 68a0bbc908cee9032297c5f685c7cd765dca40f8 }
-          - { name: after }
+          - { name: after, ref: f77cb5f }
+          - { name: qx-full, ref: 93eadc9 }
     env:
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
-        with: { ref: "${{ matrix.ref || github.sha }}" }
+        with: { fetch-depth: 0 }
       - shell: bash
-        run: cargo build --release --locked && mkdir out && cp target/release/qx.exe out/${{ matrix.name }}.exe
+        run: git checkout -q ${{ matrix.ref }} && git log -1 --oneline && cargo build --release --locked && mkdir out && cp target/release/qx.exe out/${{ matrix.name }}.exe
+      - name: The thin client, and two exes that do nothing
+        if: matrix.name == 'qx-full'
+        shell: pwsh
+        run: |
+          $env:QX_TAG = 'park'
+          rustc --edition 2021 -O -C panic=abort -C strip=symbols client/thin.rs -o out/park.exe -C link-args="/ENTRY:start /SUBSYSTEM:CONSOLE /NODEFAULTLIB kernel32.lib ntdll.lib"
+          if ($LASTEXITCODE) { exit 1 }
+          '#![no_std] #![no_main] #[link(name="kernel32")] extern "system" { fn ExitProcess(c: u32) -> !; } #[panic_handler] fn p(_: &core::panic::PanicInfo) -> ! { loop {} } #[no_mangle] pub extern "system" fn start() -> ! { unsafe { ExitProcess(0) } }' | Set-Content bare.rs
+          rustc --edition 2021 -O -C panic=abort -C strip=symbols bare.rs -o out/bare.exe -C link-args="/ENTRY:start /SUBSYSTEM:CONSOLE /NODEFAULTLIB kernel32.lib"
+          'fn main() { println!("x"); }' | Set-Content tiny.rs
+          rustc -O -C strip=symbols -C target-feature=+crt-static tiny.rs -o out/tiny.exe
       - uses: actions/upload-artifact@v4
         with: { name: 'exe-${{ matrix.name }}', path: out }
 
-  test:
+  gate:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: "cargo test --locked"
+      - run: cargo test --locked redact::tests::a_damaged -- --nocapture
 
   bench:
     needs: build
     runs-on: windows-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [client, quick, path, mask]
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - uses: actions/download-artifact@v4
         with: { path: exe, pattern: exe-*, merge-multiple: true }
-      - name: v1.0.0
-        shell: pwsh
+      - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download v1.0.0 -p 'qx-x86_64*' -D v1
           Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x; Copy-Item v1/x/qx.exe exe/v1.exe
-      - name: The file operations of one run
-        shell: pwsh
-        continue-on-error: true
-        run: python -X utf8 -u scripts/after.py files "base=$PWD/exe/base.exe" "after=$PWD/exe/after.exe"
-      - name: Defender as the runner has it (off)
-        shell: pwsh
-        run: |
-          python -X utf8 -u scripts/after.py 150 "v1=$PWD/exe/v1.exe" "base=$PWD/exe/base.exe" "lean=$PWD/exe/lean.exe" "after=$PWD/exe/after.exe"
-      - name: Defender on, with behaviour monitoring and cloud lookups as on a home PC
+          Get-ChildItem exe/*.exe | Format-Table Name, Length
+      - name: Defender off, as the runner has it
+        run: python -X utf8 -u scripts/check/c1.py ${{ matrix.part }} exe
+      - name: Defender on
         shell: pwsh
         run: |
           $p = Get-MpPreference
           if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+          if ($p.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
           Set-MpPreference -DisableRealtimeMonitoring $false
           foreach ($o in @{ DisableBehaviorMonitoring = $false }, @{ DisableIOAVProtection = $false }, @{ MAPSReporting = 'Advanced' }, @{ SubmitSamplesConsent = 'NeverSend' }) { try { Set-MpPreference @o -ErrorAction Stop } catch { "$($o.Keys): $_" } }
           Start-Sleep 25
-          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled
-          python -X utf8 -u scripts/after.py 210 "v1=$PWD/exe/v1.exe" "base=$PWD/exe/base.exe" "lean=$PWD/exe/lean.exe" "after=$PWD/exe/after.exe"
-      - name: The same on one core, Defender still on
-        shell: pwsh
-        env: { AFTER_CORES: 1, AFTER_ONLY: '0,3,5' }
-        run: |
-          python -X utf8 -u scripts/after.py 80 "v1=$PWD/exe/v1.exe" "after=$PWD/exe/after.exe"
+          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled
+          python -X utf8 -u scripts/check/c1.py ${{ matrix.part }} exe

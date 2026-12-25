@@ -996,6 +996,53 @@ mod tests {
         assert!(masked > 1_000 && skipped > 1_000 && skipped < lines, "{masked} masked, {skipped} of {lines} lines skipped");
     }
 
+    /// Lines that hold a secret, damaged at random: a character lost, doubled, swapped, put in, in another case, two lines
+    /// grown together. Unlike the tests beside it this one does not start from the gate's own words.
+    #[test]
+    fn a_damaged_secret_line_is_masked_as_without_the_gate() {
+        let seeds: Vec<String> = [
+            "password = \"{}\"", "export DB_PASSWORD={}", "Authorization: Bearer {}", "\"authorization\": \"token {}\"", "Authorization: Basic {}", "Set-Cookie: sid={}; Path=/", "cookie: a={}; b={}",
+            "postgres://bob:{}@db.example.com/x", "https://{}@dev.example.com/r", "https://x.example.net/c?sv=1&sig={}", "?sig = {}", "\"auth\": \"{}\"", "\\\"auth\\\":\\\"{}\\\"", "{\"client_secret\":\"{}\"}",
+            "machine h login u password {}", "default login u password {}", "machine h", "login u", "password {}", "--token {}", "tool -Password  {}", "\"--api-key\" {}", "'--pwd' {}", "ghp_{}", "sk-{}", "AKIA{}", "eyJ{}.{}.x", "r8_{}",
+            "PASSWD : {}", "Passphrase: '{}'", "PGPASSWORD={}", "db.pass={}", "dbPass={}", "$env:API_KEY = '{}'", "LS0tLS1CRUdJTi{}{}", "{}", "SECRET\t=\t{}", "x\\nsk-{}", "BEARER {}", "pwd: {}", "--- PASS: {}",
+            "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "{\"k\":\"-----BEGIN RSA PRIVATE KEY-----\\nMIIE\\n-----END RSA PRIVATE KEY-----\"}",
+        ]
+        .iter()
+        .map(|s| s.replace("{}", "Zq9a0b1c2d3e4f5g6h7i8j9kAbCdEfGhIjKlMnOpQrSt"))
+        .collect();
+        let put: Vec<char> = " \t=:\"'\\-_/@.,;?&\n\r{}[]<>$%aAsSkK9\u{b}\u{c}\u{a0}\u{212a}\u{17f}é".chars().collect();
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut masked, mut skipped) = (0u64, 0u64);
+        for _ in 0..1_500_000 {
+            let mut c: Vec<char> = seeds[below(seeds.len())].chars().collect();
+            for _ in 0..below(5) {
+                let i = below(c.len().max(1)).min(c.len().saturating_sub(1));
+                match below(7) {
+                    0 if !c.is_empty() => { c.remove(i); }
+                    1 if !c.is_empty() => c.insert(i, c[i]),
+                    2 if c.len() > 1 => { let j = below(c.len()); c.swap(i, j); }
+                    3 => c.insert(i, put[below(put.len())]),
+                    4 if !c.is_empty() => c[i] = put[below(put.len())],
+                    5 => { let from = below(c.len() + 1); for x in &mut c[from..] { *x = if below(2) == 0 { x.to_ascii_uppercase() } else { x.to_ascii_lowercase() }; } }
+                    _ => { let o = &seeds[below(seeds.len())]; if below(2) == 0 { c.push(put[below(put.len())]); } c.extend(o.chars()); }
+                }
+            }
+            let text: String = c.into_iter().collect();
+            let all = redact_lines(&text, |_| true);
+            assert_eq!(redact(&text), all, "{text:?}");
+            masked += u64::from(all.1 > 0);
+            skipped += u64::from(text.split('\n').any(|l| !may_hold_secret(l)));
+        }
+        eprintln!("{masked} texts masked, {skipped} with a line the gate let go by");
+        assert!(masked > 500_000 && skipped > 10_000, "{masked} masked, {skipped} skipped");
+    }
+
     /// Every word the gate knows, between everything that may stand around it: each one masks something, and the gate
     /// lets all of it through.
     #[test]
