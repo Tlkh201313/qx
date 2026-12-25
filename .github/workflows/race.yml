@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked hook
+      - run: cargo test --locked
   race:
     runs-on: windows-latest
     timeout-minutes: 25

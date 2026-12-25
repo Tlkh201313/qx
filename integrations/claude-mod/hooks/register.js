@@ -9,7 +9,7 @@ export function register(on) {
       permission_mode: 'bypassPermissions', // prototype: a mod is not told the mode, see the risk in the report
       answer: (await $.env.get('QX_MOD_ANSWER')) !== 'off',
     }
-    const said = JSON.parse((await $.mcp.call('qx', 'hook', event)).content[0].text)
+    const said = JSON.parse((await $.mcp.call('qx', 'hook', event, { asApp: true })).content[0].text)
     if (said.ran !== undefined) return { result: { stdout: said.ran, stderr: '', interrupted: false } }
     const command = said.hookSpecificOutput?.updatedInput?.command
     return next(command ? { ...e, command } : e)

@@ -311,10 +311,15 @@ fn handle(req: &Value) -> Option<Value> {
             }))
         }
         "ping" => Some(ok(Some(id), json!({}))),
-        "tools/list" => Some(ok(
-            Some(id),
-            json!({ "tools": [run_schema(), fs_schema()] }),
-        )),
+        "tools/list" => {
+            let mut tools = vec![run_schema(), fs_schema()];
+            if client::current() == Client::ClaudeCode {
+                // For the mod: `$.mcp.call(.., {asApp: true})` reaches it, the model is never told of it.
+                tools.push(json!({ "name": "hook", "description": "For qx's own hook.", "inputSchema": { "type": "object" },
+                    "_meta": { "ui": { "visibility": ["app"] } } }));
+            }
+            Some(ok(Some(id), json!({ "tools": tools })))
+        }
         "tools/call" => Some(call_logged(req, Some(id))),
         _ => Some(rpc_error(id, -32601, "method not found")),
     }
@@ -330,7 +335,7 @@ fn fs_stats_key(args: &Value) -> String {
 
 /// `call_tool` as a message, plus one ledger line (see `stats`): tool, op or command's first word, time and sizes.
 fn call_logged(req: &Value, id: Option<Value>) -> Value {
-    // Not in `tools/list`, so the model never sees it: only a hook in the user's settings names it.
+    // Kept from the model (see `tools/list`): only a hook or qx's mod names it.
     if req.pointer("/params/name").and_then(Value::as_str) == Some("hook") {
         let event = req.pointer("/params/arguments").unwrap_or(&Value::Null);
         // Only a mod can use an answer; a settings hook can do no more than change the line.
