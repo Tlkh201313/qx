@@ -1006,6 +1006,16 @@ impl Rules {
     /// Strict `permission_mode == "auto"` check: every original stage must be an explicitly safe
     /// read-only or local build/test/lint command, and every rewritten stage must match allow rules.
     fn allows_auto_safe(&self, tool: &str, base: &str, rewritten: &str) -> bool {
+        // Read from the whole line: a stage's text leaves out a here-document, whose `$(..)` Bash runs too, and
+        // a `>a.txt` before its first word. `{-o,x}`, `$"-o"` and `\"` are here because Bash makes other words
+        // of them than `is_auto_safe_stage` does.
+        let expands = ["$(", "`", "{", "$'", "$\"", "\\'", "\\\""].iter().any(|s| base.contains(s));
+        let writes = base
+            .split(|c: char| c.is_whitespace() || ";|".contains(c))
+            .any(|w| w.contains('>') && !matches!(w, "2>/dev/null" | "2>nul" | "2>NUL" | "2>&1"));
+        if expands || writes {
+            return false;
+        }
         let (Some(a), Some(b)) = (stage_texts(tool, base), stage_texts(tool, rewritten)) else { return false };
         if a.is_empty() || a.len() != b.len() {
             return false;
@@ -1087,18 +1097,15 @@ fn stage_texts<'a>(tool: &str, line: &'a str) -> Option<Vec<&'a str>> {
 /// may rewrite through `Bash(qx:*)` without bypassing Claude Code's safety classifier. A line left
 /// out by mistake only loses the rewrite, so the checks below refuse a little too much.
 fn is_auto_safe_stage(stage: &str) -> bool {
-    // Bash makes other words of these than the split below: a program's output, `${X:--o}`, `\-o`, `{-o,x}`.
-    if ["$(", "`", "<(", "${", "\\-"].iter().any(|s| stage.contains(s)) || (stage.contains('{') && stage.contains(',')) {
-        return false;
-    }
     let words = crate::guard::args_from_text(stage);
-    // An output redirect writes a file, also when written against a word (`-q>x`, `&>x`).
-    if words.iter().any(|w| w.contains('>') && !matches!(w.as_str(), "2>/dev/null" | "2>nul" | "2>NUL" | "2>&1")) {
+    let (vars, words) = words.split_at(words.iter().take_while(|w| assignment_word(w)).count());
+    let Some((prog_raw, rest)) = words.split_first() else { return false };
+    // `RUSTC_WRAPPER=x.exe` names a program, a number names none. Bash reads `--o\utput` as `--output`.
+    if vars.iter().any(|w| w.split_once('=').is_none_or(|(_, v)| !v.bytes().all(|b| b.is_ascii_digit())))
+        || rest.iter().any(|a| a.contains('\\') && a.trim_start_matches('\\').starts_with('-'))
+    {
         return false;
     }
-    let idx = words.iter().take_while(|w| assignment_word(w)).count();
-    let Some(prog_raw) = words.get(idx) else { return false };
-    let rest = &words[idx + 1..];
     // Reject explicit path invocations (`./danger.sh`, `/tmp/foo`).
     if prog_raw.contains(['/', '\\']) {
         return false;
@@ -1111,10 +1118,11 @@ fn is_auto_safe_stage(stage: &str) -> bool {
         "eslint" | "ruff" => (&['o'], &["--fix", "--output-file", "--add-noqa"]),
         "file" => (&['C'], &["--co"]),
         "git" => (&['O'], &["--output", "--op", "--ext-diff"]),
+        "go" => (&[], &["-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool", "-fix", "--fix"]),
         "rg" => (&[], &["--pre", "--hostname-bin"]),
         "sort" => (&['o'], &["--o", "--co"]),
         "tree" => (&['o', 'R'], &["--output"]),
-        _ => (&[], &["--fix", "-fix"]),
+        _ => (&[], &["--fix", "--config"]),
     };
     if rest.iter().any(|a| {
         let cluster = a.starts_with('-') && !a.starts_with("--");
@@ -1653,6 +1661,7 @@ mod tests {
             "cargo test &> out.txt",
             "sort -o a.txt b.txt",
             "git log \"$(python deploy.py)\"",
+            "cat <<EOF\n$(python deploy.py)\nEOF",
         ] {
             let ev = json!({
                 "tool_name": "Bash",
@@ -1679,7 +1688,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stage_that_writes_a_file_or_starts_a_program_is_not_auto_safe() {
+    fn a_line_that_writes_a_file_or_starts_a_program_is_not_auto_safe() {
         let risky = [
             "sort -o a.txt b.txt",
             "sort -ro a.txt b.txt",
@@ -1705,19 +1714,32 @@ mod tests {
             "git --namespace status push",
             "go env -w A=B",
             "go vet -fix ./...",
+            "go vet -vettool=x.exe ./...",
+            "go test --exec x.exe ./...",
             "ruff check --fix",
             "ruff check --add-noqa",
             "eslint --fix .",
             "eslint -o a.txt .",
             "cargo clippy --fix",
+            "cargo check --config build.rustc-wrapper='x.exe'",
+            "RUSTC_WRAPPER=x.exe cargo check",
             "cargo test -q>a.txt",
+            ">a.txt cargo test",
+            ">a.txt; cargo test",
+            // Bash runs what a here-document holds.
+            "git status; cat <<EOF\n`x`\nEOF",
             // Words Bash still changes: a substitution, a default, an escape, a brace list.
             "grep $(x) a",
             "git status `x`",
             "diff <(x) b",
             "git diff ${X:---output=a.txt}",
             "sort \\-o a.txt b.txt",
+            "sort \"a\\\"\" -o x \"b\"",
+            "git diff --o\\utput=a.txt",
+            "git diff $\"--output=a.txt\"",
+            "git diff $'--outpu\\x74=a.txt'",
             "git diff {--output=a.txt,HEAD}",
+            "git diff --outpu{t..t}=a.txt",
         ];
         let safe = [
             "sed -n '1,20p' f",
@@ -1731,9 +1753,12 @@ mod tests {
             "git -C d --no-pager log --pretty=oneline",
             "git --git-dir=d/.git diff --stat",
             "go test ./...",
-            "cargo test 2>&1",
+            "RUST_BACKTRACE=1 cargo test 2>&1",
+            "git diff --stat 2>/dev/null; rg 'a\\.b' src | head -5",
+            "cat <<'EOF'\ngit push\nEOF",
         ];
-        let safe_of = |stages: &[&'static str]| stages.iter().copied().filter(|s| is_auto_safe_stage(s)).collect::<Vec<_>>();
+        let rules = Rules { patterns: vec![], allow: vec![] };
+        let safe_of = |lines: &[&'static str]| lines.iter().copied().filter(|l| rules.allows_auto_safe("Bash", l, l)).collect::<Vec<_>>();
         assert_eq!(safe_of(&risky), Vec::<&str>::new());
         assert_eq!(safe_of(&safe), safe);
     }
