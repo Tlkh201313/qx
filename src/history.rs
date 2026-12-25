@@ -348,7 +348,9 @@ fn allowlisted(cmd: &str) -> bool {
     if cmd.contains(['|', '>', '<', ';', '&', '`', '\n', '\r', '$', '%']) {
         return false;
     }
-    let words: Vec<&str> = cmd.split_whitespace().collect();
+    // A shell takes quotes off before the program sees a word: `"-u"` is `-u`.
+    let bare = cmd.replace(['"', '\''], "");
+    let words: Vec<&str> = bare.split_whitespace().collect();
     let Some(&first) = words.first() else { return false };
     if crate::exec::assignment_word(first) {
         return false;
@@ -924,6 +926,10 @@ mod tests {
             "curl http://x",
             "find . -delete",
             "FOO=1 ls",
+            r#"npm test -- "-u""#,
+            r#"npm test -- -"u""#,
+            r#"npm test -- "--updateSnapshot=a b""#,
+            r#"mypy "--html-report=my dir" ."#,
             "tail -f log",
             "",
         ] {
