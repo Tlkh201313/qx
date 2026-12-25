@@ -684,7 +684,13 @@ fn cmd_c_line(exe: &Path, args: &[String]) -> Option<String> {
     if rest.is_empty() || rest.iter().any(|a| a.contains(['\n', '\r', '\0'])) {
         return None;
     }
-    let text = match rest {
+    Some(format!("/d /s {mode} \"{}\"", cmd_line_text(rest)))
+}
+
+/// The line `cmd /c` runs for these arguments: a single one is that line as written, several are joined again, with
+/// quotes around those that need them (`rd /s /q "C:\Program Files"`). The guard judges this same text.
+pub(crate) fn cmd_line_text(args: &[String]) -> String {
+    match args {
         [one] => one.clone(),
         many => many
             .iter()
@@ -692,8 +698,7 @@ fn cmd_c_line(exe: &Path, args: &[String]) -> Option<String> {
             .map(|(n, a)| if n == 0 { a.clone() } else { quote_for_cmd_line(a) })
             .collect::<Vec<_>>()
             .join(" "),
-    };
-    Some(format!("/d /s {mode} \"{text}\""))
+    }
 }
 
 /// `cmd_quote` for a word of a `cmd /c` line the caller wrote: quote what needs it, but leave `%VAR%`
