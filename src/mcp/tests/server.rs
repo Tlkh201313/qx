@@ -564,14 +564,14 @@ fn schema_text_names_the_default_only_when_there_is_a_project() {
         assert_eq!(cwd_text(&run_schema()), NO_PROJECT_CWD_TEXT);
         assert_eq!(cwd_text(&fs_schema()), "Working dir (defaults to last).");
         assert!(fs_schema()["description"].as_str().unwrap().ends_with("`edits:[..]`. Pass `cwd`."));
-        assert!(run_schema()["description"].as_str().unwrap().contains("Shortcuts: `@cd <dir>` (default `cwd`; relative fs writes still need one), `@verify`/"));
+        assert!(run_schema()["description"].as_str().unwrap().contains("Shortcuts: `@cd <dir>` (default `cwd`; relative fs writes still need one), `save` then"));
 
         let _restore = in_project(Path::new("/proj_p"));
         let want = "Working dir. Leave out for the project folder; pass it on every call for any other.";
         assert_eq!((cwd_text(&run_schema()), cwd_text(&fs_schema())), (want.to_string(), want.to_string()));
         assert!(fs_schema()["description"].as_str().unwrap().ends_with("`edits:[..]`."));
         let run = run_schema()["description"].as_str().unwrap().to_string();
-        assert!(!run.contains("@cd") && run.contains("Shortcuts: `@verify`/"), "{run}");
+        assert!(!run.contains("@cd") && run.contains("Shortcuts: `save` then"), "{run}");
         assert!(!fs_schema().to_string().contains("proj_p") && !run_schema().to_string().contains("proj_p"));
     });
     let props = &fs_schema()["inputSchema"]["properties"];

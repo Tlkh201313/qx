@@ -1,4 +1,5 @@
-//! What `tools/list` tells the model about `run` and `fs`.
+//! What `tools/list` tells the model about `run` and `fs`. Every request pays for this text, so what agents do not use
+//! (`@verify` and the other built-in shortcuts, `op=history`) works but is not listed.
 
 use super::jobs::human;
 use crate::client::{Client, Native, Structured};
@@ -35,7 +36,7 @@ pub(super) fn run_schema() -> Value {
         "name": "run",
         "title": "qx run",
         "description": format!(
-            "Fast local command runner (replaces {}). `command` is the plain line, e.g. `python tools/x.py in.txt`: ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which and pipes/chains run in-process, anything else in the shell it is written for, so add no `pwsh -Command`/`bash -c`. Inline code: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]. Shortcuts: {}`@verify`/`@verify:fast`/`@test`/`@lint`/`@build`/`@check`/`@fmt`/`@status`/`@diff`/`@log`/`@hist`/`@hist:q`/`@show:k`/`@list`/`@drop:name`, `save` then `@name [args]` (persists, with its `cwd`), `cmds:[..]` (`parallel:true`). Output compacted/redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
+            "Fast local command runner (replaces {}). `command` is the plain line, e.g. `python tools/x.py in.txt`: ls/cat/head/tail/wc/grep/sed/sort/cut/mkdir/rm/cp/mv/touch/which and pipes/chains run in-process, anything else in the shell it is written for, so add no `pwsh -Command`/`bash -c`. Inline code: `program`=`python`/`node`, `args`=[`-c`/`-e`, code]. Shortcuts: {}`save` then `@name [args]` (persists, with its `cwd`), `@list`, `cmds:[..]` (`parallel:true`). Output compacted/redacted; cuts save to `full_output`. Past `timeout_ms` (cap {}), continues as background job (`job`/`wait_ms`/`kill`; `kill_on_timeout` stops it).",
             c.native(Native::Shell),
             cd,
             human(Duration::from_millis(client::current().spec().wait_ms))
@@ -104,11 +105,11 @@ pub(super) fn fs_schema() -> Value {
     let mut schema = json!({
         "name": "fs",
         "title": "qx fs",
-        "description": format!("In-process workspace files & images (replaces {}). ops: read", c.natives(&[Native::Read, Native::Write, Native::Edit, Native::Glob, Native::Grep])) + " (files/dirs/images, `symbol` slice, unchanged stub), image (unchanged/pixel-identical stub=0 tok, 1024px default, `paths` 2..9 tight contact sheet, `diff_crop`/`crop`/`detail=full`), write (prior read to overwrite), edit (unique `old_string` or `symbol`), glob, grep (regex), list, stat, outline, orient, symbols, refs, diff_symbols, context (byte-budgeted bundle), impact (transitive callers + tests), history. Batch via `ops:[..]` (max 32), `paths:[..]`, `edits:[..]`." + pass_cwd,
+        "description": format!("In-process workspace files & images (replaces {}). ops: read", c.natives(&[Native::Read, Native::Write, Native::Edit, Native::Glob, Native::Grep])) + " (files/dirs/images, `symbol` slice, unchanged stub), image (unchanged/pixel-identical stub=0 tok, 1024px default, `paths` 2..9 tight contact sheet, `diff_crop`/`crop`/`detail=full`), write (prior read to overwrite), edit (unique `old_string` or `symbol`), glob, grep (regex), list, stat, outline, orient, symbols, refs, diff_symbols, context (byte-budgeted bundle), impact (transitive callers + tests). Batch via `ops:[..]` (max 32), `paths:[..]`, `edits:[..]`." + pass_cwd,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "op": { "type": "string", "enum": ["read", "image", "write", "edit", "glob", "grep", "list", "stat", "outline", "orient", "symbols", "refs", "diff_symbols", "context", "impact", "history"], "description": "Default read; a lone `pattern` is grep, or glob when shaped like `**/*.rs`." },
+                "op": { "type": "string", "enum": ["read", "image", "write", "edit", "glob", "grep", "list", "stat", "outline", "orient", "symbols", "refs", "diff_symbols", "context", "impact"], "description": "Default read; a lone `pattern` is grep, or glob when shaped like `**/*.rs`." },
                 "cwd": { "type": "string", "description": cwd_text },
                 "path": { "type": "string", "description": "File or dir (default '.'); `f:10-40` or `f:10` reads those lines." },
                 "content": { "type": "string" },
@@ -130,10 +131,6 @@ pub(super) fn fs_schema() -> Value {
                 "symbol": { "type": "string", "description": "Slice or replace named symbol." },
                 "literal": { "type": "boolean", "description": "Plain-text grep." },
                 "all": { "type": "boolean", "description": "Include ignored/generated dirs." },
-                "n": { "type": "integer", "description": "history count (default 20)." },
-                "grep": { "type": "string", "description": "history substring filter." },
-                "searches": { "type": "boolean", "description": "history searches only." },
-                "show": { "type": "string", "description": "history entry key." },
                 "detail": { "type": "string", "enum": ["low", "medium", "high", "full", "diff"], "description": "image tier (low=768, medium=1024, high/full=1568, diff=auto-crop)." },
                 "max_edge": { "type": "integer", "description": "image max long edge px (128..1568)." },
                 "crop": { "type": "array", "items": { "type": "integer" }, "description": "image native crop [x,y,w,h]." },
