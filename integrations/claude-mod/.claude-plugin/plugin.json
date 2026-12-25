@@ -1,0 +1,1 @@
+{ "name": "qx-claude", "version": "0.0.1", "description": "qx rewrites Bash calls inside Claude Code, without a hook process" }

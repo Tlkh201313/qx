@@ -1,5 +1,5 @@
 name: race
-# The speed claims of three study branches, asked another way: same machine, alternating, Defender off and on.
+# Do the gains of the start study and the hook study add up? Both merged here, against each alone, logs on, Defender off and on.
 on:
   workflow_dispatch:
   push:
@@ -17,47 +17,32 @@ jobs:
         include:
           - { name: base, ref: cd514c15b586f98cb6a48ae02b820ec13f26cf84 }
           - { name: start, ref: 5e76cd0 }
-          - { name: hook, ref: 1f0b1b8 }
           - { name: use, ref: a9f2170 }
+          - { name: both }
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
       - shell: bash
         env: { RUSTFLAGS: '-C target-feature=+crt-static' }
         run: |
-          git fetch -q origin '+refs/heads/qx/speed-*:refs/remotes/origin/qx/speed-*'
-          git checkout -q ${{ matrix.ref }}; git log -1 --oneline
+          if [ -n "${{ matrix.ref }}" ]; then git checkout -q ${{ matrix.ref }}; fi; git log -1 --oneline
           cargo build --release --locked && mkdir -p out/${{ matrix.name }} && cp target/release/qx.exe out/${{ matrix.name }}/qx.exe
-          [ ${{ matrix.name }} = hook ] && cp -r integrations/claude-mod out/mod || true
       - uses: actions/upload-artifact@v4
         with: { name: 'exe-${{ matrix.name }}', path: out }
-  start:
-    needs: build
+  install:
+    # The C runtime asked for in a way both PowerShells read the same.
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { path: exe, pattern: exe-*, merge-multiple: true }
-      - shell: pwsh
+      - shell: powershell
         run: |
-          "## Defender off"; Get-MpComputerStatus | Format-List RealTimeProtectionEnabled
-          python -X utf8 -u scripts/check/start.py 50 exe/base/qx.exe exe/start/qx.exe
-          $p = Get-MpPreference
-          if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
-          Set-MpPreference -DisableRealtimeMonitoring $false
-          foreach ($o in @{ DisableBehaviorMonitoring = $false }, @{ DisableIOAVProtection = $false }, @{ SubmitSamplesConsent = 'NeverSend' }) { try { Set-MpPreference @o -ErrorAction Stop } catch { "$_" } }
-          Start-Sleep 25
-          "## Defender on"; Get-MpComputerStatus | Format-List RealTimeProtectionEnabled
-          python -X utf8 -u scripts/check/start.py 50 exe/base/qx.exe exe/start/qx.exe
-      - name: The line for INSTALL.md in both PowerShells
-        if: always()
-        shell: pwsh
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check/install.ps1
-          pwsh -NoProfile -File scripts/check/install.ps1
-          exit 0
-  lines:
+          $PSVersionTable.PSVersion.ToString()
+          Set-Location $env:RUNNER_TEMP
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo install --git "https://github.com/$env:GITHUB_REPOSITORY" --rev cd514c15b586f98cb6a48ae02b820ec13f26cf84 --locked --root static
+          python -X utf8 "$env:GITHUB_WORKSPACE/scripts/pe.py" static/bin/qx.exe
+  count:
     needs: build
     runs-on: windows-latest
     timeout-minutes: 15
@@ -65,12 +50,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { path: exe, pattern: exe-*, merge-multiple: true }
-      - run: python -X utf8 -u scripts/check/lines.py exe/base/qx.exe exe/hook/qx.exe exe/use/qx.exe
-        shell: pwsh
-      - if: always()
-        shell: pwsh
+      - shell: pwsh
         run: |
-          pip install -q tiktoken tokenizers huggingface_hub
+          pip install -q tiktoken "tokenizers==0.21.0" huggingface_hub
           python -X utf8 -u scripts/check/count.py exe/base/qx.exe exe/use/qx.exe
   claude:
     needs: build
@@ -85,17 +67,14 @@ jobs:
         run: |
           npm install -g @anthropic-ai/claude-code@2.1.358 | Out-Null
           pip install -q tiktoken
-          $env:PYTHONIOENCODING = 'utf-8'; $env:PYTHONDONTWRITEBYTECODE = '1'; $env:CALL_LOGS = '1'; $env:MOD_DIR = "$PWD/exe/mod"
-          $qx = "base=$PWD/exe/base/qx.exe", "start=$PWD/exe/start/qx.exe", "hook=$PWD/exe/hook/qx.exe"
-          $lines = ("true", "echo hi", "cat Cargo.toml", "ls -la src", "grep -n fn src/near.rs", "grep -rn suggest src", "cat Cargo.toml | grep version | wc -l", "sed -n '1,20p' README.md", "git status --short", "git status", "python -c `"print(1)`"") -join "`n"
-          $env:CALL_PROBE = '1'; $env:CALL_GREP = 'mcp_tool|hook .*fail|not connected|qx.*(error|fail)'; $env:CALL_DEBUG = '12'; $env:CALL_LINES = ("true", "echo hi", "ls -la src", "git status") -join "`n"
-          python -u scripts/check/claude_call.py 1 1 plain,mcphook-dead:hook,mcphook:hook @qx
-          $env:CALL_PROBE = ''; $env:CALL_LINES = $lines
+          $env:PYTHONIOENCODING = 'utf-8'; $env:PYTHONDONTWRITEBYTECODE = '1'; $env:CALL_LOGS = '1'; $env:MOD_DIR = "$PWD/integrations/claude-mod"
+          $qx = "base=$PWD/exe/base/qx.exe", "start=$PWD/exe/start/qx.exe", "both=$PWD/exe/both/qx.exe"
+          $env:CALL_LINES = ("true", "echo hi", "cat Cargo.toml", "ls -la src", "grep -n fn src/near.rs", "grep -rn suggest src", "cat Cargo.toml | grep version | wc -l", "sed -n '1,20p' README.md", "git status --short", "git status", "git log --oneline -5", "wc -l README.md", "python -c `"print(1)`"") -join "`n"
           "## Defender off"
-          python -u scripts/check/claude_call.py 3 4 plain,hook:base,hook:start,mcphook:hook,mcphook-pay:hook,mod:hook @qx
+          python -u scripts/check/claude_call.py 4 4 plain,hook:base,hook:both,mcphook:both,mcphook-pay:both,mod:both @qx
           $p = Get-MpPreference
           if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
           Set-MpPreference -DisableRealtimeMonitoring $false
           Start-Sleep 25
           "## Defender on"
-          python -u scripts/check/claude_call.py 3 4 plain,hook:base,hook:start,mcphook:hook,mcphook-pay:hook,mod:hook @qx
+          python -u scripts/check/claude_call.py 3 4 plain,hook:base,hook:both,mcphook:both,mcphook-pay:both,mod:both @qx
