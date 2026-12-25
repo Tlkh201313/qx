@@ -63,14 +63,12 @@ pub(crate) fn msys_runtime(exe: &Path) -> bool {
 /// `\"` outside quotes keeps the backslash, a word holding `* ? [ { ( "` or a leading `~` is
 /// globbed (`a{2}` becomes `a2`, `\\` becomes `\`), and a leading `@` names a response file.
 /// Inside double quotes only `\\` and `\"` are escapes.
-pub(super) fn msys_quote(a: &str) -> Option<String> {
+/// `ls C:/x/*.txt` given as program + args counts on the tool to list the matches, so such a word is
+/// left to it unless `exact`: a Bash line has expanded its own, and what is left there is text.
+pub(super) fn msys_quote(a: &str, exact: bool) -> Option<String> {
     const RISKY: [char; 13] = [' ', '\t', '\n', '\r', '"', '\'', '*', '?', '[', '{', '}', '(', ')'];
-    // shortcut: a drive path (`C:\a b`) keeps `Command`'s quoting, whose backslashes MSYS reads
-    // literally, so one holding `"` or ending in `\` still arrives mangled; quote it here if seen.
-    // `C:`, `C:\x`, `C:/x`; not a sed script such as `s:a{2}:b:`.
-    let b = a.as_bytes();
-    let drive = b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b.get(2), None | Some(b'\\' | b'/'));
-    if drive || !(a.starts_with(['~', '@']) || a.contains(RISKY)) {
+    let drive = matches!(a.as_bytes(), [d, b':', b'/', ..] if d.is_ascii_alphabetic());
+    if (drive && !exact && a.contains(['*', '?'])) || !(a.starts_with(['~', '@']) || a.contains(RISKY)) {
         return None;
     }
     let mut q = String::with_capacity(a.len() + 2);

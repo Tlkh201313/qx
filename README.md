@@ -225,7 +225,7 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
      redirection inside arguments are never re-evaluated.
 4. **Shell-free command strings** — qx reads the line itself and starts the
    programs in it. That covers quotes and escapes, `;` `&&` `||`, several lines,
-   `cd <dir>`, `*` and `?`, `2>&1`, `> file`, `>> file`, `/dev/null`, `<<'EOF'`
+   `cd <dir>`, `~/x`, `*` and `?`, `2>&1`, `> file`, `>> file`, `/dev/null`, `<<'EOF'`
    bodies, and pipes into `head tail grep wc sed cut sort uniq tr cat` (run inside
    qx) or `rg`, `findstr` and `jq`. Words are read by the rules of the shell that
    would have run the line. Loops, `$(…)`, most variables and anything qx is not
