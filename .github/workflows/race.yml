@@ -22,7 +22,16 @@ jobs:
         run: |
           gh release download v1.0.0 -p 'qx-x86_64*' -D v1
           Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x
-      - name: Race
+      - name: What qx puts into the context
+        shell: pwsh
+        run: |
+          pip install -q tiktoken
+          python -u scripts/tokens.py "v1=$PWD/v1/x/qx.exe" "new=$PWD/target/release/qx.exe"
+      - name: Tests of the read replies
+        run: cargo test --release --locked read
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Small questions
         shell: pwsh
         run: |
           $qx = "v1=$PWD/v1/x/qx.exe", "new=$PWD/target/release/qx.exe"
@@ -34,7 +43,5 @@ jobs:
               Start-Sleep 20
             }
             "## $scan"
-            Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMServiceEnabled
-            python -u scripts/starts.py 30 @qx
-            python -u scripts/race.py 60 @qx
+            python -u scripts/asks.py 90 @qx
           }
