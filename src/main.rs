@@ -13,6 +13,8 @@ mod exec;
 mod fsops;
 #[cfg(test)]
 mod fuzz;
+#[cfg_attr(test, allow(dead_code))] // `mcp::serve` starts it outside tests only
+mod gitmem;
 mod guard;
 mod history;
 mod hook;

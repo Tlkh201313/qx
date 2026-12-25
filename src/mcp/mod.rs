@@ -59,6 +59,8 @@ pub fn serve() -> i32 {
     exec::keep_powershell_warm();
     #[cfg(not(test))]
     crate::warmup::start();
+    #[cfg(not(test))]
+    crate::gitmem::start();
     let stdin = std::io::stdin();
     serve_io(stdin.lock(), std::io::stdout(), Limits::from_env())
 }
@@ -138,6 +140,7 @@ fn serve_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, out: W, limits
                 send_all(&out, &req, &Reply::error("qx is shutting down; the call was not run"));
                 return;
             }
+            let _call = crate::gitmem::Call::begin();
             let started = arrived.elapsed();
             if let Some(resp) = respond_value(&req) {
                 let done = arrived.elapsed();

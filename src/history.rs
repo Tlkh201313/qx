@@ -103,7 +103,7 @@ pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
         // Before the fingerprint: an edit made during the wait must not pass for the tree that was tested.
         LOG.settle();
     }
-    let fp = fingerprint(&root);
+    let fp = crate::gitmem::fingerprint(&root, fingerprint);
     if !fresh && fp.is_some() {
         if let Some((code, text)) = replay_in(&dir(), &root, &rel, cmd, now(), fp.as_deref(), &CAPS) {
             return Before::Replay(code, text);

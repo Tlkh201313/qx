@@ -80,6 +80,8 @@ pub fn ensure(root: &Path) {
     imp::ensure(root);
 }
 
+pub(crate) use imp::{for_each_change, is_short_name, Batch, Changes, ADDED, MODIFIED, RENAMED_NEW};
+
 mod imp {
     use crate::resolve::wide;
     use super::*;
@@ -139,23 +141,29 @@ mod imp {
         buf: Vec<u32>,
     }
 
-    struct Index {
-        root: PathBuf,
-        snap: Arc<Snapshot>,
+    /// The changes below one folder, as the kernel queues them. Nothing runs until someone asks.
+    pub(crate) struct Changes {
         dir: Handle,
         port: Handle,
         pending: Box<Pending>,
-        /// A watch request is with the kernel. It ends with exactly one packet, which `drain` or `drop` takes.
+        /// A watch request is with the kernel. It ends with exactly one packet, which `next` or `drop` takes.
         armed: bool,
-        broken: bool,
-        /// Cleared once git cannot answer for this root (not a repository, no git): no more asking.
-        git_ok: bool,
+        filter: u32,
     }
 
-    // The handles are used under the registry mutex only.
-    unsafe impl Send for Index {}
+    pub(crate) enum Batch {
+        /// Nothing changed since the last batch.
+        None,
+        /// Change records, for `for_each_change`.
+        Some(Vec<u8>),
+        /// Changes were missed (the buffer overflowed, the folder went): `resume` starts over.
+        Lost,
+    }
 
-    impl Drop for Index {
+    // The handles belong to one owner at a time (a mutex around it).
+    unsafe impl Send for Changes {}
+
+    impl Drop for Changes {
         fn drop(&mut self) {
             unsafe {
                 // After an overflow nothing is pending: waiting then would hold the query for the full 2 s.
@@ -172,6 +180,20 @@ mod imp {
                 CloseHandle(self.dir);
                 CloseHandle(self.port);
             }
+        }
+    }
+
+    struct Index {
+        root: PathBuf,
+        snap: Arc<Snapshot>,
+        changes: Changes,
+        broken: bool,
+        /// Cleared once git cannot answer for this root (not a repository, no git): no more asking.
+        git_ok: bool,
+    }
+
+    impl Drop for Index {
+        fn drop(&mut self) {
             // Its changes are no longer seen: content cached under its mtimes cannot be vouched for.
             crate::fsops::content_forget(&self.root, true);
         }
@@ -210,8 +232,56 @@ mod imp {
         s.strip_prefix("\\\\?\\").unwrap_or(&s).trim_end_matches('\\').to_ascii_lowercase()
     }
 
-    impl Index {
-        fn issue(&mut self) -> bool {
+    impl Changes {
+        /// Watch `root` and everything below it, from now on. `kinds` adds to what the file list needs
+        /// (`FILE_NOTIFY_CHANGE_*`).
+        pub(crate) fn watch(root: &Path, kinds: u32) -> Option<Changes> {
+            let name = wide(root);
+            // FILE_LIST_DIRECTORY; share read/write/delete; OPEN_EXISTING; BACKUP_SEMANTICS | OVERLAPPED
+            let dir = unsafe { CreateFileW(name.as_ptr(), 0x1, 0x7, std::ptr::null_mut(), 3, 0x0200_0000 | 0x4000_0000, std::ptr::null_mut()) };
+            if dir as isize == INVALID_HANDLE || dir.is_null() {
+                return None;
+            }
+            let port = unsafe { CreateIoCompletionPort(dir, std::ptr::null_mut(), 0, 1) };
+            if port.is_null() {
+                unsafe { CloseHandle(dir) };
+                return None;
+            }
+            let pending = Box::new(Pending {
+                ov: Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() },
+                buf: vec![0u32; BUFFER_WORDS],
+            });
+            let mut changes = Changes { dir, port, pending, armed: false, filter: FILTER | kinds };
+            changes.resume().then_some(changes) // else Drop closes the handles
+        }
+
+        /// The watched folder itself, for questions about its handle.
+        pub(crate) fn handle(&self) -> *mut c_void {
+            self.dir
+        }
+
+        /// What the kernel has queued since the last call. Cheap when there is nothing: one wait with no timeout.
+        pub(crate) fn next(&mut self) -> Batch {
+            let (mut n, mut key, mut pov) = (0u32, 0usize, std::ptr::null_mut());
+            let ok = unsafe { GetQueuedCompletionStatus(self.port, &mut n, &mut key, &mut pov, 0) } != 0;
+            if pov.is_null() {
+                return Batch::None;
+            }
+            self.armed = false;
+            if !ok || n == 0 {
+                trace(|| format!("changes: ok={ok} n={n}"));
+                return Batch::Lost; // 0 bytes is the kernel's buffer overflow
+            }
+            let raw = unsafe { std::slice::from_raw_parts(self.pending.buf.as_ptr() as *const u8, n as usize) }.to_vec();
+            // Re-arm before the batch is used: changes that land meanwhile are queued, not lost.
+            if !self.resume() {
+                trace(|| "changes: re-arm failed".to_string());
+                return Batch::Lost;
+            }
+            Batch::Some(raw)
+        }
+
+        pub(crate) fn resume(&mut self) -> bool {
             let words = self.pending.buf.len();
             let p = &mut *self.pending;
             p.ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() };
@@ -221,7 +291,7 @@ mod imp {
                     p.buf.as_mut_ptr() as *mut c_void,
                     (words * 4) as u32,
                     1,
-                    FILTER,
+                    self.filter,
                     std::ptr::null_mut(),
                     &mut p.ov,
                     std::ptr::null_mut(),
@@ -229,63 +299,47 @@ mod imp {
             };
             self.armed
         }
+    }
 
-        /// Apply every change the kernel has queued. Cheap when there is none: one wait with no timeout.
+    pub(crate) const ADDED: u32 = 1;
+    const REMOVED: u32 = 2;
+    pub(crate) const MODIFIED: u32 = 3;
+    const RENAMED_OLD: u32 = 4;
+    pub(crate) const RENAMED_NEW: u32 = 5;
+
+    /// Hand each record of a batch to `f` as (action, path below the root with `/`), until it says to stop.
+    pub(crate) fn for_each_change(bytes: &[u8], mut f: impl FnMut(u32, &str) -> bool) {
+        let mut at = 0usize;
+        while at + 12 <= bytes.len() {
+            let next = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            let action = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+            let name_len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
+            let name_end = (at + 12 + name_len).min(bytes.len());
+            let units: Vec<u16> = bytes[at + 12..name_end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let rel = String::from_utf16_lossy(&units).replace('\\', "/");
+            if !f(action, &rel) || next == 0 {
+                break;
+            }
+            at += next;
+        }
+    }
+
+    impl Index {
+        /// Apply every change the kernel has queued.
         fn drain(&mut self) {
             while !self.broken {
-                let (mut n, mut key, mut pov) = (0u32, 0usize, std::ptr::null_mut());
-                let ok = unsafe { GetQueuedCompletionStatus(self.port, &mut n, &mut key, &mut pov, 0) } != 0;
-                if pov.is_null() {
-                    return; // nothing queued
+                match self.changes.next() {
+                    Batch::None => return,
+                    Batch::Lost => self.broken = true,
+                    Batch::Some(bytes) => for_each_change(&bytes, |action, rel| {
+                        self.change(action, rel);
+                        !self.broken
+                    }),
                 }
-                self.armed = false;
-                if !ok || n == 0 {
-                    trace(|| format!("drain: ok={ok} n={n}"));
-                    // 0 bytes is the kernel's buffer overflow: some changes were lost.
-                    self.broken = true;
-                    return;
-                }
-                let bytes: Vec<u8> = {
-                    let words = &self.pending.buf;
-                    let raw = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, n as usize) };
-                    raw.to_vec()
-                };
-                // Re-arm first: changes that land while this batch is applied are queued, not lost.
-                if !self.issue() {
-                    trace(|| "drain: re-arm failed".to_string());
-                    self.broken = true;
-                    return;
-                }
-                self.apply(&bytes);
-            }
-        }
-
-        fn apply(&mut self, bytes: &[u8]) {
-            let mut at = 0usize;
-            while at + 12 <= bytes.len() {
-                let next = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-                let action = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
-                let name_len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
-                let name_end = (at + 12 + name_len).min(bytes.len());
-                let units: Vec<u16> = bytes[at + 12..name_end]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                let rel = String::from_utf16_lossy(&units).replace('\\', "/");
-                self.change(action, &rel);
-                if self.broken || next == 0 {
-                    break;
-                }
-                at += next;
             }
         }
 
         fn change(&mut self, action: u32, rel: &str) {
-            const ADDED: u32 = 1;
-            const REMOVED: u32 = 2;
-            const MODIFIED: u32 = 3;
-            const RENAMED_OLD: u32 = 4;
-            const RENAMED_NEW: u32 = 5;
             if rel.is_empty() {
                 return;
             }
@@ -472,7 +526,7 @@ mod imp {
     }
 
     /// An 8.3 alias such as `LONGFI~1.TXT`: the kernel reports it when a file is reached by that name.
-    fn is_short_name(name: &str) -> bool {
+    pub(crate) fn is_short_name(name: &str) -> bool {
         let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
         let Some((head, num)) = stem.rsplit_once('~') else { return false };
         (1..=6).contains(&head.len()) && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && ext.len() <= 3
@@ -486,33 +540,7 @@ mod imp {
     /// Open the change handle first, then walk: a change made during the walk is queued, and applying
     /// it afterwards is harmless (every change is an idempotent insert or remove).
     fn build(root: &Path) -> Option<Index> {
-        let name = wide(root);
-        // FILE_LIST_DIRECTORY; share read/write/delete; OPEN_EXISTING; BACKUP_SEMANTICS | OVERLAPPED
-        let dir = unsafe { CreateFileW(name.as_ptr(), 0x1, 0x7, std::ptr::null_mut(), 3, 0x0200_0000 | 0x4000_0000, std::ptr::null_mut()) };
-        if dir as isize == INVALID_HANDLE || dir.is_null() {
-            return None;
-        }
-        let port = unsafe { CreateIoCompletionPort(dir, std::ptr::null_mut(), 0, 1) };
-        if port.is_null() {
-            unsafe { CloseHandle(dir) };
-            return None;
-        }
-        let mut index = Index {
-            root: root.to_path_buf(),
-            snap: Arc::new(Snapshot::default()),
-            dir,
-            port,
-            pending: Box::new(Pending {
-                ov: Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() },
-                buf: vec![0u32; BUFFER_WORDS],
-            }),
-            armed: false,
-            broken: false,
-            git_ok: true,
-        };
-        if !index.issue() {
-            return None; // Drop closes the handles
-        }
+        let mut index = Index { root: root.to_path_buf(), snap: Arc::new(Snapshot::default()), changes: Changes::watch(root, 0)?, broken: false, git_ok: true };
         let (parts, skipped, complete) = crate::fsops::walk_live(root, false, Vec::<Entry>::new, |found, p, meta| {
             let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
             let (modified, len) = meta.modified_and_len();

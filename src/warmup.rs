@@ -56,6 +56,10 @@ fn prime_tools() {
     }
 }
 
+pub(crate) fn below_normal() {
+    os::lower_this_thread();
+}
+
 /// A little real work on the idle tick keeps the code paths a call uses resident.
 fn touch() {
     let _ = crate::builtin::try_exec("echo", &["warm".to_string()], None, &[]);
