@@ -458,7 +458,7 @@ pub fn build_command_in(
 ) -> Result<Command, String> {
     // `bash` on this PATH is usually the WSL launcher, which fails without a distro; Git Bash is the one meant.
     if matches!(program.to_ascii_lowercase().as_str(), "bash" | "bash.exe" | "sh" | "sh.exe") {
-        if let Some(c) = git_bash(args) {
+        if let Some(c) = git_bash(args, envs) {
             return Ok(c);
         }
     }
@@ -470,7 +470,7 @@ pub fn build_command_in(
         return build_command_env("powershell", args, cwd, envs);
     }
     if let Some(script) = powershell_script(program, args) {
-        return build_shell_in(&script, "powershell", cwd);
+        return build_shell_in(&script, "powershell", cwd, envs);
     }
     // A cmdlet is not a CreateProcess target; a `.ps1` is handled by `Target::Ps1`.
     if verb_noun(program) {
@@ -620,9 +620,9 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
             if python {
                 apply_python_fast(&mut c);
             }
-            if let Some(git) = git_root(&c) {
+            if let Some(dirs) = git_dirs_of(&c) {
                 // The program was reached past the launcher in Git\cmd, which would have set this PATH.
-                prepend_paths(&mut c, &[git.join(crate::resolve::git_flavor(&git)).join("bin"), git.join("usr").join("bin")]);
+                prepend_paths(&mut c, &dirs);
             }
             apply_child_defaults(&mut c, npmish);
             Ok(c)
@@ -722,13 +722,16 @@ fn cmd_internal(program: &str) -> bool {
     ["dir", "type", "del", "erase", "copy", "move"].iter().any(|n| program.eq_ignore_ascii_case(n))
 }
 
-/// Git Bash with `args`. Its `bin\bash.exe` is a launcher that sets a few variables and starts `usr\bin\bash.exe`;
-/// doing that here saves a process.
-fn git_bash<S: AsRef<std::ffi::OsStr> + AsRef<str>>(args: &[S]) -> Option<Command> {
+/// Git Bash with `args`, for a call that will also get `envs`. `bin\bash.exe` is a launcher that sets a few variables
+/// and starts `usr\bin\bash.exe`; doing that here saves a process.
+fn git_bash<S: AsRef<std::ffi::OsStr> + AsRef<str>>(args: &[S], envs: &[(String, String)]) -> Option<Command> {
     let launcher = resolve::git_bash()?;
     let root = launcher.parent()?.parent()?;
     let bash = root.join("usr").join("bin").join("bash.exe");
-    let direct = bash.is_file();
+    // `envs` are laid over the variables set here. The launcher would work on them: a PATH of the call's own still gets
+    // Git's folders in front.
+    let theirs = |key: &str| resolve::LAUNCHER_VARS.iter().any(|v| v.eq_ignore_ascii_case(key));
+    let direct = bash.is_file() && !envs.iter().any(|(key, _)| theirs(key));
     let mut c = Command::new(if direct { &bash } else { &launcher });
     add_args(&mut c, args);
     prepare(&mut c);
@@ -742,19 +745,18 @@ fn git_bash<S: AsRef<std::ffi::OsStr> + AsRef<str>>(args: &[S]) -> Option<Comman
     Some(c)
 }
 
-/// The Git for Windows root when `cmd` runs a binary from its `ucrt64\bin`, `mingw64\bin` or `usr\bin`.
-fn git_root(cmd: &Command) -> Option<PathBuf> {
-    let bin = Path::new(cmd.get_program()).parent()?;
+/// The folders of Git for Windows that belong on the PATH of `cmd`, a program from one of them.
+fn git_dirs_of(cmd: &Command) -> Option<[PathBuf; 2]> {
     let named = |p: &Path, n: &str| p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(n));
-    if named(bin, "bin") {
-        // The coreutils fallback runs <root>\usr\bin\x.exe, which needs the same PATH.
-        if let Some(usr) = bin.parent().filter(|p| named(p, "usr")) {
-            return usr.parent().map(Path::to_path_buf);
-        }
+    let bin = Path::new(cmd.get_program()).parent().filter(|p| named(p, "bin"))?;
+    let (folder, root) = (bin.parent()?, bin.parent()?.parent()?);
+    if named(folder, "usr") {
+        return Some(resolve::git_dirs(root));
     }
-    let flavor = bin.parent()?;
-    let known = crate::resolve::GIT_FLAVORS.iter().any(|f| named(flavor, f));
-    (named(bin, "bin") && known).then(|| flavor.parent().map(Path::to_path_buf))?
+    // An MSYS2 toolchain has such a folder too, without Git in it. Its `make` must not find `sh` on this PATH: it would
+    // run a Makefile written for cmd with it.
+    let git = resolve::GIT_FLAVORS.iter().any(|f| named(folder, f)) && bin.join("git.exe").is_file();
+    git.then(|| [bin.to_path_buf(), root.join("usr").join("bin")])
 }
 
 /// Appends `args` so the program parses them back unchanged. `Command` quotes for the MSVC
@@ -923,15 +925,15 @@ pub fn slash_windows_paths<'a>(line: &'a str, cwd: Option<&Path>) -> std::borrow
 }
 
 pub fn build_shell(command: &str, shell: &str) -> Result<Command, String> {
-    build_shell_in(command, shell, None)
+    build_shell_in(command, shell, None, &[])
 }
 
 /// `build_shell` for a command that will run in `cwd` (None: qx's own folder).
-pub fn build_shell_in(command: &str, shell: &str, cwd: Option<&Path>) -> Result<Command, String> {
+pub fn build_shell_in(command: &str, shell: &str, cwd: Option<&Path>, envs: &[(String, String)]) -> Result<Command, String> {
     match shell_for(command, shell) {
         "bash" => {
             // `ls | head` has no cmd.exe equivalent: bash is the only shell that runs it.
-            git_bash(&["-c", slash_windows_paths(command, cwd).as_ref()]).ok_or_else(|| {
+            git_bash(&["-c", slash_windows_paths(command, cwd).as_ref()], envs).ok_or_else(|| {
                 "this line needs a POSIX utility (ls/cat/grep/head…), but Git Bash was not found; \
                  pass `program` + `args`, or install Git for Windows"
                     .to_string()
@@ -2554,7 +2556,7 @@ pub fn run_shell(
     timeout: Option<Duration>,
 ) -> Result<Outcome, String> {
     for attempt in 0..2 {
-        let mut cmd = build_shell_in(command, shell, cwd.as_deref())?;
+        let mut cmd = build_shell_in(command, shell, cwd.as_deref(), envs)?;
         apply_envs(&mut cmd, envs);
         apply_cwd(&mut cmd, cwd);
         let out = run_captured(cmd, timeout).map_err(|e| format!("failed to start: {e}"))?;
@@ -3304,34 +3306,50 @@ mod tests {
     #[test]
     fn bash_without_its_launcher_sees_what_the_launcher_sets() {
         let Some(launcher) = resolve::git_bash() else { return };
-        let vars = |mut c: Command| {
+        let vars = |mut c: Command, envs: &[(String, String)]| {
+            apply_envs(&mut c, envs);
             let out = c.output().unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             let mut vars: Vec<String> = text.lines().filter(|l| !l.starts_with("_=")).map(str::to_string).collect();
             vars.sort();
             vars
         };
-        let ours = git_bash(&["-c", "env"]).unwrap();
-        assert_ne!(Path::new(ours.get_program()), launcher);
-        let mut theirs = Command::new(&launcher);
-        theirs.args(["-c", "env"]);
-        prepare(&mut theirs);
-        apply_python_fast(&mut theirs);
-        apply_node_cache(&mut theirs);
-        apply_child_defaults(&mut theirs, false);
-        assert_eq!(vars(ours), vars(theirs));
+        for (envs, direct) in [
+            (vec![], true),
+            (vec![("PLINK_PROTOCOL", "x"), ("A", "b")], true),
+            (vec![("Path", r"C:\Windows")], false),
+            (vec![("HOME", r"C:\qx-none"), ("MSYSTEM", "MSYS")], false),
+        ] {
+            let envs: Vec<(String, String)> = envs.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+            let ours = git_bash(&["-c", "env"], &envs).unwrap();
+            assert_eq!(Path::new(ours.get_program()) != launcher, direct, "{envs:?}");
+            let mut theirs = Command::new(&launcher);
+            theirs.args(["-c", "env"]);
+            prepare(&mut theirs);
+            apply_python_fast(&mut theirs);
+            apply_node_cache(&mut theirs);
+            apply_child_defaults(&mut theirs, false);
+            assert_eq!(vars(ours, &envs), vars(theirs, &envs), "{envs:?}");
+        }
     }
 
     #[test]
-    fn a_bypassed_git_binary_gets_the_git_root_for_its_path() {
-        for flavor in crate::resolve::GIT_FLAVORS {
-            let c = Command::new(format!(r"C:\Program Files\Git\{flavor}\bin\git.exe"));
-            assert_eq!(git_root(&c).as_deref(), Some(Path::new(r"C:\Program Files\Git")));
+    fn a_bypassed_git_binary_gets_the_folders_of_its_git() {
+        let root = std::env::temp_dir().join(format!("qx-git-dirs-{}", std::process::id()));
+        let dirs = |file: &str| git_dirs_of(&Command::new(root.join(file)));
+        let usr = root.join("usr").join("bin");
+        for flavor in resolve::GIT_FLAVORS {
+            let bin = root.join(flavor).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            // A toolchain of MSYS2 is not Git's.
+            assert_eq!(dirs(&format!("{flavor}/bin/make.exe")), None);
+            std::fs::write(bin.join("git.exe"), "x").unwrap();
+            assert_eq!(dirs(&format!("{flavor}/bin/curl.exe")), Some([bin, usr.clone()]));
         }
-        assert!(git_root(&Command::new(r"C:\tools\bin\git.exe")).is_none());
-        // The coreutils fallback runs from usr\bin and needs the same PATH prepend.
-        let wc = Command::new(r"C:\Program Files\Git\usr\bin\wc.exe");
-        assert_eq!(git_root(&wc).as_deref(), Some(Path::new(r"C:\Program Files\Git")));
+        // The coreutils fallback runs from usr\bin and needs the same PATH.
+        assert_eq!(dirs("usr/bin/wc.exe"), Some([root.join("ucrt64").join("bin"), usr]));
+        assert_eq!(dirs("bin/git.exe"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3663,7 +3681,7 @@ mod tests {
         };
         // The PATH is checked too: the output alone is right wherever System32 already comes first.
         let front = |line: &str| {
-            let c = build_shell_in(line, "cmd", Some(&d)).unwrap();
+            let c = build_shell_in(line, "cmd", Some(&d), &[]).unwrap();
             let path = c.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).unwrap().to_owned();
             std::env::split_paths(&path).next().unwrap()
         };
@@ -3676,7 +3694,7 @@ mod tests {
         assert_eq!(Some(PathBuf::from(c.get_program())), system32().map(|s| s.join("sort.exe")));
         assert_eq!(out(build_command_env("sort", &args, Some(&d), &[]).unwrap()), (Some(0), "b a".to_string()));
         for line in ["sort /r s.txt", "type s.txt | sort /R", "echo b& sort /r s.txt >o.txt& find /v \"b\" o.txt >nul& type s.txt|find \"a\""] {
-            let (code, text) = out(build_shell_in(line, "cmd", Some(&d)).unwrap());
+            let (code, text) = out(build_shell_in(line, "cmd", Some(&d), &[]).unwrap());
             assert_eq!((code, text.starts_with('b')), (Some(0), true), "{line}: {text}");
         }
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

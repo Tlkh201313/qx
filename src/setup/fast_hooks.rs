@@ -13,7 +13,7 @@
 
 use super::jsonc::{self, Member};
 use crate::client::Client;
-use std::ffi::OsString;
+use crate::resolve::bash_home;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -71,7 +71,7 @@ pub fn git_bash_program(
             Ok(program)
         };
     }
-    let git_dirs = [git.join(crate::resolve::git_flavor(git)).join("bin"), git.join("usr").join("bin")];
+    let git_dirs = crate::resolve::git_dirs(git);
     let dirs = git_dirs
         .iter()
         .cloned()
@@ -107,18 +107,6 @@ fn inside(path: &Path, root: &Path) -> bool {
     let lower = |p: &Path| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
     let root = lower(root);
     lower(path).strip_prefix(root.trim_end_matches('\\')).is_some_and(|rest| rest.starts_with('\\'))
-}
-
-/// The home Git's launcher gives Bash: `HOME`, else the folder of `HOMEDRIVE` and `HOMEPATH` (a server share on some
-/// company PCs, `system32` for a service), else `USERPROFILE`. An empty variable counts as none.
-pub fn bash_home(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let set = |key: &str| env(key).filter(|v| !v.is_empty());
-    let drive_home = || {
-        let mut home = env("HOMEDRIVE").unwrap_or_default();
-        home.push(set("HOMEPATH")?);
-        Some(PathBuf::from(home)).filter(|h| h.is_dir() && !h.file_name().is_some_and(|n| n.eq_ignore_ascii_case("system32")))
-    };
-    set("HOME").map(PathBuf::from).or_else(drive_home).or_else(|| set("USERPROFILE").map(PathBuf::from))
 }
 
 /// [`git_bash_program`] for this machine.
