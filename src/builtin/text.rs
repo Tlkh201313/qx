@@ -437,7 +437,8 @@ pub(super) fn count(mut f: impl Read) -> std::io::Result<([usize; 3], bool)> {
             // C `isspace` also counts the vertical tab, which `is_ascii_whitespace` leaves out.
             if b.is_ascii_whitespace() || b == 0x0B {
                 in_word = false;
-            } else if !in_word {
+            } else if b.is_ascii_graphic() && !in_word {
+                // GNU starts a word on a printable character only, and a control byte ends none.
                 in_word = true;
                 words += 1;
             }
