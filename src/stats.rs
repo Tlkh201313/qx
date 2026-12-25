@@ -11,8 +11,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 const ROTATE_AT: u64 = 8 * 1024 * 1024;
-/// The sidecar of totals is written again once the ledger has grown this much past it: about every 500th
-/// call. Writing it takes a flush to the disk, and every `qx <cmd>` waits for its log before it ends.
+/// The sidecar of totals is written again once the ledger has grown this much past it, some 700 calls. Writing
+/// it takes a flush to the disk, and every `qx <cmd>` waits for its log before it ends.
 const TOTALS_EVERY: u64 = 64 * 1024;
 
 static LEDGER: Writer<String> = Writer::new("qx-stats", |lines| {
@@ -174,8 +174,7 @@ fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
     let Some(mut f) = open_locked(path) else { return };
     let Ok(len) = f.metadata().map(|m| m.len()) else { return };
     let (rotate, side) = (len >= rotate_at, read_sidecar(path));
-    // The rows the sidecar does not count yet; all of them when there is none. A sidecar without `at` was
-    // written by an older qx, which counts every row.
+    // The rows the sidecar does not count yet; all of them when there is none.
     let from = side.as_ref().map_or(0, |s| s.at.unwrap_or(len).min(len));
     let mut totals = side.map(|s| s.t).unwrap_or_default();
     let mut data = Vec::new();
@@ -293,7 +292,7 @@ impl Row {
     }
 }
 
-/// Running totals of the whole ledger. Also the sidecar file `stats.totals.json`, which keeps all-time
+/// Running totals of the whole ledger. Also the sidecar file `stats.counted.json`, which keeps all-time
 /// figures across rotation (the ledger itself only keeps its newest half).
 #[derive(Default, Clone, PartialEq, Debug)]
 struct Totals {
@@ -450,6 +449,12 @@ fn scan(data: &str, floor: u64, all: bool) -> Scan {
 }
 
 fn sidecar(ledger: &std::path::Path) -> PathBuf {
+    ledger.with_extension("counted.json")
+}
+
+/// The sidecar of an older qx, which adds each row of its own to it and knows nothing of `at`. Read once, for the
+/// first totals; beside this qx it misses the rows of this one.
+fn older_sidecar(ledger: &std::path::Path) -> PathBuf {
     ledger.with_extension("totals.json")
 }
 
@@ -461,12 +466,13 @@ const TOTALS_V: u64 = 3;
 /// What the sidecar holds: the totals of the first `at` bytes of the ledger and of all rows rotated away.
 struct Sidecar {
     t: Split,
-    /// `None`: an older qx wrote it, at its last call, for the whole ledger.
+    /// `None`: an older qx wrote it, when no other had written to the ledger yet, and counted every row.
     at: Option<u64>,
 }
 
 fn read_sidecar(ledger: &std::path::Path) -> Option<Sidecar> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar(ledger)).ok()?).ok()?;
+    let text = std::fs::read(sidecar(ledger)).or_else(|_| std::fs::read(older_sidecar(ledger))).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&text).ok()?;
     if v["v"] != TOTALS_V {
         return None;
     }
@@ -816,14 +822,30 @@ mod tests {
         append(&p, row.as_bytes());
         let rows = std::fs::read_to_string(&p).unwrap().lines().count() as u64;
         assert_eq!(read_totals(&p).unwrap().shown(true).calls, rows);
-        // An older qx counts its own row and writes no `at`: the next call makes the sidecar whole again.
-        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar(&p)).unwrap()).unwrap();
-        v["calls"] = 5000.into();
-        v.as_object_mut().unwrap().remove("at");
-        std::fs::write(sidecar(&p), v.to_string()).unwrap();
-        append(&p, row.as_bytes());
-        append(&p, row.as_bytes());
-        assert_eq!(read_totals(&p).unwrap().shown(true).calls, 5002);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn no_row_is_missed_beside_an_older_qx() {
+        let p = temp_ledger("older");
+        let row = ledger_row("run", 100, 10, "", 1);
+        // It has counted 5000 rows and its ledger is cut since. Each call appends its row and adds it to its totals.
+        let mut theirs = Split::default();
+        theirs.agents.calls = 5000;
+        let mut older_call = || {
+            std::fs::OpenOptions::new().append(true).create(true).open(&p).unwrap().write_all(row.as_bytes()).unwrap();
+            theirs.add_rows(row.as_bytes());
+            let mut v = theirs.to_json();
+            v["v"] = TOTALS_V.into();
+            std::fs::write(older_sidecar(&p), v.to_string()).unwrap();
+        };
+        for round in 1..=5 {
+            older_call();
+            for _ in 0..3 {
+                append(&p, row.as_bytes());
+            }
+            assert_eq!(read_totals(&p).unwrap().shown(true).calls, 5000 + 4 * round);
+        }
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

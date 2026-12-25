@@ -5,8 +5,8 @@
 //! `<key:16 hex> <json>`. Only a passing slow test/lint run (`cargo test`, `pytest`, ...) is answered
 //! from the file (`before`), and only when the tree is unchanged since that run started; `list`/`show`
 //! let an agent find what it already ran.
-//! A thread of its own files the commands (see `writer`): masking the secrets in a reply and finding its repo
-//! take longer than many a command, and no call waits for them. Whoever reads a log waits for that thread first.
+//! The commands are filed after the reply (see `writer`): masking the secrets in it and finding its repo take longer
+//! than many a command. In the server a thread does it, and whoever reads a log waits for that thread first.
 //! `QX_HISTORY=off` turns record and replay off. Outside a git repo the folder itself stands in for the repo
 //! root: its commands are kept and listed the same way, but never replayed (there is no tree to compare).
 //!
