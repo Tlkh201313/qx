@@ -91,6 +91,10 @@ fn wc_words_split_on_vertical_tab_and_decline_non_ascii() {
     assert!(run("wc", &["-w", "nbsp.txt"], &d).is_none());
     assert!(run("wc", &["nbsp.txt"], &d).is_none());
     assert_eq!(run("wc", &["-l", "nbsp.txt"], &d).unwrap().stdout, "1 nbsp.txt\n");
+    // A run of control bytes is no word to GNU.
+    fs::write(d.join("ctl.txt"), "a \x1b b\n\x01\0\n").unwrap();
+    assert_eq!(run("wc", &["-w", "ctl.txt"], &d).unwrap().stdout, "2 ctl.txt\n");
+    same_as_real(&d, &[("wc", &["-w", "ctl.txt", "vt.txt"]), ("wc", &["ctl.txt"])]);
     let _ = fs::remove_dir_all(&d);
 }
 
