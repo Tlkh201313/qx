@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: As the runner comes (Defender off)
-        run: python -u scripts/gitstart.py 100 trace
+        run: python -u scripts/gitstart.py 70 trace
       - name: Defender on
         shell: pwsh
         run: |
@@ -23,4 +23,4 @@ jobs:
           Set-MpPreference -DisableRealtimeMonitoring $false
           Start-Sleep 20
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled
-          python -u scripts/gitstart.py 100
+          python -u scripts/gitstart.py 70

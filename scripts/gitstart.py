@@ -111,8 +111,16 @@ def same_answers(locales):
     for f in ("u.txt", "l.txt", "u.c", "l.c"): (d / f).write_bytes((d / f).read_bytes().replace(b"a15 =", b"b15\xe9 =").replace(b"a16", b"a\xc3\xa916"))
     asks = [["grep", "-i", "\u00c9T\u00c9"], ["grep", "-ic", "-E", "caf\u00c9"], ["grep", "-oE", "[[:alpha:]]+"], ["grep", "-ohE", r"\w+"], ["grep", "-ohP", r"\w+"], ["grep", "-ciP", "\u00c9"], ["grep", "-w", "t"], ["log", "-i", "--grep=\u00e9T\u00c9", "--oneline"],
             ["log", "-G[[:upper:]]\u00c9", "--oneline"], ["log", "-i", "--author=J\u00dcRG", "--oneline"], ["diff"], ["diff", "--word-diff", "--word-diff-regex=[[:alnum:]]+"], ["diff", "--word-diff=porcelain", "--", "u.c", "l.c"], ["diff", "--stat"], ["status", "--short"], ["status"],
-            ["ls-files"], ["-c", "core.quotepath=off", "ls-files"], ["log", "-1", "--date=format:%A %B %x %X", "--format=%ad %an %s"], ["log", "-1", "--stat"], ["show", "--name-only"], ["nonsense"], ["log", "no-such-rev"], ["blame", "u.c"], ["shortlog", "-s", "HEAD"]]
+            ["ls-files"], ["-c", "core.quotepath=off", "ls-files"], ["log", "-1", "--date=format:%A %B %x %X", "--format=%ad %an %s"], ["log", "-1", "--stat"], ["show", "--name-only"], ["nonsense"], ["log", "no-such-rev"], ["blame", "HEAD", "--", "u.c"], ["shortlog", "-s", "HEAD"]]
     ask = lambda a, e: (lambda r: (r.returncode, r.stdout, r.stderr))(subprocess.run([GIT, *a], cwd=d, env=dict(BASE, **e), stdin=subprocess.DEVNULL, capture_output=True))
+    # The whole character table as git's regex sees it: every byte against every class, and which bytes are one letter in two cases.
+    t = TMP / "table"; t.mkdir(); git(t, "init", "-q"); (t / "t").write_bytes(b"".join(b"%02x " % b + bytes([b]) + b"\n" for b in range(1, 256) if b != 10)); git(t, "add", ".")
+    def table(e):
+        g = lambda *a: subprocess.run([GIT.encode(), b"grep", b"-a", b"-h", *a], cwd=t, env=dict(BASE, **e), stdin=subprocess.DEVNULL, capture_output=True).stdout
+        classes = {c: g(b"-E", b"^.. [[:" + c.encode() + b":]]$") for c in ("alpha", "digit", "alnum", "upper", "lower", "space", "blank", "punct", "print", "graph", "cntrl", "xdigit")}
+        classes.update({"\\w": g(b"-E", b"^.. \\w$"), "any": g(b"-E", b"^.. .$"), "upper -i": g(b"-iE", b"^.. [[:upper:]]$"), "a range -i": g(b"-iE", b"^.. [a-z]$")}); return classes
+    first = table({}); print("bytes per class, no variable:", {c: v.count(b"\n") for c, v in first.items()})
+    for name, e in {"nothing, again": {}, **locales}.items(): other = table(e); print(f"{name}: classes with other bytes:", [c for c in first if first[c] != other[c]] or "none")
     want = [ask(a, {}) for a in asks]
     for name, e in locales.items(): print(f"{name}: other answers in", [a for a, w in zip(asks, want) if ask(a, e) != w] or "none", f"of {len(asks)}")
 
@@ -127,7 +135,7 @@ try:
     print(subprocess.run([GIT, "--version"], capture_output=True, text=True).stdout.strip(), FLAVOR, os.cpu_count(), "threads", flush=True)
     if TRACE: etw("git --version", [GIT, "--version"], small); etw("git status --short, 61 files", [GIT, "status", "--short"], small); etw("git --version, LC_CTYPE=C", [GIT, "--version"], small, dict(BASE, LC_CTYPE="C")); sys.stdout.flush()
     name = C.create_unicode_buffer(85); k.GetUserDefaultLocaleName(name, 85); mine = name.value; print("the user's locale:", mine, "| in the environment:", {v: BASE[v] for v in BASE if v.startswith(("LC_", "LANG"))})
-    LOCALES = {f"{v}={x}": {v: x} for v, x in (("LC_CTYPE", "C"), ("LC_CTYPE", mine), ("LANG", mine), ("LANG", "en_US.UTF-8"), ("LC_ALL", "C"))}
+    LOCALES = {f"{v}={x}": {v: x} for v, x in (("LC_CTYPE", "C"), ("LC_CTYPE", ".ACP"), ("LC_CTYPE", f".{k.GetACP()}"), ("LANG", ".ACP"), ("LC_CTYPE", ".65001"))}
     same_answers(LOCALES)
     core = str(ROOT / FLAVOR / "libexec/git-core/git.exe"); win = os.environ["SystemRoot"]
     lean = {v: BASE[v] for v in BASE if v.upper() in ("SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH")}
@@ -144,14 +152,12 @@ try:
     ST, LOG, DIFF, VER = ["status", "--short"], ["log", "--oneline", "-5"], ["diff", "--stat"], ["--version"]
     for cn, d, a in (("--version", small, VER), ("status 61", small, ST), ("log 61", small, LOG), ("diff --stat 61", small, DIFF), ("status 6000", large, ST)):
         w = lambda name, exe=GIT, env=BASE, flags=NO_WINDOW, d=d, a=a: ways.__setitem__((name, cn), lambda: ms([exe, *a], d, env, flags))
-        w("a console of its own"); w("cmd/git.exe, the launcher", exe=str(ROOT / "cmd/git.exe"), flags=0)
         w("no console at all (DETACHED)", flags=DETACHED); w("the caller's console, as qx starts it", flags=0)
         for name, e in LOCALES.items(): w(f"the caller's console, {name}", env=with_(**e), flags=0)
-        if d == large:
-            for name, c in copies.items(): w(name + ", the caller's console", d=c, flags=0)
         def parked(d=d, a=a):
             g = park(d, a); ready.setdefault("ready", []).append(g[2]); return release(g)
         ways["PARKED: released to its end", cn] = parked
+        ways["PARKED, LC_CTYPE=.ACP", cn] = lambda d=d, a=a: release(park(d, a, with_(LC_CTYPE=".ACP")))
     ready = {}; got = {}; want = {}; end = time.time() + LIMIT; rounds = 0
     while time.time() < end or rounds < 5:
         for key, f in (list(ways.items()) if rounds % 2 else list(ways.items())[::-1]):
