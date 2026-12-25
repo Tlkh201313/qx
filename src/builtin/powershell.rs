@@ -1,6 +1,6 @@
 //! The PowerShell cmdlets that run in-process: `Test-Path`, `Remove-Item`, `Copy-Item`, `Move-Item`, `Rename-Item`, `New-Item` and `Set-Content`.
 
-use super::files::{copy_rec, dangerous, has_link, has_readonly, into_self, move_across, remove_tree};
+use super::files::{asks_for_folder, copy_rec, dangerous, has_link, has_readonly, into_self, move_across, remove_tree};
 use super::{fail, ok, path_of, stopped, wildcard};
 use crate::exec::Outcome;
 use std::fs;
@@ -304,6 +304,10 @@ pub(super) fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<Outco
     let p = parse_ps_src_dst(args, PsKind::Move)?;
     let src = path_of(cwd, &p.src);
     let dst = path_of(cwd, &p.dst);
+    // A rename would replace a file `b` named as `b\`, which PowerShell refuses even with -Force.
+    if asks_for_folder(&p.dst) && !dst.is_dir() {
+        return None;
+    }
     let md = match ps_src_metadata("Move-Item", &src, p.ignore_missing, || {
         format!("Move-Item: Cannot find path '{}' because it does not exist.", src.display())
     }) {

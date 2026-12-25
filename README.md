@@ -133,7 +133,8 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    like `/tmp/x`), `tail -n +N`, `basename f .txt`, `echo -e`, `ls -lh`, `seq 1e3`,
    a `-c` window that is binary or not valid UTF-8, `sleep` over 10 s (a built-in
    cannot be killed by the call's timeout), `touch` on a read-only file, `del`,
-   `erase` or `Remove-Item` without `-Force` on a read-only file, and
+   `erase` or `Remove-Item` without `-Force` on a read-only file, `Move-Item` to a
+   name ending in a slash that is no folder, and
    `cp -r` over a tree holding a symlink or junction. `head -c N`/`tail -c N` read
    one byte window from the file instead of starting a tool.
    `grep` answers `-i -n -l -r -v -q -c -A/-B/-C -F -e PATTERN --include=*.ext` with
