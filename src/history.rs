@@ -27,8 +27,8 @@ use std::process::Stdio;
 const REPLY_CAP: usize = 4096;
 /// A replay is only offered while the stored run is younger than this.
 const REPLAY_MAX_AGE: u64 = 24 * 3600;
-/// A run that passes faster than this is not worth a replay.
-const QUICK_MS: u64 = 500;
+/// A run that passes faster than this is not worth a replay: the fingerprint alone takes 25 to 50 ms.
+const QUICK_MS: u64 = 150;
 const BRIEF_MAX: usize = 10;
 
 struct Caps {
