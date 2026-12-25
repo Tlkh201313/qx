@@ -1,5 +1,5 @@
 name: race
-# How low a start of qx.exe goes: linker settings against each other, and the usual commands with the logs on, as users have them.
+# The usual commands with the logs on, as users have them, one log folder per build.
 on:
   workflow_dispatch:
   push:
@@ -8,6 +8,15 @@ permissions:
   contents: read
   actions: read
 jobs:
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0      # as ci.yml pins it
+        with: { components: clippy }
+      - run: cargo clippy --release --all-targets --locked -- -D warnings
+
   bench:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -16,7 +25,6 @@ jobs:
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          PARTS_SMALL: '^(bare|tiny|tiny, own entry|tiny.hashmap)$'
         run: |
           # The builds of run 51731473230: held (this branch), delay and all (linker flags), fat (lto = "fat").
           foreach ($n in 'held', 'delay', 'all', 'fat') { gh run download 51731473230 -n "exe-$n" -D exe }
@@ -39,6 +47,5 @@ jobs:
             }
             "## $scan"
             Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled
-            python -X utf8 -u scripts/parts.py 150 0 @all
-            python -X utf8 -u scripts/race.py 80 @three
+            python -X utf8 -u scripts/race.py 200 @three
           }
