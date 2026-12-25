@@ -241,25 +241,35 @@ fn rm_f_removes_a_dangling_link_and_cp_r_leaves_linked_trees_alone() {
 }
 
 #[test]
-fn mv_refuses_what_would_lose_a_file() {
+fn mv_and_cp_refuse_what_would_lose_a_file() {
     let d = scratch("mv-loses");
     fs::write(d.join("a"), "A").unwrap();
     fs::write(d.join("b"), "B").unwrap();
     let both = || (fs::read_to_string(d.join("a")).unwrap(), fs::read_to_string(d.join("b")).unwrap());
-    // A name ending in a slash is a folder. Renamed onto `out`, a later `mv b out/` would overwrite it.
-    for to in ["out/", r"out\", "b/", r"b\"] {
-        let o = run("mv", &["a", to], &d).unwrap();
-        assert_eq!(o.code, 1, "{to}: {}", o.stderr);
+    // A name ending in a slash or `\.` is a folder. Renamed onto `out`, a later `mv b out/` would overwrite it.
+    for to in ["out/", r"out\", "out/.", "b/", r"b\", "b/.", r"b\."] {
+        for name in ["mv", "cp"] {
+            let o = run(name, &["a", to], &d).unwrap();
+            assert_eq!(o.code, 1, "{name} a {to}: {}", o.stderr);
+            assert_eq!(both(), ("A".into(), "B".into()), "{name} a {to}");
+            assert!(!d.join("out").exists(), "{name} a {to}");
+        }
+    }
+    // A source that is not there is reported as missing, whatever the target looks like.
+    for to in ["out/", "b/"] {
+        let o = run("mv", &["nosuch", to], &d).unwrap();
+        assert!(o.code == 1 && o.stderr.contains("(os error 2)"), "{to}: {}", o.stderr);
         assert_eq!(both(), ("A".into(), "B".into()), "{to}");
-        assert!(!d.join("out").exists(), "{to}");
     }
     // A folder takes the slash, as its new name and as a target.
     fs::create_dir(d.join("dir")).unwrap();
     assert_eq!(run("mv", &["dir", "new/"], &d).unwrap().code, 0);
-    let o = run("mv", &["new", "a"], &d).unwrap();
-    assert!(o.code == 1 && o.stderr.contains("cannot overwrite non-directory"), "{}", o.stderr);
-    assert!(d.join("new").is_dir());
-    assert_eq!(both(), ("A".into(), "B".into()));
+    for (name, to) in [("mv", "a"), ("mv", "a/"), ("mv", r"a\"), ("move", r"a\"), ("mv", r"a\.")] {
+        let o = run(name, &["new", to], &d).unwrap();
+        assert!(o.code == 1 && o.stderr.contains("cannot overwrite non-directory"), "{name} new {to}: {}", o.stderr);
+        assert!(d.join("new").is_dir(), "{name} new {to}");
+        assert_eq!(both(), ("A".into(), "B".into()), "{name} new {to}");
+    }
     assert_eq!(run("mv", &["a", "new/"], &d).unwrap().code, 0);
     assert_eq!(fs::read_to_string(d.join("new/a")).unwrap(), "A");
     let _ = fs::remove_dir_all(&d);
