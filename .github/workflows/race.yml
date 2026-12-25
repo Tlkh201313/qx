@@ -1,5 +1,5 @@
 name: race
-# The usual commands with the logs on, as users have them, one log folder per build.
+# Master against this branch, each built with plain cargo: a start taken apart, and the usual commands with the logs on.
 on:
   workflow_dispatch:
   push:
@@ -8,34 +8,67 @@ permissions:
   contents: read
   actions: read
 jobs:
-  lint:
+  build:
     runs-on: windows-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: base, ref: cd514c15b586f98cb6a48ae02b820ec13f26cf84 }
+          - { name: new }
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0      # as ci.yml pins it
-        with: { components: clippy }
-      - run: cargo clippy --release --all-targets --locked -- -D warnings
+        with: { fetch-depth: 0 }
+      - shell: bash
+        run: |
+          if [ -n "${{ matrix.ref }}" ]; then git checkout -q ${{ matrix.ref }}; fi
+          git log -1 --oneline; cargo build --release --locked && mkdir out && cp target/release/qx.exe out/${{ matrix.name }}.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: 'exe-${{ matrix.name }}', path: out }
 
-  bench:
+  test:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0      # as ci.yml pins it
+        with: { components: clippy }
+      - run: cargo test --locked
+      - run: cargo clippy --release --all-targets --locked -- -D warnings
+
+  install:
+    # What `cargo install --git` builds from this commit, plain and with the C runtime asked for on its command line.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          cd "$RUNNER_TEMP"      # outside the clone, as a user is: its .cargo/config.toml must not help
+          for way in plain static; do
+            conf=(); [ $way = static ] && conf=(--config 'target.x86_64-pc-windows-msvc.rustflags=["-C","target-feature=+crt-static"]')
+            cargo "${conf[@]}" install --git https://github.com/$GITHUB_REPOSITORY --rev $GITHUB_SHA --locked --root $way
+            echo "## install, $way"; python -X utf8 "$GITHUB_WORKSPACE/scripts/pe.py" $way/bin/qx.exe
+          done
+
+  bench:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: exe, pattern: exe-*, merge-multiple: true }
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          PARTS_SMALL: '^(bare|tiny|tiny.7MB)$'
         run: |
-          # The builds of run 51731473230: held (this branch), delay and all (linker flags), fat (lto = "fat").
-          foreach ($n in 'held', 'delay', 'all', 'fat') { gh run download 51731473230 -n "exe-$n" -D exe }
-          gh run download 51726738837 -n exe-base -D exe; gh run download 51729063656 -n exe-append -D exe
           gh release download v1.0.0 -p 'qx-x86_64*' -D v1
           Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x; Copy-Item v1/x/qx.exe exe/v1.exe
-          python -X utf8 scripts/pe.py --flags 0x800 aslr exe/held.exe exe/sys32.exe; python -X utf8 scripts/pe.py --flags 0 noaslr exe/held.exe exe/noaslr.exe
           python -X utf8 scripts/pe.py (Get-ChildItem exe/*.exe).FullName
-          "KnownDLLs: $((Get-Item 'HKLM:/SYSTEM/CurrentControlSet/Control/Session Manager/KnownDLLs').GetValueNames() | ForEach-Object { (Get-ItemProperty 'HKLM:/SYSTEM/CurrentControlSet/Control/Session Manager/KnownDLLs').$_ } | Sort-Object)"
-          $all = Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" }
-          $three = 'v1', 'base', 'all' | Where-Object { Test-Path "exe/$_.exe" } | ForEach-Object { "$_=$PWD\exe\$_.exe" }
+          $three = 'v1', 'base', 'new' | ForEach-Object { "$_=$PWD\exe\$_.exe" }
           foreach ($scan in 'Defender off', 'Defender on') {
             if ($scan -eq 'Defender on') {
               $p = Get-MpPreference
@@ -47,5 +80,6 @@ jobs:
             }
             "## $scan"
             Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled
-            python -X utf8 -u scripts/race.py 200 @three
+            python -X utf8 -u scripts/parts.py 60 0 ($three | Sort-Object { $_ -notlike 'base=*' })
+            python -X utf8 -u scripts/race.py 140 @three
           }

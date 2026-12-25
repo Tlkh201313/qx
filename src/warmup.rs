@@ -80,7 +80,7 @@ mod os {
         fn SetProcessWorkingSetSize(h: *mut c_void, min: usize, max: usize) -> i32;
         fn SetThreadPriority(h: *mut c_void, p: i32) -> i32;
     }
-    // Answered by kernel32: winmm.dll would be loaded at every start.
+    // The API set is answered by kernel32, always loaded; `winmm` is one more DLL at every start.
     #[link(name = "api-ms-win-mm-time-l1-1-0", kind = "raw-dylib")]
     extern "system" {
         fn timeBeginPeriod(ms: u32) -> u32;
