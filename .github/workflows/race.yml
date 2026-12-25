@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [qx/honest-speed, 'qx/speed-*']
+    paths-ignore: ['.github/workflows/census.yml']
 permissions:
   contents: read
 jobs:
