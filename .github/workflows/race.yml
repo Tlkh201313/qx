@@ -22,6 +22,7 @@ jobs:
           key: hook-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
           restore-keys: hook-${{ hashFiles('Cargo.lock') }}-
       - run: cargo build --release --locked
+        if: ${{ !contains(github.event.head_commit.message, 'no build') }}
         env:
           RUSTFLAGS: -C target-feature=+crt-static
       - name: The published v1.0.0, Claude Code and a tokenizer

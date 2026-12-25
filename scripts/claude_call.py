@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[1]
 TMP = Path(tempfile.mkdtemp(prefix="qxcall_"))
 WORK = TMP / "work"
 subprocess.run(["git", "clone", "-q", str(REPO), str(WORK)], check=True)
-CLAUDE = shutil.which("claude.exe") or shutil.which("claude") or shutil.which("claude.cmd")
+CLAUDE = shutil.which("claude.exe") or str(next(Path(shutil.which("claude")).parent.glob("node_modules/@anthropic-ai/claude-code*/**/claude.exe")))
 try:
     import tiktoken
     ENC = tiktoken.get_encoding("o200k_base"); tokens = lambda s: len(ENC.encode(s, disallowed_special=()))
@@ -27,7 +27,7 @@ LINES = [l for l in os.environ.get("CALL_LINES", "").split("\n") if l.strip()] o
 
 class Api(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    tool, plan, got, seen = "Bash", [], [], {}
+    tool, plan, got, seen = "Bash", [], [], []
 
     def log_message(self, *a): pass
     def reply(self, body, kind="application/json"):
@@ -41,12 +41,13 @@ class Api(http.server.BaseHTTPRequestHandler):
         if "count_tokens" in self.path: return self.reply(b'{"input_tokens": 10}')
         if "/v1/messages" not in self.path: return self.reply(b"{}")
         names = [t.get("name") for t in req.get("tools") or []]
+        A.seen.append(f"{now:.2f} {self.path} {req.get('model')} stream={req.get('stream')} tools={len(names)} " + " ".join(m["role"][0] + ":" + ("text" if isinstance(m["content"], str) else ",".join(b.get("type", "?") for b in m["content"])) for m in req["messages"][-4:]))
         msg = {"id": "msg_1", "type": "message", "role": "assistant", "model": req.get("model"), "content": [], "stop_reason": None, "stop_sequence": None,
                "usage": {"input_tokens": 10, "output_tokens": 1}}
         if "Bash" not in names:
             block, stop = {"type": "text", "text": "ok"}, "end_turn"
         else:
-            k = sum(m["role"] == "assistant" for m in req["messages"])
+            k = sum(b.get("type") == "tool_result" for m in req["messages"] if isinstance(m["content"], list) for b in m["content"])
             if k and A.got and A.got[-1]["k"] == k - 1 and "ms" not in A.got[-1]:
                 A.got[-1]["ms"] = (now - A.got[-1]["at"]) * 1e3
                 last = req["messages"][-1]["content"]
@@ -115,12 +116,16 @@ def session(name, plan):
     path = os.pathsep.join([str(Path(e).parent) for n, e in QX.items() if n == (name.partition(":")[2] or next(iter(QX)))] + [env["PATH"]])
     env.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{api.server_port}", ANTHROPIC_API_KEY="sk-ant-none", CLAUDE_CONFIG_DIR=str(d / "cfg"), PATH=path,
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1", QX_STATS="off", QX_RUN_MEMORY="off", QX_FRESH="1", QX_HISTORY="off", **extra)
-    Api.tool, Api.plan, Api.got = tool, plan, []
+    Api.tool, Api.plan, Api.got, Api.seen = tool, plan, [], []
     argv = [CLAUDE, "-p", "go", "--settings", str(d / "set.json"), "--mcp-config", str(d / "mcp.json"), "--strict-mcp-config", "--dangerously-skip-permissions",
             "--model", "claude-sonnet-4-5", "--debug-file", str(d / "debug.txt")] + (["--plugin-dir", str(plugin)] if plugin else [])
-    r = subprocess.run(argv, cwd=WORK, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+    out = open(d / "out.txt", "w+", encoding="utf-8", errors="replace")
+    p = subprocess.Popen(argv, cwd=WORK, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+    try: p.wait(15 + 2 * len(plan))
+    except subprocess.TimeoutExpired: p.kill(); print(f"!! {name}: stopped", flush=True)
+    out.seek(0); said = out.read(); out.close()
     got = [g for g in Api.got if "ms" in g]
-    if len(got) != len(plan): print(f"!! {name}: {len(got)} of {len(plan)} calls, exit {r.returncode}: {r.stdout[-600:]} {r.stderr[-900:]}", flush=True)
+    if len(got) != len(plan): print(f"!! {name}: {len(got)} of {len(plan)} calls, exit {p.returncode}: {said[-900:]}\n  " + "\n  ".join(Api.seen[:6] + [".."] + Api.seen[-3:]), flush=True)
     session.last = d
     return got
 
