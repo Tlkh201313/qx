@@ -715,6 +715,134 @@ fn expand_glob(cwd: Option<&Path>, pat: &str) -> Option<Vec<String>> {
     (!found.is_empty()).then_some(found)
 }
 
+/// `S=/c/repo; ls $S` as `ls /c/repo`: a plain value given once, to a name no program can see, is only text put in
+/// its place. `None` when there is no such value or any doubt about one; the line then goes on as it was.
+fn inline_values(line: &str, base_envs: &[(String, String)]) -> Option<String> {
+    // Bash's own names, and those Git Bash sets for its children: giving one of them does more than name a text.
+    const TAKEN: &[&str] = &[
+        "IFS", "CDPATH", "GLOBIGNORE", "POSIXLY_CORRECT", "SHELLOPTS", "BASHOPTS", "OPTIND", "OPTARG", "RANDOM", "SECONDS", "LINENO", "UID", "EUID",
+        "PPID", "PWD", "OLDPWD", "HOME", "SHELL", "SHLVL", "TERM", "TZ", "LANG", "USER", "LOGNAME", "HOSTNAME", "HOSTTYPE", "OSTYPE", "MACHTYPE", "TMPDIR",
+        "ENV", "DISPLAY", "EXEPATH", "EDITOR", "PAGER", "COLUMNS", "LINES", "HISTFILE", "PROMPT_COMMAND", "TIMEFORMAT", "EXECIGNORE", "FIGNORE", "MAIL",
+    ];
+    const TAKEN_START: &[&str] = &["BASH", "LC_", "MSYS", "MINGW", "PS", "GIT_", "QX_", "PKG_", "ACLOCAL", "PLINK", "SSH_"];
+    // A heredoc, a comment and `$'..'` have quoting of their own.
+    if line.contains("<<") || line.contains("$'") || line.contains("$\"") || line.contains('#') {
+        return None;
+    }
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = line.to_string();
+    let mut changed = false;
+    let mut from = 0;
+    loop {
+        // The steps from `from` on; everything before is joined by `;` or a new line, so this step always runs.
+        let step = from + out[from..].len() - out[from..].trim_start().len();
+        let rest = &out[step..];
+        let name_len = rest.bytes().take_while(|b| is_name(*b)).count();
+        let given = (name_len > 0 && !rest.as_bytes()[0].is_ascii_digit() && rest.as_bytes().get(name_len) == Some(&b'=')).then(|| {
+            let value = &rest[name_len + 1..];
+            let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'));
+            let open = usize::from(quote.is_some());
+            let len = value[open..].bytes().take_while(|b| b.is_ascii_alphanumeric() || b"_./:-".contains(b)).count();
+            let closed = quote.is_none_or(|q| value[open + len..].starts_with(q));
+            (len > 0 && closed).then(|| (value[open..open + len].to_string(), name_len + 1 + len + 2 * open))
+        });
+        if let Some(given) = given {
+            let (value, len) = given?;
+            let name = rest[..name_len].to_string();
+            let after = &rest[len..];
+            let tail = after.trim_start_matches([' ', '\t']);
+            let next = if tail.starts_with("&&") { 2 } else { usize::from(tail.starts_with([';', '\n'])) };
+            if next == 0 || tail.starts_with(";;") {
+                return changed.then_some(out); // `X=1 cmd`, `X=1 | cmd` or the end of the line
+            }
+            if TAKEN.contains(&name.as_str()) || TAKEN_START.iter().any(|t| name.starts_with(t)) || env_is_set(&name, base_envs) {
+                return None;
+            }
+            // Named before it was given, or anywhere but in a plain `$X`: only Bash knows what is meant.
+            if mentions(&out[..step], &name) {
+                return None;
+            }
+            let put = put_value(&tail[next..], &name, &value)?;
+            out = format!("{}{put}", &out[..step]);
+            changed = true;
+            from = step;
+            continue;
+        }
+        // On to the next step that runs whatever this one does.
+        let Some(len) = always_run_step(rest) else { return changed.then_some(out) };
+        from = step + len;
+        if from >= out.len() {
+            return changed.then_some(out);
+        }
+    }
+}
+
+/// Length of `line`'s first step with the `;` or new line that ends it; `None` when `&&`, `||`, a pipe or `&` does,
+/// or a quote stays open.
+fn always_run_step(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'\'' => i += 1 + line[i + 1..].find('\'')?,
+            b'"' => {
+                i += 1;
+                while *b.get(i)? != b'"' {
+                    i += 1 + usize::from(b[i] == b'\\');
+                }
+            }
+            b';' | b'\n' => return Some(i + 1),
+            b'&' | b'|' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `text` holds the word `name`, in any form.
+fn mentions(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, _)| !text[..i].ends_with(word) && !text[i + name.len()..].starts_with(word))
+}
+
+/// `line` with `value` for every `$name` and `${name}` that Bash would expand. `None` when the name is there in another
+/// form (`name=`, `${name%x}`, `unset name`) or behind a backslash.
+fn put_value(line: &str, name: &str, value: &str) -> Option<String> {
+    let braced = format!("{{{name}}}");
+    let mut out = String::with_capacity(line.len());
+    let mut plain = String::with_capacity(line.len()); // the same without what was put in, to look for the name in
+    let (mut i, mut double) = (0, false);
+    while let Some(c) = line[i..].chars().next() {
+        let rest = &line[i..];
+        let len = match c {
+            '\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+            '\'' if !double => 2 + rest[1..].find('\'')?,
+            '"' => {
+                double = !double;
+                1
+            }
+            '$' => {
+                let bare = rest[1..].strip_prefix(name).is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+                if bare || rest[1..].starts_with(&braced) {
+                    out.push_str(value);
+                    plain.push(' ');
+                    i += 1 + if bare { name.len() } else { braced.len() };
+                    continue;
+                }
+                1
+            }
+            _ => c.len_utf8(),
+        };
+        out.push_str(&rest[..len]);
+        // Text in single quotes is nobody's variable.
+        plain.push_str(if c == '\'' && !double { " " } else { &rest[..len] });
+        i += len;
+    }
+    (!double && !mentions(&plain, name)).then_some(out)
+}
+
 /// Parse `line` into an executable shell-free `Plan`, or return `None` if a real shell is needed.
 #[cfg(test)]
 pub(crate) fn parse_plan(line: &str, shell: &str) -> Option<Plan> {
@@ -744,6 +872,8 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
         _ => Dialect::PowerShell,
     };
     let bash_semantics = dialect == Dialect::Bash;
+    let inlined = if bash_semantics { inline_values(s, base_envs) } else { None };
+    let s = inlined.as_deref().unwrap_or(s);
     let toks = tokenize(s, auto_shell, dialect, base_envs)?;
     if toks.is_empty() {
         return None;
@@ -1775,6 +1905,49 @@ mod tests {
         // The first words of a PowerShell call are the shell's to expand; its script is not.
         let home = std::env::var("USERPROFILE").unwrap();
         assert_eq!(args_of(r#"powershell -File s.ps1 "$USERPROFILE" | tail -1"#, "auto").unwrap()[2], home);
+    }
+
+    #[test]
+    fn a_plain_value_given_once_is_only_text() {
+        let put = |line: &str| inline_values(line, &[]);
+        for (line, want) in [
+            ("S=/c/repo; ls $S", " ls /c/repo"),
+            ("S=src && ls $S/a ${S}b \"$S/c\"", " ls src/a srcb \"src/c\""),
+            ("S='a.b'\nT=$S/x\ncat $T", "\ncat a.b/x".trim_start_matches('\n')),
+            ("cd /c/x; N=3; head -$N f; echo '$N'", "cd /c/x;  head -3 f; echo '$N'"),
+            ("N=3; echo $NN $N", " echo $NN 3"),
+        ] {
+            assert_eq!(put(line).as_deref(), Some(want), "{line}");
+        }
+        for line in [
+            "S=a", "S=a ls $S", "S=a | cat", "S=$(pwd); ls $S", "S='a b'; ls $S", "S=~/x; ls $S", "S=*; ls $S", // no plain value, or no step
+            "echo $S; S=a; echo $S", "S=a; S=b; echo $S", "S=a; unset S; echo $S", "S=a; for S in 1 2; do echo $S; done", // not given once
+            "S=a; echo ${S%b}", "S=a; echo ${#S}", "S=a; echo \\$S S", "true && S=a; echo $S", "false || S=a; echo $S", "cat <<E\n$S\nE", "S=a; echo $S # it's",
+            "PATH=/x; ls $PATH", "IFS=:; echo $IFS", "BASH_ENV=x; bash -c $BASH_ENV", "LC_ALL=C; sort $LC_ALL", // a program sees it
+        ] {
+            assert_eq!(put(line), None, "{line}");
+        }
+        assert_eq!(inline_values("MODE=x; echo $MODE", &[("MODE".into(), "y".into())]), None, "a child would see the new value");
+    }
+
+    #[test]
+    fn a_line_with_plain_values_answers_as_bash_does() {
+        let Some(bash) = crate::resolve::git_bash() else { return };
+        let dir = scratch("values");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        for line in [
+            "S=sub; cat $S/a.txt", "S=sub; T=$S/a.txt; wc -l < b.txt; head -1 $T", "N=2; head -$N sub/a.txt | tail -1", "D=sub && cd $D && cat a.txt",
+            "P=two; grep -n $P sub/a.txt b.txt; echo \"$P: $?\"", "P=two; grep -c \"$P\" sub/a.txt; echo '$P'", "cd nope; F=b.txt; cat $F", "X=1; Y=2; echo $X-$Y ${X}0",
+            "X=nope; cat $X.txt; echo after", "X=b.txt; ls $X && echo yes || echo no",
+        ] {
+            let Some((mine, _)) = run_in(line, &dir) else { continue };
+            let theirs = std::process::Command::new(&bash).args(["-c", line]).current_dir(&dir).output().unwrap();
+            assert_eq!((mine.code, mine.stdout.replace("\r\n", "\n")), (theirs.status.code().unwrap(), String::from_utf8_lossy(&theirs.stdout).into_owned()), "{line}");
+        }
+        assert!(run_in("S=sub; cat $S/a.txt", &dir).is_some_and(|(_, how)| how == "builtin"), "no shell for this");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

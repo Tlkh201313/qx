@@ -33,3 +33,17 @@ jobs:
         run: cargo test --release --locked
         env:
           RUSTFLAGS: -C target-feature=+crt-static
+          QX_REQUIRE_ORACLE: 1
+      - name: Small questions
+        if: always()
+        shell: pwsh
+        run: python -u scripts/asks.py 90 "base=$PWD/target-base/release/qx.exe" "new=$PWD/target/release/qx.exe"
+      - name: Small questions, Defender on
+        if: always()
+        shell: pwsh
+        run: |
+          $p = Get-MpPreference
+          if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          Start-Sleep 20
+          python -u scripts/asks.py 60 "base=$PWD/target-base/release/qx.exe" "new=$PWD/target/release/qx.exe"
