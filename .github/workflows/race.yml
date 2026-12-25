@@ -1,0 +1,27 @@
+name: race
+# The same commands through Git Bash and through qx, on a PC that is not the author's.
+on:
+  workflow_dispatch:
+  push:
+    branches: [qx/honest-speed]
+permissions:
+  contents: read
+jobs:
+  race:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      - name: The published v1.0.0
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.0 -p 'qx-x86_64*' -D v1
+          Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x
+      - name: Race
+        shell: pwsh
+        run: |
+          python -u scripts/race.py 90 v1=$PWD/v1/x/qx.exe new=$PWD/target/release/qx.exe | Tee-Object race.txt
+          Get-Content race.txt | Out-File -Append $env:GITHUB_STEP_SUMMARY
