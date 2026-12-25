@@ -1,0 +1,17 @@
+name: gitwhere
+on:
+  push:
+    branches: [qx/speed-gitwhere]
+jobs:
+  look:
+    runs-on: windows-latest
+    steps:
+      - shell: pwsh
+        run: |
+          git --version
+          (Get-Command git -All).Source
+          Get-ChildItem 'C:\Program Files\Git' -Directory | ForEach-Object Name
+          Get-ChildItem 'C:\Program Files\Git' -Recurse -Include git.exe, bash.exe, curl.exe | ForEach-Object { '{0} {1}' -f $_.Length, $_.FullName }
+          bash -c 'echo $MSYSTEM; echo $PATH | tr : "\n" | head -8; which git curl; type git'
+          & 'C:\Program Files\Git\bin\bash.exe' -c 'echo $MSYSTEM; echo $PATH | tr : "\n" | head -8; which git curl'
+          & 'C:\Program Files\Git\cmd\git.exe' -c alias.e='!echo $MSYSTEM; echo $PATH | tr : "\n" | head -8' e
