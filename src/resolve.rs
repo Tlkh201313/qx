@@ -1,6 +1,7 @@
 //! Process resolution: find the real executable and skip Windows shims.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -233,6 +234,30 @@ pub const GIT_FLAVORS: [&str; 4] = ["ucrt64", "mingw64", "clangarm64", "mingw32"
 /// The one of `GIT_FLAVORS` that holds Git in `root`. A new Git installed over an old one leaves both folders.
 pub fn git_flavor(root: &Path) -> &'static str {
     GIT_FLAVORS.into_iter().find(|f| root.join(f).join("bin").join("git.exe").is_file()).unwrap_or("mingw64")
+}
+
+/// What the launchers in `cmd` and `bin` of the Git for Windows at `git` set for the program they start, on top of the
+/// environment `env` reads. A variable the user has set is theirs.
+pub fn git_launcher_env(git: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
+    let unset = |key: &str| env(key).is_none_or(|v| v.is_empty());
+    let home = crate::setup::fast_hooks::bash_home(env);
+    let flavor = git_flavor(git);
+    // `<HOME>\bin` goes there whether or not the folder exists.
+    let mut path = git.join(flavor).join("bin").into_os_string();
+    let front = [Some(git.join("usr").join("bin")), home.as_ref().map(|h| h.join("bin"))];
+    let rest = env("PATH").filter(|p| !p.is_empty());
+    for part in front.into_iter().flatten().map(PathBuf::into_os_string).chain(rest) {
+        path.push(";");
+        path.push(part);
+    }
+    let mut out = vec![("PATH", path), ("MSYSTEM", flavor.to_ascii_uppercase().into()), ("EXEPATH", git.join("bin").into_os_string())];
+    if unset("HOME") {
+        out.extend(home.map(|home| ("HOME", home.into_os_string())));
+    }
+    if unset("PLINK_PROTOCOL") {
+        out.push(("PLINK_PROTOCOL", "ssh".into()));
+    }
+    out
 }
 
 /// The program Git Bash starts for a bare `name` it ships itself: its PATH begins with `ucrt64\bin` or `mingw64\bin`

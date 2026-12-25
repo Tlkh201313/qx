@@ -98,32 +98,9 @@ fn msys_env(
     program: &str,
     never_block: bool,
 ) -> Vec<(&'static str, OsString)> {
-    let unset = |key: &str| env(key).is_none_or(|v| v.is_empty());
-    let home = crate::setup::fast_hooks::bash_home(env);
-    // Git's profile puts `<HOME>\bin` there whether or not the folder exists.
-    let flavor = crate::resolve::git_flavor(git);
-    let mut path = OsString::from(git.join(flavor).join("bin"));
-    path.push(";");
-    path.push(git.join("usr").join("bin"));
-    if let Some(home) = &home {
-        path.push(";");
-        path.push(Path::new(home).join("bin"));
-    }
-    if let Some(rest) = env("PATH").filter(|p| !p.is_empty()) {
-        path.push(";");
-        path.push(rest);
-    }
-    let mut out = vec![("PATH", path)];
-    if unset("HOME") {
-        out.extend(home.map(|home| ("HOME", home.into_os_string())));
-    }
-    if unset("TERM") {
+    let mut out = crate::resolve::git_launcher_env(git, env);
+    if env("TERM").is_none_or(|v| v.is_empty()) {
         out.push(("TERM", "xterm-256color".into()));
-    }
-    out.push(("MSYSTEM", flavor.to_ascii_uppercase().into()));
-    out.push(("EXEPATH", git.join("bin").into_os_string()));
-    if unset("PLINK_PROTOCOL") {
-        out.push(("PLINK_PROTOCOL", "ssh".into()));
     }
     out.push(("SHLVL", if never_block { "1" } else { "0" }.into()));
     out.push(("PWD", cwd.to_string_lossy().replace('\\', "/").into()));
