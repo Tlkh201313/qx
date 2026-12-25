@@ -3,8 +3,8 @@
 //! One append-only file per repo root under `stats::data_dir()/history/` (`%LOCALAPPDATA%\qx\history\`,
 //! or the temp dir without one), lines of
 //! `<key:16 hex> <json>`. Only a passing slow test/lint run (`cargo test`, `pytest`, ...) is answered
-//! from the file (`before`), and only when the tree is unchanged since that run started; `list`/`show`
-//! let an agent find what it already ran.
+//! from the file (`before`), and only when the tree and the environment are as they were when that run started;
+//! `list`/`show` let an agent find what it already ran.
 //! The commands are filed after the reply (see `writer`): masking the secrets in it and finding its repo take longer
 //! than many a command. In the server a thread does it, and whoever reads a log waits for that thread first.
 //! `QX_HISTORY=off` turns record and replay off. Outside a git repo the folder itself stands in for the repo
@@ -20,6 +20,7 @@ use crate::compact::floor_boundary;
 use crate::writer::Writer;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -103,7 +104,7 @@ pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
         // Before the fingerprint: an edit made during the wait must not pass for the tree that was tested.
         LOG.settle();
     }
-    let fp = fingerprint(&root);
+    let fp = fingerprint(&root, std::env::vars_os());
     if !fresh && fp.is_some() {
         if let Some((code, text)) = replay_in(&dir(), &root, &rel, cmd, now(), fp.as_deref(), &CAPS) {
             return Before::Replay(code, text);
@@ -302,9 +303,9 @@ fn read_head_oid(root: &Path) -> Option<Vec<u8>> {
 /// A tree with more changed paths than this is not fingerprinted: hashing it would cost more than a replay saves.
 const FP_MAX_ENTRIES: usize = 5000;
 
-/// Hash of HEAD, the porcelain status, and (len, mtime) of every path it lists. Any error, or more than
-/// `FP_MAX_ENTRIES` entries: `None`.
-fn fingerprint(root: &Path) -> Option<String> {
+/// Hash of HEAD, the porcelain status, (len, mtime) of every path it lists, and the environment. Any error, or
+/// more than `FP_MAX_ENTRIES` entries: `None`.
+fn fingerprint(root: &Path, env: impl IntoIterator<Item = (OsString, OsString)>) -> Option<String> {
     let head = read_head_oid(root).or_else(|| git(root, &["rev-parse", "HEAD"]))?;
     // `all`, not `normal`: with `normal` an untracked dir is one entry, so an edit inside it is invisible.
     let status = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
@@ -335,6 +336,17 @@ fn fingerprint(root: &Path) -> Option<String> {
             }
             Err(_) => h.write(b"gone"),
         }
+    }
+    // A variable can change what a test does (`UPDATE_SNAPSHOTS=1`). The shell's own bookkeeping is left out;
+    // anything else that differs from call to call only means that nothing is replayed.
+    let mut env: Vec<_> = env
+        .into_iter()
+        .filter(|(name, _)| !matches!(name.to_str(), Some("_" | "PWD" | "OLDPWD" | "SHLVL" | "QX_FRESH")))
+        .collect();
+    env.sort_unstable();
+    for (name, value) in env {
+        h.write(name.as_encoded_bytes());
+        h.write(value.as_encoded_bytes());
     }
     Some(h.hex())
 }
@@ -790,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fingerprint_moves_with_edits_new_files_and_commits_only() {
+    fn the_fingerprint_moves_with_edits_new_files_commits_and_variables_only() {
         if !have_git() {
             return;
         }
@@ -798,19 +810,26 @@ mod tests {
         git(&repo, &["init", "-q"]).unwrap();
         std::fs::write(repo.join("a.txt"), "one").unwrap();
         commit(&repo);
-        let base = fingerprint(&repo).unwrap();
-        assert_eq!(fingerprint(&repo).unwrap(), base);
+        // A made-up environment: other tests change this process's own while this one runs.
+        let with = |vars: &[(&str, &str)]| fingerprint(&repo, vars.iter().map(|(k, v)| (k.into(), v.into()))).unwrap();
+        let fp = || with(&[("A", "1"), ("B", "2")]);
+        let base = fp();
+        assert_eq!(fp(), base);
+        let shells_own = [("B", "2"), ("_", "x"), ("PWD", "x"), ("OLDPWD", "x"), ("SHLVL", "3"), ("QX_FRESH", "1"), ("A", "1")];
+        assert_eq!(with(&shells_own), base);
+        assert_ne!(with(&[("A", "1"), ("B", "2"), ("UPDATE_SNAPSHOTS", "1")]), base);
+        assert_ne!(with(&[("A", "1"), ("B", "3")]), base);
         std::fs::write(repo.join("a.txt"), "one two").unwrap();
-        let edited = fingerprint(&repo).unwrap();
+        let edited = fp();
         assert_ne!(edited, base);
         std::fs::write(repo.join("b.txt"), "new").unwrap();
-        let untracked = fingerprint(&repo).unwrap();
+        let untracked = fp();
         assert_ne!(untracked, edited);
-        assert_eq!(fingerprint(&repo).unwrap(), untracked);
+        assert_eq!(fp(), untracked);
         commit(&repo);
-        let committed = fingerprint(&repo).unwrap();
+        let committed = fp();
         assert_ne!(committed, untracked);
-        assert_eq!(fingerprint(&repo).unwrap(), committed);
+        assert_eq!(fp(), committed);
     }
 
     #[test]
@@ -824,9 +843,9 @@ mod tests {
         commit(&repo);
         std::fs::create_dir(repo.join("new")).unwrap();
         std::fs::write(repo.join("new").join("f.txt"), "one").unwrap();
-        let before = fingerprint(&repo).unwrap();
+        let before = fingerprint(&repo, []).unwrap();
         std::fs::write(repo.join("new").join("f.txt"), "one two").unwrap();
-        assert_ne!(fingerprint(&repo).unwrap(), before);
+        assert_ne!(fingerprint(&repo, []).unwrap(), before);
     }
 
     #[test]
