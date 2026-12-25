@@ -45,15 +45,11 @@ pub fn enabled() -> bool {
 }
 
 pub(crate) fn data_dir() -> Option<PathBuf> {
-    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(base).join("qx"));
-    }
-    None
+    std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()).map(|base| PathBuf::from(base).join("qx"))
 }
 
 pub fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(base).join("qx").join("stats.jsonl"))
+    data_dir().map(|d| d.join("stats.jsonl"))
 }
 
 /// The program a command line runs, as a bare name: no path, no `.exe`, no arguments.
@@ -216,12 +212,8 @@ fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
 }
 
 fn line(e: &Entry) -> String {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let mut v = serde_json::json!({
-        "ts": ts, "tool": e.tool, "cmd": e.key, "ms": e.ms, "code": e.code, "in": e.raw, "out": e.reply,
+        "ts": now_secs(), "tool": e.tool, "cmd": e.key, "ms": e.ms, "code": e.code, "in": e.raw, "out": e.reply,
     });
     if !e.flags.is_empty() {
         v["flags"] = serde_json::json!(e.flags);
@@ -554,7 +546,7 @@ pub enum Format {
     Clients,
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
