@@ -254,6 +254,11 @@ pub(super) fn has_readonly(p: &Path) -> bool {
     }
 }
 
+/// `out/`, `out\` and `out\.` ask for a folder. Windows drops that ending and acts on a file `out`.
+pub(super) fn asks_for_folder(raw: &str) -> bool {
+    matches!(raw.rsplit(['/', '\\']).next(), Some("" | "."))
+}
+
 /// True when `target` is `src` itself or lies inside it, judged on real paths (the nearest existing
 /// ancestor of a not-yet-created target). `allow_same` lets an exact match through (mv case-rename).
 pub(super) fn into_self(src: &Path, target: &Path, allow_same: bool) -> bool {
@@ -288,7 +293,8 @@ pub(super) fn cmd_cp(args: &[String], cwd: Option<&Path>, stamp: bool) -> Option
     if paths.len() < 2 {
         return None;
     }
-    let dst = path_of(cwd, paths[paths.len() - 1]);
+    let last = paths[paths.len() - 1];
+    let dst = path_of(cwd, last);
     let srcs = &paths[..paths.len() - 1];
 
     if srcs.len() > 1 && !dst.is_dir() {
@@ -306,6 +312,10 @@ pub(super) fn cmd_cp(args: &[String], cwd: Option<&Path>, stamp: bool) -> Option
                 "cp: {}: is a directory (use -r)\n",
                 src.display()
             ));
+            continue;
+        }
+        if asks_for_folder(last) && !dst.is_dir() && src.is_file() {
+            err.push_str(&format!("cp: {} -> {}: not a directory\n", src.display(), dst.display()));
             continue;
         }
         // `cp -r src/. dst` copies what is inside `src`; `file_name()` would drop the `.` and nest it.
@@ -392,11 +402,11 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
         let target = if dst.is_dir() {
             dst.join(src.file_name().unwrap_or_default())
         } else {
-            dst.clone()
+            // The name a rename acts on: `is_file` is false for `b\`, yet a folder moved there replaces `b`.
+            dst.components().collect()
         };
-        // A trailing slash asks for a folder; Windows would rename a file onto the bare name.
-        if last.ends_with(['/', '\\']) && !dst.is_dir() && !src.is_dir() {
-            err.push_str(&format!("mv: {} -> {}: not a directory\n", src.display(), target.display()));
+        if asks_for_folder(last) && !dst.is_dir() && src.is_file() {
+            err.push_str(&format!("mv: {} -> {}: not a directory\n", src.display(), dst.display()));
             continue;
         }
         if src.is_dir() && target.is_file() {
