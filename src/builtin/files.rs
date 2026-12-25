@@ -247,11 +247,15 @@ pub(super) fn has_link(p: &Path, depth: usize) -> bool {
 
 /// A read-only file at `p` or under it, without following links.
 pub(super) fn has_readonly(p: &Path) -> bool {
-    match fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => fs::read_dir(p).into_iter().flatten().flatten().any(|e| has_readonly(&e.path())),
-        Ok(m) => m.permissions().readonly(),
-        Err(_) => false,
+    // A listing carries each entry's attributes, where asking by path would open every file.
+    fn under(p: &Path, md: std::io::Result<fs::Metadata>) -> bool {
+        match md {
+            Ok(m) if m.is_dir() => fs::read_dir(p).into_iter().flatten().flatten().any(|e| under(&e.path(), e.metadata())),
+            Ok(m) => m.permissions().readonly(),
+            Err(_) => false,
+        }
     }
+    under(p, fs::symlink_metadata(p))
 }
 
 /// `out/`, `out\` and `out\.` ask for a folder. Windows drops that ending and acts on a file `out`.
