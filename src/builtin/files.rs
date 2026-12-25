@@ -403,18 +403,20 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let mut err = String::new();
     for s in srcs {
         let src = path_of(cwd, s);
+        // A link to a folder moves as the link, as a file does. `None`: nothing is there.
+        let real_dir = src.symlink_metadata().ok().map(|m| m.is_dir());
         let target = if dst.is_dir() {
             dst.join(src.file_name().unwrap_or_default())
         } else {
             // The name a rename acts on: `is_file` is false for `b\`, yet a folder moved there replaces `b`.
             dst.components().collect()
         };
-        // Anything there that is no folder: a link to nothing would replace a file `b` too.
-        if asks_for_folder(last) && !dst.is_dir() && !src.is_dir() && src.symlink_metadata().is_ok() {
+        // A rename would put a file or a link on the file `b` that `b\` names.
+        if asks_for_folder(last) && !dst.is_dir() && real_dir == Some(false) {
             err.push_str(&format!("mv: {} -> {}: not a directory\n", src.display(), dst.display()));
             continue;
         }
-        if src.is_dir() && target.is_file() {
+        if real_dir == Some(true) && target.is_file() {
             err.push_str(&format!("mv: cannot overwrite non-directory '{}' with directory '{}'\n", target.display(), src.display()));
             continue;
         }

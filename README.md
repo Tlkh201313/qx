@@ -134,7 +134,7 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    a `-c` window that is binary or not valid UTF-8, `sleep` over 10 s (a built-in
    cannot be killed by the call's timeout), `touch` on a read-only file, `del`,
    `erase` or `Remove-Item` without `-Force` on a read-only file, `Move-Item` to a
-   name ending in a slash that is no folder, and
+   name ending in a slash or `\.` that is no folder, and
    `cp -r` over a tree holding a symlink or junction. `head -c N`/`tail -c N` read
    one byte window from the file instead of starting a tool.
    `grep` answers `-i -n -l -r -v -q -c -A/-B/-C -F -e PATTERN --include=*.ext` with
@@ -144,8 +144,9 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    A recursive scan visits the whole tree the way GNU grep does, `.git` and
    `node_modules` included; `fs grep` is the call that skips them.
    `dir type del erase copy move` run through `cmd.exe` when no executable of that
-   name exists, or when a `/switch` is given. `where` is always the real
-   `where.exe`; `which` prints the first PATH hit.
+   name exists, or when a `/switch` is given. There, and for `rmdir /s`, any other
+   argument is one path: its `/` becomes `\`, and `,`, `;` or `=` do not split it.
+   `where` is always the real `where.exe`; `which` prints the first PATH hit.
    `rm` refuses drive roots, your home directory, and the current directory.
    When a built-in declines and no `name.exe` is on PATH, qx resolves the name
    from Git for Windows' `usr\bin` (`wc`, `grep`, `sed`, `awk`, `find`, `sort`,
