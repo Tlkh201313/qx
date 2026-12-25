@@ -17,9 +17,6 @@ const TOTALS_EVERY: u64 = 64 * 1024;
 
 static LEDGER: Writer<String> = Writer::new("qx-stats", |lines| {
     let Some(path) = path() else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     append(&path, lines.concat().as_bytes());
 });
 
@@ -125,7 +122,8 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
 }
 
 /// Open for read+write, denying other writers, so one process never compacts a stale copy over a line
-/// another one has just appended. The ledger and the history logs share it.
+/// another one has just appended. The ledger and the history logs share it. The folder is made when it is
+/// missing, not asked for at every call.
 pub(crate) fn open_locked(path: &std::path::Path) -> Option<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(true);
@@ -136,6 +134,8 @@ pub(crate) fn open_locked(path: &std::path::Path) -> Option<std::fs::File> {
             Ok(f) => return Some(f),
             // ERROR_SHARING_VIOLATION: another qx process is appending; it holds the file for moments.
             Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            // ERROR_PATH_NOT_FOUND: the first log of this user, or the folder was removed.
+            Err(e) if e.raw_os_error() == Some(3) => std::fs::create_dir_all(path.parent()?).ok()?,
             Err(_) => return None,
         }
     }

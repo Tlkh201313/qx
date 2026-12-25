@@ -29,6 +29,9 @@ SRC = {
     "bare+7MB": (BARE % ('static P:&[u8;7000000]=include_bytes!("pad.bin");', "*core::hint::black_box(P.as_ptr()) as u32 & 0"), ["-C", "panic=abort", "-C", "link-args=/ENTRY:start /NODEFAULTLIB /SUBSYSTEM:CONSOLE"]),
     "bare, no console": (BARE % ("", "0"), ["-C", "panic=abort", "-C", "link-args=/ENTRY:start /NODEFAULTLIB /SUBSYSTEM:WINDOWS"]),
     "tiny": (tiny(), []),
+    # The C runtime left out at the end, then at both ends (a panic could not unwind in the last one).
+    "tiny+ExitProcess": (tiny('#[link(name="kernel32")] extern "system" { fn ExitProcess(c:u32)->!; }\n').replace("q()); }\n", "q()); unsafe{ExitProcess(0)} }\n"), []),
+    "tiny, own entry": ("#![no_main]\n" + tiny('#[link(name="kernel32")] extern "system" { fn ExitProcess(c:u32)->!; }\n').replace("fn main(){", '#[no_mangle] pub extern "system" fn start()->u32{').replace("q()); }\n", "q()); unsafe{ExitProcess(0)} }\n"), ["-C", "link-args=/ENTRY:start /SUBSYSTEM:CONSOLE /DEFAULTLIB:libucrt.lib"]),
     "tiny+manifest": (tiny(), ["-C", "link-args=/MANIFEST:EMBED /MANIFESTUAC:level='asInvoker'"]),
     "tiny+terminate": (tiny('#[link(name="kernel32")] extern "system" { fn TerminateProcess(h:isize,c:u32)->i32; }\n').replace("q()); }\n", "q()); unsafe{TerminateProcess(-1,0);} }\n"), []),
     "tiny dyn CRT": (tiny(), None),

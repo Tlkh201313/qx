@@ -17,6 +17,7 @@ jobs:
           # base: the code as it was, with the clock marks only.
           - { name: base, ref: 76c0562da4a04472d3165a4e6eee40e17743716b }
           - { name: z, ref: 76c0562da4a04472d3165a4e6eee40e17743716b, args: '--config profile.release.opt-level="z"' }
+          - { name: lean1, ref: 52e494c365cf808ccb6e66155eb6ccaef9f3482e }
           - { name: lean }
           - { name: leandyn, flags: '-C debuginfo=0' }
     env:
@@ -64,7 +65,7 @@ jobs:
         run: |
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMProductVersion
           Get-Volume | Format-Table DriveLetter, FileSystemType, Size; fltmc filters; fltmc instances
-          python -X utf8 -u scripts/parts.py 170 15 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
+          python -X utf8 -u scripts/parts.py 190 12 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
       - name: Defender on, with behaviour monitoring and cloud lookups as on a home PC
         shell: pwsh
         run: |
@@ -77,4 +78,14 @@ jobs:
           Start-Sleep 25
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled
           Get-MpPreference | Format-List DisableBehaviorMonitoring, MAPSReporting, CloudBlockLevel, DisableAsyncScanOnOpen, PerformanceModeStatus, EnableFileHashComputation
-          python -X utf8 -u scripts/parts.py 170 15 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
+          python -X utf8 -u scripts/parts.py 190 12 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
+      - name: What Defender scans while qx starts 40 times
+        shell: powershell
+        run: |
+          $dir = "$env:LOCALAPPDATA\qxplace"; New-Item -ItemType Directory -Force $dir | Out-Null
+          foreach ($n in 'base', 'signed', 'lean') { Copy-Item "exe\$n.exe" "$dir\mp_$n.exe" }
+          $rec = Start-Job { New-MpPerformanceRecording -RecordTo "$env:RUNNER_TEMP\mp.etl" -Seconds 40 }
+          Start-Sleep 15
+          foreach ($i in 1..40) { foreach ($n in 'base', 'signed', 'lean') { & "$dir\mp_$n.exe" echo hi | Out-Null } }
+          Wait-Job $rec | Out-Null; Receive-Job $rec
+          Get-MpPerformanceReport -Path "$env:RUNNER_TEMP\mp.etl" -TopFiles 15 -TopProcesses 8 -TopScansPerFile 4 | Out-String -Width 250
