@@ -562,7 +562,7 @@ fn redirects(rest: &str, dialect: Dialect) -> Option<(&'static [Redirect], usize
 /// (`/c`), a route (`/api/v1`), a URL and prose stay as typed; Bash would turn the first two into folders
 /// of its own.
 fn windows_arg(program: &str, arg: String) -> Option<String> {
-    const MOUNTS: [&str; 10] = ["tmp", "dev", "usr", "bin", "etc", "home", "var", "opt", "proc", "mingw64"];
+    const MOUNTS: [&str; 9] = ["tmp", "dev", "usr", "bin", "etc", "home", "var", "opt", "proc"];
     let at = match arg.as_bytes() {
         [b'/', ..] => 0,
         [b'@', b'/', ..] => 1, // `curl -d @/c/x`
@@ -577,7 +577,8 @@ fn windows_arg(program: &str, arg: String) -> Option<String> {
     if option.contains(['?', ' ', '\n']) || option.contains("://") || path.contains(['*', '?', '[', '\'']) {
         return Some(arg);
     }
-    if path.starts_with("//") || MOUNTS.contains(&path[1..].split('/').next().unwrap_or("")) {
+    let folder = path[1..].split('/').next().unwrap_or("");
+    if path.starts_with("//") || MOUNTS.contains(&folder) || resolve::GIT_FLAVORS.contains(&folder) {
         return None;
     }
     let Some(windows) = msys_drive_path(path).filter(|_| path.len() > 2) else { return Some(arg) };

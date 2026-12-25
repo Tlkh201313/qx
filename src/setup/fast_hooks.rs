@@ -50,7 +50,7 @@ impl Hook {
 /// Finds the program a hook's first word names, or says why the hook has to keep its shell.
 pub type Resolve<'a> = &'a dyn Fn(&str) -> Result<PathBuf, &'static str>;
 
-/// The program Git Bash would start for `word`. Its lookup order is `<git>\mingw64\bin`,
+/// The program Git Bash would start for `word`. Its lookup order is `<git>\ucrt64\bin` (`mingw64` in an older Git),
 /// `<git>\usr\bin`, `<home>\bin`, then the Windows PATH (absolute entries only: a relative one
 /// means another folder for every cwd). A word with a slash is a path and is used as written.
 pub fn git_bash_program(
@@ -71,7 +71,7 @@ pub fn git_bash_program(
             Ok(program)
         };
     }
-    let git_dirs = [git.join("mingw64").join("bin"), git.join("usr").join("bin")];
+    let git_dirs = [git.join(crate::resolve::git_flavor(git)).join("bin"), git.join("usr").join("bin")];
     let dirs = git_dirs
         .iter()
         .cloned()
@@ -109,9 +109,16 @@ fn inside(path: &Path, root: &Path) -> bool {
     lower(path).strip_prefix(root.trim_end_matches('\\')).is_some_and(|rest| rest.starts_with('\\'))
 }
 
-/// The home Git Bash uses: `HOME` when set and not empty, else `USERPROFILE`.
+/// The home Git's launcher gives Bash: `HOME`, else the folder of `HOMEDRIVE` and `HOMEPATH` (a server share on some
+/// company PCs, `system32` for a service), else `USERPROFILE`. An empty variable counts as none.
 pub fn bash_home(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    ["HOME", "USERPROFILE"].iter().find_map(|key| env(key).filter(|v| !v.is_empty())).map(PathBuf::from)
+    let set = |key: &str| env(key).filter(|v| !v.is_empty());
+    let drive_home = || {
+        let mut home = env("HOMEDRIVE").unwrap_or_default();
+        home.push(set("HOMEPATH")?);
+        Some(PathBuf::from(home)).filter(|h| h.is_dir() && !h.file_name().is_some_and(|n| n.eq_ignore_ascii_case("system32")))
+    };
+    set("HOME").map(PathBuf::from).or_else(drive_home).or_else(|| set("USERPROFILE").map(PathBuf::from))
 }
 
 /// [`git_bash_program`] for this machine.
@@ -709,6 +716,10 @@ mod tests {
         assert_eq!(bash_home(&env(vec![("USERPROFILE", hb.clone())])), Some(hb.clone()));
         assert_eq!(bash_home(&env(vec![("HOME", PathBuf::new()), ("USERPROFILE", hb.clone())])), Some(hb.clone()));
         assert_eq!(bash_home(&env(vec![])), None);
+        // `HOMEPATH` counts when the folder is there.
+        let by_path = |home: PathBuf| bash_home(&env(vec![("HOMEPATH", home), ("USERPROFILE", hb.clone())]));
+        assert_eq!(by_path(ha.clone()), Some(ha.clone()));
+        assert_eq!(by_path(root.join("gone")), Some(hb.clone()));
         // The lookup goes by that home, so a hook finds the program bash would.
         let find = |home: Option<PathBuf>| git_bash_program("dup", Some(&git), home.as_deref(), &[]);
         assert_eq!(find(bash_home(&both)), Ok(ha.join("bin").join("dup.exe")));
