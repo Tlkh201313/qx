@@ -519,6 +519,19 @@ fn fs_stats_key_matches_inferred_ops() {
 }
 
 #[test]
+fn run_stats_key_reads_a_null_or_blank_field_as_absent() {
+    for (args, key) in [
+        (json!({"command": "echo hi", "job": null}), "echo"),
+        (json!({"command": "echo hi", "job": " ", "program": null}), "echo"),
+        (json!({"command": "echo hi", "program": ""}), "echo"),
+        (json!({"job": "j1"}), "job"),
+        (json!({"cmds": ["pwd"], "command": null}), "batch"),
+    ] {
+        assert_eq!(run_stats_key(&args), key, "{args}");
+    }
+}
+
+#[test]
 fn an_fs_outline_hands_its_replaced_bytes_to_the_ledger_and_a_batch_hands_none() {
     let _server = server_lock();
     let d = std::env::temp_dir().join(format!("qx-mcp-rawnote-{}", std::process::id()));
