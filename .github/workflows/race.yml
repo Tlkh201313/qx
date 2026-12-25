@@ -3,7 +3,7 @@ name: race
 on:
   workflow_dispatch:
   push:
-    branches: [qx/honest-speed]
+    branches: [qx/honest-speed, 'qx/speed-*']
 permissions:
   contents: read
 jobs:
