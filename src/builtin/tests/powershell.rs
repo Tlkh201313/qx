@@ -308,6 +308,15 @@ fn move_item_cmdlet_matches_powershell_semantics_in_process() {
     fs::write(d.join("keep.txt"), "k\n").unwrap();
     assert_eq!(run_mi("Move-Item", &["-Force", "keep.txt", "nodir/x.txt"]).unwrap().code, 1);
     assert!(d.join("keep.txt").exists());
+    // Onto a file named as a folder PowerShell refuses, -Force or not; a rename would replace the file.
+    fs::write(d.join("under"), "u\n").unwrap();
+    fs::create_dir(d.join("folder")).unwrap();
+    for args in [&["keep.txt", r"under\"][..], &["-Force", "keep.txt", "under/"], &["-Force", "folder", r"under\"], &["-Force", "keep.txt", r"under\."]] {
+        assert!(run_mi("Move-Item", args).is_none(), "{args:?}");
+        assert_eq!(fs::read_to_string(d.join("under")).unwrap(), "u\n", "{args:?}");
+        assert!(d.join("folder").is_dir(), "{args:?}");
+        assert_eq!(fs::read_to_string(d.join("keep.txt")).unwrap(), "k\n", "{args:?}");
+    }
     let miss = run_mi("Move-Item", &["missing.txt", "out.txt"]).unwrap();
     assert_eq!(miss.code, 1);
     assert!(!miss.stderr.is_empty());
