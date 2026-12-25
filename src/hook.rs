@@ -623,6 +623,8 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
     if !ok {
         return None;
     }
+    // Claude kills the tree at its own limit, so a captured stage may not outlast it.
+    let timeout = timeout.filter(|secs| !whole || budget.is_none_or(|b| *secs < b.secs));
     let mut text = String::from(if whole { "qx " } else { "qx --stream " });
     // Only a captured stage: a streamed one has already shown its output when Claude kills it.
     let mut took_budget = false;
@@ -1452,17 +1454,20 @@ mod tests {
 
     #[test]
     fn captured_stages_stop_before_claude_kills_the_tree() {
-        // Claude's own timeout (ms) minus 2 s, at least 1 s; a stage with its own `timeout N` keeps it.
+        // Claude's own timeout (ms) minus 2 s, at least 1 s; a stage keeps its own `timeout N` when that is shorter.
         assert_eq!(tool_budget_secs(Some(30_000)), 28);
         assert_eq!(tool_budget_secs(Some(1_000)), 1);
         assert_eq!(tool_budget_secs(Some(0)), 1);
         let b = Some(Budget { secs: 28, deadline: 5000 });
         assert_eq!(rewrite_bash_within("cargo test", b).as_deref(), Some("qx --timeout 28 cargo test"));
         assert_eq!(rewrite_bash_within("timeout 5 cargo test", b).as_deref(), Some("qx --timeout 5 cargo test"));
+        assert_eq!(rewrite_bash_within("timeout 300 cargo test", b).as_deref(), Some("qx --timeout 28 cargo test"));
         assert_eq!(rewrite_powershell("cargo test", b).as_deref(), Some("qx --timeout 28 cargo test"));
         // A streamed stage has shown its output already: no limit added.
         let piped = rewrite_bash_within("cargo test | grep ok", b).unwrap();
         assert!(!piped.contains("--timeout") && !piped.contains("--deadline"), "{piped}");
+        let piped = rewrite_bash_within("timeout 300 cargo test | grep ok", b);
+        assert_eq!(piped.as_deref(), Some("qx --stream --timeout 300 cargo test | grep ok"));
     }
 
     #[test]
