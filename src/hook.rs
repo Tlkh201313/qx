@@ -48,6 +48,37 @@ pub(crate) fn answer(event: &Value) -> Option<Value> {
     respond(&event, Rules::load, qx_on_path)
 }
 
+/// A Bash line qx can answer in its own process, with no shell at all: a chain of its own readers with plain
+/// words, on paths below the folder it runs in, that no deny or ask rule could name. These are commands Claude
+/// Code itself runs without asking. Anything a shell would expand, redirect or remember is not such a line.
+pub(crate) fn reads_only(line: &str, cwd: Option<&Path>) -> bool {
+    const READERS: &[&str] = &["cat", "head", "tail", "wc", "ls", "grep", "cut", "sort", "uniq", "tr", "echo", "pwd", "basename", "dirname"];
+    let Some(stages) = bash_stages(line) else { return false };
+    let plain = |w: &str| match w.as_bytes() {
+        [b'\'', inner @ .., b'\''] => !inner.contains(&b'\''),
+        _ => !w.contains(['$', '`', '\\', '*', '?', '[', '{', '~', '!', '\'', '"', '#']),
+    };
+    let inside = |w: &str| !w.starts_with('/') && !w.contains("..") && !w.contains(':');
+    let mut last = 0;
+    for s in &stages {
+        let words: Vec<&str> = s.words.iter().map(|r| &line[r.clone()]).collect();
+        let Some((name, args)) = words.split_first() else { return false };
+        let gaps = s.words.iter().map(|r| r.start).chain([s.end]).zip([last].into_iter().chain(s.words.iter().map(|r| r.end)));
+        if s.background || gaps.into_iter().any(|(to, from)| line[from.min(to)..to].contains(['<', '>', '#', '\n'])) {
+            return false;
+        }
+        let echo_flag = *name == "echo" && args.first().is_some_and(|a| a.starts_with('-'));
+        let writes = *name == "sort" && args.iter().any(|a| a.starts_with("-o") || a.starts_with("--output"));
+        let follows = *name == "tail" && args.iter().any(|a| a.starts_with("--f") || (a.starts_with('-') && a.contains(['f', 'F'])));
+        let second_file = *name == "uniq" && args.iter().filter(|a| !a.starts_with('-')).count() > 1;
+        if !READERS.contains(name) || echo_flag || writes || follows || second_file || !args.iter().all(|a| plain(a) && inside(a)) {
+            return false;
+        }
+        last = s.end;
+    }
+    !stages.is_empty() && Rules::load(cwd).is_some_and(|r| !r.restricts("Bash", line))
+}
+
 fn usage() -> String {
     format!("usage: qx hook claude   (Claude Code PreToolUse hook; reads the event on stdin)\n       qx {EXEC_USAGE}")
 }
@@ -652,6 +683,9 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
     // not when it starts one of its own MSYS tools, which qx's built-ins stand in for.
     // A `$var` or `` `cmd` `` may expand to such a path, which only the shell sees.
     let same_args = !msys_tool(program) || !args.iter().any(|a| msys_converts(a) || a.contains(['$', '`']));
+    if whole && !pays(program) && !accelerated(name) {
+        return None;
+    }
     // Streamed output gains only where qx starts the program faster than the shell does.
     let ok = accelerated(name) || (whole && plain_name(name) && known_program(name, false) && same_args);
     if !ok {
@@ -667,6 +701,13 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
         took_budget = true;
     }
     Some((start..at, text, took_budget))
+}
+
+/// Whether a captured program's reply gets clearly shorter through qx. These print what was asked for, so qx
+/// hands on the same text after one more process start. (`QX_HOOK_RULE=pay` while this is a prototype.)
+fn pays(program: &str) -> bool {
+    const SAME: &[&str] = &["cat", "head", "tail", "sed", "awk", "wc", "cut", "sort", "uniq", "tr", "basename", "dirname", "date", "stat", "du", "file"];
+    !(SAME.contains(&program) && std::env::var("QX_HOOK_RULE").is_ok_and(|v| v == "pay"))
 }
 
 /// `timeout`'s duration in whole seconds: `30`, `30s`, `5m`, `1h`. Options and fractions are
@@ -1872,5 +1913,43 @@ mod tests {
             })
             .collect();
         std::fs::write(format!("{path}.out.json"), serde_json::to_string(&report).unwrap()).unwrap();
+    }
+
+    /// Counts what the hook does with real lines (`QX_HOOK_LINES`: a JSON list of strings, `QX_HOOK_RANGE`: `from-to`).
+    /// Prints numbers and names of known programs only, never a line.
+    #[test]
+    #[ignore]
+    fn line_mix() {
+        let lines: Vec<String> = serde_json::from_str(&std::fs::read_to_string(std::env::var("QX_HOOK_LINES").unwrap()).unwrap()).unwrap();
+        let (from, to) = std::env::var("QX_HOOK_RANGE").unwrap().split_once('-').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
+        let lines: &[String] = &lines[from..to];
+        let mut n = std::collections::BTreeMap::<String, usize>::new();
+        let mut add = |k: String| *n.entry(k).or_default() += 1;
+        const READS: &[&str] = &["cat", "head", "tail", "grep", "sed", "wc", "ls", "echo", "cd", "pwd", "true", "cut", "sort", "uniq", "tr", "basename", "dirname", "printf", "find"];
+        for line in lines {
+            add("lines".into());
+            let Some(stages) = bash_stages(line) else { add("not followed".into()); continue };
+            let names: Vec<String> = stages
+                .iter()
+                .filter_map(|s| s.words.iter().map(|r| &line[r.clone()]).find(|w| !assignment_word(w)))
+                .map(|w| program_name(w).unwrap_or("?").rsplit(['/', '\\']).next().unwrap_or("?").to_ascii_lowercase())
+                .collect();
+            let only_reads = !names.is_empty() && names.iter().all(|w| READS.contains(&w.as_str())) && !line.contains("$(") && !line.contains('`');
+            let to_file = stages.iter().any(|s| line[s.words.last().map_or(0, |r| r.end)..s.end].contains('>') && !line[..s.end].ends_with("/dev/null") && !line[..s.end].ends_with("2>&1"));
+            let today = bash_edits(line, None).unwrap_or_default();
+            let kind = if today.is_empty() { "left" } else if today.iter().all(|e| e.1.contains("--stream")) { "streamed only" } else { "captured" };
+            add(format!("line {kind}"));
+            if only_reads && !to_file { add(format!("only reads, {kind}, {}", if names.len() == 1 { "one stage" } else { "several" })); }
+            if names.iter().any(|w| w == "git") { add(format!("has git, {kind}")); }
+            for (r, text) in &today {
+                let word = line[r.end..].split([' ', '\n', ';', '|', '&', '<', '>']).next().unwrap_or("");
+                let base = word.trim_matches(['\'', '"']).rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+                let sub = if ["git", "cargo", "npm", "npx", "gh"].contains(&base.as_str()) { line[r.end..].split_whitespace().nth(1).filter(|a| a.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')).unwrap_or("") } else { "" };
+                add(format!("stage {} {base} {sub}", if text.contains("--stream") { "stream " } else { "capture" }));
+            }
+        }
+        for (k, v) in n.iter().filter(|(_, v)| **v >= 25) {
+            println!("{v:6} {k}");
+        }
     }
 }

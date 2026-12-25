@@ -332,7 +332,17 @@ fn fs_stats_key(args: &Value) -> String {
 fn call_logged(req: &Value, id: Option<Value>) -> Value {
     // Not in `tools/list`, so the model never sees it: only a hook in the user's settings names it.
     if req.pointer("/params/name").and_then(Value::as_str) == Some("hook") {
-        let said = crate::hook::answer(req.pointer("/params/arguments").unwrap_or(&Value::Null));
+        let event = req.pointer("/params/arguments").unwrap_or(&Value::Null);
+        // Only a mod can use an answer; a settings hook can do no more than change the line.
+        let (line, cwd) = (event["tool_input"]["command"].as_str(), event["cwd"].as_str());
+        if let (Some(true), Some(line), Some(cwd)) = (event["answer"].as_bool(), line, cwd) {
+            if crate::hook::reads_only(line, Some(std::path::Path::new(cwd))) {
+                let reply = run_call(&id, &json!({ "command": line, "cwd": cwd }), None);
+                let text = json!({ "ran": reply.text }).to_string();
+                return ok(id, json!({ "content": [{ "type": "text", "text": text }] }));
+            }
+        }
+        let said = crate::hook::answer(event);
         let text = said.map_or_else(|| "{}".to_string(), |v| v.to_string());
         return ok(id, json!({ "content": [{ "type": "text", "text": text }] }));
     }

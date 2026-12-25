@@ -42,7 +42,7 @@ class Api(http.server.BaseHTTPRequestHandler):
         if "/v1/messages" not in self.path: return self.reply(b"{}")
         names = [t.get("name") for t in req.get("tools") or []]
         A.seen.append(f"{now:.2f} {self.path} {req.get('model')} stream={req.get('stream')} tools={len(names)} " + " ".join(m["role"][0] + ":" + ("text" if isinstance(m["content"], str) else ",".join(b.get("type", "?") for b in m["content"])) for m in req["messages"][-4:]))
-        msg = {"id": "msg_1", "type": "message", "role": "assistant", "model": req.get("model"), "content": [], "stop_reason": None, "stop_sequence": None,
+        msg = {"id": f"msg_{len(A.seen)}", "type": "message", "role": "assistant", "model": req.get("model"), "content": [], "stop_reason": None, "stop_sequence": None,
                "usage": {"input_tokens": 10, "output_tokens": 1}}
         if "Bash" not in names:
             block, stop = {"type": "text", "text": "ok"}, "end_turn"
@@ -53,9 +53,10 @@ class Api(http.server.BaseHTTPRequestHandler):
                 last = req["messages"][-1]["content"]
                 if req["messages"][-1]["role"] != "user": last = next(m for m in reversed(req["messages"]) if m["role"] == "user")["content"]
                 res = [b for b in last if isinstance(b, dict) and b.get("type") == "tool_result"]
-                c = res[0].get("content") if res else "?"
+                c = res[-1].get("content") if res else "?"
                 A.got[-1]["text"] = c if isinstance(c, str) else "".join(x.get("text", "") for x in c or [])
-                A.got[-1]["error"] = bool(res and res[0].get("is_error"))
+                A.got[-1]["text"] = re.sub(r"\s*<system-reminder>\s*<total_tokens>.*", "", A.got[-1]["text"], flags=re.S)
+                A.got[-1]["error"] = bool(res and res[-1].get("is_error"))
                 A.got[-1]["extra"] = "".join(b.get("text", "") for b in last if isinstance(b, dict) and b.get("type") == "text")
                 asked = [b for m in req["messages"] if m["role"] == "assistant" for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_use"]
                 A.got[-1]["asked"] = json.dumps(asked[-1]["input"]) if asked else ""
@@ -80,7 +81,11 @@ class Api(http.server.BaseHTTPRequestHandler):
         if block["type"] == "tool_use": A.got[-1]["at"] = time.perf_counter()
 
 
-api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api); threading.Thread(target=api.serve_forever, daemon=True).start()
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, *a): pass  # Claude Code drops its idle connections
+
+
+api = Server(("127.0.0.1", 0), Api); threading.Thread(target=api.serve_forever, daemon=True).start()
 
 
 def event(): return {"tool_name": "${tool_name}", "tool_input": "${tool_input}", "cwd": "${cwd}", "permission_mode": "${permission_mode}"}
@@ -105,6 +110,8 @@ def arm(name):
         "probe": (pre({"type": "mcp_tool", "server": "probe", "tool": "hidden", "input": {**event(), "to": "${tool_input.timeout}", "bg": "${tool_input.run_in_background}", "cmd": "${tool_input.command}"}, "timeout": 10}),
                   {"probe": {"type": "stdio", "command": sys.executable, "args": [str(Path(__file__).with_name("probe_mcp.py")), str(TMP / "probe.txt")], "env": {}}}, None, {}, "Bash"),
         "mod": ({}, server, REPO / "integrations/claude-mod", {}, "Bash"),
+        "mod-line": ({}, server, REPO / "integrations/claude-mod", {"QX_MOD_ANSWER": "off"}, "Bash"),
+        "plain-online": ({}, {}, None, {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": None}, "Bash"),
         "mcp": ({}, server, None, {}, "mcp__qx__run"),
     }[kind]
 
@@ -115,7 +122,8 @@ def session(name, plan):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CLAUDE", "ANTHROPIC", "GH_", "GITHUB_TOKEN"))}
     path = os.pathsep.join([str(Path(e).parent) for n, e in QX.items() if n == (name.partition(":")[2] or next(iter(QX)))] + [env["PATH"]])
     env.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{api.server_port}", ANTHROPIC_API_KEY="sk-ant-none", CLAUDE_CONFIG_DIR=str(d / "cfg"), PATH=path,
-               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1", QX_STATS="off", QX_RUN_MEMORY="off", QX_FRESH="1", QX_HISTORY="off", **extra)
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1", QX_STATS="off", QX_RUN_MEMORY="off", QX_FRESH="1", QX_HISTORY="off")
+    for k, v in extra.items(): env.update({k: v}) if v else env.pop(k, None)
     Api.tool, Api.plan, Api.got, Api.seen = tool, plan, [], []
     argv = [CLAUDE, "-p", "go", "--settings", str(d / "set.json"), "--mcp-config", str(d / "mcp.json"), "--strict-mcp-config", "--dangerously-skip-permissions",
             "--model", "claude-sonnet-4-5", "--debug-file", str(d / "debug.txt")] + (["--plugin-dir", str(plugin)] if plugin else [])
