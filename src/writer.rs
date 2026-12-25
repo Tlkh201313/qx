@@ -199,5 +199,9 @@ mod tests {
             LOG.settle();
         }
         assert!(WRITTEN.lock().unwrap().ends_with(&[98, 99]));
+        // Nor does one at the end of a process without the thread.
+        static HELD: Writer<u32> = Writer::new("qx-test-panic-held", |_| panic!("a broken log"));
+        HELD.send(1);
+        HELD.close();
     }
 }
