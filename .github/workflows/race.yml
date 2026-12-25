@@ -68,3 +68,8 @@ jobs:
           Start-Sleep 25
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled
           python -X utf8 -u scripts/after.py 210 "v1=$PWD/exe/v1.exe" "base=$PWD/exe/base.exe" "lean=$PWD/exe/lean.exe" "after=$PWD/exe/after.exe"
+      - name: The same on one core, Defender still on
+        shell: pwsh
+        env: { AFTER_CORES: 1, AFTER_ONLY: '0,3,5' }
+        run: |
+          python -X utf8 -u scripts/after.py 80 "v1=$PWD/exe/v1.exe" "after=$PWD/exe/after.exe"

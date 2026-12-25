@@ -27,6 +27,8 @@ use std::process::Stdio;
 const REPLY_CAP: usize = 4096;
 /// A replay is only offered while the stored run is younger than this.
 const REPLAY_MAX_AGE: u64 = 24 * 3600;
+/// A run that passes faster than this is not worth a replay.
+const QUICK_MS: u64 = 500;
 const BRIEF_MAX: usize = 10;
 
 struct Caps {
@@ -102,6 +104,9 @@ pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
     if !fresh {
         // Before the fingerprint: an edit made during the wait must not pass for the tree that was tested.
         LOG.settle();
+    }
+    if passes_quickly(&dir(), &root, &rel, cmd) {
+        return Before::Run(None);
     }
     let fp = fingerprint(&root);
     if !fresh && fp.is_some() {
@@ -542,6 +547,14 @@ fn age_str(secs: u64) -> String {
     }
 }
 
+/// Whether the last run of `cmd` passed in less than `QUICK_MS`. The fingerprint is a whole `git status`, and the
+/// command waits for it: a quick check would take twice as long, to save next to nothing when it is asked again.
+fn passes_quickly(dir: &Path, root: &Path, rel: &str, cmd: &str) -> bool {
+    let Ok(data) = std::fs::read(log_file(dir, root)) else { return false };
+    let last = newest_line(&data, &key_of(rel, cmd)).and_then(|l| serde_json::from_slice::<Value>(l).ok());
+    last.is_some_and(|v| v["code"] == 0 && v["replayed"] != true && v["ms"].as_u64().is_some_and(|ms| ms < QUICK_MS))
+}
+
 /// The reply for a repeat of `cmd` in a tree whose fingerprint is `fp_now`, or `None` to run it for real.
 fn replay_in(dir: &Path, root: &Path, rel: &str, cmd: &str, now: u64, fp_now: Option<&str>, caps: &Caps) -> Option<(i32, String)> {
     let key = key_of(rel, cmd);
@@ -964,6 +977,20 @@ mod tests {
         // An entry without a fingerprint never replays.
         record_in(&dir, &root, ".", &pass("pytest", "ok", None, 5000), &CAPS);
         assert!(go("pytest", 5010, same()).is_none());
+    }
+
+    #[test]
+    fn only_a_command_that_last_passed_quickly_skips_the_fingerprint() {
+        let (dir, root) = (tmp("quick"), PathBuf::from(r"C:\repo"));
+        let after = |code: i32, ms: u64| {
+            let rec = Rec { cmd: "cargo check".into(), code, ms, reply: String::new(), hits: None, fp: None, ts: 1 };
+            append_lines(&dir, &root, &encode(".", &rec), &CAPS);
+            passes_quickly(&dir, &root, ".", "cargo check")
+        };
+        assert!(!passes_quickly(&dir, &root, ".", "cargo check"));
+        assert!(after(0, 40) && !after(1, 40) && !after(0, QUICK_MS) && after(0, 40));
+        assert!(!passes_quickly(&dir, &root, "sub", "cargo check") && !passes_quickly(&dir, &root, ".", "cargo test"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

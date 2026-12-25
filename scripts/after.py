@@ -1,6 +1,6 @@
 """after.py <seconds> <name=exe>..: what qx does around a command that has something to say, part by part.
 A repo of 120 commits is made in a temp folder; each command runs plain, through Git Bash, through each qx, through the last qx with one part
-switched off at a time, and through each qx's MCP server. `files` as the first argument lists instead the file operations of one run (ETW, needs admin)."""
+switched off at a time, and through each qx's MCP server. AFTER_ONLY=0,3: these commands; AFTER_CORES=1: on one core. `files` as the first argument lists instead the file operations of one run (ETW, needs admin)."""
 import csv, ctypes, json, os, random, re, shutil, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -23,18 +23,23 @@ for c in range(120):
 G = lambda *a, **k: subprocess.run(["git", *a], cwd=W, check=True, capture_output=True, **k)
 G("init", "-q", "-b", "main"); G("config", "core.autocrlf", "false"); G("fast-import", "--quiet", input="\n".join(s).encode() + b"\n"); G("reset", "-q", "--hard")
 (W / names[3]).write_text("changed\n"); (W / "new.txt").write_text("new\n")
+(D / "crate/src").mkdir(parents=True); (D / "crate/src/lib.rs").write_text("pub fn one() -> u8 {\n    1\n}\n"); (D / "crate/Cargo.toml").write_text('[package]\nname = "small"\nversion = "0.1.0"\nedition = "2021"\n')
 
 top = Path(shutil.which("git")).resolve().parents[1]
 GIT = next(p for r in (top, top.parent) for m in ("mingw64", "ucrt64", "clang64") if (p := r / m / "bin/git.exe").is_file())
 BASH = next(p for p in (top / "bin/bash.exe", top.parent / "bin/bash.exe") if p.is_file())
-CMDS = ["git log --stat -n 100", "git log -p -n 60", "git grep -n parse", "git status", "ls -laR .", "echo hi"]
+CMDS = ["git log --stat -n 100", "git log -p -n 60", "git grep -n parse", "git status", "ls -laR .", "echo hi", f"cargo check --manifest-path {(D / 'crate/Cargo.toml').as_posix()}", "python -c pass"]
 LAST = list(QX)[-1]
+if os.environ.get("AFTER_ONLY"): CMDS = [CMDS[int(i)] for i in os.environ["AFTER_ONLY"].split(",")]
+if os.environ.get("AFTER_CORES"):      # this process and everything it starts share so many cores
+    K.GetCurrentProcess.restype = ctypes.c_void_p
+    if not K.SetProcessAffinityMask(ctypes.c_void_p(K.GetCurrentProcess()), ctypes.c_size_t((1 << int(os.environ["AFTER_CORES"])) - 1)): raise SystemExit("no affinity")
 def env_for(name, **k):
     home = D / "home" / name; (home / "tmp").mkdir(parents=True, exist_ok=True)
-    e = dict(os.environ, QX_QPC="1", QX_CLIENT="bench", QX_RUN_MEMORY="off", LOCALAPPDATA=str(home), TEMP=str(home / "tmp"), TMP=str(home / "tmp"), **k)
+    e = dict(os.environ, QX_QPC="1", QX_CLIENT="bench", QX_RUN_MEMORY="off", QX_FRESH="1", CARGO_TARGET_DIR=str(D / "target"), LOCALAPPDATA=str(home), TEMP=str(home / "tmp"), TMP=str(home / "tmp"), **k)
     e.pop("CLAUDECODE", None); return e
 ENV = {n: env_for(n) for n in ["plain", *QX]}
-OFF = {"no logs": ({"QX_HISTORY": "off", "QX_STATS": "off"}, []), "no redact": ({"QX_REDACT": "off"}, []), "--raw": ({}, ["--raw"]), "--stream": ({}, ["--stream"])}
+OFF = {"no logs": ({"QX_HISTORY": "off", "QX_STATS": "off"}, [])}
 MARKS = ("main", "judged", "before", "built", "spawned", "exited", "drained", "masked", "digested", "p_created", "p_written", "p_closed", "spooled", "shaped", "reply", "done", "history", "stats", "exit")
 def once(argv, env):
     t0 = now(); r = subprocess.run(argv, cwd=W, env=env, stdin=subprocess.DEVNULL, capture_output=True); t = now()
@@ -60,10 +65,13 @@ class Mcp:
         return {"total": ms / FREQ, "bytes": n}
 def ways(line):
     a = line.split(); w = {}
-    if a[0] == "git": w["git itself"] = lambda: once([str(GIT), *a[1:]], ENV["plain"])
+    it = str(GIT) if a[0] == "git" else shutil.which(a[0]) if a[0] in ("cargo", "python") else None
+    if it: w[f"{a[0]} itself"] = lambda: once([it, *a[1:]], ENV["plain"])
     w["bash -c"] = lambda: once([str(BASH), "-c", line], ENV["plain"])
     for n, e in QX.items(): w[n] = lambda n=n, e=e: once([e, *a], ENV[n])
-    if line in CMDS[:2]:
+    if a[0] == "ls":
+        for n, e in QX.items(): w[f"{n} -c"] = lambda n=n, e=e: once([e, "-c", line], ENV[n])
+    if line == CMDS[0] or a[0] == "cargo":
         for o, (k, f) in OFF.items(): w[f"{LAST} {o}"] = lambda k=k, f=f: once([QX[LAST], *f, *a], dict(ENV[LAST], **k))
     for n in QX: w[f"{n} mcp"] = lambda n=n: servers[n].call(line)
     return w
@@ -71,7 +79,7 @@ def ways(line):
 if FILES:
     KINDS = {12: "open", 30: "create", 15: "read", 16: "write", 17: "set", 19: "rename", 20: "list", 21: "flush", 22: "query", 26: "delete", 27: "rename"}
     for n, e in QX.items():
-        for line in CMDS[:1] + CMDS[-1:]:
+        for line in (CMDS[0], *CMDS[5:]):
             once([e, *line.split()], ENV[n])      # the first run makes folders and reads what later runs find in the cache
             etl, out = D / "f.etl", D / "f.csv"
             for f in (etl, out): f.unlink(missing_ok=True)

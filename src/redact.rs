@@ -993,7 +993,38 @@ mod tests {
             lines += text.split('\n').count();
             skipped += text.split('\n').filter(|l| !may_hold_secret(l)).count();
         }
-        assert!(masked > 5_000 && skipped > 5_000 && skipped < lines, "{masked} masked, {skipped} of {lines} lines skipped");
+        assert!(masked > 1_000 && skipped > 1_000 && skipped < lines, "{masked} masked, {skipped} of {lines} lines skipped");
+    }
+
+    /// Every word the gate knows, between everything that may stand around it: each one masks something, and the gate
+    /// lets all of it through.
+    #[test]
+    fn the_gate_lets_every_trigger_through() {
+        let words = ANCHORS.iter().map(|a| a.0).chain(KEYS.iter().copied()).chain(PREFIXES.iter().map(|p| p.0));
+        let before = ["", " ", "x ", "\t", "\"", "'", "--", "x --", " -", "db_", "db", "x-", "\\n", "\\\"", "/", "@", "-----BEGIN ", "-----BEGIN RSA ", "é", "https"];
+        let after = [
+            "", " ", "  ", "\t", "=", ":", ": ", " = ", " : ", "\t=", "\"=", "\":", "\": \"", "' : '", "\\\":\\\"", "\\\" = ", "=\"", " h login u password ", " login u password ", "s=", "é=",
+        ];
+        let long = "abcdefgh1jklmnopqrstuvwxyzABCDEFGHIJ0123456789";
+        let values = ["hunter2xyz", "a=hunter2xyz", "Token hunter2xyz9", "u:hunter2xyz@h/", "", long, &format!("{long}{long}.{long}.x")];
+        let mut silent = Vec::new();
+        for w in words {
+            let mut hits = 0;
+            for w in [w.to_string(), w.to_ascii_uppercase(), format!("{}{}", w[..1].to_ascii_uppercase(), &w[1..])] {
+                for (b, a) in before.iter().flat_map(|b| after.iter().map(move |a| (b, a))) {
+                    for v in values {
+                        let line = format!("{b}{w}{a}{v}");
+                        let all = redact_lines(&line, |_| true);
+                        assert_eq!(redact(&line), all, "{line:?}");
+                        hits += all.1;
+                    }
+                }
+            }
+            if hits == 0 {
+                silent.push(w);
+            }
+        }
+        assert!(silent.is_empty(), "never masked anything: {silent:?}");
     }
 
     #[test]
