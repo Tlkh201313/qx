@@ -1,8 +1,8 @@
 //! In-process filesystem operations for the MCP `fs` tool.
 //!
 //! The fast paths are deliberately workspace-confined: every path is resolved
-//! against an explicit `cwd`, symlinks may not escape that root, and mutations
-//! require a prior read of the same version. Writes are atomic (temp + replace)
+//! against an explicit `cwd`, symlinks may not escape that root, and replacing a whole
+//! file needs a prior read of the same version. Writes are atomic (temp + replace)
 //! and never touch VCS metadata. When an operation cannot be completed safely,
 //! the reply carries a stable code and tells the caller to use the client's own
 //! tool instead.
@@ -153,7 +153,7 @@ impl FsError {
     /// The structured `fallback` is always a string (`NO_FALLBACK` here): the output schema says so, and a
     /// client that checks it (the MCP JS SDK) throws the whole reply away over a `null`.
     fn native_can_help(&self) -> bool {
-        matches!(
+        self.fallback != NO_FALLBACK && matches!(
             self.code,
             "FS_OUTSIDE_WORKSPACE"
                 | "FS_PROTECTED"
@@ -427,7 +427,16 @@ pub fn call(args: &Value) -> Reply {
         .then(|| default_cwd().map(|d| d.or_else(|| std::env::current_dir().ok())).ok().flatten())
         .flatten();
     let op = op_of(args);
-    let mut reply = match batch_items(args, &op) {
+    let unknown = unknown_keys(args);
+    let batch = batch_items(args, &op);
+    let (name, items) = match &batch {
+        Some(Ok(items)) => ("batch", &items[..]),
+        _ => (op.as_str(), std::slice::from_ref(args)),
+    };
+    // A file changed without an option of the call is not the change that was asked for.
+    let refused = !unknown.is_empty() && items.iter().any(|i| matches!(op_of(i).as_str(), "write" | "edit"));
+    let mut reply = match batch {
+        _ if refused => FsError::arg(format!("not fs options: {}; nothing was changed", unknown.join(", "))).reply(name),
         Some(Ok(items)) => run_batch(&items),
         Some(Err(e)) => e.reply("batch"),
         None => match dispatch(&op, args, DEFAULT_READ_BYTES, false) {
@@ -444,8 +453,7 @@ pub fn call(args: &Value) -> Reply {
             map.insert("truncated".to_string(), json!(true));
         }
     }
-    let unknown = unknown_keys(args);
-    if !unknown.is_empty() {
+    if !unknown.is_empty() && !refused {
         reply.text.push_str(&format!("\n[qx] ignored (not fs options): {}", unknown.join(", ")));
     }
     let filters = matches!(op.as_str(), "grep" | "symbols" | "refs" | "context" | "impact") || args.get("ops").is_some_and(|o| !o.is_null());
@@ -482,11 +490,14 @@ const KNOWN_KEYS: &[&str] = &[
     "detail", "max_edge", "crop", "diff_crop", "changed_only",
 ];
 
-/// The keys of the call (and of each `ops` item) that no operation reads, in first-seen order.
+/// The keys of the call, its `ops` items and their `edits` that no operation reads, in first-seen order.
 fn unknown_keys(args: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let items = args.get("ops").and_then(Value::as_array).into_iter().flatten();
-    for obj in std::iter::once(args).chain(items).filter_map(Value::as_object) {
+    // `v` and the objects in its list `key`.
+    fn with<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+        std::iter::once(v).chain(v.get(key).and_then(Value::as_array).into_iter().flatten())
+    }
+    for obj in with(args, "ops").flat_map(|c| with(c, "edits")).filter_map(Value::as_object) {
         for k in obj.keys() {
             if !KNOWN_KEYS.contains(&k.as_str()) && !out.contains(k) {
                 out.push(k.clone());
@@ -812,6 +823,11 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, FsError> {
 
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
+}
+
+/// Whether an option says anything: clients fill the ones they do not use with `null`, `""` or `[]`.
+fn filled(args: &Value, key: &str) -> bool {
+    args.get(key).is_some_and(|v| !v.is_null() && v != "" && v.as_array().is_none_or(|a| !a.is_empty()))
 }
 
 /// Native read/write/edit call the target `file_path`; qx's unified tool
@@ -1201,6 +1217,41 @@ mod tests {
         assert!(!r.text.contains("ignored (not fs options)"), "{}", r.text);
         let r = invoke(&dir, "stat", json!({"ops":[{"op":"stat","path":"a.txt","fast":1}]}));
         assert!(r.text.contains("ignored (not fs options): fast"), "{}", r.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_change_sent_with_an_option_it_does_not_have_is_refused_before_anything_runs() {
+        let dir = tmp("unknown-keys-change");
+        let before = "day 1\nday 2\n";
+        fs::write(dir.join("log.md"), before).unwrap();
+        assert!(!invoke(&dir, "read", json!({"path":"log.md"})).is_error);
+        let edit = json!({"op":"edit","path":"log.md","old_string":"day 1","new_string":"x"});
+        for (key, mut args) in [
+            ("append", json!({"op":"write","path":"log.md","content":"day 3\n","append":true})),
+            ("append", json!({"path":"log.md","content":"day 3\n","append":true})),
+            ("dry_run", json!({"op":"edit","path":"log.md","old_string":"day 1","new_string":"x","dry_run":true})),
+            // The edit before the item with the key does not run either.
+            ("append", json!({"ops":[edit, {"op":"write","path":"new.md","content":"x","append":true}]})),
+            ("dry_run", json!({"dry_run":true,"ops":[edit]})),
+            ("regex", json!({"op":"edit","path":"log.md","edits":[{"old_string":"day 1","new_string":"x","regex":true}]})),
+            ("regex", json!({"ops":[{"op":"edit","path":"log.md","edits":[{"old_string":"day 1","new_string":"x","regex":true}]}]})),
+        ] {
+            args["cwd"] = json!(dir);
+            let r = call(&args);
+            let said = format!("Error: not fs options: {key}; nothing was changed\n[qx] code: FS_BAD_ARG");
+            assert!(r.is_error && r.text.starts_with(&said), "{args}: {}", r.text);
+            assert_eq!(fs::read_to_string(dir.join("log.md")).unwrap(), before, "{args}");
+            assert!(!dir.join("new.md").exists());
+        }
+        // Options of `edit` that `write` has no use for.
+        for (key, value) in [("symbol", json!("small")), ("old_string", json!("day 1")), ("edits", json!([edit]))] {
+            let r = invoke(&dir, "write", json!({"path":"log.md","content":"day 3\n",key:value}));
+            assert!(r.is_error && r.text.contains(&format!("does not take `{key}`")), "{}", r.text);
+            assert_eq!(fs::read_to_string(dir.join("log.md")).unwrap(), before);
+        }
+        let r = invoke(&dir, "write", json!({"path":"log.md","content":"day 3\n","symbol":"","old_string":"","edits":[]}));
+        assert!(!r.is_error, "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
     }
 

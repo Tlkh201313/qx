@@ -455,10 +455,8 @@ mod tests {
     #[test]
     fn a_scan_that_runs_out_says_so_first_and_never_claims_nothing_matched() {
         let dir = tmp("scan-cap");
-        // Deep enough that a walker thread held up over `notes` cannot be overtaken at the bottom: the
-        // folders are read level by level only as closely as the threads keep step.
-        let deep = format!("deep{}", "/a".repeat(40));
-        for d in [deep.as_str(), "notes"] {
+        let deep = "deep/a/a/a";
+        for d in [deep, "notes"] {
             fs::create_dir_all(dir.join(d)).unwrap();
         }
         for i in 0..30 {

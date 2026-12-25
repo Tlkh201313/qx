@@ -153,11 +153,11 @@ mod os_mutex {
 
 pub(super) fn read_file(path: &Path, fallback: &'static str) -> Result<(Vec<u8>, Version), FsError> {
     let md = fs::metadata(path)
-        .map_err(|e| FsError::io(format!("cannot read \"{}\"", path.display()), e).fb(fallback))?;
+        .map_err(|e| FsError::io(format!("cannot read \"{}\"", shown(path)), e).fb(fallback))?;
     if !md.is_file() {
         return Err(FsError::new(
             "FS_NOT_FILE",
-            format!("cannot read \"{}\": not a regular file", path.display()),
+            format!("cannot read \"{}\": not a regular file", shown(path)),
         )
         .fb(fallback));
     }
@@ -166,7 +166,7 @@ pub(super) fn read_file(path: &Path, fallback: &'static str) -> Result<(Vec<u8>,
             "FS_TOO_LARGE",
             format!(
                 "cannot read \"{}\": file is {} bytes (qx cap {})",
-                path.display(),
+                shown(path),
                 md.len(),
                 MAX_READ_BYTES,
             ),
@@ -174,25 +174,19 @@ pub(super) fn read_file(path: &Path, fallback: &'static str) -> Result<(Vec<u8>,
         .fb(fallback));
     }
     let bytes = fs::read(path)
-        .map_err(|e| FsError::io(format!("cannot read \"{}\"", path.display()), e).fb(fallback))?;
+        .map_err(|e| FsError::io(format!("cannot read \"{}\"", shown(path)), e).fb(fallback))?;
     if bytes.len() as u64 > MAX_READ_BYTES {
         return Err(FsError::new(
             "FS_TOO_LARGE",
             format!(
                 "cannot read \"{}\": file grew past the qx cap",
-                path.display()
+                shown(path)
             ),
         )
         .fb(fallback));
     }
     let version = Version::of(&bytes, md.modified().ok());
     Ok((bytes, version))
-}
-
-fn version_after(path: &Path, bytes: &[u8]) -> Result<Version, FsError> {
-    let md = fs::metadata(path)
-        .map_err(|e| FsError::io(format!("cannot stat \"{}\"", path.display()), e))?;
-    Ok(Version::of(bytes, md.modified().ok()))
 }
 
 /// A killed write leaves its `.qx-tmp-*` beside the target. The first write into a folder (per process)
@@ -259,6 +253,10 @@ impl Drop for Temp {
     }
 }
 
+/// `ReplaceFileW` moved the original away, and another program made a new file under its name before the new
+/// content was there. The original stays beside it as `<name>~RF<hex>.TMP`.
+const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
+
 /// `ReplaceFileW` keeps what belongs to the file rather than its bytes: alternate data streams
 /// (a download's `Zone.Identifier`), ACLs, attributes and creation time. Where it cannot (some
 /// file systems and shares), a plain replacing move still lands the new content.
@@ -283,9 +281,12 @@ fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
     if unsafe { ReplaceFileW(new.as_ptr(), old.as_ptr(), std::ptr::null(), flags, null, null) } != 0 {
         return Ok(());
     }
-    // Every failure leaves the replacement under its own name, and the target either as it was or
-    // gone; the move puts the new content in place either way.
-    move_file(&old, &new, MOVEFILE_REPLACE_EXISTING)
+    let first = std::io::Error::last_os_error();
+    // Every failure leaves the replacement under its own name, so the move can still put it in place. On a
+    // file another program holds it says "access denied"; the first error says "in use", or that the
+    // original is gone.
+    let telling = matches!(first.raw_os_error(), Some(32 | ERROR_UNABLE_TO_MOVE_REPLACEMENT_2));
+    move_file(&old, &new, MOVEFILE_REPLACE_EXISTING).map_err(|e| if telling { first } else { e })
 }
 
 /// The folder a mutation lands in, held open from its last check until the new file is in place.
@@ -303,7 +304,7 @@ fn pin_parent(root: &Root, path: &Path) -> Result<(Pinned, PathBuf), FsError> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(FsError::arg("path must have a parent directory"));
     };
-    let pinned = open_dir_final(parent).map_err(|e| FsError::io(format!("cannot open {}", parent.display()), e))?;
+    let pinned = open_dir_final(parent).map_err(|e| FsError::io(format!("cannot open {}", shown(parent)), e))?;
     root.ensure_inside(&pinned.dir)?;
     let target = pinned.dir.join(name);
     Ok((pinned, target))
@@ -361,37 +362,39 @@ fn atomic_replace(root: &Root, path: &Path, bytes: &[u8], expected: Version) -> 
     let (pinned, target) = pin_parent(root, path)?;
     let temp = write_temp(&pinned.dir, bytes)?;
 
-    // Re-check immediately before replacing. This is the last point at which a
-    // concurrent writer can be detected; the provider window is one rename.
-    let md = fs::metadata(&target).map_err(|_| {
-        FsError::new(
-            "FS_STALE",
-            format!("cannot modify \"{}\": file disappeared", path.display()),
-        )
-    })?;
-    if md.len() != expected.len || md.modified().ok() != expected.modified {
-        return Err(FsError::new(
-            "FS_STALE",
-            format!(
-                "cannot modify \"{}\": file changed since it was read",
-                path.display()
-            ),
-        ));
-    }
-    // Read-only fails with the same error 5 a brief lock gives; say so instead of retrying for 600 ms.
-    if md.permissions().readonly() {
-        return Err(FsError::new("FS_IO", format!("cannot modify \"{}\": the file is read-only", path.display())));
-    }
+    let refused = |code, why: &str| Err(FsError::new(code, format!("cannot modify \"{}\": {why}", shown(path))));
     // An editor, indexer or virus scanner may hold the file for a moment without delete sharing.
-    let mut attempt = 0;
+    let (mut attempt, mut gone) = (0, false);
     loop {
-        match replace_file(&temp.path, &target) {
-            Ok(()) => return Ok(()),
-            Err(e) if attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
+        // Looked at before every try: whoever held the file may have written to it. Only what is written
+        // after this look, until the replace is done, goes unseen.
+        match fs::metadata(&target) {
+            // What stands there now is a file another program made since; to stop here would leave only that.
+            _ if gone => {}
+            Ok(md) if md.len() != expected.len || md.modified().ok() != expected.modified => {
+                return refused("FS_STALE", "file changed since it was read");
             }
-            Err(e) => return Err(FsError::io(format!("cannot replace \"{}\"", path.display()), e)),
+            // Read-only fails with the same error 5 a brief lock gives; say so instead of retrying for 600 ms.
+            Ok(md) if md.permissions().readonly() => return refused("FS_IO", "the file is read-only"),
+            Err(_) if attempt == 0 => return refused("FS_STALE", "file disappeared"),
+            Err(_) => gone = true,
+            Ok(_) => {}
+        }
+        let Err(e) = replace_file(&temp.path, &target) else { return Ok(()) };
+        gone |= e.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2);
+        if attempt < 5 && (gone || matches!(e.raw_os_error(), Some(5 | 32 | 33))) {
+            attempt += 1;
+            std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
+        } else if gone {
+            // A name of its own: `sweep_stale_temps` removes old temp files.
+            let number = temp.path.file_name().unwrap_or_default().to_string_lossy().replace(".qx-tmp", "");
+            let mut kept = target.into_os_string();
+            kept.push(format!(".qx-kept{number}"));
+            let kept = if move_noreplace(&temp.path, Path::new(&kept)).is_ok() { PathBuf::from(kept) } else { temp.path.clone() };
+            std::mem::forget(temp);
+            return refused("FS_STALE", &format!("another program made it anew during the replace and holds it; the whole new text is in \"{}\"", shown(&kept)));
+        } else {
+            return Err(FsError::io(format!("cannot replace \"{}\"", shown(path)), e));
         }
     }
 }
@@ -429,10 +432,10 @@ fn create_noreplace(root: &Root, path: &Path, bytes: &[u8]) -> Result<(), FsErro
             "FS_EXISTS",
             format!(
                 "cannot create \"{}\": file appeared after the observation check",
-                path.display()
+                shown(path)
             ),
         )),
-        Err(e) => Err(FsError::io(format!("cannot create \"{}\"", path.display()), e)),
+        Err(e) => Err(FsError::io(format!("cannot create \"{}\"", shown(path)), e)),
     }
 }
 
@@ -443,6 +446,9 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let Some(content) = args.get("content").and_then(Value::as_str) else {
         return Err(FsError::arg("content must be a string"));
     };
+    if let Some(k) = ["symbol", "old_string", "edits"].into_iter().find(|k| filled(args, k)) {
+        return Err(FsError::arg(format!("write replaces the whole file and does not take `{k}`; use op=edit")));
+    }
     if content.len() > MAX_WRITE_BYTES {
         return Err(FsError::new(
             "FS_TOO_LARGE",
@@ -467,13 +473,7 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
         // `read` showed lossy, LF-only text: writing it back must not re-encode or flatten the file.
         match carry_over_encoding(&bytes, content) {
             Ok(text) => written = text,
-            Err(()) => {
-                return Err(FsError::new(
-                    "FS_ENCODING",
-                    format!("\"{raw}\" is not plain UTF-8 text (UTF-16, a legacy code page or NUL bytes); qx write would corrupt it"),
-                )
-                .fb("write"));
-            }
+            Err(()) => return Err(encoding_refused(raw, &bytes, "write")),
         }
         // The same bytes need no replacing: a rewrite would only wake file watchers and move the clock.
         if written.as_bytes() != bytes {
@@ -484,8 +484,7 @@ pub(super) fn write(root: &Root, args: &Value) -> Result<Reply, FsError> {
         create_noreplace(root, &path, content.as_bytes()).map_err(|e| e.fb("write"))?;
     }
     let content = written.as_ref();
-    let version = version_after(&path, content.as_bytes()).map_err(|e| e.fb("write"))?;
-    remember(&path, version);
+    remember(&path, Version::of(content.as_bytes(), None));
     // Only the reply is left to do, and the line count is not part of the change: not under the lock.
     drop(guard);
     let delta = line_delta(&before, content.as_bytes());
@@ -582,6 +581,9 @@ fn line_delta(old: &[u8], new: &[u8]) -> (usize, usize) {
 /// One `{old_string, new_string, replace_all?}` or `{symbol, new_string}` replacement in memory.
 fn apply_edit(text: &str, path: &Path, raw: &str, e: &Value, label: &str) -> Result<(String, usize), FsError> {
     if let Some(sym_query) = opt_str(e, "symbol").map(str::trim).filter(|s| !s.is_empty()) {
+        if filled(e, "old_string") {
+            return Err(FsError::arg(format!("{label}give `symbol`, which replaces the whole definition, or `old_string`, not both")));
+        }
         return apply_symbol_edit(text, path, raw, sym_query, e, label).map(|(u, _)| (u, 1));
     }
     let old = match e.get("old_string").and_then(Value::as_str) {
@@ -603,6 +605,9 @@ fn apply_edit(text: &str, path: &Path, raw: &str, e: &Value, label: &str) -> Res
     }
     let replace_all = bool_arg(e, "replace_all", false);
     let (old, new) = match_line_endings(text, old, new);
+    if old == new {
+        return Err(FsError::arg(format!("{label}old_string and new_string differ only in line endings, and qx keeps those of the file")));
+    }
     // One pass finds the matches and builds the result; a second hit without `replace_all` is an
     // error, so the scan stops there and the total is counted only for the message.
     let mut updated = String::with_capacity(text.len() + new.len().saturating_sub(old.len()));
@@ -719,6 +724,8 @@ fn apply_symbol_edit(
         )
         .fb("edit"));
     };
+    // `read` finds the symbol in the text after the BOM, and the first line of a definition is not the BOM's.
+    let (bom, text) = text.split_at(text.len() - text.trim_start_matches('\u{feff}').len());
     let (matches, hints) = resolve_symbol_spans(lang, text, sym_query);
     if matches.is_empty() {
         let hint = if hints.is_empty() {
@@ -768,7 +775,7 @@ fn apply_symbol_edit(
         )));
     }
     let cap = MAX_WRITE_BYTES.max(text.len().saturating_mul(2));
-    let next_len = text.len() - (byte_end - byte_start) + new_norm.len();
+    let next_len = bom.len() + text.len() - (byte_end - byte_start) + new_norm.len();
     if next_len > cap {
         return Err(FsError::new(
             "FS_TOO_LARGE",
@@ -777,6 +784,7 @@ fn apply_symbol_edit(
         .fb("edit"));
     }
     let mut updated = String::with_capacity(next_len);
+    updated.push_str(bom);
     updated.push_str(&text[..byte_start]);
     updated.push_str(&new_norm);
     updated.push_str(&text[byte_end..]);
@@ -809,8 +817,6 @@ pub fn patch_cli(
     let display = root.display(&path);
     if !dry_run && updated.as_bytes() != bytes {
         atomic_replace(&root, &path, updated.as_bytes(), current).map_err(|e| e.text())?;
-        let version = version_after(&path, updated.as_bytes()).map_err(|e| e.text())?;
-        remember(&path, version);
     }
     drop(guard);
     let verb = if dry_run { "[dry-run] Would patch" } else { "Patched" };
@@ -834,6 +840,9 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
     if batch.is_some_and(|b| b.iter().any(|e| path_arg(e).is_some())) {
         return Err(FsError::arg("edits all apply to the one outer path; for several files use ops: [{op:\"edit\", path, ...}, ...]"));
     }
+    if batch.is_some() && ["old_string", "symbol"].iter().any(|k| filled(args, k)) {
+        return Err(FsError::arg("put every change in `edits`, or send one `old_string` or `symbol` without `edits`"));
+    }
     if batch.is_some_and(|b| b.len() > 64) {
         return Err(FsError::arg("edits is capped at 64 per call"));
     }
@@ -844,15 +853,12 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
     let (bytes, current) = read_file(&path, "edit")?;
     // No prior read is required: `old_string` must match the current text exactly once, which is a
     // stronger check than "was read", and `atomic_replace` still refuses a file that changed meanwhile.
+    // Nor does it count as one: a `write` replaces lines this edit never showed.
 
     // Strict: a lossy decode would rewrite UTF-16/Latin-1 files as UTF-8 and drop NULs on save.
     // The UTF-16 BOMs are never valid UTF-8, so this one check covers them too.
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Err(FsError::new(
-            "FS_ENCODING",
-            format!("\"{raw}\" is not valid UTF-8 (UTF-16 or a legacy code page); qx edit would corrupt it"),
-        )
-        .fb("edit"));
+        return Err(encoding_refused(raw, &bytes, "edit"));
     };
     // `steps` is the lines each edit of a batch changed, added up: exact for edits in different places,
     // too high when a later edit rewrites lines an earlier one touched. The whole-file figure below is
@@ -880,8 +886,6 @@ pub(super) fn edit(root: &Root, args: &Value) -> Result<Reply, FsError> {
     if updated.as_bytes() != bytes {
         atomic_replace(root, &path, updated.as_bytes(), current).map_err(|e| e.fb("edit"))?;
     }
-    let version = version_after(&path, updated.as_bytes()).map_err(|e| e.fb("edit"))?;
-    remember(&path, version);
     // Only the reply is left to do, and the line count is not part of the change: not under the lock.
     drop(guard);
     let mut delta = line_delta(&bytes, updated.as_bytes());
@@ -937,6 +941,16 @@ fn match_line_endings(text: &str, old: &str, new: &str) -> (String, String) {
     (old, new)
 }
 
+/// `op` would save `raw` as UTF-8 and lose text. The native tools of Claude Code keep UTF-16 and refuse the rest.
+fn encoding_refused(raw: &str, bytes: &[u8], op: &'static str) -> FsError {
+    let (what, fallback) = if is_utf16(bytes) {
+        ("is UTF-16", op)
+    } else {
+        ("is not plain UTF-8 text (a legacy code page or NUL bytes); change it with a script that keeps its encoding", NO_FALLBACK)
+    };
+    FsError::new("FS_ENCODING", format!("qx {op} would corrupt \"{raw}\": it {what}")).fb(fallback)
+}
+
 /// What `write` must keep of the file it replaces: the model read LF-only text without the BOM.
 fn carry_over_encoding<'a>(before: &[u8], content: &'a str) -> Result<std::borrow::Cow<'a, str>, ()> {
     use std::borrow::Cow;
@@ -981,7 +995,7 @@ mod tests {
             .map(|_| {
                 let t = std::time::Instant::now();
                 let r = invoke(&dir, "edit", json!({"path":"ro.txt","old_string":"a","new_string":"b"}));
-                assert!(r.is_error && r.text.contains("read-only"), "{}", r.text);
+                assert!(r.is_error && r.text.contains("read-only") && !r.text.contains(r"\\?\"), "{}", r.text);
                 t.elapsed()
             })
             .min()
@@ -990,6 +1004,103 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         p.set_readonly(false);
         fs::set_permissions(&f, p).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_another_program_writes_while_the_replace_waits_is_never_lost() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp("held");
+        let f = dir.join("data.csv");
+        for (append, after) in [(true, "head,1\nrow,22\n"), (false, "row,22\n")] {
+            fs::write(&f, "head,1\n").unwrap();
+            // Without delete sharing, as most programs open a file, so the replace fails until it is closed.
+            let mut held = OpenOptions::new().write(true).append(append).share_mode(3).open(&f).unwrap();
+            let r = std::thread::scope(|s| {
+                let edit = s.spawn(|| invoke(&dir, "edit", json!({"path":"data.csv","old_string":"head,1","new_string":"head,2"})));
+                let trying = || fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".qx-tmp-"));
+                while !trying() && !edit.is_finished() {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                held.write_all(b"row,22\n").unwrap();
+                drop(held);
+                edit.join().unwrap()
+            });
+            assert_eq!(fs::read_to_string(&f).unwrap(), after, "{}", r.text);
+            assert!(r.is_error, "{}", r.text);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_made_anew_during_the_replace_does_not_cost_the_old_lines() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let old = "old line\n".repeat(200);
+        for lets_go in [true, false] {
+            let dir = tmp("made-anew");
+            let f = dir.join("log.csv");
+            fs::write(&f, format!("head,\n{old}")).unwrap();
+            // Windows leaves the original under such a name when it took it away and could not finish.
+            let taken_away = || fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("~RF"));
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let r = std::thread::scope(|s| {
+                // A program that opens its log for every row; one it had to make anew it holds for a while, or for good.
+                s.spawn(|| while !done.load(Ordering::Relaxed) {
+                    let Ok(mut log) = OpenOptions::new().append(true).create(true).share_mode(3).open(&f) else { continue };
+                    if log.metadata().is_ok_and(|m| m.len() == 0) {
+                        let _ = log.write_all(b"row\n");
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        while !lets_go && !done.load(Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                    }
+                });
+                let r = (0..200)
+                    .map(|_| invoke(&dir, "edit", json!({"path":"log.csv","old_string":"head,","new_string":"head,1"})))
+                    .find(|_| taken_away());
+                done.store(true, Ordering::Relaxed);
+                r.expect("nearly every edit meets it")
+            });
+            assert!(r.is_error || lets_go, "{}", r.text);
+            let kept = || fs::read_dir(&dir).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("log.csv.qx-kept-"));
+            let at = if r.is_error { kept().expect(&r.text).path() } else { f };
+            assert!(!r.is_error || r.text.contains(&*at.file_name().unwrap().to_string_lossy()), "{}", r.text);
+            assert!(fs::read_to_string(at).unwrap().ends_with(&old), "{}", r.text);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_file_another_program_holds_is_reported_as_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp("in-use");
+        let (new, f) = (dir.join("new"), dir.join("a.txt"));
+        fs::write(&new, "new").unwrap();
+        fs::write(&f, "old").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(3).open(&f).unwrap();
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        assert_eq!(replace_file(&new, &f).unwrap_err().raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        drop(held);
+        replace_file(&new, &f).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_of_line_endings_alone_is_refused_not_called_done() {
+        let dir = tmp("edit-endings");
+        for (before, old, new) in [("a\r\nb\r\n", "\r\n", "\n"), ("a\nb\n", "\n", "\r\n")] {
+            fs::write(dir.join("a.sh"), before).unwrap();
+            for args in [
+                json!({"path": "a.sh", "old_string": old, "new_string": new, "replace_all": true}),
+                json!({"path": "a.sh", "edits": [{"old_string": "a", "new_string": "A"}, {"old_string": old, "new_string": new, "replace_all": true}]}),
+            ] {
+                let r = invoke(&dir, "edit", args);
+                assert!(r.is_error && r.text.contains("line endings"), "{}", r.text);
+                assert_eq!(fs::read_to_string(dir.join("a.sh")).unwrap(), before);
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1134,13 +1245,14 @@ mod tests {
         let dir = tmp("edit-encoding");
         let latin1: &[u8] = b"caf\xe9 line1\nline2\n";
         let utf16: &[u8] = b"\xff\xfeh\0i\0\n\0x\0\n\0";
-        for (name, bytes) in [("l1.txt", latin1), ("u16.txt", utf16)] {
+        for (name, bytes, fallback) in [("l1.txt", latin1, "none"), ("u16.txt", utf16, "edit")] {
             fs::write(dir.join(name), bytes).unwrap();
             let r = invoke(&dir, "read", json!({"path":name}));
             assert!(!r.is_error, "{}", r.text);
             let r = invoke(&dir, "edit", json!({"path":name,"old_string":"line2","new_string":"x"}));
             assert!(r.is_error, "{}", r.text);
             assert_eq!(r.structured["code"], "FS_ENCODING", "{name}: {}", r.text);
+            assert_eq!(r.structured["fallback"], fallback, "{name}: {}", r.text);
             assert_eq!(fs::read(dir.join(name)).unwrap(), bytes, "{name} must stay byte-identical");
         }
         fs::write(dir.join("n.txt"), b"a\0b\nline2\n").unwrap();
@@ -1149,6 +1261,23 @@ mod tests {
         if !r.is_error {
             assert_eq!(fs::read(dir.join("n.txt")).unwrap(), b"a\0b\nx\n");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_does_not_stand_in_for_the_read_a_write_needs() {
+        let dir = tmp("edit-no-read");
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let edit = |old: &str, new: &str| assert!(!invoke(&dir, "edit", json!({"path":"a.txt","old_string":old,"new_string":new})).is_error);
+        let write = || invoke(&dir, "write", json!({"path":"a.txt","content":"ONE\ntwo\n"}));
+        edit("one", "1");
+        assert_eq!(write().structured["code"], "FS_NOT_OBSERVED");
+        assert!(!invoke(&dir, "read", json!({"path":"a.txt"})).is_error);
+        edit("two", "2");
+        assert_eq!(write().structured["code"], "FS_STALE");
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "1\n2\n");
+        assert!(!invoke(&dir, "read", json!({"path":"a.txt"})).is_error);
+        assert!(!write().is_error);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1190,6 +1319,7 @@ mod tests {
         assert!(!invoke(&dir, "read", json!({"path":"x.txt"})).is_error);
         let r = invoke(&dir, "edit", json!({"path":"x.txt","old_string":"main","new_string":"new"}));
         assert!(!r.is_error, "{}", r.text);
+        assert!(!invoke(&dir, "read", json!({"path":"x.txt"})).is_error);
         let r = invoke(&dir, "write", json!({"path":"x.txt","content":"replaced\n"}));
         assert!(!r.is_error, "{}", r.text);
         assert_eq!(fs::read_to_string(dir.join("x.txt")).unwrap(), "replaced\n");
@@ -1237,12 +1367,13 @@ mod tests {
         // `read` refuses a NUL in the first 8 KiB only; past it, text made from what read showed
         // would drop the NUL.
         let nul = [b"x\n".repeat(5000), b"a\0b\n".to_vec()].concat();
-        for (name, bytes) in [("l1.txt", latin1), ("u16.txt", utf16), ("zeros.txt", &nul[..])] {
+        for (name, bytes, fallback) in [("l1.txt", latin1, "none"), ("u16.txt", utf16, "write"), ("zeros.txt", &nul[..], "none")] {
             fs::write(dir.join(name), bytes).unwrap();
             assert!(!invoke(&dir, "read", json!({"path":name})).is_error);
             let r = invoke(&dir, "write", json!({"path":name,"content":"replacement\n"}));
             assert!(r.is_error, "{name}: {}", r.text);
             assert_eq!(r.structured["code"], "FS_ENCODING", "{name}: {}", r.text);
+            assert_eq!(r.structured["fallback"], fallback, "{name}: {}", r.text);
             assert_eq!(fs::read(dir.join(name)).unwrap(), bytes, "{name} was rewritten");
         }
         // The model never saw the CRs or the BOM; the file must not lose them.
@@ -1285,6 +1416,21 @@ mod tests {
     }
 
     #[test]
+    fn the_first_definition_after_a_bom_is_found_and_the_bom_stays() {
+        let dir = tmp("edit-bom");
+        for (name, symbol, before, new, after) in [
+            ("a.py", "one", "def one():\n    return 1\n\ndef two():\n    return 2\n", "def one():\n    return 11", "def one():\n    return 11\n\ndef two():\n    return 2\n"),
+            ("a.ps1", "Get-One", "function Get-One {\r\n  1\r\n}\r\n", "function Get-One {\n  11\n}", "function Get-One {\r\n  11\r\n}\r\n"),
+        ] {
+            fs::write(dir.join(name), format!("\u{feff}{before}")).unwrap();
+            let r = invoke(&dir, "edit", json!({"path": name, "symbol": symbol, "new_string": new}));
+            assert!(!r.is_error, "{}", r.text);
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), format!("\u{feff}{after}"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn two_far_apart_edits_report_the_lines_they_changed_not_everything_between() {
         let dir = tmp("edit-far");
         let body: String = (1..=1000).map(|i| format!("line {i}\n")).collect();
@@ -1320,6 +1466,32 @@ mod tests {
         // Changes in two places: the lines between them count as replaced, so these are upper bounds (exact: 2 and 2).
         assert_eq!(line_delta(b"a\nb\nc\nd\ne\n", b"a\nB\nc\nD\ne\n"), (3, 3));
     }
+    #[test]
+    fn an_edit_that_names_two_things_to_replace_changes_nothing() {
+        let dir = tmp("edit-two");
+        let code = "fn small() {\n    1;\n}\n\nfn big() {\n    let a = 1;\n    let b = 2;\n    a + b;\n}\n";
+        fs::write(dir.join("s.rs"), code).unwrap();
+        let edits = json!([{"old_string": "let b = 2;", "new_string": "let b = 20;"}]);
+        for args in [
+            json!({"path": "s.rs", "symbol": "big", "old_string": "let b = 2;", "new_string": "let b = 20;"}),
+            json!({"path": "s.rs", "edits": [{"symbol": "big", "old_string": "let b = 2;", "new_string": "let b = 20;"}]}),
+            json!({"path": "s.rs", "old_string": "    1;", "new_string": "    3;", "edits": edits}),
+            json!({"path": "s.rs", "symbol": "small", "new_string": "fn small() {}", "edits": edits}),
+        ] {
+            let r = invoke(&dir, "edit", args);
+            assert!(r.is_error && r.structured["code"] == "FS_BAD_ARG", "{}", r.text);
+            assert_eq!(fs::read_to_string(dir.join("s.rs")).unwrap(), code);
+        }
+        // Clients fill the fields they do not use with "".
+        let r = invoke(&dir, "edit", json!({"path": "s.rs", "symbol": "", "old_string": "", "new_string": "", "edits": edits}));
+        assert!(!r.is_error, "{}", r.text);
+        let r = invoke(&dir, "edit", json!({"path": "s.rs", "symbol": "small", "old_string": "", "new_string": "fn small() {}"}));
+        assert!(!r.is_error, "{}", r.text);
+        let after = code.replace("b = 2;", "b = 20;").replace("fn small() {\n    1;\n}", "fn small() {}");
+        assert_eq!(fs::read_to_string(dir.join("s.rs")).unwrap(), after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_path_inside_edits_is_refused_instead_of_editing_the_outer_file() {
         let dir = tmp("edits-path");

@@ -278,7 +278,7 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
             let Some((file, first, last)) = line_span(raw) else {
                 return Err(e.fb("read"));
             };
-            if ["offset", "limit", "symbol"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null() && v != "")) {
+            if ["offset", "limit", "symbol"].iter().any(|k| filled(args, k)) {
                 return Err(FsError::arg(format!(
                     "\"{raw}\" already names the lines: drop `offset`, `limit` and `symbol`, or the range"
                 ))
@@ -293,6 +293,12 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
         if let Some(n) = tail {
             return Err(FsError::arg(format!(
                 "a negative `offset` (the last lines) works up to {} MiB and \"{raw}\" is larger: use a 1-based `offset`, or `tail -n {n}` with the run tool",
+                MAX_READ_BYTES >> 20
+            )));
+        }
+        if filled(args, "symbol") {
+            return Err(FsError::arg(format!(
+                "`symbol` works up to {} MiB and \"{raw}\" is larger: `grep` for its first line, then read from that `offset`",
                 MAX_READ_BYTES >> 20
             )));
         }
@@ -390,6 +396,16 @@ pub(super) fn read(root: &Root, args: &Value) -> Result<Reply, FsError> {
     })
 }
 
+/// Ends a symbol read that stopped after line `last`: `left` are the definitions it did not send whole.
+fn cut_note(last: usize, left: &[(usize, usize)]) -> String {
+    const NAMED: usize = 20;
+    let mut lines: Vec<String> = left.iter().take(NAMED).map(|(lo, hi)| format!("{lo}-{hi}")).collect();
+    if left.len() > NAMED {
+        lines.push(format!("and {} more", left.len() - NAMED));
+    }
+    format!("\n[cut at line {last}; not shown in full: lines {}]", lines.join(", "))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_symbol(
     room: usize,
@@ -426,10 +442,10 @@ fn read_symbol(
         .fb("read"));
     }
     let context = usize_arg(args, "context", 0, 0, 50)?;
+    let spans: Vec<_> = matches.iter().map(|s| (s.start.saturating_sub(context).max(1), (s.end + context).min(total))).collect();
     if matches.len() == 1 {
         let sym = &matches[0];
-        let lo = sym.start.saturating_sub(context).max(1);
-        let hi = (sym.end + context).min(total);
+        let (lo, hi) = spans[0];
         let span_limit = (hi.saturating_sub(lo) + 1).min(limit);
         let want_hi = lo.saturating_add(span_limit.saturating_sub(1)).min(total);
         if text_stubs_on()
@@ -464,10 +480,13 @@ fn read_symbol(
         if out.lines > 0 {
             note_served(path, version, lo, out.end_line, max_line_chars);
         }
-        let body = format!(
+        let mut body = format!(
             "[symbol: {} (lines {lo}-{} of {total})]\n{}",
             sym.signature, out.end_line, out.text
         );
+        if out.end_line < hi {
+            body.push_str(&cut_note(out.end_line, &spans));
+        }
         return Ok(Reply {
             text: body,
             structured: json!({
@@ -495,15 +514,15 @@ fn read_symbol(
     let mut shown_lines = 0usize;
     let mut first_lo = 0usize;
     let mut last_hi = 0usize;
-    let mut truncated = false;
+    // The first definition not sent whole.
+    let mut cut = None;
     let mut spans_json = Vec::new();
     for (idx, sym) in matches.iter().enumerate() {
-        if rem_lines == 0 || body.len() >= DEFAULT_READ_BYTES {
-            truncated = true;
+        if cut.is_some() || rem_lines == 0 {
+            cut.get_or_insert(idx);
             break;
         }
-        let lo = sym.start.saturating_sub(context).max(1);
-        let hi = (sym.end + context).min(total);
+        let (lo, hi) = spans[idx];
         if first_lo == 0 {
             first_lo = lo;
         }
@@ -513,21 +532,21 @@ fn read_symbol(
         body.push_str(&format!("== {lo}-{hi}: {} ==\n", sym.signature));
         let mut sym_end = lo.saturating_sub(1);
         for n in lo..=hi {
-            if rem_lines == 0 || body.len() >= DEFAULT_READ_BYTES {
-                truncated = true;
+            let before = body.len();
+            let line = lines[n - 1];
+            push_usize(&mut body, n);
+            body.push_str(after_number());
+            push_clipped(&mut body, line.strip_suffix('\r').unwrap_or(line), max_line_chars);
+            body.push('\n');
+            if rem_lines == 0 || body.len() > room {
+                body.truncate(before);
+                cut = Some(idx);
                 break;
             }
-            if let Some(line) = lines.get(n - 1) {
-                let line = line.strip_suffix('\r').unwrap_or(line);
-                push_usize(&mut body, n);
-                body.push_str(after_number());
-                push_clipped(&mut body, line, max_line_chars);
-                body.push('\n');
-                shown_lines += 1;
-                rem_lines -= 1;
-                sym_end = n;
-                last_hi = n;
-            }
+            shown_lines += 1;
+            rem_lines -= 1;
+            sym_end = n;
+            last_hi = n;
         }
         spans_json.push(json!({
             "name": sym.name,
@@ -540,8 +559,12 @@ fn read_symbol(
         }));
     }
     remember(path, version);
+    body.truncate(body.trim_end().len());
+    if let Some(idx) = cut {
+        body.push_str(&cut_note(last_hi, &spans[idx..]));
+    }
     Ok(Reply {
-        text: body.trim_end().to_string(),
+        text: body,
         structured: json!({
             "op": "read",
             "path": display,
@@ -551,7 +574,7 @@ fn read_symbol(
             "end_line": last_hi,
             "lines": shown_lines,
             "total_lines": total,
-            "truncated": truncated,
+            "truncated": cut.is_some(),
             "bytes": raw_bytes,
             "symbols": spans_json,
         }),
@@ -593,7 +616,7 @@ fn read_large(root: &Root, path: &Path, raw: &str, offset: usize, limit: usize, 
         push_usize(&mut one, n);
         one.push_str(after_number());
         push_clipped(&mut one, line, max_line_chars);
-        if body.len() + one.len() + 1 > DEFAULT_READ_BYTES {
+        if body.len() + one.len() + 1 > root.room {
             more = true;
             break;
         }
@@ -1256,6 +1279,52 @@ mod tests {
         assert!(last < 380 && r.text.contains(&format!("offset={}", last + 1)), "{last}: {}", &r.text[r.text.len() - 300..]);
         let rest = invoke(&dir, "read", json!({"path": "b.txt", "offset": last + 1}));
         assert!(rest.text.contains(&line(last + 1)), "{}", rest.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_symbol_read_that_was_cut_names_what_it_left_out() {
+        let dir = tmp("symbol-cut");
+        let body = |n: usize| (0..n).map(|i| format!("    let line_{i} = {i}; // {}\n", "x".repeat(60))).collect::<String>();
+        let dup = |j: usize| format!("mod m{j} {{\n}}\nfn dup() {{\n{}}}\n", body(330));
+        fs::write(dir.join("dup.rs"), dup(0) + &dup(1) + "fn alone() {\n    1;\n    2;\n}\n").unwrap();
+        fs::write(dir.join("filler.txt"), body(400)).unwrap();
+        let read = |extra: Value| {
+            let mut args = json!({"path": "dup.rs", "fresh": true});
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            invoke(&dir, "read", args)
+        };
+        let r = read(json!({"symbol": "dup", "limit": 20}));
+        assert!(r.text.ends_with("\n[cut at line 22; not shown in full: lines 3-334, 337-668]"), "{}", r.text);
+        let r = read(json!({"symbol": "dup", "limit": 332}));
+        assert!(r.text.ends_with("\n[cut at line 334; not shown in full: lines 337-668]"), "{}", &r.text[r.text.len() - 200..]);
+        let r = read(json!({"symbol": "alone", "limit": 2}));
+        assert!(r.text.ends_with("\n[cut at line 670; not shown in full: lines 669-672]"), "{}", r.text);
+        for whole in [json!({"symbol": "alone"}), json!({"symbol": "alone", "limit": 4}), json!({"symbol": "m", "limit": 4})] {
+            let r = read(whole);
+            assert!(!r.is_error && !r.text.contains("[cut at"), "{}", r.text);
+        }
+        // In a batch only the room that is left counts.
+        let r = call(&json!({"cwd": dir, "ops": [{"op": "read", "path": "filler.txt"}, {"op": "read", "path": "dup.rs", "symbol": "dup"}]}));
+        let tail = &r.text[r.text.len() - 200..];
+        assert!(tail.contains("[cut at line ") && tail.ends_with(", 337-668]") && !r.text.contains("reply cut at"), "{tail}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_over_the_read_cap_keeps_to_the_room_of_a_batch_and_refuses_a_symbol() {
+        let dir = tmp("read-large");
+        fs::write(dir.join("filler.txt"), ("y".repeat(90) + "\n").repeat(330)).unwrap();
+        // The zeros that make it big are never reached.
+        fs::write(dir.join("large.rs"), "fn first() {\n}\n".to_string() + &format!("// {}\n", "x".repeat(90)).repeat(1000)).unwrap();
+        OpenOptions::new().write(true).open(dir.join("large.rs")).unwrap().set_len(MAX_READ_BYTES + 1).unwrap();
+        let r = call(&json!({"cwd": dir, "ops": [{"op": "read", "path": "filler.txt"}, {"op": "read", "path": "large.rs"}]}));
+        let tail = &r.text[r.text.len() - 200..];
+        assert!(tail.contains("offset=") && !r.text.contains("reply cut at"), "{tail}");
+        let r = invoke(&dir, "read", json!({"path": "large.rs", "symbol": "first", "limit": 3}));
+        assert!(r.is_error && r.structured["code"] == "FS_BAD_ARG" && r.text.contains("`symbol`"), "{}", r.text);
+        let r = invoke(&dir, "read", json!({"path": "large.rs", "symbol": "", "limit": 3}));
+        assert!(!r.is_error && r.text.contains("1: fn first() {"), "{}", r.text);
         let _ = fs::remove_dir_all(&dir);
     }
 

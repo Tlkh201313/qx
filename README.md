@@ -715,11 +715,11 @@ Any other key is an error that lists the valid ones (a typo such as `cwdd` would
 
 | `op` | key fields | behavior |
 |---|---|---|
-| `read` | `path` (or `file_path`), `offset?`, `limit?` | `path` may end in `:10-40`, `#L10-L40` or `:10` (20 lines each side) instead of `offset`/`limit`; line-numbered UTF-8 window; 48,000 bytes / 2000 lines; observes the file for a later qx write/edit |
+| `read` | `path` (or `file_path`), `offset?`, `limit?` | `path` may end in `:10-40`, `#L10-L40` or `:10` (20 lines each side) instead of `offset`/`limit`; line-numbered UTF-8 window; 48,000 bytes / 2000 lines; observes the file for a later qx `write` |
 | `write` | `path`, `content` | create, or replace after a qx read; parents created; atomic |
-| `edit` | `path`, `old_string`, `new_string`, `replace_all?` | literal replace, no prior read needed; unique unless `replace_all`; UTF-8 only (UTF-16 / legacy code pages get `FS_ENCODING` and are left untouched) |
+| `edit` | `path`, `old_string`, `new_string`, `replace_all?` | literal replace, no prior read needed, and it does not stand in for the read a `write` needs; unique unless `replace_all`; UTF-8 only (UTF-16 / legacy code pages get `FS_ENCODING` and are left untouched) |
 | `glob` | `pattern`, `path?` | `*`, `**`, `?`, `[class]`, `{a,b}`; newest first; generated dirs skipped |
-| `grep` | `pattern`, `path?`, `include?`, `ignore_case?` | regex (`literal?` for text), grouped by file as `N: text`; `all?` also searches node_modules/target/build/dist/vendor and, in a git repo, the folders git ignores (the reply names what it skipped); an option no `fs` operation reads is named in an `ignored (not fs options)` line; scans files in parallel |
+| `grep` | `pattern`, `path?`, `include?`, `ignore_case?` | regex (`literal?` for text), grouped by file as `N: text`; `all?` also searches node_modules/target/build/dist/vendor and, in a git repo, the folders git ignores (the reply names what it skipped); an option no `fs` operation reads is named in an `ignored (not fs options)` line, and refuses the whole call when that would write or edit; scans files in parallel |
 | `list` / `stat` | `path?` | directory entries / one path's type, size, mtime |
 
 Agents should send the plain line in `command`, with no `pwsh -Command` or `bash -c` around it: qx runs most lines
