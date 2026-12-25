@@ -63,12 +63,12 @@ pub(crate) fn msys_runtime(exe: &Path) -> bool {
 /// `\"` outside quotes keeps the backslash, a word holding `* ? [ { ( "` or a leading `~` is
 /// globbed (`a{2}` becomes `a2`, `\\` becomes `\`), and a leading `@` names a response file.
 /// Inside double quotes only `\\` and `\"` are escapes.
-/// `ls C:/x/*.txt` given as program + args counts on the tool to list the matches, so such a word is
-/// left to it unless `exact`: a Bash line has expanded its own, and what is left there is text.
+/// A pattern in a drive path given as program + args (`ls C:/x/*.txt`) is left for the tool to expand.
+/// Not when `exact`: a Bash line has expanded its own, and what is left there is text.
 pub(super) fn msys_quote(a: &str, exact: bool) -> Option<String> {
     const RISKY: [char; 13] = [' ', '\t', '\n', '\r', '"', '\'', '*', '?', '[', '{', '}', '(', ')'];
-    let drive = matches!(a.as_bytes(), [d, b':', b'/', ..] if d.is_ascii_alphabetic());
-    if (drive && !exact && a.contains(['*', '?'])) || !(a.starts_with(['~', '@']) || a.contains(RISKY)) {
+    let drive = matches!(a.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+    if (drive && !exact && a.contains(['*', '?', '[', '{'])) || !(a.starts_with(['~', '@']) || a.contains(RISKY)) {
         return None;
     }
     let mut q = String::with_capacity(a.len() + 2);
