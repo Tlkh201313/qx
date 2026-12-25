@@ -35,6 +35,7 @@ pub fn start() {
         loop {
             std::thread::sleep(IDLE_TICK);
             crate::exec::top_up_powershell();
+            crate::parked::expire();
             touch();
         }
     });

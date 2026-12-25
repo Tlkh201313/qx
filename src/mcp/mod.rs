@@ -59,8 +59,15 @@ pub fn serve() -> i32 {
     exec::keep_powershell_warm();
     #[cfg(not(test))]
     crate::warmup::start();
+    crate::parked::enable();
+    crate::ask::serve_fake();
     let stdin = std::io::stdin();
-    serve_io(stdin.lock(), std::io::stdout(), Limits::from_env())
+    let code = serve_io(stdin.lock(), std::io::stdout(), Limits::from_env());
+    if std::env::var_os("QX_PARK_STATS").is_some() {
+        let [hits, misses, refused] = [0, 1, 2].map(|i| crate::parked::COUNTS[i].load(Ordering::Relaxed));
+        eprintln!("[parked] hits {hits} misses {misses} refused {refused}");
+    }
+    code
 }
 
 /// Reads requests from `reader`, answers on `out`. Separated from `serve` so a test can drive it.
