@@ -1071,18 +1071,16 @@ fn stage_texts<'a>(tool: &str, line: &'a str) -> Option<Vec<&'a str>> {
 }
 
 /// Conservative allowlist of read-only and local test/build/lint commands that `permission_mode=auto`
-/// may rewrite through `Bash(qx:*)` without bypassing Claude Code's safety classifier.
+/// may rewrite through `Bash(qx:*)` without bypassing Claude Code's safety classifier. A line left
+/// out by mistake only loses the rewrite, so the checks below refuse a little too much.
 fn is_auto_safe_stage(stage: &str) -> bool {
-    let words = crate::guard::args_from_text(stage);
-    if words.is_empty() {
+    // Bash makes other words of these than the split below: a program's output, `${X:--o}`, `\-o`, `{-o,x}`.
+    if ["$(", "`", "<(", "${", "\\-"].iter().any(|s| stage.contains(s)) || (stage.contains('{') && stage.contains(',')) {
         return false;
     }
-    // Any output redirection (`>`, `>>`) mutates files; let Claude's classifier inspect it.
-    if words.iter().any(|w| {
-        let op = w.trim_start_matches(|c: char| c.is_ascii_digit());
-        (op.starts_with('>') && !matches!(w.as_str(), "2>/dev/null" | "2>nul" | "2>NUL" | "2>&1"))
-            || w.contains(">>")
-    }) {
+    let words = crate::guard::args_from_text(stage);
+    // An output redirect writes a file, also when written against a word (`-q>x`, `&>x`).
+    if words.iter().any(|w| w.contains('>') && !matches!(w.as_str(), "2>/dev/null" | "2>nul" | "2>NUL" | "2>&1")) {
         return false;
     }
     let idx = words.iter().take_while(|w| assignment_word(w)).count();
@@ -1094,35 +1092,50 @@ fn is_auto_safe_stage(stage: &str) -> bool {
     }
     let low = prog_raw.to_ascii_lowercase();
     let prog = low.strip_suffix(".exe").unwrap_or(&low);
+    // Options that write a file or start a program. The tools also take a short one inside a
+    // cluster (`sort -ro x`) and a long one cut short (`sort --out=x`).
+    let (short, long): (&[char], &[&str]) = match prog {
+        "eslint" | "ruff" => (&['o'], &["--fix", "--output-file", "--add-noqa"]),
+        "file" => (&['C'], &["--co"]),
+        "git" => (&['O'], &["--output", "--op", "--ext-diff"]),
+        "rg" => (&[], &["--pre", "--hostname-bin"]),
+        "sort" => (&['o'], &["--o", "--co"]),
+        "tree" => (&['o', 'R'], &["--output"]),
+        _ => (&[], &["--fix", "-fix"]),
+    };
+    if rest.iter().any(|a| {
+        let cluster = a.starts_with('-') && !a.starts_with("--");
+        long.iter().any(|l| a.starts_with(l)) || (cluster && a.contains(short))
+    }) {
+        return false;
+    }
     match prog {
         "ls" | "dir" | "cat" | "type" | "head" | "tail" | "wc" | "grep" | "rg" | "pwd" | "which"
         | "where" | "basename" | "dirname" | "realpath" | "whoami" | "hostname" | "echo"
-        | "true" | "false" | "seq" | "cd" | "sort" | "uniq" | "cut" | "tr" | "diff" | "stat"
+        | "true" | "false" | "seq" | "cd" | "sort" | "cut" | "tr" | "diff" | "stat"
         | "file" | "tree" | "test-path" | "get-content" | "gc" | "get-childitem" | "gci" => true,
+        // A second file is the one it writes.
+        "uniq" => rest.iter().filter(|a| *a == "-" || !a.starts_with('-')).count() < 2,
+        // Only scripts that print lines: `w` writes a file, `e` starts a program.
         "sed" => {
-            let quiet = rest.iter().any(|a| matches!(a.as_str(), "-n" | "--quiet" | "--silent"));
-            let inplace = rest.iter().any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("--in-place"));
-            quiet && !inplace
+            let (options, operands): (Vec<_>, Vec<_>) = rest.iter().partition(|a| a.starts_with('-'));
+            !options.is_empty()
+                && options.iter().all(|a| matches!(a.as_str(), "-n" | "--quiet" | "--silent"))
+                && operands.first().is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit() || b",;$p".contains(&b)))
         }
         "find" => !rest.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls"
-            )
+            matches!(a.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls") || a.starts_with("-fprint")
         }),
         "git" => {
+            // Any other option before the subcommand is refused with it: `-c` and `--config-env` can name a program.
             let mut i = 0;
-            while i < rest.len() {
-                let a = rest[i].as_str();
-                if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
-                    i += 2;
-                    continue;
-                }
-                if a.starts_with('-') && !matches!(a, "--version" | "-v") {
-                    i += 1;
-                    continue;
-                }
-                break;
+            while let Some(a) = rest.get(i) {
+                i += match a.as_str() {
+                    "-C" | "--git-dir" | "--work-tree" => 2,
+                    "-P" | "--no-pager" | "--no-optional-locks" => 1,
+                    a if a.starts_with("--git-dir=") || a.starts_with("--work-tree=") => 1,
+                    _ => break,
+                };
             }
             let Some(sub) = rest.get(i).map(|s| s.to_ascii_lowercase()) else { return false };
             let sub_args = &rest[i + 1..];
@@ -1144,7 +1157,7 @@ fn is_auto_safe_stage(stage: &str) -> bool {
         ),
         "go" => matches!(
             rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
-            Some("test" | "vet" | "build" | "list" | "version" | "env")
+            Some("test" | "vet" | "build" | "list" | "version")
         ),
         "pytest" | "mypy" | "flake8" | "tsc" | "eslint" | "vitest" | "jest" => true,
         "ruff" => matches!(rest.first().map(String::as_str), Some("check" | "version" | "--version")),
@@ -1604,6 +1617,9 @@ mod tests {
             "python deploy.py",
             "git status && ./unwrapped-danger.sh",
             "git status > out.txt",
+            "cargo test &> out.txt",
+            "sort -o a.txt b.txt",
+            "git log \"$(python deploy.py)\"",
         ] {
             let ev = json!({
                 "tool_name": "Bash",
@@ -1627,6 +1643,66 @@ mod tests {
             respond(&ps_ev, |_| ps_rules(), || true).is_none(),
             "PowerShell comma-list delete must not rewrite in auto mode"
         );
+    }
+
+    #[test]
+    fn a_stage_that_writes_a_file_or_starts_a_program_is_not_auto_safe() {
+        let risky = [
+            "sort -o a.txt b.txt",
+            "sort -ro a.txt b.txt",
+            "sort --out=a.txt b.txt",
+            "sort --compress-program=x.exe b.txt",
+            "uniq a.txt b.txt",
+            "uniq - b.txt",
+            "tree -o a.txt",
+            "file -C -m a.txt",
+            "find . -fprint0 a.txt",
+            "sed -n \"w a.txt\" b.txt",
+            "sed -n '1e x.exe' b.txt",
+            "sed -n 5p b.txt -i",
+            "rg --pre x.exe foo",
+            "git diff --output=a.txt",
+            "git log --output=a.txt",
+            "git grep -Ox.exe foo",
+            "git grep -nOx.exe foo",
+            "git grep --op=x.exe foo",
+            "git -c core.fsmonitor=x.exe status",
+            "git -c diff.external=x.exe diff",
+            "git --config-env=core.fsmonitor=X status",
+            "git --namespace status push",
+            "go env -w A=B",
+            "go vet -fix ./...",
+            "ruff check --fix",
+            "ruff check --add-noqa",
+            "eslint --fix .",
+            "eslint -o a.txt .",
+            "cargo clippy --fix",
+            "cargo test -q>a.txt",
+            // Words Bash still changes: a substitution, a default, an escape, a brace list.
+            "grep $(x) a",
+            "git status `x`",
+            "diff <(x) b",
+            "git diff ${X:---output=a.txt}",
+            "sort \\-o a.txt b.txt",
+            "git diff {--output=a.txt,HEAD}",
+        ];
+        let safe = [
+            "sed -n '1,20p' f",
+            "sed -n '5p;$p' f",
+            "sort f",
+            "sort -t, -k2 -rn f",
+            "uniq -c f",
+            "find . -name '*.rs'",
+            "rg -n --fixed-strings foo src",
+            "git log -5",
+            "git -C d --no-pager log --pretty=oneline",
+            "git --git-dir=d/.git diff --stat",
+            "go test ./...",
+            "cargo test 2>&1",
+        ];
+        let safe_of = |stages: &[&'static str]| stages.iter().copied().filter(|s| is_auto_safe_stage(s)).collect::<Vec<_>>();
+        assert_eq!(safe_of(&risky), Vec::<&str>::new());
+        assert_eq!(safe_of(&safe), safe);
     }
 
     #[test]
