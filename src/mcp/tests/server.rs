@@ -252,27 +252,12 @@ fn malformed_requests_get_json_rpc_errors() {
 
 #[test]
 fn route_is_by_method_not_by_text() {
-    assert_eq!(
-        route(&json!({"jsonrpc":"2.0","id":"tools/call","method":"ping"})),
-        Route::Inline
-    );
-    assert_eq!(
-        route(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"tools/call"}})),
-        Route::Inline
-    );
+    assert!(!needs_worker(&json!({"jsonrpc":"2.0","id":"tools/call","method":"ping"})));
+    assert!(!needs_worker(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"tools/call"}})));
     // A notification is never run, so it must never take a worker slot.
-    assert_eq!(
-        route(&json!({"jsonrpc":"2.0","method":"tools/call","params":{}})),
-        Route::Inline
-    );
-    assert_eq!(
-        route(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}})),
-        Route::Worker
-    );
-    assert_eq!(
-        route(&json!([{"jsonrpc":"2.0","id":4,"method":"ping"},{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{}}])),
-        Route::Worker
-    );
+    assert!(!needs_worker(&json!({"jsonrpc":"2.0","method":"tools/call","params":{}})));
+    assert!(needs_worker(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}})));
+    assert!(needs_worker(&json!([{"jsonrpc":"2.0","id":4,"method":"ping"},{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{}}])));
 }
 
 #[test]
