@@ -396,8 +396,8 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     // payload, not the wrapper.
     let payloads = payloads(&name, args);
     if !payloads.is_empty() {
-        for (i, (prog, rest)) in payloads.into_iter().enumerate() {
-            let _bound = (i > 0).then(|| Added::enter(Reading::Bound));
+        for (reading, (prog, rest)) in payloads {
+            let _added = Added::enter(reading);
             merge(&mut d, check_mode(m, &prog, &rest, cwd));
         }
         return finalize(m, d);

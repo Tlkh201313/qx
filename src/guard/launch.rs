@@ -5,7 +5,7 @@ use super::line::{strip_control, strip_leading_redirects, strip_sigils};
 use super::network::check_ps_exfil;
 use super::ps::{ps_loose, ps_values};
 use super::vars::replace_ci;
-use super::{Call, Decision, Depth, MAX_DEPTH, Shell, base_name, check_nested, merge, op};
+use super::{Call, Decision, Depth, MAX_DEPTH, Reading, Shell, base_name, check_nested, merge, op};
 
 /// Programs and switches that raise a Windows UAC prompt. `-Verb RunAs` as two words counts
 /// anywhere, so a script block (`ForEach-Object { Start-Process x -Verb RunAs }`) is caught
@@ -21,13 +21,13 @@ pub(super) fn elevates(name: &str, args: &[String]) -> bool {
     args.windows(2).any(|w| w[0].eq_ignore_ascii_case("-verb") && w[1].eq_ignore_ascii_case("runas"))
 }
 
-/// The command a launcher chain (`sudo env X=1 bash`) finally runs, with its arguments.
+/// The command a launcher chain (`sudo env X=1 bash`) finally runs, with its arguments, by its words as written.
 pub(super) fn innermost(words: &[String]) -> (String, Vec<String>) {
     let (mut prog, mut args) = (words[0].clone(), words[1..].to_vec());
     for _ in 0..MAX_DEPTH {
         match payloads(&base_name(&prog), &args).into_iter().next() {
-            Some((p, a)) => (prog, args) = (p, a),
-            None => return (prog, args),
+            Some((Reading::Written, run)) => (prog, args) = run,
+            _ => return (prog, args),
         }
     }
     // A chain this long is not a real command line: refuse it rather than copy arguments forever.
@@ -203,10 +203,14 @@ pub(super) fn after_start_switches(args: &[String], mut i: usize) -> usize {
     i
 }
 
-/// What a transparent launcher runs, so `env rm -rf /` is judged as `rm -rf /`: a command for each way to read its words.
-pub(super) fn payloads<'a>(name: &str, args: &'a [String]) -> Vec<(String, Vec<String>)> {
+/// A program and its arguments.
+type Run = (String, Vec<String>);
+
+/// What a transparent launcher runs, so `env rm -rf /` is judged as `rm -rf /`: a command for each reading of its
+/// words that finds another one, the words as written first.
+pub(super) fn payloads<'a>(name: &str, args: &'a [String]) -> Vec<(Reading, Run)> {
     if !matches!(name, "start-process" | "saps") {
-        return unwrap_wrapper(name, args).into_iter().collect();
+        return unwrap_wrapper(name, args).map(|run| (Reading::Written, run)).into_iter().collect();
     }
     const NAMES: &[&str] = &[
         "filepath", "argumentlist", "args", "workingdirectory", "windowstyle", "verb", "environment",
@@ -219,13 +223,14 @@ pub(super) fn payloads<'a>(name: &str, args: &'a [String]) -> Vec<(String, Vec<S
     // `@('/c','rd ..')` is the list `'/c','rd ..'`, but `@(gc list.txt)` is what a command prints.
     let bare = |value: &'a str| value.strip_prefix("@(").map_or(value, |list| list.strip_suffix(')').unwrap_or(list));
     let bound = ps_values(args, NAMES).map(|(name, value)| (name, bare(value)));
-    let mut readings: Vec<_> = [started(ps_loose(args, LOOSE, &[SKIPPED], false)), started(bound)].into_iter().flatten().collect();
-    readings.dedup();
-    readings
+    let written = started(ps_loose(args, LOOSE, &[SKIPPED], false));
+    let bound = started(bound).filter(|run| written.as_ref() != Some(run));
+    let written = written.map(|run| (Reading::Written, run));
+    written.into_iter().chain(bound.map(|run| (Reading::Bound, run))).collect()
 }
 
 /// The program and the arguments of `Start-Process cmd -ArgumentList '/c','..'`, which runs `cmd /c ..`.
-fn started<'a>(values: impl Iterator<Item = (&'static str, &'a str)>) -> Option<(String, Vec<String>)> {
+fn started<'a>(values: impl Iterator<Item = (&'static str, &'a str)>) -> Option<Run> {
     // `-ArgumentList '/c','rd ..'` is a comma list; `-ArgumentList "/c rd .."` is one string the program splits
     // itself.
     let split = |v: &str| {
@@ -248,7 +253,7 @@ fn started<'a>(values: impl Iterator<Item = (&'static str, &'a str)>) -> Option<
     Some((prog?, list))
 }
 
-fn unwrap_wrapper(name: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+fn unwrap_wrapper(name: &str, args: &[String]) -> Option<Run> {
     match name {
         "env" => env_parse(args).prog,
         "xargs" => after_flags(
