@@ -380,8 +380,8 @@ pub(super) fn git_rule_files(top: &Path) -> (PathBuf, Vec<PathBuf>) {
     files.extend(config_homes.iter().flat_map(|c| [c.join("git").join("config"), c.join("git").join("ignore")]));
     files.extend(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"].iter().filter_map(std::env::var_os).map(PathBuf::from));
     files.extend(std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("Git").join("config")));
-    if let Some(git_for_windows) = crate::resolve::find_on_path("git").as_deref().and_then(Path::parent).and_then(Path::parent) {
-        files.extend([git_for_windows.join("etc").join("gitconfig"), git_for_windows.join("mingw64").join("etc").join("gitconfig")]);
+    if let Some(git) = crate::resolve::git_root_dir() {
+        files.extend([git.join("etc").join("gitconfig"), git.join(crate::resolve::git_flavor(&git)).join("etc").join("gitconfig")]);
     }
     let mut named = Vec::new();
     for config in files.iter().filter_map(|f| fs::read_to_string(f).ok()) {

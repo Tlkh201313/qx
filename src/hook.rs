@@ -101,7 +101,8 @@ fn msys_env(
     let unset = |key: &str| env(key).is_none_or(|v| v.is_empty());
     let home = crate::setup::fast_hooks::bash_home(env);
     // Git's profile puts `<HOME>\bin` there whether or not the folder exists.
-    let mut path = OsString::from(git.join("mingw64").join("bin"));
+    let flavor = crate::resolve::git_flavor(git);
+    let mut path = OsString::from(git.join(flavor).join("bin"));
     path.push(";");
     path.push(git.join("usr").join("bin"));
     if let Some(home) = &home {
@@ -119,7 +120,7 @@ fn msys_env(
     if unset("TERM") {
         out.push(("TERM", "xterm-256color".into()));
     }
-    out.push(("MSYSTEM", "MINGW64".into()));
+    out.push(("MSYSTEM", flavor.to_ascii_uppercase().into()));
     out.push(("EXEPATH", git.join("bin").into_os_string()));
     if unset("PLINK_PROTOCOL") {
         out.push(("PLINK_PROTOCOL", "ssh".into()));
@@ -1750,16 +1751,16 @@ mod tests {
 
     #[test]
     fn msys_env_is_what_git_bash_adds_to_claude_codes_environment() {
-        let git = Path::new(r"C:\Program Files\Git");
+        let git = Path::new(r"C:\qxfakegit");
         let cwd = Path::new(r"C:\Users\u\proj");
         let bare = env_of(&[("Path", r"C:\Windows"), ("USERPROFILE", r"C:\Users\u")]);
         let got = msys_env(git, &bare, cwd, r"C:\b\node.exe", false);
         let want = [
-            ("PATH", r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin;C:\Users\u\bin;C:\Windows"),
+            ("PATH", r"C:\qxfakegit\mingw64\bin;C:\qxfakegit\usr\bin;C:\Users\u\bin;C:\Windows"),
             ("HOME", r"C:\Users\u"),
             ("TERM", "xterm-256color"),
             ("MSYSTEM", "MINGW64"),
-            ("EXEPATH", r"C:\Program Files\Git\bin"),
+            ("EXEPATH", r"C:\qxfakegit\bin"),
             ("PLINK_PROTOCOL", "ssh"),
             ("SHLVL", "0"),
             ("PWD", "C:/Users/u/proj"),
@@ -1787,13 +1788,22 @@ mod tests {
         // `<HOME>\bin` follows Git's own dirs, whichever HOME is in effect.
         assert_eq!(
             value(&got, "PATH").as_deref(),
-            Some(r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin;D:\h\bin;C:\Windows")
+            Some(r"C:\qxfakegit\mingw64\bin;C:\qxfakegit\usr\bin;D:\h\bin;C:\Windows")
         );
         // No PATH to extend, and no USERPROFILE to take a HOME from.
         let none = env_of(&[]);
         let got = msys_env(git, &none, cwd, "node", false);
-        assert_eq!(value(&got, "PATH").as_deref(), Some(r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin"));
+        assert_eq!(value(&got, "PATH").as_deref(), Some(r"C:\qxfakegit\mingw64\bin;C:\qxfakegit\usr\bin"));
         assert_eq!(value(&got, "HOME"), None);
+        // Git for Windows keeps its programs in `ucrt64` since 2.56.1.windows.2.
+        let git = std::env::temp_dir().join(format!("qx-ucrt-{}", std::process::id()));
+        let bin = git.join("ucrt64").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("git.exe"), "x").unwrap();
+        let got = msys_env(&git, &none, cwd, "node", false);
+        let _ = std::fs::remove_dir_all(&git);
+        assert_eq!(value(&got, "MSYSTEM").as_deref(), Some("UCRT64"));
+        assert!(value(&got, "PATH").is_some_and(|p| p.starts_with(&*bin.to_string_lossy())));
     }
 
     #[test]

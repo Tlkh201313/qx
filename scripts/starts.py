@@ -12,8 +12,8 @@ exes = {}; OFF = {}
 for n, (top, body) in SRC.items():
     f = D / (n.replace("+", "_") + ".rs"); f.write_text(top + "fn main(){ " + body + ' println!("x"); }\n')
     subprocess.run(["rustc", "-O", "-C", "strip=symbols", "-C", "target-feature=+crt-static", str(f), "-o", str(f.with_suffix(".exe"))], cwd=D, check=True); exes[n] = [str(f.with_suffix(".exe"))]
-GIT = next(p for p in Path(shutil.which("git")).resolve().parents if (p / "mingw64/bin/git.exe").is_file())
-for n in ("mingw64/bin", "cmd", "bin"): exes[f"{n}/git --version"] = [str(GIT / n / "git.exe"), "--version"]
+FLAVOR, GIT = next((f, p) for p in Path(shutil.which("git")).resolve().parents for f in ("ucrt64", "mingw64") if (p / f / "bin/git.exe").is_file())
+for n in (f"{FLAVOR}/bin", "cmd", "bin"): exes[f"{n}/git --version"] = [str(GIT / n / "git.exe"), "--version"]
 for n in ("bin", "usr/bin"): exes[f"{n}/bash -c exit"] = [str(GIT / n / "bash.exe"), "-c", "exit"]
 exes["cmd /c exit"] = [os.environ["COMSPEC"], "/c", "exit"]
 for a in sys.argv[2:]:

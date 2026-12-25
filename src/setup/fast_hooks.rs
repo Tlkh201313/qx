@@ -50,7 +50,7 @@ impl Hook {
 /// Finds the program a hook's first word names, or says why the hook has to keep its shell.
 pub type Resolve<'a> = &'a dyn Fn(&str) -> Result<PathBuf, &'static str>;
 
-/// The program Git Bash would start for `word`. Its lookup order is `<git>\mingw64\bin`,
+/// The program Git Bash would start for `word`. Its lookup order is `<git>\ucrt64\bin` (`mingw64` in an older Git),
 /// `<git>\usr\bin`, `<home>\bin`, then the Windows PATH (absolute entries only: a relative one
 /// means another folder for every cwd). A word with a slash is a path and is used as written.
 pub fn git_bash_program(
@@ -71,7 +71,7 @@ pub fn git_bash_program(
             Ok(program)
         };
     }
-    let git_dirs = [git.join("mingw64").join("bin"), git.join("usr").join("bin")];
+    let git_dirs = [git.join(crate::resolve::git_flavor(git)).join("bin"), git.join("usr").join("bin")];
     let dirs = git_dirs
         .iter()
         .cloned()

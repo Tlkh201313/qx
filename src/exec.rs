@@ -627,8 +627,8 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
                 apply_python_fast(&mut c);
             }
             if let Some(git) = git_root(&c) {
-                // The mingw64 binary was reached past Git\cmd, which would have set this PATH.
-                prepend_paths(&mut c, &[git.join("mingw64").join("bin"), git.join("usr").join("bin")]);
+                // The program was reached past the launcher in Git\cmd, which would have set this PATH.
+                prepend_paths(&mut c, &[git.join(crate::resolve::git_flavor(&git)).join("bin"), git.join("usr").join("bin")]);
             }
             apply_child_defaults(&mut c, npmish);
             Ok(c)
@@ -728,7 +728,7 @@ fn cmd_internal(program: &str) -> bool {
     ["dir", "type", "del", "erase", "copy", "move"].iter().any(|n| program.eq_ignore_ascii_case(n))
 }
 
-/// The Git for Windows root when `cmd` runs a binary from its `mingw64\bin` or `usr\bin`.
+/// The Git for Windows root when `cmd` runs a binary from its `ucrt64\bin`, `mingw64\bin` or `usr\bin`.
 fn git_root(cmd: &Command) -> Option<PathBuf> {
     let bin = Path::new(cmd.get_program()).parent()?;
     let named = |p: &Path, n: &str| p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(n));
@@ -738,8 +738,9 @@ fn git_root(cmd: &Command) -> Option<PathBuf> {
             return usr.parent().map(Path::to_path_buf);
         }
     }
-    let mingw = bin.parent()?;
-    (named(bin, "bin") && named(mingw, "mingw64")).then(|| mingw.parent().map(Path::to_path_buf))?
+    let flavor = bin.parent()?;
+    let known = crate::resolve::GIT_FLAVORS.iter().any(|f| named(flavor, f));
+    (named(bin, "bin") && known).then(|| flavor.parent().map(Path::to_path_buf))?
 }
 
 /// Appends `args` so the program parses them back unchanged. `Command` quotes for the MSVC
@@ -3295,8 +3296,10 @@ mod tests {
 
     #[test]
     fn a_bypassed_git_binary_gets_the_git_root_for_its_path() {
-        let c = Command::new(r"C:\Program Files\Git\mingw64\bin\git.exe");
-        assert_eq!(git_root(&c).as_deref(), Some(Path::new(r"C:\Program Files\Git")));
+        for flavor in crate::resolve::GIT_FLAVORS {
+            let c = Command::new(format!(r"C:\Program Files\Git\{flavor}\bin\git.exe"));
+            assert_eq!(git_root(&c).as_deref(), Some(Path::new(r"C:\Program Files\Git")));
+        }
         assert!(git_root(&Command::new(r"C:\tools\bin\git.exe")).is_none());
         // The coreutils fallback runs from usr\bin and needs the same PATH prepend.
         let wc = Command::new(r"C:\Program Files\Git\usr\bin\wc.exe");

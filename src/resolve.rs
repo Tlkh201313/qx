@@ -226,7 +226,16 @@ fn msys_exe(name: &str) -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-/// The program Git Bash starts for a bare `name` it ships itself: its PATH begins with `mingw64\bin`
+/// The folders Git for Windows has kept its Windows programs in: `ucrt64` since 2.56.1.windows.2, `mingw64` before,
+/// `clangarm64` and `mingw32` on other processors. Upper case, the name is also the `MSYSTEM` of its Bash.
+pub const GIT_FLAVORS: [&str; 4] = ["ucrt64", "mingw64", "clangarm64", "mingw32"];
+
+/// The one of `GIT_FLAVORS` that holds Git in `root`. A new Git installed over an old one leaves both folders.
+pub fn git_flavor(root: &Path) -> &'static str {
+    GIT_FLAVORS.into_iter().find(|f| root.join(f).join("bin").join("git.exe").is_file()).unwrap_or("mingw64")
+}
+
+/// The program Git Bash starts for a bare `name` it ships itself: its PATH begins with `ucrt64\bin` or `mingw64\bin`
 /// (Windows programs: `git`, `curl`) and `usr\bin` (MSYS programs: `tar`, `find`).
 pub fn git_tool(name: &str) -> Option<PathBuf> {
     if name.contains(['/', '\\', ':']) {
@@ -234,7 +243,7 @@ pub fn git_tool(name: &str) -> Option<PathBuf> {
     }
     let root = git_root_dir()?;
     let exts = pathext();
-    ["mingw64", "usr"].iter().find_map(|d| find_in_dir(&root.join(d).join("bin"), name, &exts))
+    [git_flavor(&root), "usr"].iter().find_map(|d| find_in_dir(&root.join(d).join("bin"), name, &exts))
 }
 
 /// The Git for Windows root: the nearest ancestor (up to three levels) of the `git`
@@ -707,12 +716,13 @@ fn classify(p: PathBuf) -> Target {
     }
 }
 
-/// Git for Windows ships launchers in `cmd` and `bin` that start the real programs in `mingw64\bin`. Going straight
-/// there saves a process. Told by the folders, not by the name `Git`: Scoop and a portable Git call theirs otherwise.
+/// Git for Windows ships launchers in `cmd` and `bin` that start the real programs in `ucrt64\bin` or `mingw64\bin`.
+/// Going straight there saves a process. Told by the folders, not by the name `Git`: Scoop and a portable Git call theirs otherwise.
 fn de_trampoline(p: &Path) -> Option<Target> {
     let dir = p.parent()?;
     let launchers = dir.file_name().is_some_and(|d| d.eq_ignore_ascii_case("cmd") || d.eq_ignore_ascii_case("bin"));
-    let real = dir.parent()?.join("mingw64").join("bin").join(p.file_name()?);
+    let root = dir.parent()?;
+    let real = root.join(git_flavor(root)).join("bin").join(p.file_name()?);
     (launchers && real.is_file()).then(|| Target::Direct { exe: real, prefix: Vec::new() })
 }
 
@@ -1021,17 +1031,21 @@ mod tests {
     #[test]
     fn a_git_launcher_is_skipped_in_any_install_folder() {
         let root = tmp("launcher").join("current");
-        for dir in ["cmd", "bin", "mingw64/bin", "usr/bin"] {
-            fs::create_dir_all(root.join(dir)).unwrap();
-            fs::write(root.join(dir).join("git.exe"), "x").unwrap();
-        }
-        fs::write(root.join("bin").join("bash.exe"), "x").unwrap();
+        let put = |file: &str| {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "x").unwrap();
+        };
+        ["cmd/git.exe", "bin/git.exe", "bin/bash.exe", "usr/bin/git.exe", "mingw64/bin/git.exe"].map(put);
         let real = |p: &str| match de_trampoline(&root.join(p)) {
             Some(Target::Direct { exe, .. }) => Some(exe),
             _ => None,
         };
-        for launcher in ["cmd/git.exe", "bin/git.exe", "CMD/git.exe"] {
-            assert_eq!(real(launcher), Some(root.join("mingw64").join("bin").join("git.exe")), "{launcher}");
+        for flavor in ["mingw64", "ucrt64"] {
+            // The second time it is a new Git over the old one.
+            put(&format!("{flavor}/bin/git.exe"));
+            for launcher in ["cmd/git.exe", "bin/git.exe", "CMD/git.exe"] {
+                assert_eq!(real(launcher), Some(root.join(flavor).join("bin").join("git.exe")), "{launcher}");
+            }
         }
         for program in ["mingw64/bin/git.exe", "usr/bin/git.exe", "bin/bash.exe"] {
             assert_eq!(real(program), None, "{program}");
