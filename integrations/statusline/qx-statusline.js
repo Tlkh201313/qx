@@ -43,7 +43,7 @@ function findBash() {
   if (process.env.CLAUDE_CODE_GIT_BASH_PATH) return process.env.CLAUDE_CODE_GIT_BASH_PATH;
   const std = "C:/Program Files/Git/bin/bash.exe";
   if (fs.existsSync(std)) return std;
-  // Git for Windows' root holds `bin\bash.exe`; git.exe sits in `cmd`, `bin` or `mingw64\bin`.
+  // Git for Windows' root holds `bin\bash.exe`; git.exe sits in `cmd`, `bin`, `ucrt64\bin` or `mingw64\bin`.
   for (const raw of (process.env.PATH || "").split(path.delimiter)) {
     const dir = raw.replace(/^"|"$/g, "");
     if (!dir || !fs.existsSync(path.join(dir, "git.exe"))) continue;
@@ -51,7 +51,7 @@ function findBash() {
     if (base !== "cmd" && base !== "bin") continue;
     const parent = path.dirname(dir);
     const roots = [parent];
-    if (base === "bin" && path.basename(parent).toLowerCase() === "mingw64") roots.push(path.dirname(parent));
+    if (base === "bin" && /^(ucrt64|mingw64|clangarm64|mingw32)$/i.test(path.basename(parent))) roots.push(path.dirname(parent));
     for (const root of roots) {
       const bash = path.join(root, "bin", "bash.exe");
       if (fs.existsSync(bash)) return bash;
