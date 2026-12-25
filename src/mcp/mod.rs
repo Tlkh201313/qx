@@ -330,7 +330,7 @@ fn run_stats_key(args: &Value) -> String {
     }
 }
 
-/// `call_tool` as a message, plus one ledger line (see `stats`): tool, op or command's first word, time and sizes.
+/// `call_tool` as a message, plus one ledger line (see `stats`): tool, op or program, time and sizes.
 fn call_logged(req: &Value, id: Option<Value>) -> Value {
     let started = std::time::Instant::now();
     let reply = call_tool(req, &id);
