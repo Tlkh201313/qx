@@ -32,7 +32,7 @@ pub(super) struct RunCtx {
     pub(super) cwd_note: Option<String>,
     /// Directory and command text to record in the repo history once the command ends; `None` for
     /// calls that must not be remembered (`mode: full`, a custom `env`).
-    pub(super) history: Option<(std::path::PathBuf, String, Option<String>)>,
+    pub(super) history: Option<(std::path::PathBuf, String, crate::history::Tree)>,
     pub(super) repeat_hint: Option<String>,
 }
 

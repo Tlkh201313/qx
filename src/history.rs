@@ -17,6 +17,7 @@
 //! runs and a pattern for `fs grep`/`fs glob`, so the two do not share keys in practice.
 
 use crate::compact::floor_boundary;
+use crate::gitmem::Mark;
 use crate::writer::Writer;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -47,13 +48,22 @@ struct Rec {
     reply: String,
     /// What a search found; `None` for any other command.
     hits: Option<u64>,
-    /// Tree fingerprint; `None` for commands that must never replay.
+    /// `None` for commands that must never replay.
     fp: Option<String>,
+    /// Instead of `fp`: when it started. Its fingerprint is taken before it is filed, if nothing changed since.
+    since: Option<Mark>,
     ts: u64,
 }
 
 /// Finished commands, each with the folder it ran in.
-static LOG: Writer<(PathBuf, Rec)> = Writer::new("qx-history", |done| file_away(&dir(), &done));
+static LOG: Writer<(PathBuf, Rec)> = Writer::new("qx-history", |mut done| {
+    for (cwd, rec) in &mut done {
+        if let Some(start) = rec.since.take().filter(|start| rec.code == 0 && start.holds()) {
+            rec.fp = locate(cwd).and_then(|(root, _)| fingerprint(&root)).filter(|_| start.holds());
+        }
+    }
+    file_away(&dir(), &done);
+});
 
 /// One write per repo: each opens the log, and waits a second when another program holds it.
 fn file_away(store: &Path, done: &[(PathBuf, Rec)]) {
@@ -83,12 +93,21 @@ struct Query<'a> {
 
 // ---------------------------------------------------------------- public API
 
+/// The tree a command started in.
+#[derive(Clone, Default)]
+pub struct Tree {
+    /// Its fingerprint, taken before the start.
+    fp: Option<String>,
+    /// Or the moment of the start, in a repository whose changes are followed.
+    since: Option<Mark>,
+}
+
 /// What to do about a command before it runs.
 pub enum Before {
     /// Answer from memory: stored exit code and reply.
     Replay(i32, String),
-    /// Run it for real; carries the tree fingerprint taken before the run, to hand back to `record_output`.
-    Run(Option<String>),
+    /// Run it for real; carries the tree it starts in, to hand back to `record_output`.
+    Run(Tree),
 }
 
 /// Look `cmd` up in the history of the repo holding `cwd`. At most one fingerprint is taken: it either
@@ -96,36 +115,41 @@ pub enum Before {
 /// the command is not allowlisted, `cwd` is not in a repo, or git failed.
 pub fn before(cwd: &Path, cmd: &str, fresh: bool) -> Before {
     if !enabled() || !allowlisted(cmd) {
-        return Before::Run(None);
+        return Before::Run(Tree::default());
     }
-    let Some((root, rel)) = locate(cwd) else { return Before::Run(None) };
+    let Some((root, rel)) = locate(cwd) else { return Before::Run(Tree::default()) };
     if !fresh {
         // Before the fingerprint: an edit made during the wait must not pass for the tree that was tested.
         LOG.settle();
     }
-    let fp = crate::gitmem::fingerprint(&root, fingerprint);
+    // No earlier run to compare with: a fingerprint is only for the ones to come, and can wait until this one is done.
+    let since = crate::gitmem::mark(&root);
+    if since.is_some() && (fresh || replayable(&dir(), &root, &rel, cmd, now()).is_none()) {
+        return Before::Run(Tree { fp: None, since });
+    }
+    let fp = fingerprint(&root);
     if !fresh && fp.is_some() {
         if let Some((code, text)) = replay_in(&dir(), &root, &rel, cmd, now(), fp.as_deref(), &CAPS) {
             return Before::Replay(code, text);
         }
     }
-    Before::Run(fp)
+    Before::Run(Tree { fp, since: None })
 }
 
 /// Note a finished command. `fp` is the fingerprint `before` took before it started. A search (`grep`, `rg`,
 /// `find`, `fd`) counts its hits: the non-empty `stdout` lines not starting with `[qx]`.
-pub fn record_output(cwd: &Path, cmd: &str, code: i32, ms: u64, stdout: &str, reply: &str, fp: Option<String>) {
+pub fn record_output(cwd: &Path, cmd: &str, code: i32, ms: u64, stdout: &str, reply: &str, tree: Tree) {
     if !enabled() {
         return;
     }
     let hits = search_cmd(cmd).then(|| stdout.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("[qx]")).count() as u64);
-    LOG.send((cwd.to_path_buf(), Rec { cmd: cmd.into(), code, ms, reply: reply.into(), hits, fp, ts: now() }));
+    LOG.send((cwd.to_path_buf(), Rec { cmd: cmd.into(), code, ms, reply: reply.into(), hits, fp: tree.fp, since: tree.since, ts: now() }));
 }
 
 /// Note a finished `fs` `glob` or `grep`: the paths it showed and how many matches it counted.
 pub fn record_search(cwd: &Path, cmd: String, ms: u64, paths: String, hits: u64) {
     if enabled() {
-        LOG.send((cwd.to_path_buf(), Rec { cmd, code: 0, ms, reply: paths, hits: Some(hits), fp: None, ts: now() }));
+        LOG.send((cwd.to_path_buf(), Rec { cmd, code: 0, ms, reply: paths, hits: Some(hits), fp: None, since: None, ts: now() }));
     }
 }
 
@@ -547,23 +571,29 @@ fn age_str(secs: u64) -> String {
     }
 }
 
-/// The reply for a repeat of `cmd` in a tree whose fingerprint is `fp_now`, or `None` to run it for real.
-fn replay_in(dir: &Path, root: &Path, rel: &str, cmd: &str, now: u64, fp_now: Option<&str>, caps: &Caps) -> Option<(i32, String)> {
-    let key = key_of(rel, cmd);
+/// The newest run of `cmd`, when a repeat in the same tree may be answered with it.
+fn replayable(dir: &Path, root: &Path, rel: &str, cmd: &str, now: u64) -> Option<Value> {
     let data = std::fs::read(log_file(dir, root)).ok()?;
-    let mut v: Value = serde_json::from_slice(newest_line(&data, &key)?).ok()?;
+    let v: Value = serde_json::from_slice(newest_line(&data, &key_of(rel, cmd))?).ok()?;
     // The previous answer was already a replay: the agent insisted, so run for real.
     if v.get("replayed").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let code = i32::try_from(v.get("code").and_then(Value::as_i64)?).ok()?;
     let ts = v.get("ts").and_then(Value::as_u64)?;
-    let age = now.saturating_sub(ts);
     let fp = v.get("fp").and_then(Value::as_str)?;
     // Only a pass replays: a failure is what the agent is working on, and it wants the live output.
-    if code != 0 || age >= REPLAY_MAX_AGE || fp.len() != 16 || fp_now != Some(fp) {
+    let passed = v.get("code").and_then(Value::as_i64) == Some(0);
+    (passed && now.saturating_sub(ts) < REPLAY_MAX_AGE && fp.len() == 16).then_some(v)
+}
+
+/// The reply for a repeat of `cmd` in a tree whose fingerprint is `fp_now`, or `None` to run it for real.
+fn replay_in(dir: &Path, root: &Path, rel: &str, cmd: &str, now: u64, fp_now: Option<&str>, caps: &Caps) -> Option<(i32, String)> {
+    let mut v = replayable(dir, root, rel, cmd, now)?;
+    if fp_now != v.get("fp").and_then(Value::as_str) {
         return None;
     }
+    let (key, code) = (key_of(rel, cmd), 0);
+    let age = now.saturating_sub(v.get("ts").and_then(Value::as_u64)?);
     let reply = v.get("reply").and_then(Value::as_str).unwrap_or("").to_string();
     // Remember that this answer was a replay. The copy keeps the original ts/fp (so age and the
     // fingerprint check stay about the real run) and n=0 (a replay is not a run).
@@ -731,7 +761,7 @@ mod tests {
     }
 
     fn rec(cmd: &str, reply: &str, fp: Option<&str>, ts: u64) -> Rec {
-        Rec { cmd: cmd.into(), code: 3, ms: 7, reply: reply.into(), hits: None, fp: fp.map(String::from), ts }
+        Rec { cmd: cmd.into(), code: 3, ms: 7, reply: reply.into(), hits: None, fp: fp.map(String::from), since: None, ts }
     }
 
     const FP: &str = "aaaaaaaaaaaaaaaa";

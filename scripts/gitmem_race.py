@@ -25,8 +25,8 @@ class Mcp:
         while True:
             r = json.loads(s.p.stdout.readline())
             if r.get("id") == s.n: return r
-    def call(s, line):
-        t = time.perf_counter(); r = s.ask("tools/call", {"name": "run", "arguments": {"command": line, "cwd": str(s.d)}}); ms = (time.perf_counter() - t) * 1e3
+    def call(s, line, **k):
+        t = time.perf_counter(); r = s.ask("tools/call", {"name": "run", "arguments": {"command": line, "cwd": str(s.d), **k}}); ms = (time.perf_counter() - t) * 1e3
         assert not r["result"].get("isError"), r; return ms
 def run(argv, d):
     t = time.perf_counter(); r = subprocess.run(argv, cwd=d, env=ENV, capture_output=True, stdin=subprocess.DEVNULL); ms = (time.perf_counter() - t) * 1e3
@@ -58,6 +58,13 @@ for name, dirs, files in (("300 files", 30, 10), ("20000 files", 1000, 20)):
     print(f"\n{name}, {n} rounds, median (p10) ms\n| command | " + " | ".join(cols) + " |\n|" + "---|" * (len(cols) + 1))
     for c in CMDS: print(f"| `{c.replace('|', chr(92) + '|')}` | " + " | ".join(f"{statistics.median(got[c, w]):.2f} ({p10(got[c, w]):.2f})" if (c, w) in got else "" for w in cols) + " |")
     for w, m in (("old", old), ("new", new)): a, b = base[w], cpu(m.p.pid); print(f"{w} server: {b[0] - a[0]:.0f} ms of CPU of its own in the race, {b[1]} handles, {b[2]:.1f} MB working set, {b[3]:.1f} MB committed")
+    # A check: its wait for the fingerprint of the tree. `cargo check --help` stands for a check that takes no time itself.
+    check = "cargo check --help"; x = {}
+    for i in range(24):
+        edit()
+        for w, f in (("without qx", lambda: run(check.split(), d)), ("old", lambda: old.call(check, fresh=True)), ("new", lambda: new.call(check, fresh=True)), ("cli floor", lambda: run([NEW, "echo", "x"], d))): x.setdefault(w, []).append(f())
+        time.sleep(.3)
+    print(f"`{check}` in a changed tree: " + ", ".join(f"{w} {statistics.median(v):.1f} ({p10(v):.1f})" for w, v in x.items()) + " ms")
     # Build output: thousands of files into an ignored folder, nobody asking meanwhile.
     for w, m in (("old", old), ("new", new)):
         a = cpu(m.p.pid); t = time.perf_counter(); [((d / f"target/{i % 50}").mkdir(parents=True, exist_ok=True), (d / f"target/{i % 50}/{i}.o").write_text("x")) for i in range(5000)]; ms = (time.perf_counter() - t) * 1e3

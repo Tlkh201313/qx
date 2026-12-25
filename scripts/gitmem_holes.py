@@ -89,5 +89,28 @@ case("access taken away", None, deny)
 case("the archive and hidden marks", None, lambda d, _: (subprocess.run(["attrib", "+h", str(d / "src/f0.txt")]), None)[1])
 def ref(d, _): h = git(d, "rev-parse", "HEAD").stdout.decode().strip(); (d / ".git/refs/heads/zz").write_text(h + "\n"); (d / ".git/HEAD").write_text("ref: refs/heads/zz\n")
 case("a branch switched by hand", None, ref)
+# ---- would the change journal of the disk have told? (read only; a journal record comes with the first write, a folder notice with the close)
+k = ctypes.windll.kernel32; k.CreateFileW.restype = ctypes.c_void_p; vol = ctypes.c_void_p(k.CreateFileW("\\\\.\\" + str(T)[:2], 0x20, 7, None, 3, 0, None))
+def ioctl(code, inp, size):
+    out = ctypes.create_string_buffer(size); n = ctypes.c_ulong(); i = ctypes.create_string_buffer(inp, len(inp)) if inp else None
+    ok = k.DeviceIoControl(vol, code, i, len(inp or b""), out, size, ctypes.byref(n), None); return out.raw[:n.value] if ok else None
+import struct
+def position(): q = ioctl(0x900F4, None, 80); return struct.unpack_from("<Qqq", q)[0], struct.unpack_from("<Qqq", q)[2]
+def told(jid, usn, name):
+    t = time.perf_counter(); got = []; total = 0
+    while True:
+        b = ioctl(0x903AB, struct.pack("<qIIQQQ", usn, 0xFFFFFFFF, 0, 0, 0, jid), 65536)
+        if not b or len(b) <= 8: break
+        usn = struct.unpack_from("<q", b)[0]; at = 8
+        while at < len(b):
+            size, = struct.unpack_from("<I", b, at); reason, = struct.unpack_from("<I", b, at + 40); ln, off = struct.unpack_from("<HH", b, at + 56); total += 1
+            if b[at + off:at + off + ln].decode("utf-16-le") == name or ln == 0: got.append(hex(reason))
+            at += size
+    return got, total, round((time.perf_counter() - t) * 1e3, 2)
+try:
+    for title, prepare, act in (("first write, still open", None, held), ("overwrite, still open", None, held_same), ("second write, same handle", lambda d: held(d, 0), second), ("mapping, not flushed", None, mapped), ("mapping, flushed", None, mapped_flush), ("hard link", linkit, by_link)):
+        d = repo(); x = prepare(d) if prepare else None; time.sleep(.2); at = position(); y = act(d, x); print(f"journal: {title}: (records of that file, all records, ms to read) {told(*at, 'f0.txt')} {told(*at, f'other{n}')[0]}")
+    t = time.perf_counter(); [position() for _ in range(1000)]; print(f"journal: asking for the position {(time.perf_counter() - t):.4f} ms")
+except Exception as e: print("journal: not readable here:", type(e).__name__, e, ctypes.GetLastError())
 print(f"\n{len(set(wrong))} kinds wrong: {sorted(set(wrong))}")
 S.p.stdin.close(); S.p.wait(10)

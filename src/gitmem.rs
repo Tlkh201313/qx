@@ -37,7 +37,6 @@ const QUIET: Duration = Duration::from_millis(100);
 const RUN_LIMIT: Duration = Duration::from_secs(20);
 /// Folders looked at for links and nested repositories; a bigger tree is left to git.
 const MAX_DIRS: usize = 50_000;
-const FINGERPRINT: &str = "\0fingerprint";
 
 static ON: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -192,35 +191,40 @@ fn ask_git(cmd: &Command, reader: Reader, err: ErrTo) -> Option<Asked> {
     look(slot, Key { args, cwd: here, reader, paths }, err)
 }
 
-/// The kept value of `history`'s tree fingerprint, or a new one by `make`.
-pub fn fingerprint(root: &Path, make: Make) -> Option<String> {
-    let asked = || {
-        if !ON.load(Ordering::Relaxed) {
-            return None;
-        }
-        let cmd = exec::build_command("git", &[]).ok().filter(is_git)?;
-        let cwd = std::fs::canonicalize(root).ok()?;
-        let (env, envs) = environment(&cmd)?;
-        let (slot, at) = slot_for(&cwd, Path::new(cmd.get_program()), env, envs)?;
-        *lock(&FINGERPRINTS) = Some(make);
-        (at == cwd).then_some(())?;
-        look(slot, Key { args: vec![FINGERPRINT.into()], cwd: root.to_path_buf(), reader: Reader::Reply, paths: vec![] }, ErrTo::Capture)
-    };
-    match asked() {
-        Some(Asked::Hit(o, Body::Text(fp))) if o.code == 0 => Some(fp),
-        Some(Asked::Miss(p)) => {
-            let fp = make(root);
-            if let Some(fp) = &fp {
-                p.keep(&Outcome::default(), Body::Text(fp.clone()), ErrTo::Capture);
-            }
-            fp
-        }
-        _ => make(root),
-    }
+/// A moment in the life of a repository whose changes are followed.
+#[derive(Clone)]
+pub struct Mark {
+    slot: Arc<Slot>,
+    seq: u64,
 }
 
-type Make = fn(&Path) -> Option<String>;
-static FINGERPRINTS: Mutex<Option<Make>> = Mutex::new(None);
+/// Now, in the repository at `root`. `None` while its changes are not followed: a first ask gets that started.
+pub fn mark(root: &Path) -> Option<Mark> {
+    if !ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    let cmd = exec::build_command("git", &[]).ok().filter(is_git)?;
+    let (env, envs) = environment(&cmd)?;
+    let cwd = std::fs::canonicalize(root).ok()?;
+    let (slot, at) = slot_for(&cwd, Path::new(cmd.get_program()), env, envs)?;
+    let mut repo = lock(&slot.repo);
+    repo.check();
+    repo.wanted = true;
+    repo.tries = 0;
+    let followed = at == cwd && !repo.gone && repo.facts.is_some();
+    let seq = repo.seq;
+    drop(repo);
+    followed.then_some(Mark { slot, seq })
+}
+
+impl Mark {
+    /// Whether nothing that git can see changed since then.
+    pub fn holds(&self) -> bool {
+        let mut repo = lock(&self.slot.repo);
+        repo.check();
+        !repo.gone && repo.facts.is_some() && repo.seq == self.seq
+    }
+}
 
 fn look(slot: Arc<Slot>, key: Key, err: ErrTo) -> Option<Asked> {
     let begun = Instant::now();
@@ -310,6 +314,8 @@ struct Repo {
     /// New names nobody has looked at for links yet.
     fresh: Vec<String>,
     tries: u8,
+    /// Someone asks for marks, with or without answers to keep.
+    wanted: bool,
     kept: Vec<Kept>,
     /// The folder at this path is not the watched one any more.
     gone: bool,
@@ -430,6 +436,7 @@ impl Repo {
             noise: None,
             fresh: Vec::new(),
             tries: 0,
+            wanted: false,
             kept: Vec::new(),
             gone: false,
         })
@@ -602,7 +609,7 @@ impl Repo {
     fn next_job(&mut self) -> Option<Job> {
         self.check();
         self.look_at_fresh();
-        if self.gone || !self.kept.iter().any(|k| k.credit > 0) {
+        if self.gone || !(self.wanted || self.kept.iter().any(|k| k.credit > 0)) {
             return None;
         }
         if self.facts.is_none() || (self.ignored.is_none() && self.want_ignored) {
@@ -730,12 +737,6 @@ impl Quiet {
     }
 
     fn answer(&self, key: &Key) -> Option<(Outcome, Body)> {
-        let begun = Instant::now();
-        if key.args[0] == FINGERPRINT {
-            let make = (*lock(&FINGERPRINTS))?;
-            let fp = make(&key.cwd)?;
-            return Some((Outcome { elapsed: begun.elapsed(), ..Outcome::default() }, Body::Text(fp)));
-        }
         let args: Vec<&str> = key.args.iter().map(String::as_str).collect();
         let cmd = self.command(&key.cwd, &args);
         match key.reader {

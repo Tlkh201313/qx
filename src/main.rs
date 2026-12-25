@@ -46,7 +46,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Directory and command text of the captured CLI run in flight, set once after the guard passed so
 /// `emit` can write it to the repo history, with the tree fingerprint taken before the run.
-static HISTORY: std::sync::OnceLock<(PathBuf, String, Option<String>)> = std::sync::OnceLock::new();
+static HISTORY: std::sync::OnceLock<(PathBuf, String, history::Tree)> = std::sync::OnceLock::new();
 
 struct RunOpts {
     stream: bool,
@@ -1093,7 +1093,7 @@ fn squeeze_cmd(rest: &[String]) -> i32 {
     write_out(&printed, "");
     record_stat(&label, started.elapsed().as_millis() as u64, code, raw.len(), printed.len());
     if let Some(dir) = cwd {
-        history::record_output(Path::new(&dir), &label, code, 0, &text, &printed, None);
+        history::record_output(Path::new(&dir), &label, code, 0, &text, &printed, history::Tree::default());
     }
     0
 }

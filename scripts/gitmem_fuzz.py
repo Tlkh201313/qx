@@ -58,9 +58,10 @@ ASKS = [["status", "--short"], ["status"], ["status", "-sb"], ["status", "--porc
         ["rev-parse", "HEAD"], ["rev-parse", "--abbrev-ref", "HEAD"], ["stash", "list"], ["ls-files", "-m"], ["ls-files"], ["remote", "-v"], ["tag"], ["log", "build"], ["log", "--oneline", "-2", "build/x"], ["status", "build"], ["-C", "src", "status", "-s"], ["log", "-1", "side"], ["diff", "side", "--stat"]]
 LINES = ["git status --short | wc -l", "git log --oneline | head -3", "git status --short 2>/dev/null", "git diff --stat 2>&1", "cd src && git status -s"]
 compared = differ = checks_in_flight = 0; bad = []; by = collections.Counter(); done = collections.Counter()
-def norm(s): return s.replace("\r\n", "\n").replace("\0", "")
+def norm(s): return "".join(l for l in s.replace("\r\n", "\n").replace("\0", "").splitlines(True) if "will be replaced by" not in l)   # said once, until the index is written
+own = 0
 def check(why, s=None, args=None, cwd=None):
-    global compared, differ
+    global compared, differ, own
     s = s or R.choice(servers); cwd = cwd or R.choice(places)
     if not cwd.is_dir(): return
     args = args or R.choice(ASKS[:8] if R.random() < .6 else ASKS)
@@ -69,13 +70,17 @@ def check(why, s=None, args=None, cwd=None):
     r = subprocess.run(["git", *args], cwd=cwd, env=REAL, capture_output=True, stdin=subprocess.DEVNULL); compared += 1
     want = (r.returncode, norm(r.stdout.decode("utf-8", "replace")), norm(r.stderr.decode("utf-8", "replace")))
     if (code, norm(out), norm(err)) != want:
-        time.sleep(.05); differ += 1; bad.append((why, args))
+        time.sleep(.05)
+        if s.hits == h: own += 1; own > 6 or print(f"git itself answered differently a moment later, after {why}: git {' '.join(args)}", flush=True); return
+        differ += 1; bad.append((why, args))
         if len(bad) <= 12: print(f"DIFFERS after {why}: git {' '.join(args)} in {cwd.name} (from memory: {s.hits > h})\n  qx   {code} {out[-600:]!r} {err[-300:]!r}\n  git  {want[0]} {want[1][-600:]!r} {want[2][-300:]!r}\n  trace {s.last}", flush=True)
 def check_line(why):
-    global compared, differ
-    s, cwd, line = R.choice(servers), R.choice([A, B, W]), R.choice(LINES); a, h = s.run(None, cwd, line)[:3], s.hits
+    global compared, differ, own
+    s, cwd, line = R.choice(servers), R.choice([A, B, W]), R.choice(LINES); h = s.hits; a = s.run(None, cwd, line)[:3]
     old = s.run(None, cwd, line, env={"GIT_AUTHOR_NAME": "x", "GIT_OPTIONAL_LOCKS": "0"})[:3]; compared += 1      # another environment: never from memory
     if tuple(map(str, a)) != tuple(map(str, old)):
+        time.sleep(.05)
+        if s.hits == h: own += 1; return
         differ += 1; bad.append((why, line)); print(f"DIFFERS after {why}: {line} in {cwd.name}\n  {a}\n  {old}\n  trace {s.last}", flush=True)
 # ---- changes
 def files(r): return [p for p in r.rglob("*") if p.is_file() and ".git" not in p.parts and "build" not in p.parts]
@@ -138,9 +143,13 @@ def reset(r):
     for k in ("diff.external", "log.date", "core.fsmonitor"): git(r, "config", "--unset", k, ok=False)
     d, j = r / "nested", r / "jump"
     if d.exists(): rm(d)
-    if j.exists(): os.rmdir(j)
+    if j.is_junction(): os.rmdir(j)
+    elif j.exists(): rm(j)
     write(HOME / "extra.inc", ""); git(r, "rm", "-rq", "--cached", "nested", ok=False); (r / "src").is_dir() or git(r, "checkout", "-qf", "HEAD", "--", ".", ok=False)
     if len(files(r)) < 12 or not (r / ".gitignore").exists(): write(r / ".gitignore", "build/\n*.log\n/out\n"); [write(r / f"src/m{i}/f{j}.txt", rt()) for i in range(4) for j in range(4)]; write(r / "top.txt", rt())
+def tidy(r):
+    try: reset(r)
+    except OSError as e: print(f"tidy {r.name}: {e}", flush=True)
 end = time.time() + LIMIT; rounds = 0
 while time.time() < end:
     rounds += 1; names = []
@@ -159,9 +168,9 @@ while time.time() < end:
         R.random() < .5 and check(why, s, ["status", "--short"], cwd); t.join(); check(why, s, ["status", "--short"], cwd)
     [check(why) for _ in range(R.randint(1, 4))]
     if R.random() < .15: check_line(why)
-    if rounds % 25 == 0: [reset(r) for r in (A, W, B)]; servers and time.sleep(.6)
+    if rounds % 25 == 0: [tidy(r) for r in (A, W, B)]; time.sleep(.6)
     if rounds % 400 == 0: print(f"{rounds} rounds, {compared} compared, {differ} differ, {sum(s.hits for s in servers)} from memory", flush=True)
 hits, miss = sum(s.hits for s in servers), sum(s.miss for s in servers); left = sum((s.left for s in servers), collections.Counter())
-print(f"seed {SEED}: {rounds} rounds, {compared} answers compared, {differ} differ; {hits} from memory, {miss} asked and run, {checks_in_flight} changes during a run\nleft to git: {dict(left.most_common(12))}\nchanges: {dict(done.most_common())}")
+print(f"seed {SEED}: {rounds} rounds, {compared} answers compared, {differ} wrong from memory, {own} where git itself differed a moment later; {hits} from memory, {miss} asked and run, {checks_in_flight} changes during a run\nleft to git: {dict(left.most_common(12))}\nchanges: {dict(done.most_common())}")
 for s in servers: s.p.stdin.close(); s.p.wait(10)
 sys.exit(1 if differ else 0)
