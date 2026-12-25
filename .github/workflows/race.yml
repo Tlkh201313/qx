@@ -9,10 +9,12 @@ permissions:
 jobs:
   race:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
       - name: The published v1.0.0
         shell: pwsh
         env:
@@ -23,5 +25,16 @@ jobs:
       - name: Race
         shell: pwsh
         run: |
-          python -u scripts/race.py 90 v1=$PWD/v1/x/qx.exe new=$PWD/target/release/qx.exe | Tee-Object race.txt
-          Get-Content race.txt | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          $qx = "v1=$PWD/v1/x/qx.exe", "new=$PWD/target/release/qx.exe"
+          foreach ($scan in 'as the runner comes', 'Defender on') {
+            if ($scan -eq 'Defender on') {
+              $p = Get-MpPreference
+              if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+              Set-MpPreference -DisableRealtimeMonitoring $false
+              Start-Sleep 20
+            }
+            "## $scan"
+            Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMServiceEnabled
+            python -u scripts/starts.py 30 @qx
+            python -u scripts/race.py 60 @qx
+          }
