@@ -924,15 +924,6 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
         if stages.len() > 1 && stages[0].program.eq_ignore_ascii_case("cd") {
             return None;
         }
-        // `ls a b 2>&1 | head`: a built-in keeps its errors apart from its output, so it cannot tell
-        // which came first. A child process writes both to one pipe.
-        if stages.len() > 1
-            && stages[0].stderr == ErrTo::Merged
-            && builtin::is_builtin(&stages[0].program)
-            && matches!(stages[1].program.to_ascii_lowercase().as_str(), "head" | "tail")
-        {
-            return None;
-        }
         steps.push(Step { op_before, stages });
     }
 
@@ -1451,7 +1442,12 @@ fn run_stage0(
         Some(body) => builtin::try_filter(program, args, body, envs),
         None => builtin::try_exec(program, args, cwd, envs),
     };
-    if let Some(mut o) = built_in {
+    // `ls a b 2>&1 | head`: with text in both streams only the real tool, where there is one, shows which
+    // came first. No built-in that changes files fills both, so nothing is done twice.
+    let in_order = |o: &exec::Outcome| {
+        reader == Reader::Reply || stage.stderr != ErrTo::Merged || o.stdout.is_empty() || o.stderr.is_empty()
+    };
+    if let Some(mut o) = built_in.filter(|o| in_order(o) || stage_command(program, args, cwd, envs, dialect).is_err()) {
         if let Target::File { path, append } = &stage.stdout {
             let written = open_target(cwd, path, *append).and_then(|mut f| std::io::Write::write_all(&mut f, o.stdout.as_bytes()));
             o = written.map_or_else(|e| not_written(path, &e), |()| exec::Outcome { stdout: String::new(), ..o });
@@ -1561,6 +1557,7 @@ mod tests {
             "cat a.txt | findstr x",
             "git diff > out.txt",
             "python x.py > /dev/null 2>&1",
+            "cat a.txt 2>&1 | head -5",
         ] {
             assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
         }
@@ -1592,7 +1589,6 @@ mod tests {
             r"ls C:\*.toml",
             "ls 'foo?bar'*.txt",
             "ls .*",
-            "cat a.txt 2>&1 | head -5",
         ] {
             assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
         }
@@ -1640,6 +1636,16 @@ mod tests {
         // `2>&1` merges stderr into downstream pipe.
         let (out, _) = run_in("cat no_such_file.txt 2>&1 | grep -i no_such_file | wc -l", &d).unwrap();
         assert_eq!(out.stdout, "1\n");
+        let (out, src) = run_in("cat a.rs 2>&1 | head -1", &d).unwrap();
+        assert_eq!((src, out.stdout.as_str()), ("builtin", "pub fn alpha() {}\n"));
+        // Text in both streams: `ls` names what is missing first. Where there is no `ls`, the built-in's answer stands.
+        let line = "ls sub missing 2>&1 | sed -n '1p'";
+        if resolve::git_tool("ls").is_some() {
+            let (out, src) = run_in(line, &d).unwrap();
+            assert!(src == "direct" && out.stdout.contains("missing"), "{src}: {}", out.stdout);
+        }
+        let (out, src) = run_with(&[("PATH".into(), String::new())], line, &d).unwrap();
+        assert_eq!((src, out.stdout.as_str()), ("builtin", "sub:\n"));
 
         // Safe env expansion (`$TEMP` / `${TEMP}` in double quotes or unquoted) runs in-process
         // for file-path built-ins; single quotes stay literal, unknown/empty/IFS-split vars decline,
