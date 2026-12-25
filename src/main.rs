@@ -554,6 +554,7 @@ fn run_cli(args: &[String], force_raw: bool) -> i32 {
         }
     }
 
+    marks::mark("before");
     let (mut cmd, label) = if let Some(sh) = shell_cmd {
         // Unified shell-free plan engine for captured `-c` lines (chains, pipes, single quotes, cd, globs).
         if !o.stream {
@@ -768,6 +769,7 @@ fn emit(out: exec::Outcome, o: &RunOpts, label: &str) -> i32 {
         return out.code;
     }
 
+    marks::mark("masked");
     // Before compaction can cut the message that names the path.
     let near = near::notes(label, o.cwd.as_deref(), out.code, &[&so, &se]);
 
@@ -798,16 +800,19 @@ fn emit(out: exec::Outcome, o: &RunOpts, label: &str) -> i32 {
                 (a, b, cut | cut_err, "")
             }
         };
+        marks::mark("digested");
         if lossy {
             was_lossy = true;
             spool = compact::spool(&so, &se);
         }
+        marks::mark("spooled");
         so = kept_so;
         se = kept_se;
         digest::shorten_paths(profile, label, &mut so, &mut se, o.cwd.as_deref());
     }
 
     let bytes_out = so.len() + se.len();
+    marks::mark("shaped");
     write_out(&so, &se);
     if let Some(p) = &spool {
         eprintln!("[qx] full output: {}", p.display());

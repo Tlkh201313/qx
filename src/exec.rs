@@ -2174,9 +2174,11 @@ fn start(mut cmd: Command, io: Io) -> std::io::Result<Started> {
     } else {
         Stdio::null()
     });
+    crate::marks::mark("built");
     let mut child = cmd.spawn()?;
     drop(cmd);
     let job = job::Job::assign(&child);
+    crate::marks::mark("spawned");
     if let (Some(mut stdin), Some(bytes)) = (child.stdin.take(), io.stdin) {
         // On its own thread: a child that prints before it has read everything must not deadlock.
         std::thread::spawn(move || {
@@ -2259,6 +2261,7 @@ fn collect_bytes(
 
     let (code, timed_out) = wait_or_kill(&mut child, job, timeout)?;
     trace(start, "child reaped");
+    crate::marks::mark("exited");
 
     // Grandchildren can hold the pipe open; don't block forever, but keep any
     // partial output the readers already captured.
@@ -2282,6 +2285,7 @@ fn collect_bytes(
     }
 
     let o = Outcome { code, stdout: String::new(), stderr, elapsed: start.elapsed(), timed_out, cut: se_cut };
+    crate::marks::mark("drained");
     Ok((o, so, so_cut))
 }
 

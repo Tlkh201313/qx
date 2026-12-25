@@ -1,5 +1,5 @@
 name: race
-# What a start of qx.exe costs, part by part: every build in a job of its own, all of them timed on one machine.
+# What qx does around a command besides running it: every build in a job of its own, all of them timed on one machine.
 on:
   workflow_dispatch:
   push:
@@ -14,23 +14,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # base: the code as it was, with the clock marks only.
+          # base: master with clock marks. lean: the start and the ledger made short (qx/speed-start). after: this commit.
           - { name: base, ref: 76c0562da4a04472d3165a4e6eee40e17743716b }
-          # lean2: before the short way out. lean: this commit, then with bcrypt.dll in the import table, and with a manifest inside.
-          - { name: lean2, ref: 304ec6a30ef2089c85c6e02043b0e6a004cea42b }
-          - { name: lean }
-          - { name: leanbcrypt, old: src/npx_cache.rs }
-          - { name: leanmanifest, flags: '-C target-feature=+crt-static -C link-arg=/MANIFEST:EMBED' }
+          - { name: lean, ref: f138ff47e405654e420597e136f63eb9ca015955 }
+          - { name: after }
     env:
-      RUSTFLAGS: ${{ matrix.flags || '-C target-feature=+crt-static' }}
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
         with: { ref: "${{ matrix.ref || github.sha }}" }
       - shell: bash
-        run: |
-          if [ -n "${{ matrix.old }}" ]; then git fetch -q --depth 1 origin 76c0562da4a04472d3165a4e6eee40e17743716b && git checkout -q FETCH_HEAD -- ${{ matrix.old }}; fi
-          cargo build --release --locked $(echo '${{ matrix.args }}')
-          mkdir out && cp target/release/qx.exe out/${{ matrix.name }}.exe
+        run: cargo build --release --locked && mkdir out && cp target/release/qx.exe out/${{ matrix.name }}.exe
       - uses: actions/upload-artifact@v4
         with: { name: 'exe-${{ matrix.name }}', path: out }
 
@@ -39,7 +33,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: "cargo test --locked -- stats:: npx_cache:: writer:: hook:: history:: tests::"
+      - run: "cargo test --locked"
 
   bench:
     needs: build
@@ -49,35 +43,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { path: exe, pattern: exe-*, merge-multiple: true }
-      - name: v1.0.0, and copies of base with one thing changed
+      - name: v1.0.0
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download v1.0.0 -p 'qx-x86_64*' -D v1
           Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x; Copy-Item v1/x/qx.exe exe/v1.exe
-          Copy-Item exe/base.exe exe/signed.exe
-          # A certificate this runner trusts: what a signature alone changes, without a known publisher.
-          $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=qx bench' -CertStoreLocation Cert:\CurrentUser\My
-          foreach ($s in 'Root', 'TrustedPublisher') { $st = [Security.Cryptography.X509Certificates.X509Store]::new($s, 'LocalMachine'); $st.Open('ReadWrite'); $st.Add($c); $st.Close() }
-          Set-AuthenticodeSignature exe/signed.exe -Certificate $c -HashAlgorithm SHA256 | Format-List Status, StatusMessage
-          python -X utf8 scripts/pe.py (Get-ChildItem exe/*.exe).FullName
+      - name: The file operations of one run
+        shell: pwsh
+        continue-on-error: true
+        run: python -X utf8 -u scripts/after.py files "base=$PWD/exe/base.exe" "after=$PWD/exe/after.exe"
       - name: Defender as the runner has it (off)
         shell: pwsh
         run: |
-          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMProductVersion
-          Get-Volume | Format-Table DriveLetter, FileSystemType, Size; fltmc filters; fltmc instances
-          python -X utf8 -u scripts/parts.py 150 0 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
+          python -X utf8 -u scripts/after.py 150 "v1=$PWD/exe/v1.exe" "base=$PWD/exe/base.exe" "lean=$PWD/exe/lean.exe" "after=$PWD/exe/after.exe"
       - name: Defender on, with behaviour monitoring and cloud lookups as on a home PC
         shell: pwsh
         run: |
           $p = Get-MpPreference
-          "exclusions: $($p.ExclusionPath) | $($p.ExclusionProcess) | $($p.ExclusionExtension)"
           if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
-          if ($p.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
           Set-MpPreference -DisableRealtimeMonitoring $false
           foreach ($o in @{ DisableBehaviorMonitoring = $false }, @{ DisableIOAVProtection = $false }, @{ MAPSReporting = 'Advanced' }, @{ SubmitSamplesConsent = 'NeverSend' }) { try { Set-MpPreference @o -ErrorAction Stop } catch { "$($o.Keys): $_" } }
           Start-Sleep 25
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled
-          Get-MpPreference | Format-List DisableBehaviorMonitoring, MAPSReporting, CloudBlockLevel, DisableAsyncScanOnOpen, PerformanceModeStatus, EnableFileHashComputation
-          python -X utf8 -u scripts/parts.py 150 0 (Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" })
+          python -X utf8 -u scripts/after.py 210 "v1=$PWD/exe/v1.exe" "base=$PWD/exe/base.exe" "lean=$PWD/exe/lean.exe" "after=$PWD/exe/after.exe"
