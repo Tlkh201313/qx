@@ -102,7 +102,7 @@ fn serve_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, out: W, limits
             continue;
         };
         // Only a call runs long. ping, cancel and listing answer at once, even when every worker is busy.
-        if route(&req) == Route::Inline {
+        if !needs_worker(&req) {
             if let Some(resp) = respond_value(&req) {
                 send(&out, &resp);
             }
@@ -171,27 +171,16 @@ fn trace_calls() -> bool {
     *ON.get_or_init(|| std::env::var_os("QX_TRACE_CALLS").is_some())
 }
 
-/// Inline answers and worker answers differ only in where they run, never in content: this is the
-/// routing rule, so a `tools/call` notification is never handed to a worker.
-#[derive(Debug, PartialEq)]
-enum Route {
-    Inline,
-    Worker,
-}
-
+/// A `tools/call` that wants an answer: a notification is never handed to a worker.
 fn is_worker(req: &Value) -> bool {
     req.get("method").and_then(Value::as_str) == Some("tools/call") && req.get("id").is_some()
 }
 
-fn route(req: &Value) -> Route {
-    let worker = match req {
+/// Inline answers and worker answers differ only in where they run, never in content.
+fn needs_worker(req: &Value) -> bool {
+    match req {
         Value::Array(batch) => batch.iter().any(is_worker),
         one => is_worker(one),
-    };
-    if worker {
-        Route::Worker
-    } else {
-        Route::Inline
     }
 }
 
@@ -199,7 +188,7 @@ fn route(req: &Value) -> Route {
 /// items of a batch (ping, list, cancel) get their normal answer, so a batch stays a batch.
 fn send_all<W: Write>(out: &Mutex<W>, req: &Value, reply: &Reply) {
     let answer = |item: &Value| match item.get("id") {
-        Some(id) if is_worker(item) => Some(message(Some(id.clone()), reply.clone())),
+        Some(id) if is_worker(item) => Some(message(id.clone(), reply.clone())),
         _ => guarded(item),
     };
     match req {
@@ -265,7 +254,7 @@ fn guarded(req: &Value) -> Option<Value> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(req))).unwrap_or_else(|_| {
         let id = req.get("id").cloned()?;
         if req.get("method").and_then(Value::as_str) == Some("tools/call") {
-            return Some(message(Some(id), Reply::error("qx internal error: the command handler panicked")));
+            return Some(message(id, Reply::error("qx internal error: the command handler panicked")));
         }
         Some(rpc_error(id, -32603, "internal error"))
     })
@@ -314,11 +303,8 @@ fn handle(req: &Value) -> Option<Value> {
                 }
             }))
         }
-        "ping" => Some(ok(Some(id), json!({}))),
-        "tools/list" => Some(ok(
-            Some(id),
-            json!({ "tools": [run_schema(), fs_schema()] }),
-        )),
+        "ping" => Some(ok(id, json!({}))),
+        "tools/list" => Some(ok(id, json!({ "tools": [run_schema(), fs_schema()] }))),
         "tools/call" => Some(call_logged(req, Some(id))),
         _ => Some(rpc_error(id, -32601, "method not found")),
     }
@@ -351,7 +337,7 @@ fn call_logged(req: &Value, id: Option<Value>) -> Value {
     if stats::enabled() {
         log_call(req, &reply, started.elapsed());
     }
-    message(id, reply)
+    message(id.unwrap_or_default(), reply)
 }
 
 fn log_call(req: &Value, reply: &Reply, took: Duration) {
@@ -375,8 +361,8 @@ fn log_call(req: &Value, reply: &Reply, took: Duration) {
     });
 }
 
-fn ok(id: Option<Value>, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "result": result })
+fn ok(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
@@ -489,7 +475,7 @@ fn fs_error(text: impl Into<String>) -> Reply {
 }
 
 /// The JSON-RPC message for a tool's answer, in the shape this client reads.
-fn message(id: Option<Value>, reply: Reply) -> Value {
+fn message(id: Value, reply: Reply) -> Value {
     let mut structured = match reply.structured {
         // A key left out means its default. A null would break the output schema, and a client that
         // checks it then throws the whole reply away.
