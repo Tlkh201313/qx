@@ -409,7 +409,8 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
             // The name a rename acts on: `is_file` is false for `b\`, yet a folder moved there replaces `b`.
             dst.components().collect()
         };
-        if asks_for_folder(last) && !dst.is_dir() && src.is_file() {
+        // Anything there that is no folder: a link to nothing would replace a file `b` too.
+        if asks_for_folder(last) && !dst.is_dir() && !src.is_dir() && src.symlink_metadata().is_ok() {
             err.push_str(&format!("mv: {} -> {}: not a directory\n", src.display(), dst.display()));
             continue;
         }
