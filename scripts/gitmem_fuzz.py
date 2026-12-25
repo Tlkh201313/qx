@@ -57,16 +57,17 @@ ASKS = [["status", "--short"], ["status"], ["status", "-sb"], ["status", "--porc
         ["log", "--oneline", "-5"], ["log", "-3", "--stat"], ["log", "--all", "--oneline", "--graph", "--decorate"], ["log", "--format=%h %an %ad %s", "--date=short", "-n", "4"], ["show", "--stat"], ["show", "HEAD:top.txt"], ["branch", "-vv"], ["branch", "--show-current"], ["branch", "-a"],
         ["rev-parse", "HEAD"], ["rev-parse", "--abbrev-ref", "HEAD"], ["stash", "list"], ["ls-files", "-m"], ["ls-files"], ["remote", "-v"], ["tag"], ["log", "build"], ["log", "--oneline", "-2", "build/x"], ["status", "build"], ["-C", "src", "status", "-s"], ["log", "-1", "side"], ["diff", "side", "--stat"]]
 LINES = ["git status --short | wc -l", "git log --oneline | head -3", "git status --short 2>/dev/null", "git diff --stat 2>&1", "cd src && git status -s"]
-compared = differ = checks_in_flight = 0; bad = []; by = collections.Counter(); done = collections.Counter()
+recent = []; compared = differ = checks_in_flight = 0; bad = []; by = collections.Counter(); done = collections.Counter()
 ANSI = re.compile(r"\x1b\[[0-9;]*[mK]")
 def norm(s): return "".join(l for l in ANSI.sub("", s).replace("\r\n", "\n").replace("\0", "").splitlines(True) if "will be replaced by" not in l)   # said once, until the index is written
 own = 0
 def check(why, s=None, args=None, cwd=None):
     global compared, differ, own
+    if not s and recent and R.random() < .65: s, args, cwd = R.choice(recent[-8:])      # asked before: it may be answered from memory
     s = s or R.choice(servers); cwd = cwd or R.choice(places)
     if not cwd.is_dir(): return
     args = args or R.choice(ASKS[:8] if R.random() < .6 else ASKS)
-    if args is ASKS or not args: return
+    recent.append((s, args, cwd))
     h = s.hits; code, out, err, raw = s.run(args, cwd)
     if (raw.get("structuredContent") or {}).get("truncated"): return      # over the limit of a reply
     r = subprocess.run(["git", *args], cwd=cwd, env=REAL, capture_output=True, stdin=subprocess.DEVNULL); compared += 1
@@ -171,7 +172,7 @@ while time.time() < end:
     [check(why) for _ in range(R.randint(1, 4))]
     if R.random() < .15: check_line(why)
     if rounds % 25 == 0: [tidy(r) for r in (A, W, B)]; time.sleep(.6)
-    if rounds % 400 == 0: print(f"{rounds} rounds, {compared} compared, {differ} differ, {sum(s.hits for s in servers)} from memory", flush=True)
+    if rounds % 400 == 0: del recent[:-8]; print(f"{rounds} rounds, {compared} compared, {differ} differ, {sum(s.hits for s in servers)} from memory", flush=True)
 hits, miss = sum(s.hits for s in servers), sum(s.miss for s in servers); left = sum((s.left for s in servers), collections.Counter())
 print(f"seed {SEED}: {rounds} rounds, {compared} answers compared, {differ} wrong from memory, {own} where git itself differed a moment later; {hits} from memory, {miss} asked and run, {checks_in_flight} changes during a run\nleft to git: {dict(left.most_common(12))}\nchanges: {dict(done.most_common())}")
 for s in servers: s.p.stdin.close(); s.p.wait(10)

@@ -71,6 +71,6 @@ for name, dirs, files in (("300 files", 30, 10), ("20000 files", 1000, 20)):
         f = m.call("git status --short"); time.sleep(2); g = m.call("git status --short"); b = cpu(m.p.pid); print(f"{w}: 5000 files into target/ in {ms:.0f} ms, first status after it {f:.1f} ms, later {g:.1f} ms, server CPU {b[0] - a[0]:.0f} ms"); shutil.rmtree(d / "target")
     # A file written again and again in target/ while the session asks.
     (d / "target").mkdir(); new.call("git status --short"); time.sleep(1.5); x = []
-    for i in range(40): (d / "target/log").write_text(str(i)); x.append(new.call("git status --short"))
+    for i in range(40): (d / "target/log").write_text(str(i)); time.sleep(.2); x.append(new.call("git status --short"))
     print(f"new: status between writes into target/: {statistics.median(x):.2f} ms")
     for m in (old, new): m.p.stdin.close(); m.p.wait(10)

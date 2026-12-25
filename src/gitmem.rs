@@ -530,6 +530,7 @@ impl Repo {
             }
             if set.contains(rel) {
                 self.forget_ignored(); // it went, or came back as something else
+                self.want_ignored = true;
             }
         } else if ignored_change(&self.suspects, action, rel) {
             self.want_ignored = true;
