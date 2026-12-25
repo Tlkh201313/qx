@@ -5,8 +5,8 @@
 //! `<key:16 hex> <json>`. Only a passing slow test/lint run (`cargo test`, `pytest`, ...) is answered
 //! from the file (`before`), and only when the tree is unchanged since that run started; `list`/`show`
 //! let an agent find what it already ran.
-//! A thread of its own files the commands (see `writer`): masking the secrets in a reply and finding its repo
-//! take longer than many a command, and no call waits for them. Whoever reads a log waits for that thread first.
+//! The commands are filed after the reply (see `writer`): masking the secrets in it and finding its repo take longer
+//! than many a command. In the server a thread does it, and whoever reads a log waits for that thread first.
 //! `QX_HISTORY=off` turns record and replay off. Outside a git repo the folder itself stands in for the repo
 //! root: its commands are kept and listed the same way, but never replayed (there is no tree to compare).
 //!
@@ -127,6 +127,11 @@ pub fn record_search(cwd: &Path, cmd: String, ms: u64, paths: String, hits: u64)
     if enabled() {
         LOG.send((cwd.to_path_buf(), Rec { cmd, code: 0, ms, reply: paths, hits: Some(hits), fp: None, ts: now() }));
     }
+}
+
+/// The server lives on: a thread writes its commands.
+pub fn use_thread() {
+    LOG.use_thread();
 }
 
 /// Write what is queued. Call once when the process ends; a later command is not kept.
@@ -423,26 +428,30 @@ fn encode(rel: &str, rec: &Rec) -> String {
 }
 
 fn append_lines(dir: &Path, root: &Path, lines: &str, caps: &Caps) {
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
     let file = log_file(dir, root);
-    // A new repo file adds to the total just as a compaction does: check the cap for both.
-    let created = !file.exists();
-    if append_locked(&file, lines.as_bytes(), caps) || created {
+    if append_locked(&file, lines.as_bytes(), caps) {
         enforce_total(dir, &file, caps.total);
     }
 }
 
-/// Append `bytes`, compacting first when that would pass the per-repo cap. True when it compacted.
+/// Append `bytes`, compacting first when that would pass the per-repo cap. True when it compacted or began
+/// the file: both change what the whole folder holds, so its cap is due for a check.
 fn append_locked(path: &Path, bytes: &[u8], caps: &Caps) -> bool {
+    let Some(mut f) = crate::stats::open_to_append(path) else { return false };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    if len + bytes.len() as u64 <= caps.repo {
+        let _ = f.write_all(bytes);
+        return len == 0;
+    }
+    drop(f);
     let Some(mut f) = crate::stats::open_locked(path) else { return false };
-    let mut compacted = false;
-    if f.metadata().is_ok_and(|m| m.len() + bytes.len() as u64 > caps.repo) {
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    let mut check = len == 0;
+    if len + bytes.len() as u64 > caps.repo {
         let mut data = Vec::new();
         if f.read_to_end(&mut data).is_ok() {
             let kept = compact(&data, caps.kept);
-            compacted = f
+            check |= f
                 .seek(SeekFrom::Start(0))
                 .and_then(|_| f.write_all(&kept))
                 .and_then(|_| f.set_len(kept.len() as u64))
@@ -450,7 +459,7 @@ fn append_locked(path: &Path, bytes: &[u8], caps: &Caps) -> bool {
         }
     }
     let _ = f.seek(SeekFrom::End(0)).and_then(|_| f.write_all(bytes));
-    compacted
+    check
 }
 
 fn run_count(v: &Value) -> u64 {
