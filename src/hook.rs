@@ -4,8 +4,8 @@
 //!
 //! A command whose output goes straight back to the model gets `qx ` (captured and compacted).
 //! A command that feeds a pipe, a file or a loop gets `qx --stream ` (its output passes through
-//! untouched) when qx starts it faster than the shell does. Shell builtins, servers, and
-//! commands a deny or ask rule names stay exactly as written.
+//! untouched) when qx starts it faster than the shell does. Shell builtins, servers, arguments
+//! Git Bash would rewrite for qx, and commands a deny or ask rule names stay exactly as written.
 
 use crate::exec::assignment_word;
 use serde_json::{json, Value};
@@ -189,8 +189,7 @@ impl Budget {
     }
 }
 
-/// Builtins and keywords run inside the shell for free (and `cd`/`export` must stay there);
-/// wrappers run another command qx cannot see; editors and pagers wait for a terminal.
+/// Builtins and keywords run inside the shell for free (and `cd`/`export` must stay there).
 /// `qx setup` reads the list too.
 pub(crate) const BASH_WORDS: &[&str] = &[
     ".", ":", "alias", "bg", "bind", "break", "builtin", "caller", "case", "cd", "command",
@@ -609,6 +608,8 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
         || program == "qx"
         || WRAPPERS.contains(&program)
         || crate::SUBCOMMANDS.contains(&program)
+        // Git's own print `/c/x` and the bare user name, qx's built-ins `C:\x` and `pc\user`.
+        || matches!(program, "realpath" | "whoami")
         || long_running(program, &args)
     {
         return None;
@@ -624,6 +625,8 @@ fn plan(cmd: &str, stage: &Stage, compound: bool, budget: Option<Budget>, shared
     if !ok {
         return None;
     }
+    // Claude kills the tree at its own limit, so a captured stage may not outlast it.
+    let timeout = timeout.filter(|secs| !whole || budget.is_none_or(|b| *secs < b.secs));
     let mut text = String::from(if whole { "qx " } else { "qx --stream " });
     // Only a captured stage: a streamed one has already shown its output when Claude kills it.
     let mut took_budget = false;
@@ -676,7 +679,7 @@ fn known_program(name: &str, powershell: bool) -> bool {
 }
 
 /// Whether qx starts this program measurably faster than the shell does, which pays for
-/// qx's own ~10 ms even where qx only passes the output through: Python (startup hooks
+/// qx's own start even where qx only passes the output through: Python (startup hooks
 /// stubbed, venv redirector skipped), npm/npx/pnpm scripts (no npm CLI), rustup proxies
 /// (straight to the toolchain), Windows PowerShell (no profile), and npm or pip shims
 /// that qx runs on their interpreter directly.
@@ -686,7 +689,9 @@ fn accelerated(word: &str) -> bool {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
     let path = base.len() != name.len();
-    if python_name(name) {
+    // The interpreter (`python3.12`, `pythonw`), not a script named after it (`python_run.sh`).
+    let version = stem.strip_prefix("python").map(|v| v.strip_suffix('w').unwrap_or(v));
+    if version.is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
         // A path is resolved against the cwd the line has by then, which only the shell knows.
         return path || !matches!(resolve(name, None), Target::Missing);
     }
@@ -703,10 +708,6 @@ fn accelerated(word: &str) -> bool {
         Target::Direct { prefix, .. } => named || !prefix.is_empty(),
         _ => named,
     }
-}
-
-fn python_name(word: &str) -> bool {
-    program_name(word).is_some_and(|n| n.rsplit(['/', '\\']).next().unwrap_or(n).to_ascii_lowercase().starts_with("python"))
 }
 
 /// Git Bash starts these without converting `/x/y` arguments: its own MSYS tools, and the
@@ -745,20 +746,28 @@ fn long_running(name: &str, args: &[&str]) -> bool {
         || (name == "ping" && args.iter().any(|a| a.eq_ignore_ascii_case("-t")))
 }
 
-/// Git Bash rewrites `/x/y` arguments into Windows paths when it starts a native program such as
-/// qx, but not when it starts its own tools (sed, awk, grep). `/c/Users/...` becomes
-/// `C:/Users/...`, the same file, so a drive path whose first folder exists is safe; any other
-/// leading `/` (a sed script such as `/x/p`, a regex, `/dev/null`) could change meaning.
-fn msys_converts(arg: &str) -> bool {
-    let a = arg.trim_start_matches(['\'', '"']);
-    let Some(rest) = a.strip_prefix('/') else {
-        return a.contains("=/");
-    };
-    let drive_path = rest
-        .split_once('/')
+/// Whether Git Bash rewrites this argument (the raw shell word) when it starts a native program such
+/// as qx, which it does not do for its own tools (sed, awk, grep). A `/` with no word before it reads
+/// as a path from Git's root: `/x/p`, `@/lib`, `^/api`, `-d/`, `fetch("/x`. `/c/Users/...` becomes
+/// `C:/Users/...`, the same file, so a drive path whose first folder exists is safe.
+pub(crate) fn msys_converts(arg: &str) -> bool {
+    let drive_path = arg
+        .trim_start_matches(['\'', '"'])
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_once('/'))
         .filter(|(d, _)| d.len() == 1 && d.bytes().all(|c| c.is_ascii_alphabetic()))
         .is_some_and(|(d, tail)| Path::new(&format!("{d}:/{}", tail.split('/').next().unwrap_or(""))).exists());
+    // Git Bash looks at each side of a `=` or a `"`, and past a short option, on its own.
     !drive_path
+        && arg.split(['=', '"']).any(|part| {
+            let part = part.trim_start_matches('\'');
+            let part = match part.as_bytes() {
+                [b'-', c, ..] if c.is_ascii_alphabetic() => &part[2..],
+                _ => part,
+            };
+            let word = |c: char| c.is_ascii_alphanumeric() || ".:-*?[]`~".contains(c);
+            part.split_once('/').is_some_and(|(before, _)| !before.contains(word))
+        })
 }
 
 /// PowerShell words that are not external programs, including the default aliases that shadow
@@ -844,7 +853,8 @@ fn powershell_statements(cmd: &str) -> Option<Vec<Range<usize>>> {
 }
 
 /// The program of a PowerShell statement that is one plain native command, else `None`: no
-/// pipeline, redirect but a final `2>&1`, call operator, array or cmdlet.
+/// pipeline, redirect but a final `2>&1`, call operator, array or cmdlet, and no `cmd` line with
+/// quotes inside its quotes.
 fn powershell_target(stmt: &str) -> Option<&str> {
     let line = stmt.trim();
     let line = line.strip_suffix("2>&1").map_or(line, str::trim_end);
@@ -872,7 +882,18 @@ fn powershell_target(stmt: &str) -> Option<&str> {
     let (&name, args) = words.split_first()?;
     let lower = name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    // cmd reads its line raw, and the arguments qx gets have lost their inner quotes. A line the
+    // guard refuses still goes to qx. The guard takes `""` for the end of a string, so a path with a
+    // space in it is only whole when the inner quotes are single ones.
+    let refused = |line: &str| {
+        crate::guard::check_shell_mode_for(crate::guard::mode(), line, true, None).level == crate::guard::Level::Deny
+    };
+    let raw = stem == "cmd"
+        && args.iter().any(|a| a.matches('"').count() > if a.starts_with('"') { 2 } else { 0 })
+        && !refused(line)
+        && !refused(&line.replace("\"\"", "'"));
     let ok = plain_name(name)
+        && !raw
         && !name.contains('-')
         && !POWERSHELL_WORDS.contains(&stem)
         && !WRAPPERS.contains(&stem)
@@ -985,6 +1006,16 @@ impl Rules {
     /// Strict `permission_mode == "auto"` check: every original stage must be an explicitly safe
     /// read-only or local build/test/lint command, and every rewritten stage must match allow rules.
     fn allows_auto_safe(&self, tool: &str, base: &str, rewritten: &str) -> bool {
+        // Read from the whole line: a stage's text leaves out a here-document, whose `$(..)` Bash runs too, and
+        // a `>a.txt` before its first word. `{-o,x}`, `$"-o"` and `\"` are here because Bash makes other words
+        // of them than `is_auto_safe_stage` does.
+        let expands = ["$(", "`", "{", "$'", "$\"", "\\'", "\\\""].iter().any(|s| base.contains(s));
+        let writes = base
+            .split(|c: char| c.is_whitespace() || ";|".contains(c))
+            .any(|w| w.contains('>') && !matches!(w, "2>/dev/null" | "2>nul" | "2>NUL" | "2>&1"));
+        if expands || writes {
+            return false;
+        }
         let (Some(a), Some(b)) = (stage_texts(tool, base), stage_texts(tool, rewritten)) else { return false };
         if a.is_empty() || a.len() != b.len() {
             return false;
@@ -993,130 +1024,7 @@ impl Rules {
             is_auto_safe_stage(orig) && (orig == rew || self.allows(tool, strip_env_prefix(rew)))
         })
     }
-}
 
-fn strip_env_prefix(stage: &str) -> &str {
-    let mut rest = stage.trim_start();
-    while let Some(end) = rest.find(char::is_whitespace) {
-        if assignment_word(&rest[..end]) {
-            rest = rest[end..].trim_start();
-        } else {
-            break;
-        }
-    }
-    rest
-}
-
-fn stage_texts<'a>(tool: &str, line: &'a str) -> Option<Vec<&'a str>> {
-    if tool == "PowerShell" {
-        return Some(powershell_statements(line)?.into_iter().map(|s| line[s].trim()).collect());
-    }
-    let mut out = Vec::new();
-    for stage in bash_stages(line)? {
-        let Some(first) = stage.words.first() else { continue };
-        out.push(line[first.start..stage.end].trim_end());
-    }
-    Some(out)
-}
-
-/// Conservative allowlist of read-only and local test/build/lint commands that `permission_mode=auto`
-/// may rewrite through `Bash(qx:*)` without bypassing Claude Code's safety classifier.
-fn is_auto_safe_stage(stage: &str) -> bool {
-    let words = crate::guard::args_from_text(stage);
-    if words.is_empty() {
-        return false;
-    }
-    // Any output redirection (`>`, `>>`) mutates files; let Claude's classifier inspect it.
-    if words.iter().any(|w| {
-        let op = w.trim_start_matches(|c: char| c.is_ascii_digit());
-        (op.starts_with('>') && !matches!(w.as_str(), "2>/dev/null" | "2>nul" | "2>NUL" | "2>&1"))
-            || w.contains(">>")
-    }) {
-        return false;
-    }
-    let idx = words.iter().take_while(|w| assignment_word(w)).count();
-    let Some(prog_raw) = words.get(idx) else { return false };
-    let rest = &words[idx + 1..];
-    // Reject explicit path invocations (`./danger.sh`, `/tmp/foo`).
-    if prog_raw.contains(['/', '\\']) {
-        return false;
-    }
-    let low = prog_raw.to_ascii_lowercase();
-    let prog = low.strip_suffix(".exe").unwrap_or(&low);
-    match prog {
-        "ls" | "dir" | "cat" | "type" | "head" | "tail" | "wc" | "grep" | "rg" | "pwd" | "which"
-        | "where" | "basename" | "dirname" | "realpath" | "whoami" | "hostname" | "echo"
-        | "true" | "false" | "seq" | "cd" | "sort" | "uniq" | "cut" | "tr" | "diff" | "stat"
-        | "file" | "tree" | "test-path" | "get-content" | "gc" | "get-childitem" | "gci" => true,
-        "sed" => {
-            let quiet = rest.iter().any(|a| matches!(a.as_str(), "-n" | "--quiet" | "--silent"));
-            let inplace = rest.iter().any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("--in-place"));
-            quiet && !inplace
-        }
-        "find" => !rest.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls"
-            )
-        }),
-        "git" => {
-            let mut i = 0;
-            while i < rest.len() {
-                let a = rest[i].as_str();
-                if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
-                    i += 2;
-                    continue;
-                }
-                if a.starts_with('-') && !matches!(a, "--version" | "-v") {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            let Some(sub) = rest.get(i).map(|s| s.to_ascii_lowercase()) else { return false };
-            let sub_args = &rest[i + 1..];
-            match sub.as_str() {
-                "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree"
-                | "blame" | "grep" | "describe" | "shortlog" | "rev-list" | "merge-base"
-                | "cat-file" | "check-ignore" | "version" | "--version" => true,
-                "branch" => sub_args.iter().all(|a| {
-                    matches!(a.as_str(), "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--list" | "--show-current" | "--merged" | "--no-merged")
-                }),
-                "remote" => sub_args.is_empty() || sub_args == ["-v"] || sub_args == ["--verbose"],
-                "tag" => sub_args.is_empty() || sub_args.iter().any(|a| matches!(a.as_str(), "-l" | "--list")),
-                _ => false,
-            }
-        }
-        "cargo" => matches!(
-            rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
-            Some("check" | "test" | "clippy" | "build" | "bench" | "doc" | "metadata" | "tree" | "verify-project" | "--version" | "-V")
-        ),
-        "go" => matches!(
-            rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
-            Some("test" | "vet" | "build" | "list" | "version" | "env")
-        ),
-        "pytest" | "mypy" | "flake8" | "tsc" | "eslint" | "vitest" | "jest" => true,
-        "ruff" => matches!(rest.first().map(String::as_str), Some("check" | "version" | "--version")),
-        "npm" | "pnpm" | "yarn" | "bun" => match rest.first().map(String::as_str) {
-            Some("test" | "--version" | "-v") => true,
-            Some("run") => matches!(
-                rest.get(1).map(String::as_str),
-                Some("test" | "check" | "lint" | "typecheck" | "build")
-            ),
-            _ => false,
-        },
-        "python" | "python3" | "py" | "node" | "rustc" => {
-            rest == ["--version"] || rest == ["-V"] || rest == ["-v"]
-        }
-        "qx" => matches!(
-            rest.first().map(String::as_str),
-            Some("doctor" | "gain" | "history" | "which" | "orient" | "outline" | "symbols" | "refs" | "diff-symbols" | "context" | "impact" | "--version" | "--help")
-        ),
-        _ => false,
-    }
-}
-
-impl Rules {
     /// `Tool`, `Tool(exact)`, `Tool(prefix:*)` and `Tool(glob *)` allow rules, matched the way
     /// Claude Code matches them: `x:*` is `x *`, which also takes a bare `x` but not `xy`.
     /// PowerShell rules ignore case.
@@ -1158,6 +1066,138 @@ impl Rules {
             let pat = pat.strip_suffix(":*").unwrap_or(pat).trim_end_matches('*').trim_end();
             glob(&format!("*{}*", pat.to_ascii_lowercase()), &command)
         })
+    }
+}
+
+fn strip_env_prefix(stage: &str) -> &str {
+    let mut rest = stage.trim_start();
+    while let Some(end) = rest.find(char::is_whitespace) {
+        if assignment_word(&rest[..end]) {
+            rest = rest[end..].trim_start();
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn stage_texts<'a>(tool: &str, line: &'a str) -> Option<Vec<&'a str>> {
+    if tool == "PowerShell" {
+        return Some(powershell_statements(line)?.into_iter().map(|s| line[s].trim()).collect());
+    }
+    let mut out = Vec::new();
+    for stage in bash_stages(line)? {
+        let Some(first) = stage.words.first() else { continue };
+        out.push(line[first.start..stage.end].trim_end());
+    }
+    Some(out)
+}
+
+/// Conservative allowlist of read-only and local test/build/lint commands that `permission_mode=auto`
+/// may rewrite through `Bash(qx:*)` without bypassing Claude Code's safety classifier. A line left
+/// out by mistake only loses the rewrite, so the checks below refuse a little too much.
+fn is_auto_safe_stage(stage: &str) -> bool {
+    let words = crate::guard::args_from_text(stage);
+    let (vars, words) = words.split_at(words.iter().take_while(|w| assignment_word(w)).count());
+    let Some((prog_raw, rest)) = words.split_first() else { return false };
+    // `RUSTC_WRAPPER=x.exe` names a program, a number names none. Bash reads `--o\utput` as `--output`.
+    if vars.iter().any(|w| w.split_once('=').is_none_or(|(_, v)| !v.bytes().all(|b| b.is_ascii_digit())))
+        || rest.iter().any(|a| a.contains('\\') && a.trim_start_matches('\\').starts_with('-'))
+    {
+        return false;
+    }
+    // Reject explicit path invocations (`./danger.sh`, `/tmp/foo`).
+    if prog_raw.contains(['/', '\\']) {
+        return false;
+    }
+    let low = prog_raw.to_ascii_lowercase();
+    let prog = low.strip_suffix(".exe").unwrap_or(&low);
+    // Options that write a file or start a program. The tools also take a short one inside a
+    // cluster (`sort -ro x`) and a long one cut short (`sort --out=x`).
+    let (short, long): (&[char], &[&str]) = match prog {
+        "eslint" | "ruff" => (&['o'], &["--fix", "--output-file", "--add-noqa"]),
+        "file" => (&['C'], &["--co"]),
+        "git" => (&['O'], &["--output", "--op", "--ext-diff"]),
+        "go" => (&[], &["-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool", "-fix", "--fix"]),
+        "rg" => (&[], &["--pre", "--hostname-bin"]),
+        "sort" => (&['o'], &["--o", "--co"]),
+        "tree" => (&['o', 'R'], &["--output"]),
+        _ => (&[], &["--fix", "--config"]),
+    };
+    if rest.iter().any(|a| {
+        let cluster = a.starts_with('-') && !a.starts_with("--");
+        long.iter().any(|l| a.starts_with(l)) || (cluster && a.contains(short))
+    }) {
+        return false;
+    }
+    match prog {
+        "ls" | "dir" | "cat" | "type" | "head" | "tail" | "wc" | "grep" | "rg" | "pwd" | "which"
+        | "where" | "basename" | "dirname" | "realpath" | "whoami" | "hostname" | "echo"
+        | "true" | "false" | "seq" | "cd" | "sort" | "cut" | "tr" | "diff" | "stat"
+        | "file" | "tree" | "test-path" | "get-content" | "gc" | "get-childitem" | "gci" => true,
+        // A second file is the one it writes.
+        "uniq" => rest.iter().filter(|a| *a == "-" || !a.starts_with('-')).count() < 2,
+        // Only scripts that print lines: `w` writes a file, `e` starts a program.
+        "sed" => {
+            let (options, operands): (Vec<_>, Vec<_>) = rest.iter().partition(|a| a.starts_with('-'));
+            !options.is_empty()
+                && options.iter().all(|a| matches!(a.as_str(), "-n" | "--quiet" | "--silent"))
+                && operands.first().is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit() || b",;$p".contains(&b)))
+        }
+        "find" => !rest.iter().any(|a| {
+            matches!(a.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls") || a.starts_with("-fprint")
+        }),
+        "git" => {
+            // Any other option before the subcommand is refused with it: `-c` and `--config-env` can name a program.
+            let mut i = 0;
+            while let Some(a) = rest.get(i) {
+                i += match a.as_str() {
+                    "-C" | "--git-dir" | "--work-tree" => 2,
+                    "-P" | "--no-pager" | "--no-optional-locks" => 1,
+                    a if a.starts_with("--git-dir=") || a.starts_with("--work-tree=") => 1,
+                    _ => break,
+                };
+            }
+            let Some(sub) = rest.get(i).map(|s| s.to_ascii_lowercase()) else { return false };
+            let sub_args = &rest[i + 1..];
+            match sub.as_str() {
+                "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree"
+                | "blame" | "grep" | "describe" | "shortlog" | "rev-list" | "merge-base"
+                | "cat-file" | "check-ignore" | "version" | "--version" => true,
+                "branch" => sub_args.iter().all(|a| {
+                    matches!(a.as_str(), "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--list" | "--show-current" | "--merged" | "--no-merged")
+                }),
+                "remote" => sub_args.is_empty() || sub_args == ["-v"] || sub_args == ["--verbose"],
+                "tag" => sub_args.is_empty() || sub_args.iter().any(|a| matches!(a.as_str(), "-l" | "--list")),
+                _ => false,
+            }
+        }
+        "cargo" => matches!(
+            rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("check" | "test" | "clippy" | "build" | "bench" | "doc" | "metadata" | "tree" | "verify-project" | "--version" | "-V")
+        ),
+        "go" => matches!(
+            rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("test" | "vet" | "build" | "list" | "version")
+        ),
+        "pytest" | "mypy" | "flake8" | "tsc" | "eslint" | "vitest" | "jest" => true,
+        "ruff" => matches!(rest.first().map(String::as_str), Some("check" | "version" | "--version")),
+        "npm" | "pnpm" | "yarn" | "bun" => match rest.first().map(String::as_str) {
+            Some("test" | "--version" | "-v") => true,
+            Some("run") => matches!(
+                rest.get(1).map(String::as_str),
+                Some("test" | "check" | "lint" | "typecheck" | "build")
+            ),
+            _ => false,
+        },
+        "python" | "python3" | "py" | "node" | "rustc" => {
+            rest == ["--version"] || rest == ["-V"] || rest == ["-v"]
+        }
+        "qx" => matches!(
+            rest.first().map(String::as_str),
+            Some("doctor" | "gain" | "history" | "which" | "orient" | "outline" | "symbols" | "refs" | "diff-symbols" | "context" | "impact" | "--version" | "--help")
+        ),
+        _ => false,
     }
 }
 
@@ -1308,6 +1348,18 @@ mod tests {
             ("tail -f log.txt", None),
             ("sed -n '/x/p' f", None),
             ("sed -n '/c/p' f", None),
+            // Git Bash makes `C:/Program Files/Git/...` of these for qx, not for its own grep, cut and sort.
+            ("grep -n \"@/components\" app.ts", None),
+            ("grep -rn \"@/lib\" .", None),
+            ("grep -rn 'href=\"/about' .", None),
+            ("grep -n \"^/api\" app.ts", None),
+            ("cut -d/ -f2 paths.txt", None),
+            ("sort -t/ -k2", None),
+            ("grep -rn 'fetch(\"/api' src", None),
+            // It leaves a `/` after a word alone, also past a single quote.
+            ("grep -rn \"fetch('/api\" src", Some("qx grep -rn \"fetch('/api\" src")),
+            ("grep -rn src/lib .", Some("qx grep -rn src/lib .")),
+            ("grep -rn --include=src/*.rs 'a|/old/b' .", Some("qx grep -rn --include=src/*.rs 'a|/old/b' .")),
             ("cat <<EOF\nno end", None),
             ("cat $(ls", None),
             ("cat \"$(case x in a) echo;; esac)\"", None),
@@ -1318,6 +1370,11 @@ mod tests {
             ("f() { head a; }", None),
             ("cat <(ls)", None),
             ("./build.sh", None),
+            ("./python_run.sh x", None),
+            ("./v/python3.12.exe a.py", Some("qx ./v/python3.12.exe a.py")),
+            // Git's own print `/c/x` and the bare user name.
+            ("realpath a.txt", None),
+            ("whoami", None),
             ("'unterminated", None),
             // A pipe continued on the next line still feeds the next stage.
             ("cat a |\n  tail -5", None),
@@ -1419,21 +1476,34 @@ mod tests {
         assert_eq!(rewrite_powershell("Set-Alias git x; git status", None), None);
         assert_eq!(powershell_target("which git"), None);
         assert_eq!(powershell_target("nohup.exe git status"), None);
+        // cmd reads its line raw; qx has only the arguments, which have lost the inner quotes.
+        assert_eq!(powershell_target(r#"cmd /c "python a.py ""b c""""#), None);
+        assert_eq!(powershell_target(r#"cmd.exe /c 'python a.py "b c"'"#), None);
+        assert_eq!(powershell_target(r#"cmd /c 'del "b c.txt"'"#), None);
+        assert_eq!(powershell_target(r#"cmd /c python a.py "b c""#), Some("cmd"));
+        assert_eq!(powershell_target(r#"git commit -m 'say "b c"'"#), Some("git"));
+        // The guard still sees what it refuses.
+        assert_eq!(powershell_target(r#"cmd /c 'rd /s /q "C:\Windows"'"#), Some("cmd"));
+        assert_eq!(powershell_target(r#"cmd /c "rd /s /q ""C:\Windows""""#), Some("cmd"));
+        assert_eq!(powershell_target(r#"cmd /c "rd /s /q ""C:\Program Files""""#), Some("cmd"));
     }
 
     #[test]
     fn captured_stages_stop_before_claude_kills_the_tree() {
-        // Claude's own timeout (ms) minus 2 s, at least 1 s; a stage with its own `timeout N` keeps it.
+        // Claude's own timeout (ms) minus 2 s, at least 1 s; a stage keeps its own `timeout N` when that is shorter.
         assert_eq!(tool_budget_secs(Some(30_000)), 28);
         assert_eq!(tool_budget_secs(Some(1_000)), 1);
         assert_eq!(tool_budget_secs(Some(0)), 1);
         let b = Some(Budget { secs: 28, deadline: 5000 });
         assert_eq!(rewrite_bash_within("cargo test", b).as_deref(), Some("qx --timeout 28 cargo test"));
         assert_eq!(rewrite_bash_within("timeout 5 cargo test", b).as_deref(), Some("qx --timeout 5 cargo test"));
+        assert_eq!(rewrite_bash_within("timeout 300 cargo test", b).as_deref(), Some("qx --timeout 28 cargo test"));
         assert_eq!(rewrite_powershell("cargo test", b).as_deref(), Some("qx --timeout 28 cargo test"));
         // A streamed stage has shown its output already: no limit added.
         let piped = rewrite_bash_within("cargo test | grep ok", b).unwrap();
         assert!(!piped.contains("--timeout") && !piped.contains("--deadline"), "{piped}");
+        let piped = rewrite_bash_within("timeout 300 cargo test | grep ok", b);
+        assert_eq!(piped.as_deref(), Some("qx --stream --timeout 300 cargo test | grep ok"));
     }
 
     #[test]
@@ -1588,6 +1658,10 @@ mod tests {
             "python deploy.py",
             "git status && ./unwrapped-danger.sh",
             "git status > out.txt",
+            "cargo test &> out.txt",
+            "sort -o a.txt b.txt",
+            "git log \"$(python deploy.py)\"",
+            "cat <<EOF\n$(python deploy.py)\nEOF",
         ] {
             let ev = json!({
                 "tool_name": "Bash",
@@ -1611,6 +1685,82 @@ mod tests {
             respond(&ps_ev, |_| ps_rules(), || true).is_none(),
             "PowerShell comma-list delete must not rewrite in auto mode"
         );
+    }
+
+    #[test]
+    fn a_line_that_writes_a_file_or_starts_a_program_is_not_auto_safe() {
+        let risky = [
+            "sort -o a.txt b.txt",
+            "sort -ro a.txt b.txt",
+            "sort --out=a.txt b.txt",
+            "sort --compress-program=x.exe b.txt",
+            "uniq a.txt b.txt",
+            "uniq - b.txt",
+            "tree -o a.txt",
+            "file -C -m a.txt",
+            "find . -fprint0 a.txt",
+            "sed -n \"w a.txt\" b.txt",
+            "sed -n '1e x.exe' b.txt",
+            "sed -n 5p b.txt -i",
+            "rg --pre x.exe foo",
+            "git diff --output=a.txt",
+            "git log --output=a.txt",
+            "git grep -Ox.exe foo",
+            "git grep -nOx.exe foo",
+            "git grep --op=x.exe foo",
+            "git -c core.fsmonitor=x.exe status",
+            "git -c diff.external=x.exe diff",
+            "git --config-env=core.fsmonitor=X status",
+            "git --namespace status push",
+            "go env -w A=B",
+            "go vet -fix ./...",
+            "go vet -vettool=x.exe ./...",
+            "go test --exec x.exe ./...",
+            "ruff check --fix",
+            "ruff check --add-noqa",
+            "eslint --fix .",
+            "eslint -o a.txt .",
+            "cargo clippy --fix",
+            "cargo check --config build.rustc-wrapper='x.exe'",
+            "RUSTC_WRAPPER=x.exe cargo check",
+            "cargo test -q>a.txt",
+            ">a.txt cargo test",
+            ">a.txt; cargo test",
+            // Bash runs what a here-document holds.
+            "git status; cat <<EOF\n`x`\nEOF",
+            // Words Bash still changes: a substitution, a default, an escape, a brace list.
+            "grep $(x) a",
+            "git status `x`",
+            "diff <(x) b",
+            "git diff ${X:---output=a.txt}",
+            "sort \\-o a.txt b.txt",
+            "sort \"a\\\"\" -o x \"b\"",
+            "git diff --o\\utput=a.txt",
+            "git diff $\"--output=a.txt\"",
+            "git diff $'--outpu\\x74=a.txt'",
+            "git diff {--output=a.txt,HEAD}",
+            "git diff --outpu{t..t}=a.txt",
+        ];
+        let safe = [
+            "sed -n '1,20p' f",
+            "sed -n '5p;$p' f",
+            "sort f",
+            "sort -t, -k2 -rn f",
+            "uniq -c f",
+            "find . -name '*.rs'",
+            "rg -n --fixed-strings foo src",
+            "git log -5",
+            "git -C d --no-pager log --pretty=oneline",
+            "git --git-dir=d/.git diff --stat",
+            "go test ./...",
+            "RUST_BACKTRACE=1 cargo test 2>&1",
+            "git diff --stat 2>/dev/null; rg 'a\\.b' src | head -5",
+            "cat <<'EOF'\ngit push\nEOF",
+        ];
+        let rules = Rules { patterns: vec![], allow: vec![] };
+        let safe_of = |lines: &[&'static str]| lines.iter().copied().filter(|l| rules.allows_auto_safe("Bash", l, l)).collect::<Vec<_>>();
+        assert_eq!(safe_of(&risky), Vec::<&str>::new());
+        assert_eq!(safe_of(&safe), safe);
     }
 
     #[test]
