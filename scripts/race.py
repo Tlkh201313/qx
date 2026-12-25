@@ -7,10 +7,12 @@ LIMIT = float(sys.argv[1]); QX = dict(a.split("=", 1) for a in sys.argv[2:])
 GIT = Path(shutil.which("git")).resolve().parents[1]
 BASH = next(p for p in (GIT / "bin/bash.exe", GIT.parent / "bin/bash.exe", Path(r"C:\Program Files\Git\bin\bash.exe")) if p.is_file())
 D = Path(tempfile.mkdtemp(prefix="qxrace_")); (D / "f.txt").write_text("".join(f"line {i} {'needle' if i % 50 == 0 else 'hay'}\n" for i in range(2000)))
-ENV = dict(os.environ, QX_STATS="off", QX_CLIENT="bench", QX_FRESH="1", QX_RUN_MEMORY="off")
-for a in (["init", "-q"], ["add", "."]): subprocess.run(["git", *a], cwd=D, check=True, capture_output=True)
+# The logs stay on, in a folder of their own: a user has them on, and they were most of what a short command cost.
+ENV = dict(os.environ, LOCALAPPDATA=str(D / "home"), QX_CLIENT="bench", QX_FRESH="1")
+(D / "home").mkdir()
+for a in (["init", "-q"], ["add", "f.txt"], ["-c", "user.name=b", "-c", "user.email=b@example.invalid", "commit", "-qm", "one"]): subprocess.run(["git", *a], cwd=D, check=True, capture_output=True)
 CMDS = {"echo hi": None, "ls": None, "cat f.txt": None, "grep needle f.txt": None, "cat f.txt | grep needle | wc -l": None,
-        "git --version": 1, "git status --short": 1, "python -c pass": 1, "node -e 1": 1}
+        "git --version": 1, "git status --short": 1, "git log --stat -n 100": 1, "python -c pass": 1}
 def run(argv, **k):
     t = time.perf_counter(); r = subprocess.run(argv, cwd=D, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, **k); ms = (time.perf_counter() - t) * 1e3
     if r.returncode: raise SystemExit(f"{argv}: exit {r.returncode} {r.stderr[:300]}")

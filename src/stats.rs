@@ -3,7 +3,7 @@
 //!
 //! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes,
 //! and the name of the client that called (`c`, absent when unknown). Never arguments, paths or output.
-//! A thread of its own writes the lines (see `writer`), so a call never waits for the disk.
+//! In the server a thread of its own writes the lines (see `writer`), so a call never waits for the disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
 
 use crate::writer::Writer;
@@ -128,8 +128,8 @@ pub(crate) fn open_locked(path: &std::path::Path) -> Option<std::fs::File> {
     open_when_free(path, std::fs::OpenOptions::new().read(true).write(true).create(true))
 }
 
-/// The same, to add lines at the end and nothing else. Every command ends with this: a virus scanner makes
-/// the close of a log opened for reading and writing wait for its scan (8 ms with Defender).
+/// The same, to add lines at the end and nothing else. Every command ends with this: Defender scans a file that
+/// has changed when it is next opened for reading, and that open waits for the scan (6 ms for a log of one line).
 pub(crate) fn open_to_append(path: &std::path::Path) -> Option<std::fs::File> {
     open_when_free(path, std::fs::OpenOptions::new().append(true).create(true))
 }
@@ -225,6 +225,11 @@ pub fn record(e: Entry) {
     if enabled() {
         LEDGER.send(line(&e));
     }
+}
+
+/// The server lives on: a thread writes its lines.
+pub fn use_thread() {
+    LEDGER.use_thread();
 }
 
 /// Write what is queued. Call once when the process ends; a later `record` is dropped.

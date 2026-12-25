@@ -1,5 +1,5 @@
 name: race
-# What one log line at the end of a qx command costs, with Defender off and on. The builds are those of run 51726738837.
+# How low a start of qx.exe goes: linker settings against each other, and the usual commands with the logs on, as users have them.
 on:
   workflow_dispatch:
   push:
@@ -11,44 +11,73 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: held }
+          - { name: delay, link: '-C link-arg=/DELAYLOAD:bcryptprimitives.dll -C link-arg=delayimp.lib' }
+          - { name: all, link: '-C link-arg=/DELAYLOAD:bcryptprimitives.dll -C link-arg=delayimp.lib -C link-arg=/MANIFEST:EMBED' }
+          - { name: fat, args: '--config profile.release.lto="fat"' }
+          - { name: merge, link: '-C link-arg=/MERGE:.rdata=.text -C link-arg=/MERGE:.pdata=.text' }
     env:
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - shell: bash
-        run: cargo build --release --locked && mkdir out && cp target/release/qx.exe out/append.exe
+        run: cargo rustc --release --locked --bin qx $(echo '${{ matrix.args }}') -- ${{ matrix.link }} && mkdir out && cp target/release/qx.exe out/${{ matrix.name }}.exe
       - uses: actions/upload-artifact@v4
-        with: { name: exe-append, path: out }
+        with: { name: 'exe-${{ matrix.name }}', path: out }
 
   test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  install:
+    # Does `cargo install --git` read the .cargo/config.toml that links the C runtime in? (branch qx/start-and-release)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: "cargo test --locked -- stats:: history:: writer::"
+      - run: cargo install --git https://github.com/${{ github.repository }} --rev 022ae4f8519c5d9a05dcadc368fd3859a3d2397b --locked --root installed
+      - run: python -X utf8 scripts/pe.py installed/bin/qx.exe
 
   bench:
     needs: build
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: exe-append, path: dl/append }
+        with: { path: exe, pattern: exe-*, merge-multiple: true }
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          PARTS_SMALL: '^(bare|tiny|tiny, own entry|tiny.hashmap)$'
         run: |
-          gh run download 51726738837 -n exe-base -n exe-lean -D dl
-          $qx = Get-ChildItem dl -Recurse -Filter *.exe | ForEach-Object { "$($_.BaseName)=$($_.FullName)" }
-          python -X utf8 -u scripts/closes.py 70 @qx
-          $p = Get-MpPreference
-          "exclusions: $($p.ExclusionPath) | $($p.ExclusionProcess) | $($p.ExclusionExtension)"
-          if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
-          if ($p.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
-          Set-MpPreference -DisableRealtimeMonitoring $false
-          foreach ($o in @{ DisableBehaviorMonitoring = $false }, @{ DisableIOAVProtection = $false }, @{ MAPSReporting = 'Advanced' }, @{ SubmitSamplesConsent = 'NeverSend' }) { try { Set-MpPreference @o -ErrorAction Stop } catch { "$($o.Keys): $_" } }
-          Start-Sleep 25
-          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled
-          Get-MpPreference | Format-List DisableBehaviorMonitoring, MAPSReporting, CloudBlockLevel, DisableAsyncScanOnOpen, PerformanceModeStatus, EnableFileHashComputation
-          python -X utf8 -u scripts/closes.py 110 @qx
+          gh run download 51726738837 -n exe-base -D exe; gh run download 51729063656 -n exe-append -D exe
+          gh release download v1.0.0 -p 'qx-x86_64*' -D v1
+          Expand-Archive v1/qx-x86_64-pc-windows-msvc.zip v1/x; Copy-Item v1/x/qx.exe exe/v1.exe
+          python -X utf8 scripts/pe.py --flags 0x800 aslr exe/held.exe exe/sys32.exe; python -X utf8 scripts/pe.py --flags 0 noaslr exe/held.exe exe/noaslr.exe
+          python -X utf8 scripts/pe.py (Get-ChildItem exe/*.exe).FullName
+          "KnownDLLs: $((Get-Item 'HKLM:/SYSTEM/CurrentControlSet/Control/Session Manager/KnownDLLs').GetValueNames() | ForEach-Object { (Get-ItemProperty 'HKLM:/SYSTEM/CurrentControlSet/Control/Session Manager/KnownDLLs').$_ } | Sort-Object)"
+          $all = Get-ChildItem exe/*.exe | Sort-Object { $_.BaseName -ne 'base' }, BaseName | ForEach-Object { "$($_.BaseName)=$($_.FullName)" }
+          $three = 'v1', 'base', 'all' | Where-Object { Test-Path "exe/$_.exe" } | ForEach-Object { "$_=$PWD\exe\$_.exe" }
+          foreach ($scan in 'Defender off', 'Defender on') {
+            if ($scan -eq 'Defender on') {
+              $p = Get-MpPreference
+              if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+              if ($p.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
+              Set-MpPreference -DisableRealtimeMonitoring $false
+              foreach ($o in @{ DisableBehaviorMonitoring = $false }, @{ DisableIOAVProtection = $false }, @{ MAPSReporting = 'Advanced' }, @{ SubmitSamplesConsent = 'NeverSend' }) { try { Set-MpPreference @o -ErrorAction Stop } catch { "$($o.Keys): $_" } }
+              Start-Sleep 25
+            }
+            "## $scan"
+            Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled
+            python -X utf8 -u scripts/parts.py 150 0 @all
+            python -X utf8 -u scripts/race.py 80 @three
+          }

@@ -129,6 +129,11 @@ pub fn record_search(cwd: &Path, cmd: String, ms: u64, paths: String, hits: u64)
     }
 }
 
+/// The server lives on: a thread writes its commands.
+pub fn use_thread() {
+    LOG.use_thread();
+}
+
 /// Write what is queued. Call once when the process ends; a later command is not kept.
 pub fn flush() {
     LOG.close();

@@ -43,6 +43,7 @@ SRC = {
     "tiny+hashmap": (tiny("", 'let mut m=std::collections::HashMap::new(); m.insert(a,1); std::hint::black_box(&m);'), []),
     "tiny+thread": (tiny("", "std::thread::spawn(||{}).join().unwrap();"), []),
 }
+if os.environ.get("PARTS_SMALL"): SRC = {n: v for n, v in SRC.items() if re.match(os.environ["PARTS_SMALL"], n)}
 exes = {}                                              # name -> argv
 def add(name, argv): exes[name] = [str(argv[0]), *argv[1:]]
 for n, (src, flags) in SRC.items():
