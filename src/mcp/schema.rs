@@ -53,13 +53,13 @@ pub(super) fn run_schema() -> Value {
                 "timeout_ms": { "type": "integer", "default": 120000, "description": "Wait ms before job (1000..3600000)." },
                 "kill_on_timeout": { "type": "boolean", "description": "Kill at timeout instead of job." },
                 "fresh": { "type": "boolean", "description": "Bypass passing test/lint replay." },
-                "mode": { "type": "string", "enum": ["compact", "full"], "default": "compact" },
+                "mode": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "`full`: no digest; rarely needed." },
                 "background": { "type": "boolean", "description": "Start as job immediately." },
                 "job": { "type": "string", "description": "Job id or `list`." },
                 "wait_ms": { "type": "integer", "description": "Wait ms on `job` (default 15000)." },
                 "kill": { "type": "boolean", "description": "Kill `job`." },
                 "save": { "type": "string", "description": "Save command as @name (persists across sessions)." },
-                "cmds": { "type": "array", "items": { "anyOf": [{ "type": "string" }, { "type": "object" }] }, "description": "Batch commands (max 16)." },
+                "cmds": { "type": "array", "items": { "anyOf": [{ "type": "string" }, { "type": "object" }] }, "description": "Batch commands (max 16); a step is killed at `timeout_ms`." },
                 "parallel": { "type": "boolean", "description": "Run `cmds` concurrently (max 4)." },
                 "stop_on_error": { "type": "boolean", "description": "Stop `cmds` on first fail (default true)." }
             }
