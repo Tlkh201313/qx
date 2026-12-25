@@ -434,20 +434,13 @@ fn is_url_token(u: &[u8]) -> bool {
         && u.iter().any(u8::is_ascii_alphabetic)
 }
 
-/// Where a key name may begin: a word start, `accessToken` (camelCase) or `PGPASSWORD` (an all-caps name).
-/// Not `nopassword`: a lowercase key glued to a lowercase word is some other word.
+/// Where a key name may begin: at a word, or inside `PGPASSWORD` (an all-caps name).
 fn key_starts(b: &[u8], s: usize, e: usize) -> bool {
-    let Some(&prev) = s.checked_sub(1).map(|i| &b[i]) else {
-        return true;
-    };
-    !prev.is_ascii_alphanumeric()
-        || (prev.is_ascii_lowercase() && b[s].is_ascii_uppercase())
-        || (prev.is_ascii_uppercase() && !b[s..e].iter().any(u8::is_ascii_lowercase))
-        || escaped_break(b, s)
+    word_starts(b, s) || (b[s - 1].is_ascii_uppercase() && !b[s..e].iter().any(u8::is_ascii_lowercase))
 }
 
-/// Where a short key (`pass`, `pwd`) may begin: a word start or `dbPass`, never `bypass`, `COMPASS` or `OLDPWD`.
-fn short_key_starts(b: &[u8], s: usize) -> bool {
+/// A word start, `dbPass` (camelCase) included: never inside `bypass`, `COMPASS` or `OLDPWD`.
+fn word_starts(b: &[u8], s: usize) -> bool {
     let Some(&prev) = s.checked_sub(1).map(|i| &b[i]) else {
         return true;
     };
@@ -499,6 +492,11 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
     // run of spaces is one flag separator, and an unquoted run is scanned once.
     let mut skip_until = 0usize;
     let mut word = (0usize, 0usize);
+    // `pass=1024 fail=3` counts tests; `login failed: pass=1024` does not.
+    let counts = std::cell::LazyCell::new(|| {
+        let after_fail = |r: &str| r.trim_start_matches(['"', ':', '=', ' ']).starts_with(|c: char| c.is_ascii_digit());
+        line.to_ascii_lowercase().split("fail").skip(1).any(after_fail)
+    });
 
     for (p, &sep) in b.iter().enumerate() {
         if p < skip_until {
@@ -530,9 +528,9 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
             let at = e - kb.len();
             let is_short = SHORT_KEYS.contains(k);
             let ok = match (flag, is_short) {
-                (true, true) => flag_word_starts(b, at) && short_key_starts(b, at),
+                (true, true) => flag_word_starts(b, at) && word_starts(b, at),
                 (true, false) => flag_word_starts(b, at),
-                (false, true) => short_key_starts(b, at),
+                (false, true) => word_starts(b, at),
                 (false, false) => key_starts(b, at, e),
             };
             short = ok && is_short;
@@ -544,6 +542,19 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
         .or_else(|| (sep == b'=' && e >= 4 && ends_with(b"sig") && matches!(b[e - 4], b'?' | b'&')).then(|| e - 3));
         let Some(key_at) = key_at else {
             continue;
+        };
+        // `auth::token::parses` is a path; in `::set-output name=token::x` the name follows a `=`.
+        if sep == b':' && b.get(p + 1) == Some(&b':') && !b[..name_start(b, key_at)].ends_with(b"=") {
+            continue;
+        }
+        let harmless = |v: &[u8]| {
+            let digits = v.iter().filter(|c| c.is_ascii_digit()).count();
+            no_secret(v, sep)
+                || (digits == v.len() && ends_with(b"pass") && *counts)
+                // `unrecognized token: "@name"`: a parser quotes source. With a digit it may be a server naming a login token.
+                || (digits == 0
+                    && sep == b':'
+                    && [&b"unexpected token"[..], b"unrecognized token", b"unknown token", b"found token"].iter().any(|w| ends_with(w)))
         };
         // A capitalised `Pass:` / `PASS:` is a test runner's verdict (`--- PASS: TestX`, `Pass: true`);
         // lowercase `pass: x`, `db_pass:`, `dbPass:` and the JSON key `"pass":` are config keys.
@@ -558,26 +569,22 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
         if short && value_is_path(&b[j..]) {
             continue;
         }
-        if b.get(j) == Some(&b'\\') && b.get(j + 1) == Some(&b'"') {
-            // `{\"password\":\"x\"}`: the value runs to the next escaped quote (or the end: fail closed).
-            let start = j + 2;
-            let end = b[start..].windows(2).position(|w| w == b"\\\"").map_or(b.len(), |i| start + i);
-            if end - start >= 4 {
-                ranges.push((start, end));
-                skip_until = end;
-            }
-            continue;
-        }
-        if let Some(&q) = b.get(j).filter(|c| matches!(c, b'"' | b'\'')) {
+        // `{\"password\":\"x\"}`: a JSON string inside a string.
+        let escaped = b[j..].starts_with(b"\\\"");
+        if escaped || matches!(b.get(j), Some(b'"' | b'\'')) {
             // A quoted value is one secret, spaces and `;` included; an unclosed quote runs to the end of
             // the line (fail closed). `password=""` has nothing to mask.
-            let start = j + 1;
-            let mut k = start;
-            while k < b.len() && b[k] != q {
-                k += if b[k] == b'\\' { 2 } else { 1 };
-            }
-            let end = k.min(b.len());
-            if end - start >= 4 {
+            let start = j + 1 + usize::from(escaped);
+            let end = if escaped {
+                b[start..].windows(2).position(|w| w == b"\\\"").map_or(b.len(), |i| start + i)
+            } else {
+                let mut k = start;
+                while k < b.len() && b[k] != b[j] {
+                    k += if b[k] == b'\\' { 2 } else { 1 };
+                }
+                k.min(b.len())
+            };
+            if end - start >= 4 && !harmless(&b[start..end]) {
                 ranges.push((start, end));
                 skip_until = end;
             }
@@ -595,7 +602,7 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
         // The classifier looks at the start of the value only: scanning all of a long run again for
         // every separator inside it is what made a hostile line quadratic.
         let judged = &b[start..j.min(start + 256)];
-        if j - start >= 4 && !is_code_or_prose(b, key_at, sep, start > p + 1, judged, &b[j..]) {
+        if j - start >= 4 && !is_code_or_prose(b, key_at, sep, start > p + 1, judged, &b[j..]) && !harmless(judged) {
             ranges.push((start, j));
             skip_until = j;
         }
@@ -606,11 +613,45 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
 
 /// `--auth-token x`, `-Password x`: the key ends a word that starts with `-` (not `mytoken x` after some flag).
 fn flag_word_starts(b: &[u8], key_at: usize) -> bool {
-    let mut w = key_at;
-    while w > 0 && is_name_byte(b[w - 1]) {
-        w -= 1;
-    }
+    let w = name_start(b, key_at);
     key_at > w && b[w] == b'-'
+}
+
+/// Where the whole name begins that a key ends: `DB_PASSWORD` for `PASSWORD`.
+fn name_start(b: &[u8], key_at: usize) -> usize {
+    key_at - b[..key_at].iter().rev().take_while(|c| is_name_byte(**c)).count()
+}
+
+/// A value that only stands for a secret: no value (`null`), a type, a reference or placeholder
+/// (`$(gh auth token)`, `<KEY>`), or the name of what holds it (`self.api_key`, `userPassword`).
+/// In doubt the answer is no: a key glued into a word (`mysecretpassword`) is no name.
+fn no_secret(v: &[u8], sep: u8) -> bool {
+    let v = std::str::from_utf8(v).unwrap_or("").trim_end_matches([')', ',', ';', ']', '}', ':']);
+    let low = v.to_ascii_lowercase();
+    let empty = matches!(low.as_str(), "none" | "null" | "nil" | "undefined" | "true" | "false");
+    let typed = sep != b'='
+        && matches!(
+            low.split(['[', '<', '(']).next(),
+            Some(
+                "string" | "str" | "number" | "int" | "integer" | "bool" | "boolean" | "bytes" | "any" | "unknown" | "text"
+                    | "varchar" | "object" | "required" | "optional" | "option"
+            )
+        );
+    // No digit: `$UMMER2024` is a password.
+    let caps = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_uppercase() || c == b'_');
+    // Text of its own may be the secret: `${X:-abc}`, `${X}abc`, `{{ x | default('abc') }}`, `$(echo abc)`.
+    let text = v.find(['-', '=', '\'', '"', '}']).is_some_and(|i| i + 1 < v.len());
+    let reference = v.starts_with("$env:")
+        || (v.starts_with("$(") && !low.contains("echo") && !low.contains("printf"))
+        || (!text && (v.starts_with("${") || v.starts_with("{{")))
+        || v.strip_prefix('$').is_some_and(caps)
+        || v.strip_prefix('%').and_then(|s| s.strip_suffix('%')).is_some_and(caps);
+    // `--token TEXT`, `<your-key>`. A base32 key has 16 capitals or more, and a log prints `<hunter2>`.
+    let placeholder = (sep == b' ' && v.len() < 16 && caps(v))
+        || (v.starts_with('<') && v.find('>') == Some(v.len() - 1) && !v.bytes().any(|c| c.is_ascii_digit()));
+    let name = v.bytes().all(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'.'))
+        && KEYS.iter().any(|k| low.ends_with(k) && word_starts(v.as_bytes(), v.len() - k.len()));
+    empty || typed || reference || placeholder || name
 }
 
 /// An unquoted value that is plainly source or a sentence, not a credential: a path or generic
@@ -671,7 +712,7 @@ fn line_looks_like_code(b: &[u8], key_at: usize) -> bool {
 }
 
 /// A value that is source code: a call or block (`f(x)`, `{id}`), a reference (`&str`, `*p`, `$env:X`,
-/// `%X%`), a dotted path (`config.token`) or a keyword (`null`, `None`, `true`).
+/// `%X%`), a dotted path (`config.token`) or `self`.
 fn looks_like_expression(v: &[u8]) -> bool {
     if v.iter().any(|c| matches!(c, b'(' | b')' | b'{' | b'}')) {
         return true;
@@ -679,8 +720,7 @@ fn looks_like_expression(v: &[u8]) -> bool {
     if matches!(v[0], b'&' | b'*') || (v[0] == b'$' && v.len() > 1) || (v[0] == b'%' && v.ends_with(b"%")) {
         return true;
     }
-    let word = std::str::from_utf8(v).unwrap_or("").to_ascii_lowercase();
-    if matches!(word.as_str(), "none" | "null" | "nil" | "undefined" | "true" | "false" | "self" | "this") {
+    if v.eq_ignore_ascii_case(b"self") || v.eq_ignore_ascii_case(b"this") {
         return true;
     }
     // `a.b.c` with identifier parts and a lowercase start. Real tokens with dots (JWTs) have a prefix rule.
@@ -1436,5 +1476,88 @@ mod tests {
         let _ = redact(&"Cookie: a=b; ".repeat(50_000));
         let _ = redact(&"Authorization: ".repeat(50_000));
         assert!(t.elapsed().as_secs() < 2, "quadratic scan: {:?}", t.elapsed());
+    }
+
+    /// Source, messages and counts that only name a secret.
+    #[test]
+    fn text_that_only_names_a_secret_is_shown() {
+        assert_untouched(&[
+            // A type.
+            "  password: string;",
+            "    token: Optional[str] = None",
+            "  password: String,",
+            "src/user.ts:12:  password: string;",
+            "export interface A { token: string; password: string }",
+            r#"  "token": "string","#,
+            "    --password string   the password to use",
+            // No value.
+            "def login(user, password=None):",
+            "password: null",
+            "token: undefined",
+            "  password: true",
+            // Another name for the same secret.
+            "    return Client(api_key=api_key)",
+            "    c = Client(api_key=self.api_key)",
+            "login(user=user, password=password)",
+            "  token: token,",
+            "    secret=settings.SECRET,",
+            "      password: req.body.password,",
+            "  privateKey: PrivateKey;",
+            "PASSWORD=db_password",
+            "password: 'userPassword'",
+            // A reference or a placeholder.
+            "password: ${DB_PASSWORD}",
+            "DB_PASSWORD=${DB_PASSWORD:-}",
+            "TOKEN=$(gh auth token)",
+            r#"TOKEN="$(gh auth token --user bob)""#,
+            r#"export API_KEY="$API_KEY""#,
+            r#"password="{{ vault_password }}""#,
+            r#"token: "${{ secrets.GITHUB_TOKEN }}""#,
+            r#"$h = @{ token = "$env:GH_TOKEN" }"#,
+            "PASSWORD=%DB_PASSWORD%",
+            "API_KEY=<your-api-key>",
+            "--token <TOKEN>   the API token",
+            "  --token TEXT  Token to use",
+            // A parser's word for a piece of source.
+            r#"sqlite3.OperationalError: unrecognized token: "@name""#,
+            "SyntaxError: Unexpected token: 'export'",
+            "error: expected one of `;`, found token: `foo`",
+            // Counts.
+            "pass: 1024 fail: 3",
+            "PASS=1024 FAIL=3",
+            r#"{"fail":3,"pass":1024,"skip":0}"#,
+            // Paths.
+            "test auth::token::parses ... FAILED",
+            "use crate::secret::Store;",
+        ]);
+    }
+
+    /// Values close to the ones above that may be a secret.
+    #[test]
+    fn a_value_in_doubt_stays_masked() {
+        assert_masked(&[
+            // The name of a key inside a word is no name.
+            ("POSTGRES_PASSWORD=mysecretpassword", "mysecret"),
+            ("JWT_SECRET=supersecret", "supersecret"),
+            ("JWT_SECRET=SUPERSECRET", "SUPERSECRET"),
+            ("PASSWORD=changemepass", "changeme"),
+            // An open or a filled bracket is no placeholder.
+            ("DB_PASSWORD=<Xk93jdQ", "Xk93jdQ"),
+            ("user=<bob> password=<hunter2xyz>", "hunter2xyz"),
+            ("Password: <b>hunterxyz</b>", "hunterxyz"),
+            // Text inside or after a reference.
+            ("DB_PASSWORD=${DB_PASSWORD:-hunter2xyz}", "hunter2xyz"),
+            (r#"DB_PASSWORD="${DB_PASSWORD:-hunter2xyz}""#, "hunter2xyz"),
+            (r#"password: "{{ db_password | default('hunter2xyz') }}""#, "hunter2xyz"),
+            (r#"SECRET="$(echo hunter2xyz | base64)""#, "hunter2xyz"),
+            (r#"SECRET="${PREFIX}hunter2xyz""#, "hunter2xyz"),
+            ("PASSWORD=$UMMER2024", "UMMER2024"),
+            // 16 capitals are a base32 key, not a placeholder.
+            ("mytool --secret ABCDEFGHIJKLMNOP", "ABCDEFGH"),
+            // Not a parser, a count or a path.
+            ("401: unknown token: abcd1234wxyz", "abcd1234wxyz"),
+            ("login failed: user=bob pass=12345678", "12345678"),
+            ("::set-output name=token::abcd1234wxyz", "abcd1234wxyz"),
+        ]);
     }
 }
