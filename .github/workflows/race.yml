@@ -36,7 +36,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked -- stats:: npx_cache:: writer:: hook::
+      - run: "cargo test --locked -- stats:: npx_cache:: writer:: hook::"
 
   bench:
     needs: build
