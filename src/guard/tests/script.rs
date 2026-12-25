@@ -265,6 +265,15 @@ fn the_readings_without_comments_take_nothing_from_the_line_as_written() {
     let words: String = (0..40).map(|i| format!("a{i} ")).collect();
     let list = format!("timeout 60 bash -c 'for f in {words}; do echo \"$f\" {}; done' build, test; {DELETE}", "x".repeat(150));
     assert_eq!(hook_level(&list, false), Level::Deny);
+    // Only PowerShell finds the program in `-FilePath:bash`. The 64 bodies use up one allowance to the byte.
+    let words: String = (10..74).map(|i| format!("{i} ")).collect();
+    let full = format!("for f in {words}; do echo $f {}; done", "x".repeat(117));
+    for line in [
+        format!("Start-Process -FilePath:bash -ArgumentList '-c','{full}'; {DELETE}"),
+        format!("echo '{full}' | Start-Process -FilePath:bash; {DELETE}"),
+    ] {
+        assert_eq!(hook_level(&line, false), Level::Deny);
+    }
     let lists = format!("# don't\n{}bash -c \"rm -rf /c/Windows\"", "bash -c ls a, b\n".repeat(1100));
     assert_eq!(hook_level(&lists, false), Level::Deny);
 }
