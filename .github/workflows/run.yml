@@ -1,0 +1,19 @@
+name: git locale, what git's children see
+on: push
+permissions:
+  contents: read
+jobs:
+  helpers:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Helpers
+        shell: pwsh
+        env: { PYTHONIOENCODING: utf-8 }
+        run: |
+          $gits = @("C:\Program Files\Git\ucrt64\bin\git.exe")
+          curl.exe -sSfL -o "p.7z.exe" "https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/PortableGit-2.47.1-64-bit.7z.exe"
+          Start-Process -Wait -FilePath .\p.7z.exe -ArgumentList "-y", "-o$env:RUNNER_TEMP\pg"
+          $gits += "$env:RUNNER_TEMP\pg\mingw64\bin\git.exe"
+          python -u scripts/helpers.py @gits
