@@ -8,7 +8,7 @@ fn sub_command(args: &[String]) -> Option<String> {
 }
 
 /// Position of `sub_command`'s word in `args`.
-fn sub_index(args: &[String]) -> Option<usize> {
+pub(crate) fn sub_index(args: &[String]) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
