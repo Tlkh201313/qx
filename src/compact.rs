@@ -27,7 +27,8 @@ pub fn strip_ansi(s: &str) -> String {
                 }
             } else if i < b.len() && b[i] == b']' {
                 i += 1;
-                while i < b.len() {
+                // A title holds no line break, so one that was never ended hides no line after it.
+                while i < b.len() && b[i] != b'\n' {
                     if b[i] == 0x07 {
                         i += 1;
                         break;
@@ -111,7 +112,8 @@ fn push_capped(out: &mut String, line: &str) -> bool {
     cut
 }
 
-/// Collapse runs of three or more identical lines into `line  (xN)`.
+/// Collapse runs of three or more identical lines into `line  (xN)`, when that saves more than the marker and
+/// the note about it cost: three blank lines or closing braces stay as they were.
 /// Returns the new lines and how many source lines were removed.
 fn collapse<'a>(lines: &[&'a str]) -> (Vec<Cow<'a, str>>, usize) {
     let mut out = Vec::with_capacity(lines.len());
@@ -123,7 +125,7 @@ fn collapse<'a>(lines: &[&'a str]) -> (Vec<Cow<'a, str>>, usize) {
             j += 1;
         }
         let run = j - i;
-        if run >= 3 {
+        if run >= 3 && (run - 1) * (lines[i].len() + 1) > 60 {
             out.push(Cow::Owned(format!("{}  (x{})", lines[i], run)));
             collapsed += run - 1;
         } else {
@@ -188,20 +190,10 @@ fn collapse_similar(lines: Vec<Cow<'_, str>>) -> (Vec<Cow<'_, str>>, bool) {
     (out, changed)
 }
 
-/// Drop the working directory from located paths (`C:\proj\src\a.rs:3` ->
-/// `src\a.rs:3`); the caller already knows it. Returns how many were shortened.
-#[cfg(test)] // the product code calls `shorten`; tests and the fuzzer want the in-place form
-pub fn relative_paths(text: &mut String, cwd: &str) -> usize {
-    let (shorter, total) = shorten(text, cwd);
-    if let Some(s) = shorter {
-        *text = s;
-    }
-    total
-}
-
-/// `relative_paths` without touching its input: the shortened text (`None` when nothing matched, so
-/// the common case allocates no second copy) and how many paths were shortened.
-fn shorten(text: &str, cwd: &str) -> (Option<String>, usize) {
+/// Drop the working directory from located paths (`C:\proj\src\a.rs:3` -> `src\a.rs:3`); the caller already
+/// knows it. Returns the shortened text (`None` when nothing matched, so the common case allocates no second
+/// copy) and how many paths were shortened.
+pub(crate) fn shorten(text: &str, cwd: &str) -> (Option<String>, usize) {
     let dir = cwd.trim_end_matches(['\\', '/']);
     if dir.len() < 3 {
         return (None, 0);
@@ -323,7 +315,7 @@ pub fn drop_build_noise(text: &mut String) -> usize {
     dropped
 }
 
-/// `relative_paths` on the two streams a reply shows (see `digest::shorten_paths`), with a
+/// `shorten` on the two streams a reply shows (see `digest::shorten_paths`), with a
 /// note saying what the paths are relative to. Under 3 hits the note costs more
 /// than it saves, so nothing changes.
 pub fn relative_to_cwd(so: &mut String, se: &mut String, cwd: Option<&std::path::Path>) {
@@ -334,8 +326,8 @@ pub fn relative_to_cwd(so: &mut String, se: &mut String, cwd: Option<&std::path:
         return;
     };
     let dir = dir.to_string_lossy();
-    let dir = dir.trim_start_matches(r"\\?\");
-    let ((a, na), (b, nb)) = (shorten(so, dir), shorten(se, dir));
+    let dir = crate::resolve::plain_path(&dir);
+    let ((a, na), (b, nb)) = (shorten(so, &dir), shorten(se, &dir));
     if na + nb < 3 {
         return;
     }
@@ -619,14 +611,10 @@ mod tests {
     }
 
     #[test]
-    fn relative_paths_shorten_only_paths_that_start_at_the_cwd() {
-        let mut t = String::from(
-            r"C:\Proj\src\a.rs:3, c:\proj\b.rs, é D:\x\C:\proj\no, C:/proj/c.rs, C:\ProjX\z",
-        );
-        assert_eq!(relative_paths(&mut t, r"C:\proj\"), 3);
-        assert_eq!(t, r"src\a.rs:3, b.rs, é D:\x\C:\proj\no, c.rs, C:\ProjX\z");
-        let mut root = String::from(r"C:\a");
-        assert_eq!(relative_paths(&mut root, "C:\\"), 0);
+    fn only_paths_that_start_at_the_cwd_are_shortened() {
+        let (t, n) = shorten(r"C:\Proj\src\a.rs:3, c:\proj\b.rs, é D:\x\C:\proj\no, C:/proj/c.rs, C:\ProjX\z", r"C:\proj\");
+        assert_eq!((t.as_deref(), n), (Some(r"src\a.rs:3, b.rs, é D:\x\C:\proj\no, c.rs, C:\ProjX\z"), 3));
+        assert_eq!(shorten(r"C:\a", "C:\\"), (None, 0));
     }
 
     #[test]
@@ -661,6 +649,9 @@ mod tests {
     #[test]
     fn ansi_is_removed() {
         assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
+        assert_eq!(strip_ansi("a\x1b]0;title\x07b\x1b]0;title\x1b\\c"), "abc");
+        // A title nobody ended stops at the line break: the lines after it are output.
+        assert_eq!(strip_ansi("before\n\x1b]0;title\nline 2\nline 3\n"), "before\n\nline 2\nline 3\n");
     }
 
     #[test]
@@ -717,10 +708,9 @@ mod tests {
     }
 
     #[test]
-    fn keeps_short_repeats() {
-        let text = "a\na\nb\n";
-        let (s, _) = compact(text, 10, 3, 3);
-        assert_eq!(s, "a\na\nb\n");
+    fn keeps_repeats_that_cost_less_than_the_marker() {
+        let text = "a\na\n\n\n\nb\n    }\n    }\n    }\nc\n";
+        assert_eq!(compact(text, 10, 3, 3), (text.to_string(), false));
     }
 
     #[test]
@@ -761,9 +751,7 @@ mod tests {
     fn reply_like_run(label: &str, stdout: &str, stderr: &str, code: i32) -> String {
         use crate::digest;
         let (mut so, mut se) = (stdout.to_string(), stderr.to_string());
-        drop_build_noise(&mut se);
-        drop_build_noise(&mut so);
-        digest::drop_git_eol_warnings(label, &mut se);
+        digest::drop_noise(label, &mut so, &mut se);
         let (mut truncated, mut lossy) = (false, false);
         let original = if let Some(d) = digest::digest(label, &so, &se, code) {
             lossy = d.lossy();
@@ -841,7 +829,7 @@ mod tests {
             // `Compiling` progress) is not content, so losing it needs no route.
             let mut clean = input.to_string();
             drop_build_noise(&mut clean);
-            let had = clean.lines().filter(|l| !l.trim().is_empty() && !crate::digest::routine_line(l.trim())).count();
+            let had = clean.lines().filter(|l| !crate::digest::routine_line(l)).count();
             let dropped = kept < had || text.contains("omitted") || text.contains(" more");
             if dropped {
                 assert!(text.contains("[qx] full output: "), "`{label}` dropped lines but names no route:\n{text}");
