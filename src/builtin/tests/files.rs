@@ -255,6 +255,15 @@ fn mv_changes_only_the_case_of_a_folder_or_a_junction() {
     // Written as a folder, it is a move into what the link points to, as with GNU's mv.
     let o = run("mv", &["DL", "dl/"], &d).unwrap();
     assert!(o.code == 0 && d.join("sub/DL").symlink_metadata().is_ok(), "{} {} {:?}", o.code, o.stderr, names());
+    // `mv * j`: the link goes into its own target, and the files after it do not become a file `j`, one over the other.
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J", "j", "sub"]).current_dir(&d).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    for f in ["a", "y", "z"] {
+        fs::write(d.join(f), f).unwrap();
+    }
+    let o = run("mv", &["a", "j", "y", "z", "j"], &d).unwrap();
+    let left = |f: &str| [d.join(f), d.join("sub").join(f)].iter().any(|p| fs::read_to_string(p).is_ok_and(|t| t == f));
+    assert!(o.code == 1 && ["a", "y", "z"].into_iter().all(left), "{} {} {:?}", o.code, o.stderr, names());
     let _ = fs::remove_dir_all(&d);
 }
 

@@ -463,8 +463,9 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
         }
         // A link to a folder moves as the link, as a file does. `None`: nothing is there.
         let real_dir = src.symlink_metadata().ok().map(|m| m.is_dir());
-        // `mv dl DL` is a rename though `DL` is a folder, for that folder is `dl` itself.
-        let into = dst.is_dir() && (srcs.len() > 1 || asks_for_folder(last) || !new_case(&src, &dst));
+        // `mv dl DL` is a rename though `DL` is a folder, for that folder is `dl` itself. Several sources never are one:
+        // when one of them was the link `dl` itself and is gone, the next must not become a file of that name.
+        let into = srcs.len() > 1 || dst.is_dir() && (asks_for_folder(last) || !new_case(&src, &dst));
         let target = if into {
             dst.join(src.file_name().unwrap_or_default())
         } else {
