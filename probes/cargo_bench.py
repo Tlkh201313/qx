@@ -10,7 +10,7 @@ def run(args, env):
     return w, (busy() - b) / w
 edit = [0]
 def touch():
-    edit[0] += 1; m = re.search(r"pub (?:\(crate\) )?fn plain\([^{]*\{", text); at = m.end()
+    edit[0] += 1; m = re.search(r"fn plain\([^{]*\{", text); at = m.end()
     open(src, "w", encoding="utf-8", newline="").write(text[:at] + f"\n    if p_edit() == {edit[0]} {{ eprintln!(\"{edit[0]}\"); }}\n" + text[at:] + "\nfn p_edit() -> u32 { std::process::id() }\n")
 lld = {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": "rust-lld.exe", "CARGO_PROFILE_DEV_DEBUG": "line-tables-only"}
 V = [("test --no-run, as the repo has it", ["test", "--no-run"], {}), ("+ rust-lld, line tables", ["test", "--no-run"], lld), ("+ opt-level 1", ["test", "--no-run"], lld | {"CARGO_PROFILE_DEV_OPT_LEVEL": "1"}), ("+ opt-level 0", ["test", "--no-run"], lld | {"CARGO_PROFILE_DEV_OPT_LEVEL": "0"}),
