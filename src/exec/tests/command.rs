@@ -77,7 +77,7 @@ fn bash_without_its_launcher_sees_what_the_launcher_sets() {
         (vec![("HOME", r"C:\qx-none"), ("MSYSTEM", "MSYS")], false),
     ] {
         let envs: Vec<(String, String)> = envs.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-        let ours = git_bash(&["-c", "env"], &envs).unwrap();
+        let ours = git_bash(&["-c", "env"], &envs, true).unwrap();
         assert_eq!(Path::new(ours.get_program()) != launcher, direct, "{envs:?}");
         let mut theirs = Command::new(&launcher);
         theirs.args(["-c", "env"]);
