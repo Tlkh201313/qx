@@ -41,6 +41,31 @@ pub(super) fn strip_escapes(s: &str) -> String {
     out
 }
 
+/// cmd cuts the words of its own file commands at an unquoted `,`, `;` or `=`: `del x,C:\Windows` deletes both.
+/// The line with those as blanks, from such a command to the next `&`, `|` or line break; None if nothing changes.
+pub(super) fn cmd_cut(line: &str) -> Option<String> {
+    const FILE_COMMANDS: [&str; 9] = ["del", "erase", "rd", "rmdir", "copy", "move", "ren", "rename", "type"];
+    let mut out = String::with_capacity(line.len());
+    let (mut word, mut quoted, mut cutting, mut changed) = (String::new(), false, false, false);
+    for c in line.chars() {
+        let cut = !quoted && matches!(c, ',' | ';' | '=');
+        if cut || !quoted && (c.is_whitespace() || matches!(c, '&' | '|' | '(' | ')' | '<' | '>')) {
+            // `del/q x`: a switch glued to the name.
+            let name = word.split('/').next().unwrap_or_default().trim_start_matches('@');
+            cutting |= FILE_COMMANDS.iter().any(|f| name.eq_ignore_ascii_case(f));
+            cutting &= !matches!(c, '&' | '|' | '\n');
+            word.clear();
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if c != '^' {
+            word.push(c);
+        }
+        changed |= cut && cutting;
+        out.push(if cut && cutting { ' ' } else { c });
+    }
+    changed.then_some(out)
+}
+
 /// Cut a command's words at standalone `{` and `}`: each side of a block is its own command. An
 /// attached brace (`{Remove-Item`, `C:\x}`) is split off too, but a brace expansion (`{a,b}`) or
 /// `${var}` stays whole.
