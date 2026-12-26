@@ -1555,6 +1555,21 @@ mod tests {
         try_run(cmd, &ctx).map(|r| r.expect("plan run failed"))
     }
 
+    /// Every stage of a plain line or a pipe is started by `stage_command`.
+    #[test]
+    fn a_git_stage_of_a_line_is_handed_the_locale() {
+        if resolve::git_root_dir().is_none() || ["LC_ALL", "LC_CTYPE", "LANG", "QX_GIT_LOCALE"].iter().any(|n| std::env::var_os(n).is_some()) {
+            return;
+        }
+        let args = ["log".to_string(), "--oneline".to_string()];
+        for dialect in [Dialect::Bash, Dialect::Cmd, Dialect::PowerShell] {
+            let c = stage_command("git", &args, None, &[], dialect).unwrap();
+            assert!(c.get_envs().any(|(k, v)| k == "LC_CTYPE" && v.is_some_and(|v| v == "C.UTF-8")), "{:?}", c.get_envs());
+            let c = stage_command("git", &args, None, &[("LANG".into(), "C".into())], dialect).unwrap();
+            assert!(!c.get_envs().any(|(k, _)| k == "LC_CTYPE"), "{:?}", c.get_envs());
+        }
+    }
+
     #[test]
     fn a_line_its_shell_would_cut_at_a_separator_is_not_planned() {
         for decline in [
