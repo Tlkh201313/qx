@@ -65,8 +65,8 @@ pub fn plain_budget(label: &str, usual: (usize, usize, usize)) -> (usize, usize,
     }
 }
 
-/// What no reader needs, dropped before a digest or a cut looks at the text. One function for every place that
-/// shows output, so that they all drop the same.
+/// What no reader needs, dropped before a digest or a cut looks at the text of an MCP reply. The CLI calls only
+/// the line-ending half, `drop_git_eol_warnings`.
 pub fn drop_noise(label: &str, stdout: &mut String, stderr: &mut String) {
     compact::drop_build_noise(stdout);
     compact::drop_build_noise(stderr);
