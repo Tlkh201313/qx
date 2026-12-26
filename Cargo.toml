@@ -18,9 +18,9 @@ image = { version = ">=0.25.5, <0.25.7", default-features = false, features = ["
 regex = "1"
 serde_json = { version = "1", features = ["raw_value"] }
 
-# `cargo test` at opt-level 0 ran the fuzz tests in 70 s (12 s at 2); overflow checks stay on.
+# One edit plus the suite, 4 cores: 151 s at 1, 171 s at 2, 254 s at 0. Overflow checks stay on.
 [profile.dev]
-opt-level = 2
+opt-level = 1
 
 [profile.release]
 opt-level = 2
