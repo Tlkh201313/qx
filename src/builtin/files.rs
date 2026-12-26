@@ -395,17 +395,25 @@ fn file_id(p: &Path) -> Option<(u32, u64)> {
     (ok != 0).then(|| (info[7], u64::from(info[11]) << 32 | u64::from(info[12])))
 }
 
+/// `p` with its links followed. On the command line there is no `cwd`, and the parent of a bare name is empty.
+fn real(p: &Path) -> Option<PathBuf> {
+    fs::canonicalize(if p.as_os_str().is_empty() { Path::new(".") } else { p }).ok()
+}
+
+/// `target` is `src` itself with its name in another case, one entry of one folder: a rename.
+fn new_case(src: &Path, target: &Path) -> bool {
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    src.file_name() != target.file_name()
+        && file_id(src).is_some_and(|id| file_id(target) == Some(id))
+        && name(src) == name(target)
+        && src.parent().and_then(real) == target.parent().and_then(real)
+}
+
 /// What GNU's `mv` calls the same file: one file under both names, or a link moved onto what it points to, which
 /// would be left pointing to itself. A new case for the same name is a rename.
 fn same_file(src: &Path, target: &Path) -> bool {
-    // On the command line there is no `cwd`, and the parent of a bare name is empty.
-    let real = |p: &Path| fs::canonicalize(if p.as_os_str().is_empty() { Path::new(".") } else { p }).ok();
     if file_id(src).is_some_and(|id| file_id(target) == Some(id)) {
-        let (a, b) = (src.file_name().unwrap_or_default(), target.file_name().unwrap_or_default());
-        let new_case = a != b
-            && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-            && src.parent().and_then(real) == target.parent().and_then(real);
-        return !new_case;
+        return !new_case(src, target);
     }
     if !src.is_symlink() || target.is_symlink() {
         return false;
@@ -449,7 +457,9 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
         }
         // A link to a folder moves as the link, as a file does. `None`: nothing is there.
         let real_dir = src.symlink_metadata().ok().map(|m| m.is_dir());
-        let target = if dst.is_dir() {
+        // `mv dl DL` is a rename though `DL` is a folder, for that folder is `dl` itself.
+        let into = dst.is_dir() && (srcs.len() > 1 || asks_for_folder(last) || !new_case(&src, &dst));
+        let target = if into {
             dst.join(src.file_name().unwrap_or_default())
         } else {
             // The name a rename acts on: `is_file` is false for `b\`, yet a folder moved there replaces `b`.

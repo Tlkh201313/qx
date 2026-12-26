@@ -241,6 +241,24 @@ fn rm_f_removes_a_dangling_link_and_cp_r_leaves_linked_trees_alone() {
 }
 
 #[test]
+fn mv_changes_only_the_case_of_a_folder_or_a_junction() {
+    let d = scratch("mv-dircase");
+    let names = || fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+    fs::create_dir(d.join("sub")).unwrap();
+    fs::create_dir(d.join("fold")).unwrap();
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J", "dl", "sub"]).current_dir(&d).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    for (from, to) in [("dl", "DL"), ("fold", "Fold")] {
+        let o = run("mv", &[from, to], &d).unwrap();
+        assert!(o.code == 0 && names().iter().any(|n| n == to), "{from} {to}: {} {} {:?}", o.code, o.stderr, names());
+    }
+    // Written as a folder, it is a move into what the link points to, as with GNU's mv.
+    let o = run("mv", &["DL", "dl/"], &d).unwrap();
+    assert!(o.code == 0 && d.join("sub/DL").symlink_metadata().is_ok(), "{} {} {:?}", o.code, o.stderr, names());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn mv_moves_a_folder_link_as_the_link() {
     let d = scratch("mv-dirlink");
     fs::create_dir(d.join("real")).unwrap();
