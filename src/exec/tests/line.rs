@@ -43,6 +43,15 @@ fn rejects_shell_syntax() {
     assert!(split_simple("echo \"a %b%\"").is_none());
 }
 
+#[test]
+fn a_cmd_command_with_an_unquoted_separator_is_not_split_here() {
+    for line in ["del /q a.txt, b.txt", "type a,b", "DIR /b sub=tests", "rmdir /s /q sub,tests", "copy /b a+,,"] {
+        assert!(split_simple(line).is_none(), "{line}");
+    }
+    assert_eq!(split_simple(r#"del /q "x,y""#).unwrap().1, ["/q", "x,y"]);
+    assert_eq!(split_simple("git log --format=x,y").unwrap().1, ["log", "--format=x,y"]);
+}
+
 /// A double-quoted word is not shell syntax: both cmd and Git Bash strip the quotes,
 /// so the line can still run without a shell (and reach an in-process built-in).
 #[test]

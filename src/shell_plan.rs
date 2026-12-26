@@ -1550,6 +1550,27 @@ mod tests {
     }
 
     #[test]
+    fn a_line_its_shell_would_cut_at_a_separator_is_not_planned() {
+        for decline in [
+            "del /q a.txt, b.txt",
+            "del /q a.txt,b.txt && echo done",
+            "echo x && dir /b sub=tests",
+            "type a.txt,b.txt | findstr x",
+            "rmdir /s /q sub, tests",
+            // PowerShell makes a list there.
+            "del /q a, b; echo done",
+            // cmd does not end a command at `;`.
+            "dir /b %QX_UNSET_VAR%;k",
+        ] {
+            assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
+        }
+        for ok in [r#"del /q "x,y" && echo done"#, "git log --format=x,y && echo done", "echo a,b=c && dir /b"] {
+            assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
+        }
+        assert!(parse_plan("dir a,b=c && echo ok", "bash").is_some(), "Bash does not cut there");
+    }
+
+    #[test]
     fn parser_accepts_common_agent_shapes_and_declines_shell_only_syntax() {
         for ok in [
             r#"sed -n '1,80p' src/main.rs"#,
