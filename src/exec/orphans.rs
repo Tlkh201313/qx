@@ -11,6 +11,15 @@ extern "system" {
     fn PeekNamedPipe(pipe: *mut c_void, buf: *mut c_void, size: u32, read: *mut u32, avail: *mut u32, left: *mut u32) -> i32;
 }
 
+/// How many bytes wait in `pipe`, the first of them copied to `first` and left in the pipe.
+/// `None` once every writer is gone.
+pub fn waiting(pipe: &dyn AsRawHandle, first: &mut [u8]) -> Option<u32> {
+    let (mut read, mut avail) = (0u32, 0u32);
+    // SAFETY: the pipe handle is open, and `first` bounds what is copied.
+    let open = unsafe { PeekNamedPipe(pipe.as_raw_handle(), first.as_mut_ptr().cast(), first.len() as u32, &mut read, &mut avail, std::ptr::null_mut()) };
+    (open != 0).then_some(avail)
+}
+
 pub trait Pipe: Read + AsRawHandle + Send {}
 impl<T: Read + AsRawHandle + Send> Pipe for T {}
 
@@ -40,12 +49,11 @@ fn drain() {
         };
         let mut got = false;
         pipes.retain_mut(|p| {
-            let mut avail = 0u32;
-            let null: *mut c_void = std::ptr::null_mut();
-            // SAFETY: `p` owns an open pipe handle; only `avail` is written.
-            let open = unsafe { PeekNamedPipe(p.as_raw_handle(), null, 0, null.cast(), &mut avail, null.cast()) } != 0;
-            if !open || avail == 0 {
-                return open; // a failed peek: every writer is gone
+            let Some(avail) = waiting(p, &mut []) else {
+                return false;
+            };
+            if avail == 0 {
+                return true;
             }
             got = true;
             // Only what is already there, so the read cannot wait on a quiet daemon.

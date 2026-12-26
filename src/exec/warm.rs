@@ -1,9 +1,11 @@
 //! A PowerShell parked past its start-up, waiting for a script.
 
 use super::command::{PS_FLAGS, powershell};
-use super::{Outcome, job};
+use super::{Outcome, job, orphans};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::windows::io::{AsRawHandle, RawHandle};
+use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -18,6 +20,17 @@ const PARKED_TARGET: usize = 2;
 #[cfg(test)]
 static OWNER: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 
+const IDLE_PRIORITY_CLASS: u32 = 0x40;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> RawHandle;
+    fn GetPriorityClass(process: RawHandle) -> u32;
+    fn SetPriorityClass(process: RawHandle, class: u32) -> i32;
+}
+
 struct Parked {
     child: Child,
     job: Option<job::Job>,
@@ -30,12 +43,20 @@ struct Parked {
 /// answers `REFUSED`, and qx runs the script cold, so its error reads exactly as before.
 /// While parked it formats one item: loading the formatting data is most of a first
 /// call's output cost (warm `echo` 187 -> 66 ms, `Get-ChildItem` 263 -> 101 ms).
-const BOOT: &str = "$null=Get-Item -LiteralPath $PSHOME -ErrorAction Ignore|Out-String;$qxr=New-Object IO.StreamReader([Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false));$qxs=$qxr.ReadToEnd();$qxr.Dispose()\n\
+/// The two modules are named first, the copies a cold start would take: a new user's PowerShell
+/// otherwise looks through every installed module to find them.
+const BOOT: &str = "Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility -ErrorAction Ignore;$null=Get-Item -LiteralPath $PSHOME -ErrorAction Ignore|Out-String;$qxr=New-Object IO.StreamReader([Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false));[Console]::OpenStandardError().WriteByte(1);$qxs=$qxr.ReadToEnd();$qxr.Dispose()\n\
     if(!$qxs.EndsWith(\"`n#qx-end\")){[Console]::Error.Write('#qx-refused');exit 125}\n\
     $qxd,$qxs=$qxs.Substring(0,$qxs.Length-8) -split \"`n\",2\n\
     try{if($qxd){Set-Location -LiteralPath $qxd -ErrorAction Stop;[Environment]::CurrentDirectory=$qxd};$qxb=[scriptblock]::Create($qxs)}catch{[Console]::Error.Write('#qx-refused');exit 125}\n\
     . $qxb";
+/// The byte `BOOT` writes to stderr when it has started and is about to read its script.
+const READY: u8 = 1;
 const REFUSED: &str = "#qx-refused";
+/// PowerShell writes down what its search of the modules found only ten seconds later, so calls never
+/// do, and each of a new user's calls searches again (20 s of a core for 260 modules). One throwaway
+/// PowerShell per process searches and stays long enough.
+const LEARN: &str = "$null=Get-Item -LiteralPath $PSHOME -ErrorAction Ignore|Out-String;Start-Sleep 15";
 /// An error raised at the script's top level points at the bootstrap's last line; a cold
 /// `-Command` prints no position there.
 const BOOT_POSITION: &str = "At line:5 char:1\r\n+ . $qxb\r\n+ ~~~~~~\r\n";
@@ -46,12 +67,27 @@ pub fn enable() {
         ENABLED.store(true, Ordering::SeqCst);
         // Start the first one now: the first PowerShell call is otherwise always cold.
         #[cfg(not(test))]
-        fill();
+        {
+            fill();
+            learn_modules();
+        }
     }
     #[cfg(test)]
     {
         *OWNER.lock().unwrap() = Some(std::thread::current().id());
     }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn learn_modules() {
+    std::thread::spawn(|| {
+        let mut c = powershell(LEARN.to_string());
+        c.creation_flags(IDLE_PRIORITY_CLASS).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if let Ok(mut child) = c.spawn() {
+            let _ends_with_qx = job::Job::assign(&child);
+            let _ = child.wait();
+        }
+    });
 }
 
 /// Idle refill: a parked PowerShell that died (or was never started) is replaced before a call needs it.
@@ -98,10 +134,16 @@ pub fn take(cmd: &Command) -> Option<(Child, Option<job::Job>)> {
         let plain_env = env_of(&powershell(String::new()));
         slot.retain_mut(|p| matches!(p.child.try_wait(), Ok(None)) && (p.env == env || p.env == plain_env));
         // A `NAME=v` prefix changes the environment: that call starts cold, the parked ones wait.
-        slot.iter().position(|p| p.env == env).map(|i| slot.remove(i))
+        // One still starting is left alone: waiting for it could take longer than a cold start.
+        slot.iter().position(|p| p.env == env && ready(p)).map(|i| slot.remove(i))
     };
     fill();
     let mut parked = parked?;
+    // SAFETY: the handle belongs to the child held here.
+    if unsafe { SetPriorityClass(parked.child.as_raw_handle(), cold_class()) } == 0 {
+        return None;
+    }
+    parked.child.stderr.as_mut()?.read_exact(&mut [0]).ok()?;
     let payload = format!("{dir}\n{script}\n#qx-end");
     let mut stdin = parked.child.stdin.take()?;
     // On its own thread: the wait that enforces the timeout must not sit behind a full pipe.
@@ -109,6 +151,21 @@ pub fn take(cmd: &Command) -> Option<(Child, Option<job::Job>)> {
         let _ = stdin.write_all(payload.as_bytes());
     });
     Some((parked.child, parked.job))
+}
+
+fn ready(p: &Parked) -> bool {
+    let mut first = [0];
+    p.child.stderr.as_ref().is_some_and(|e| orphans::waiting(e, &mut first).is_some()) && first == [READY]
+}
+
+/// The class a cold child of this process gets: Windows hands idle and below-normal down to a
+/// child, and starts the child of any other class at normal.
+fn cold_class() -> u32 {
+    // SAFETY: the pseudo handle of this process is always valid.
+    match unsafe { GetPriorityClass(GetCurrentProcess()) } {
+        c @ (IDLE_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS) => c,
+        _ => NORMAL_PRIORITY_CLASS,
+    }
 }
 
 /// Park a fresh PowerShell in the background unless one is on its way.
@@ -120,6 +177,8 @@ fn fill() {
         while PARKED.lock().is_ok_and(|s| s.len() < PARKED_TARGET) {
             let mut c = powershell(BOOT.to_string());
             let env = env_of(&c);
+            // Idle class until `take`: its start must not slow down a call, or anything else on the PC.
+            c.creation_flags(IDLE_PRIORITY_CLASS);
             let Ok(child) = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
                 break;
             };
@@ -145,5 +204,5 @@ pub fn tidy(stderr: &mut String) {
 
 #[cfg(test)]
 pub fn parked_pid() -> Option<u32> {
-    PARKED.lock().ok()?.first().map(|p| p.child.id())
+    PARKED.lock().ok()?.iter().find(|p| ready(p)).map(|p| p.child.id())
 }
