@@ -754,10 +754,53 @@ mod tests {
         assert_eq!(first_word("FOO=a|cat"), "cat");
         assert_eq!(first_word(r#"f="/c/Program Files/LibreOffice/share/registry/main.xcd"; grep foo "$f""#), "grep");
         assert_eq!(first_word(r"sw=[System.Diagnostics.Stopwatch]::StartNew(); git status"), "git");
-        // `cd <dir> && x` ran x. The folder is one word: nothing of a path, quoted or not, becomes the key.
+        // `cd <dir> && x` ran x. Only a plain folder and a plain word after `&&` are read; else the key is `cd`.
         assert_eq!(first_word("cd . && echo hi"), "echo");
-        assert_eq!(first_word(r#"cd /d "C:\R&D\x" && cargo test"#), "cargo");
-        assert_eq!(first_word("cd a;cd b\ngit status"), "git");
+        assert_eq!(first_word(r#"cd /d "C:\a b\x" && cargo test"#), "cargo");
+        assert_eq!(first_word("cd ~/r\u{e9}pos && cd 'my app' && ./gradlew build"), "gradlew");
+        assert_eq!(first_word("cd x && T=1 git status"), "git");
+        // An escaped blank keeps one value in one word, with a `cd` or without.
+        for line in [r"cd x && T=a\ S3CRET echo a", r"T=a\ S3CRET echo a"] {
+            assert_eq!(first_word(line), "echo", "{line:?}");
+        }
+        // Each of these once gave a part of a folder, of an argument or of a value as the key.
+        for line in [
+            r"cd C:\work;S3CRET && echo a",
+            "cd x;S3CRET && echo a",
+            "cd ${D:-/c/my;S3CRET} && echo a",
+            r#"cd "$(echo ";S3CRET")" && echo a"#,
+            r#"cd "$(echo "&S3CRET")"; echo a"#,
+            "cd '/c/my';S3CRET",
+            r#"cd x; "S3CRET" | echo"#,
+            "cd x; (#S3CRET",
+            "cd x && ^S3CRET",
+            "cd {a;S3CRET}",
+            "cd (a;S3CRET)",
+            "cd `a;S3CRET`",
+            "cd a<b;S3CRET",
+            "cd x && T=$(cat S3CRET) echo a",
+            "cd x && T=$(echo S3CRET | base64) echo a",
+            "cd x && T=`echo S3CRET x` echo a",
+            "cd x && T=${U:-a S3CRET b} echo a",
+            r#"cd x && T="$(cat "S3CRET k")" echo a"#,
+            "cd x<<E\nS3CRET\nE",
+            r"cd x;\;S3CRET",
+            "cd x &&& S3CRET",
+            "cd x,y;S3CRET",
+            r#"cd "a`";S3CRET" && echo a"#,
+            r#"cd "a\";S3CRET" && echo a"#,
+            "cd 'my app;S3CRET' && echo a",
+            "cd 'a';S3CRET && echo a",
+            "cd app; 'hunter2pass' | gh auth login --with-token",
+            r#"cd app; "hunter2pass" | findstr zz"#,
+            "cd work;sub && cd",
+            "cd work;sub & findstr /c:x nofile",
+            "cd x<<E\n",
+            "cd a;cd b\ngit status",
+            r#"cd /d "C:\R&D\x" && cargo test"#,
+        ] {
+            assert_eq!(first_word(line), "cd", "{line:?}");
+        }
         // A folder in double quotes ends at the next quote, also after a `\`.
         for line in ["cd \"C:\\my app\\\" && echo \"; S3CRET\"", "cd \"C:\\my app\\\" && echo \"\nS3CRET\""] {
             assert_eq!(first_word(line), "echo", "{line:?}");
@@ -766,8 +809,7 @@ mod tests {
         for line in [r"cd C:\R^&D\plans && echo a", r"cd R\&D/plans && echo a", r"cd C:\O'Brien && echo 'it; S3CRET'", r#"cd ~/"R&D"; make"#, "cd x;#S3CRET", "cd a`;S3CRET; echo a"] {
             assert_eq!(first_word(line), "cd", "{line:?}");
         }
-        // PowerShell writes a value into the word itself, and behind a `cd` that word is now read.
-        assert_eq!(first_word(r#"cd x; $env:TOKEN="abc123"; gh pr list"#), "envTOKEN");
+        assert_eq!(first_word(r#"cd x && $env:TOKEN="abc123"; gh pr list"#), "cd");
         assert_eq!(first_word("(TOKEN=abc123 make)"), "TOKEN");
         for alone in ["cd x", "cd \"C:\\a b\"\n", "cd x;", "cd x || echo no", "cd \"R&D && x"] {
             assert_eq!(first_word(alone), "cd", "{alone:?}");
