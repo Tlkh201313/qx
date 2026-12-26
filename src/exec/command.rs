@@ -292,7 +292,7 @@ pub(super) fn cmd_internal(program: &str) -> bool {
 }
 
 /// Where cmd parts words, beside blanks.
-const CMD_SEPARATORS: [char; 3] = [',', ';', '='];
+pub(crate) const CMD_SEPARATORS: [char; 3] = [',', ';', '='];
 
 /// `arg` as (the separators in front, the name, the separators behind).
 pub(crate) fn cmd_arg_ends(arg: &str) -> (&str, &str, &str) {
@@ -301,10 +301,10 @@ pub(crate) fn cmd_arg_ends(arg: &str) -> (&str, &str, &str) {
     (&arg[..arg.len() - tail.len()], name, &tail[name.len()..])
 }
 
-/// The commands that may go to cmd with one path per argument. Typed into a line, an unquoted `,` or `=`
-/// cuts their words there, so such a line is not split here: its shell gets it as typed.
+/// The commands that may go to cmd with one path per argument. A typed line that gives one of them a `,`, `;`
+/// or `=`, quoted or not, is neither split nor planned here: its shell gets it as typed and reads it cmd's way.
 pub(crate) fn cmd_cuts_words(program: &str) -> bool {
-    cmd_internal(program) || program.eq_ignore_ascii_case("rmdir")
+    cmd_internal(program) || ["rmdir", "rd"].iter().any(|n| program.eq_ignore_ascii_case(n))
 }
 
 /// Git Bash with `args`, for a call that will also get `envs`. `bin\bash.exe` is a launcher that sets a few variables

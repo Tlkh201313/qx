@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use run::wait_or_kill;
 pub(crate) use capture::{PIPE_CAP, Progress, decode, decode_output, decode_owned, set_progress_slot};
 pub use command::{bash_places_paths, build_command, build_command_at, build_command_env, build_command_in, build_shell, build_shell_in, command_for, needs_real_npm};
-pub(crate) use command::{cmd_arg_ends, cmd_cuts_words};
+pub(crate) use command::{CMD_SEPARATORS, cmd_arg_ends, cmd_cuts_words};
 pub use env::{apply_cwd, apply_envs, apply_node_cache, prepare};
 pub(crate) use env::apply_child_defaults;
 pub use line::{peel_env, split_simple};
