@@ -212,3 +212,39 @@ fn powershell_hands_back_the_real_exit_code() {
         assert!(!o.stderr.contains("CLIXML"), "{cmd}: errors must stay plain text: {}", o.stderr);
     }
 }
+
+/// Git looks through every Windows locale for the user's unless `LC_CTYPE` names one. A call that matches no
+/// pattern against text is handed one.
+#[test]
+fn git_is_handed_a_locale_only_where_no_pattern_reads_it() {
+    if resolve::git_root_dir().is_none() || ["LC_ALL", "LC_CTYPE", "LANG", "QX_GIT_LOCALE"].iter().any(|n| std::env::var_os(n).is_some()) {
+        return;
+    }
+    let git = |line: &str, envs: &[(String, String)], bash_line: bool| {
+        let args: Vec<String> = line.split(' ').map(String::from).collect();
+        let c = build_command_in("git", &args, None, envs, bash_line).unwrap();
+        c.get_envs().find(|(k, _)| *k == "LC_CTYPE").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    };
+    let want = resolve::locale_has_id().then(|| "C.UTF-8".to_string());
+    for line in [
+        "status --short", "-C x status --short", "--no-pager log --oneline -5", "-c core.quotepath=off ls-files",
+        "diff --stat", "diff --cached --name-only HEAD~1", "log -n 5 --format=%h -- :/src", "show HEAD:src/main.rs",
+        "show -s --format=%B HEAD", "show --stat HEAD", "rev-parse --show-toplevel", "merge-base main HEAD",
+    ] {
+        for bash_line in [false, true] {
+            assert_eq!(git(line, &[], bash_line), want, "{line}");
+        }
+    }
+    // A commit, an alias, and whatever searches text or prints a patch, whose hunk headers come from a pattern.
+    for line in [
+        "commit -m x", "push", "st", "grep -i x", "blame a.txt", "diff", "diff HEAD~1", "diff --stat -p", "show HEAD",
+        "show HEAD:a.txt HEAD", "log -p -1", "log --oneline -Gfix", "log --grep=fix", "log -L1,2:a.txt",
+        "log --oneline :/fix", "rev-parse HEAD^{/fix}", "status -v", "status --verbose", "--version",
+    ] {
+        assert_eq!(git(line, &[], false), None, "{line}");
+    }
+    // The user's own choice stands, and so does the switch.
+    for (name, value) in [("LANG", "C"), ("Lc_All", "C"), ("LC_CTYPE", "C"), ("QX_GIT_LOCALE", "off")] {
+        assert_eq!(git("status", &[(name.into(), value.into())], false), None, "{name}={value}");
+    }
+}

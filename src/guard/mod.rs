@@ -27,6 +27,7 @@ mod vars;
 use admin::admin_rules;
 use code::code_rules;
 use dev::dev_rules;
+pub(crate) use dev::sub_index;
 use env::check_env_command;
 use file::file_rules;
 use fsutil::fsutil_rules;
