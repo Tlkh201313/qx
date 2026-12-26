@@ -20,6 +20,5 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -q psutil
-      - name: Parked PowerShell, one core
-        shell: cmd
-        run: start "" /b /wait /affinity 1 python -X utf8 -u probes/psboot.py
+      - name: Which copy of a module each way takes
+        run: python -X utf8 -u probes/pick.py
