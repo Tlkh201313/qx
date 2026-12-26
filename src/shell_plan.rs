@@ -1579,7 +1579,11 @@ mod tests {
         ] {
             assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
         }
-        for ok in [r#"del /q "x,y" && echo done"#, "git log --format=x,y && echo done", "echo a,b=c && dir /b"] {
+        // Quoted or not: cmd reads its own quotes.
+        for quoted in [r#"del /q "x,y" && echo done"#, r#"rd /s /q "sub;" && echo done"#, r#"echo x && type "a=""#] {
+            assert!(parse_plan(quoted, "auto").is_none(), "expected None for: {quoted}");
+        }
+        for ok in ["git log --format=x,y && echo done", "echo a,b=c && dir /b"] {
             assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
         }
         assert!(parse_plan("dir a,b=c && echo ok", "bash").is_none(), "Bash gets the line");

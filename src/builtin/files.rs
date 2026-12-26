@@ -530,3 +530,7 @@ pub(super) fn cmd_touch(args: &[String], cwd: Option<&Path>) -> Option<Outcome> 
     }
     Some(done(String::new(), err))
 }
+
+pub(super) fn id_of(info: &[u32; 13]) -> Option<(u32, u64)> {
+    Some((info[7], u64::from(info[11]) << 32 | u64::from(info[12])))
+}
