@@ -19,8 +19,6 @@ const KEYS: &[&str] = &[
     "api-key",
     "access_key",
     "access-key",
-    "client_secret",
-    "client-secret",
     "private_key",
     "connectionstring",
     // Joined and hyphenated spellings (`SecretAccessKey`, `privateKey`, `--secret-key`).
@@ -143,6 +141,10 @@ const PREFIXES: &[(&str, usize, Body)] = &[
     ("pypi-", 20, Body::Word),
     ("whsec_", 20, Body::Word),
     ("dckr_pat_", 20, Body::Word),
+    // Whoever holds a webhook URL can post with it.
+    ("hooks.slack.com/services/", 20, Body::Wide),
+    ("discord.com/api/webhooks/", 20, Body::Wide),
+    ("discordapp.com/api/webhooks/", 20, Body::Wide),
 ];
 
 use std::borrow::Cow;
@@ -191,13 +193,14 @@ pub fn redact(input: &str) -> (String, usize) {
 
     while let Some(line) = lines.next() {
         let nl = if lines.peek().is_some() { "\n" } else { "" };
-        // `PRIVATE KEY BLOCK-----` is PGP's spelling; one scan rejects the clean lines.
-        let pk = contains_ci(line, "PRIVATE KEY")
-            && (contains_ci(line, "PRIVATE KEY-----") || contains_ci(line, "PRIVATE KEY BLOCK-----"));
-        let has_begin = pk && contains_ci(line, "-----BEGIN");
-        let has_end = pk && contains_ci(line, "-----END");
+        // One scan rejects the clean lines. `PRIVATE KEY BLOCK-----` is PGP's spelling.
+        let lower = if contains_ci(line, "PRIVATE KEY") { line.to_ascii_lowercase() } else { String::new() };
+        let pk = lower.contains("private key-----") || lower.contains("private key block-----");
+        let has_begin = pk && key_header(&lower, 0).is_some();
+        let has_end = pk && lower.contains("-----end");
 
-        if let Some(n) = hidden {
+        // A header inside an open block is shown too: a search for keys names every file.
+        if let Some(n) = hidden.filter(|_| !has_begin) {
             if has_end {
                 hidden = None;
                 out.push_str(nl);
@@ -227,43 +230,46 @@ pub fn redact(input: &str) -> (String, usize) {
         }
 
         if has_begin {
-            // What precedes the header (a diff `+`, a `cat -n` number, a JSON key) stays, masked
-            // like any other text; everything from the header on goes.
-            let lower = line.to_ascii_lowercase();
-            let at = lower.find("-----begin").unwrap_or(0);
-            // An inline key (JSON) ends on this line: the text after its END marker stays.
-            let tail = lower[at..].find("-----end").and_then(|e| {
-                let e = at + e + 8;
-                lower[e..].find("-----").map(|d| e + d + 5)
-            });
-            let (prefix, n) = mask_line(&line[..at]);
-            out.push_str(&prefix);
-            out.push_str("[REDACTED PRIVATE KEY]");
-            count += 1 + n;
-            if let Some(t) = tail {
-                let (suffix, n) = mask_line(&line[t..]);
-                out.push_str(&suffix);
-                count += n;
+            // What stands around a key (a diff `+`, a `cat -n` number, the rest of a JSON object) stays, masked
+            // like any other text; every key goes, from its header to its END marker.
+            let mut at = 0;
+            while let Some(begin) = key_header(&lower, at) {
+                let mut before = &line[at..begin];
+                if hidden.is_some() {
+                    // `cat a.pem b` where a.pem is cut short: its last bytes stand before this header, or before
+                    // the `{` of a JSON file.
+                    before = before.trim_end_matches(is_base64_char);
+                    let json = before.trim_start_matches(is_base64_char);
+                    before = if json.starts_with('{') { json } else { before };
+                }
+                if lower[at..begin].contains("-----end") {
+                    hidden = None; // the open block ends before this header
+                }
+                let (before, n) = mask_line(before);
+                out.push_str(&before);
+                out.push_str("[REDACTED PRIVATE KEY]");
+                count += 1 + n;
+                let end = lower[begin..].find("-----end").and_then(|e| {
+                    let e = begin + e + 8;
+                    lower[e..].find("-----").map(|d| e + d + 5)
+                });
+                // A JSON-encoded key keeps BEGIN and END on one line; a PEM dump
+                // spreads them across lines and must stay suppressed until END. A header that
+                // is only quoted in source code does not own the lines after it, nor does it end an open block.
+                let open = end.is_none() && (hidden.is_some() || starts_block(line, lines.peek().copied()));
+                hidden = open.then_some(0);
+                at = end.unwrap_or(line.len());
             }
-            // A JSON-encoded key keeps BEGIN and END on one line; a PEM dump
-            // spreads them across lines and must stay suppressed until END. A header that
-            // is only quoted in source code does not own the lines after it.
-            if !has_end && starts_block(line, lines.peek().copied()) {
-                hidden = Some(0);
-            }
+            let (after, n) = mask_line(&line[at..]);
+            out.push_str(&after);
             out.push_str(nl);
+            count += n;
             continue;
         }
 
-        // Bearer first: masking the word "Bearer" as a key value would hide the
-        // anchor and leave the actual token exposed. (Inline: a clean line allocates nothing.)
         let (masked, n0) = mask_netrc(line, &mut netrc);
-        let (masked, n1) = mask_auth(&masked);
-        let (masked, n5) = mask_cookies(&masked);
-        let (masked, n2) = mask_conn_strings(&masked);
-        let (masked, n3) = mask_key_values(&masked);
-        let (masked, n4) = mask_tokens(&masked);
-        count += n0 + n1 + n2 + n3 + n4 + n5;
+        let (masked, n) = mask_line(&masked);
+        count += n0 + n;
         out.push_str(&masked);
         out.push_str(nl);
         b64_key = opens_base64_key(line);
@@ -271,12 +277,24 @@ pub fn redact(input: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Where the next private-key header starts, from `at` on in a lowercased line. A certificate is no secret.
+fn key_header(lower: &str, at: usize) -> Option<usize> {
+    let private = |(i, header): &(usize, &str)| {
+        lower[at + i + header.len()..].split("-----").next().is_some_and(|label| label.contains("private key"))
+    };
+    lower[at..].match_indices("-----begin").find(private).map(|(i, _)| at + i)
+}
+
 /// The narrowest width wrapped base64 comes in (`base64` uses 76, `openssl base64` 64): a shorter
 /// line ends the run.
 const B64_WRAP: usize = 60;
 
+fn is_base64_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
+}
+
 fn is_base64(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    !s.is_empty() && s.chars().all(is_base64_char)
 }
 
 /// A line that ends in a full-width base64 run beginning with `-----BEGIN` encoded.
@@ -285,14 +303,19 @@ fn opens_base64_key(line: &str) -> bool {
     t.rfind("LS0tLS1CRUdJTi").is_some_and(|i| t.len() - i >= B64_WRAP && is_base64(&t[i..]))
 }
 
-/// The same rules as the main loop, for the text before a private-key header.
-fn mask_line(line: &str) -> (String, usize) {
-    let (masked, n1) = mask_auth(line);
-    let (masked, n5) = mask_cookies(&masked);
-    let (masked, n2) = mask_conn_strings(&masked);
-    let (masked, n3) = mask_key_values(&masked);
-    let (masked, n4) = mask_tokens(&masked);
-    (masked.into_owned(), n1 + n2 + n3 + n4 + n5)
+/// The rules that need one line only. Bearer first: masking the word "Bearer" as a key value would hide
+/// the anchor and leave the actual token exposed.
+fn mask_line(line: &str) -> (Cow<'_, str>, usize) {
+    let mut out = Cow::Borrowed(line);
+    let mut count = 0usize;
+    for rule in [mask_auth, mask_cookies, mask_conn_strings, mask_key_values, mask_tokens] {
+        let (masked, n) = rule(&out);
+        if n > 0 {
+            out = Cow::Owned(masked.into_owned());
+            count += n;
+        }
+    }
+    (out, count)
 }
 
 /// `.netrc`: `machine host login u password p` on one line, or one keyword per line after `machine host`.
@@ -434,20 +457,13 @@ fn is_url_token(u: &[u8]) -> bool {
         && u.iter().any(u8::is_ascii_alphabetic)
 }
 
-/// Where a key name may begin: a word start, `accessToken` (camelCase) or `PGPASSWORD` (an all-caps name).
-/// Not `nopassword`: a lowercase key glued to a lowercase word is some other word.
+/// Where a key name may begin: at a word, or inside `PGPASSWORD` (an all-caps name).
 fn key_starts(b: &[u8], s: usize, e: usize) -> bool {
-    let Some(&prev) = s.checked_sub(1).map(|i| &b[i]) else {
-        return true;
-    };
-    !prev.is_ascii_alphanumeric()
-        || (prev.is_ascii_lowercase() && b[s].is_ascii_uppercase())
-        || (prev.is_ascii_uppercase() && !b[s..e].iter().any(u8::is_ascii_lowercase))
-        || escaped_break(b, s)
+    word_starts(b, s) || (b[s - 1].is_ascii_uppercase() && !b[s..e].iter().any(u8::is_ascii_lowercase))
 }
 
-/// Where a short key (`pass`, `pwd`) may begin: a word start or `dbPass`, never `bypass`, `COMPASS` or `OLDPWD`.
-fn short_key_starts(b: &[u8], s: usize) -> bool {
+/// A word start, `dbPass` (camelCase) included: never inside `bypass`, `COMPASS` or `OLDPWD`.
+fn word_starts(b: &[u8], s: usize) -> bool {
     let Some(&prev) = s.checked_sub(1).map(|i| &b[i]) else {
         return true;
     };
@@ -499,6 +515,15 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
     // run of spaces is one flag separator, and an unquoted run is scanned once.
     let mut skip_until = 0usize;
     let mut word = (0usize, 0usize);
+    // `pass=1024 fail=3` counts tests; `login failed: pass=1024`, `fail2ban` and `max_fail=3` do not.
+    let counts = std::cell::LazyCell::new(|| {
+        let number = |after: &str| {
+            let v = after.trim_start_matches(['"', ':', '=', ' ']);
+            v.len() < after.len() && v.starts_with(|c: char| c.is_ascii_digit())
+        };
+        let low = line.to_ascii_lowercase();
+        low.match_indices("fail").any(|(i, w)| (i == 0 || !is_name_byte(b[i - 1])) && number(&low[i + w.len()..]))
+    });
 
     for (p, &sep) in b.iter().enumerate() {
         if p < skip_until {
@@ -530,9 +555,9 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
             let at = e - kb.len();
             let is_short = SHORT_KEYS.contains(k);
             let ok = match (flag, is_short) {
-                (true, true) => flag_word_starts(b, at) && short_key_starts(b, at),
+                (true, true) => flag_word_starts(b, at) && word_starts(b, at),
                 (true, false) => flag_word_starts(b, at),
-                (false, true) => short_key_starts(b, at),
+                (false, true) => word_starts(b, at),
                 (false, false) => key_starts(b, at, e),
             };
             short = ok && is_short;
@@ -545,39 +570,55 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
         let Some(key_at) = key_at else {
             continue;
         };
-        // A capitalised `Pass:` / `PASS:` is a test runner's verdict (`--- PASS: TestX`, `Pass: true`);
-        // lowercase `pass: x`, `db_pass:`, `dbPass:` and the JSON key `"pass":` are config keys.
-        if short && sep == b':' && !quoted && !compound_key(b, key_at) && b[key_at..e].iter().any(u8::is_ascii_uppercase) {
+        let name_at = name_start(b, key_at);
+        // `auth::token::parses` is a path; in `::set-output name=token::x` the name follows a `=`.
+        if sep == b':' && b.get(p + 1) == Some(&b':') && !b[..name_at].ends_with(b"=") {
             continue;
         }
-        let mut j = p + 1;
-        while j < b.len() && matches!(b[j], b' ' | b'\t') {
-            j += 1;
+        let arrow = b[p..].starts_with(b"=>");
+        // `db_pass=1024` is no count.
+        let tally = |v: &[u8]| name_at == key_at && ends_with(b"pass") && v.iter().all(u8::is_ascii_digit);
+        let harmless = |v: &[u8]| {
+            no_secret(v, if arrow { b':' } else { sep })
+                || (tally(v) && *counts)
+                // `unrecognized token: "@name"`: a parser quotes source. With a digit it may be a server naming a login token.
+                || (sep == b':'
+                    && !v.iter().any(u8::is_ascii_digit)
+                    && [&b"unexpected token"[..], b"unrecognized token", b"unknown token", b"found token"].iter().any(|w| ends_with(w)))
+        };
+        // A capitalised `Pass:` / `PASS:` is a test runner's verdict (`--- PASS: TestX`, `Pass: true`);
+        // lowercase `pass: x`, `db_pass:`, `dbPass:` and the JSON key `"pass":` are config keys.
+        if short && (arrow || sep == b':') && !quoted && !compound_key(b, key_at) && b[key_at..e].iter().any(u8::is_ascii_uppercase) {
+            continue;
+        }
+        let blank = |k: usize| k + b[k..].iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
+        // `{\"password\":\"x\"}`: a JSON string inside a string.
+        let escaped = |k: usize| b[k..].starts_with(b"\\\"");
+        let opens_quote = |k: usize| escaped(k) || matches!(b.get(k), Some(b'"' | b'\''));
+        let mut j = blank(p + 1);
+        // `"password" => "x"` (Ruby, PHP), `password := "x"` (Go). Without a quote or after a path it is code:
+        // `token => token.id`, `Kind::Token => "identifier"`.
+        if (arrow || b[p..].starts_with(b":=")) && opens_quote(blank(p + 2)) && !b[..name_at].ends_with(b"::") {
+            j = blank(p + 2);
         }
         // `PWD=/c/Users/x`: the shell's working folder.
         if short && value_is_path(&b[j..]) {
             continue;
         }
-        if b.get(j) == Some(&b'\\') && b.get(j + 1) == Some(&b'"') {
-            // `{\"password\":\"x\"}`: the value runs to the next escaped quote (or the end: fail closed).
-            let start = j + 2;
-            let end = b[start..].windows(2).position(|w| w == b"\\\"").map_or(b.len(), |i| start + i);
-            if end - start >= 4 {
-                ranges.push((start, end));
-                skip_until = end;
-            }
-            continue;
-        }
-        if let Some(&q) = b.get(j).filter(|c| matches!(c, b'"' | b'\'')) {
+        if opens_quote(j) {
             // A quoted value is one secret, spaces and `;` included; an unclosed quote runs to the end of
             // the line (fail closed). `password=""` has nothing to mask.
-            let start = j + 1;
-            let mut k = start;
-            while k < b.len() && b[k] != q {
-                k += if b[k] == b'\\' { 2 } else { 1 };
-            }
-            let end = k.min(b.len());
-            if end - start >= 4 {
+            let start = j + 1 + usize::from(escaped(j));
+            let end = if escaped(j) {
+                b[start..].windows(2).position(|w| w == b"\\\"").map_or(b.len(), |i| start + i)
+            } else {
+                let mut k = start;
+                while k < b.len() && b[k] != b[j] {
+                    k += if b[k] == b'\\' { 2 } else { 1 };
+                }
+                k.min(b.len())
+            };
+            if end - start >= 4 && !harmless(&b[start..end]) {
                 ranges.push((start, end));
                 skip_until = end;
             }
@@ -592,11 +633,15 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
             }
             word = (start, j);
         }
+        // `DB_PASSWORD=ab,cd`: on a line of an .env file or a shell only white space ends the value. The keys in
+        // the rest are still judged: `TOKEN=ab;PASSWORD="c d"`. `pass=12,fail=3` is a list of counts.
+        let env_line = sep == b'=' && start == p + 1 && matches!(&b[..name_at], b"" | b"export " | b"set ") && !tally(&b[start..j]);
+        let end = if env_line { j + b[j..].iter().take_while(|c| !c.is_ascii_whitespace()).count() } else { j };
         // The classifier looks at the start of the value only: scanning all of a long run again for
         // every separator inside it is what made a hostile line quadratic.
-        let judged = &b[start..j.min(start + 256)];
-        if j - start >= 4 && !is_code_or_prose(b, key_at, sep, start > p + 1, judged, &b[j..]) {
-            ranges.push((start, j));
+        let judged = &b[start..end.min(start + 256)];
+        if end - start >= 4 && !is_code_or_prose(b, key_at, sep, start > p + 1, judged, &b[j..]) && !harmless(judged) {
+            ranges.push((start, end));
             skip_until = j;
         }
     }
@@ -606,11 +651,46 @@ fn mask_key_values(line: &str) -> (Cow<'_, str>, usize) {
 
 /// `--auth-token x`, `-Password x`: the key ends a word that starts with `-` (not `mytoken x` after some flag).
 fn flag_word_starts(b: &[u8], key_at: usize) -> bool {
-    let mut w = key_at;
-    while w > 0 && is_name_byte(b[w - 1]) {
-        w -= 1;
-    }
+    let w = name_start(b, key_at);
     key_at > w && b[w] == b'-'
+}
+
+/// Where the whole name begins that a key ends: `DB_PASSWORD` for `PASSWORD`.
+fn name_start(b: &[u8], key_at: usize) -> usize {
+    key_at - b[..key_at].iter().rev().take_while(|c| is_name_byte(**c)).count()
+}
+
+/// A value that only stands for a secret: no value (`null`), a type, a reference or placeholder
+/// (`$(gh auth token)`, `<KEY>`), or the name of what holds it (`self.api_key`, `userPassword`).
+/// In doubt the answer is no: a key glued into a word (`mysecretpassword`) is no name.
+fn no_secret(v: &[u8], sep: u8) -> bool {
+    let v = std::str::from_utf8(v).unwrap_or("").trim_end_matches([')', ',', ';', ']', '}', ':']);
+    let low = v.to_ascii_lowercase();
+    let empty = matches!(low.as_str(), "none" | "null" | "nil" | "undefined" | "true" | "false");
+    let typed = sep != b'='
+        && matches!(
+            low.split(['[', '<', '(']).next(),
+            Some(
+                "string" | "str" | "number" | "int" | "integer" | "bool" | "boolean" | "bytes" | "any" | "unknown" | "text"
+                    | "varchar" | "object" | "required" | "optional" | "option"
+            )
+        );
+    // No digit: `$UMMER2024` is a password.
+    let caps = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_uppercase() || c == b'_');
+    // Text of its own may be the secret, so braces may hold names only: not `${X:abc}`, `${X:-abc}`, `${X}abc` or
+    // `{{ x | default('abc') }}`. Nor is `$(echo abc)` or `$(cat x)abc` a mere reference.
+    let names = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_. |".contains(&c));
+    let reference = v.starts_with("$env:")
+        || (v.starts_with("$(") && !v.contains(')') && !low.contains("echo") && !low.contains("printf"))
+        || ((v.starts_with("${") || v.starts_with("{{")) && names(v.trim_start_matches(['$', '{']).trim_end_matches([':', '-'])))
+        || v.strip_prefix('$').is_some_and(caps)
+        || v.strip_prefix('%').and_then(|s| s.strip_suffix('%')).is_some_and(caps);
+    // `--token TEXT`, `<your-key>`. A base32 key has 16 capitals or more, and a log prints `<hunter2>`.
+    let placeholder = (sep == b' ' && v.len() < 16 && caps(v))
+        || (v.starts_with('<') && v.find('>') == Some(v.len() - 1) && !v.bytes().any(|c| c.is_ascii_digit()));
+    let name = v.bytes().all(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'.'))
+        && KEYS.iter().any(|k| low.ends_with(k) && word_starts(v.as_bytes(), v.len() - k.len()));
+    empty || typed || reference || placeholder || name
 }
 
 /// An unquoted value that is plainly source or a sentence, not a credential: a path or generic
@@ -671,7 +751,7 @@ fn line_looks_like_code(b: &[u8], key_at: usize) -> bool {
 }
 
 /// A value that is source code: a call or block (`f(x)`, `{id}`), a reference (`&str`, `*p`, `$env:X`,
-/// `%X%`), a dotted path (`config.token`) or a keyword (`null`, `None`, `true`).
+/// `%X%`), a dotted path (`config.token`) or `self`.
 fn looks_like_expression(v: &[u8]) -> bool {
     if v.iter().any(|c| matches!(c, b'(' | b')' | b'{' | b'}')) {
         return true;
@@ -679,8 +759,7 @@ fn looks_like_expression(v: &[u8]) -> bool {
     if matches!(v[0], b'&' | b'*') || (v[0] == b'$' && v.len() > 1) || (v[0] == b'%' && v.ends_with(b"%")) {
         return true;
     }
-    let word = std::str::from_utf8(v).unwrap_or("").to_ascii_lowercase();
-    if matches!(word.as_str(), "none" | "null" | "nil" | "undefined" | "true" | "false" | "self" | "this") {
+    if v.eq_ignore_ascii_case(b"self") || v.eq_ignore_ascii_case(b"this") {
         return true;
     }
     // `a.b.c` with identifier parts and a lowercase start. Real tokens with dots (JWTs) have a prefix rule.
@@ -1436,5 +1515,176 @@ mod tests {
         let _ = redact(&"Cookie: a=b; ".repeat(50_000));
         let _ = redact(&"Authorization: ".repeat(50_000));
         assert!(t.elapsed().as_secs() < 2, "quadratic scan: {:?}", t.elapsed());
+    }
+
+    /// Source, messages and counts that only name a secret.
+    #[test]
+    fn text_that_only_names_a_secret_is_shown() {
+        assert_untouched(&[
+            // A type.
+            "  password: string;",
+            "    token: Optional[str] = None",
+            "  password: String,",
+            "src/user.ts:12:  password: string;",
+            "export interface A { token: string; password: string }",
+            r#"  "token": "string","#,
+            "    --password string   the password to use",
+            // No value.
+            "def login(user, password=None):",
+            "password: null",
+            "token: undefined",
+            "  password: true",
+            // Another name for the same secret.
+            "    return Client(api_key=api_key)",
+            "    c = Client(api_key=self.api_key)",
+            "login(user=user, password=password)",
+            "  token: token,",
+            "    secret=settings.SECRET,",
+            "      password: req.body.password,",
+            "  privateKey: PrivateKey;",
+            "PASSWORD=db_password",
+            "password: 'userPassword'",
+            // A reference or a placeholder.
+            "password: ${DB_PASSWORD}",
+            "DB_PASSWORD=${DB_PASSWORD:-}",
+            "TOKEN=$(gh auth token)",
+            r#"TOKEN="$(gh auth token --user bob)""#,
+            r#"export API_KEY="$API_KEY""#,
+            r#"password="{{ vault_password }}""#,
+            r#"token: "${{ secrets.GITHUB_TOKEN }}""#,
+            r#"$h = @{ token = "$env:GH_TOKEN" }"#,
+            "PASSWORD=%DB_PASSWORD%",
+            "API_KEY=<your-api-key>",
+            "--token <TOKEN>   the API token",
+            "  --token TEXT  Token to use",
+            // A parser's word for a piece of source.
+            r#"sqlite3.OperationalError: unrecognized token: "@name""#,
+            "SyntaxError: Unexpected token: 'export'",
+            "error: expected one of `;`, found token: `foo`",
+            // Counts.
+            "pass: 1024 fail: 3",
+            "PASS=1024 FAIL=3",
+            r#"{"fail":3,"pass":1024,"skip":0}"#,
+            "pass=1024;fail=3",
+            "pass=12,failed=3,skip=1",
+            // Paths.
+            "test auth::token::parses ... FAILED",
+            "use crate::secret::Store;",
+        ]);
+    }
+
+    /// Values close to the ones above that may be a secret.
+    #[test]
+    fn a_value_in_doubt_stays_masked() {
+        assert_masked(&[
+            // The name of a key inside a word is no name.
+            ("POSTGRES_PASSWORD=mysecretpassword", "mysecret"),
+            ("JWT_SECRET=supersecret", "supersecret"),
+            ("JWT_SECRET=SUPERSECRET", "SUPERSECRET"),
+            ("PASSWORD=changemepass", "changeme"),
+            // An open or a filled bracket is no placeholder.
+            ("DB_PASSWORD=<Xk93jdQ", "Xk93jdQ"),
+            ("user=<bob> password=<hunter2xyz>", "hunter2xyz"),
+            ("Password: <b>hunterxyz</b>", "hunterxyz"),
+            // Text inside or after a reference.
+            ("DB_PASSWORD=${DB_PASSWORD:-hunter2xyz}", "hunter2xyz"),
+            (r#"DB_PASSWORD="${DB_PASSWORD:-hunter2xyz}""#, "hunter2xyz"),
+            (r#"password: "{{ db_password | default('hunter2xyz') }}""#, "hunter2xyz"),
+            (r#"SECRET="$(echo hunter2xyz | base64)""#, "hunter2xyz"),
+            (r#"SECRET="${PREFIX}hunter2xyz""#, "hunter2xyz"),
+            (r#"SECRET="$(cat prefix)hunter2xyz""#, "hunter2xyz"),
+            ("spring.datasource.password=${DB_PASSWORD:hunter2xyz}", "hunter2xyz"),
+            (r#"password: "${DB_PASSWORD:hunter2xyz}""#, "hunter2xyz"),
+            ("password: ${DB_PASSWORD+hunter2xyz}", "hunter2xyz"),
+            ("PASSWORD=$UMMER2024", "UMMER2024"),
+            // 16 capitals are a base32 key, not a placeholder.
+            ("mytool --secret ABCDEFGHIJKLMNOP", "ABCDEFGH"),
+            // Not a parser, a count or a path.
+            ("401: unknown token: abcd1234wxyz", "abcd1234wxyz"),
+            ("login failed: user=bob pass=12345678", "12345678"),
+            ("fail2ban: user=bob pass=12345678", "12345678"),
+            ("db_pass: 12345678 # fail 3", "12345678"),
+            (r#"{"pass":"12345678","max_fail":3}"#, "12345678"),
+            ("::set-output name=token::abcd1234wxyz", "abcd1234wxyz"),
+        ]);
+    }
+
+    #[test]
+    fn a_quoted_value_after_an_arrow_or_walrus_is_masked() {
+        assert_masked(&[
+            (r#""password" => "hunter2xyz""#, "hunter2xyz"),
+            (r#":password=>"hunter2xyz""#, "hunter2xyz"),
+            ("'api_key' => 'abcd1234wxyz',", "abcd1234wxyz"),
+            (r#"password := "hunter2xyz""#, "hunter2xyz"),
+            // Without a quote the second byte belongs to the value.
+            ("PASSWORD=>hunter2xyz", "hunter2xyz"),
+            ("API_KEY:=abcd1234wxyz", "abcd1234wxyz"),
+        ]);
+        assert_untouched(&["token => token.id", "token := newToken(ctx, id)", "'password' => 'required',", r#"Kind::Password => "user-entry","#]);
+    }
+
+    #[test]
+    fn a_glued_value_on_an_env_line_runs_to_white_space() {
+        for open in ["", "export ", "set "] {
+            for cut in [",", ";", "'", "\""] {
+                let line = format!("{open}DB_PASSWORD=abcd{cut}hunter2xyz next");
+                assert_eq!(redact(&line), (format!("{open}DB_PASSWORD=*** next"), 1), "{line}");
+            }
+        }
+        assert_eq!(redact("TOKEN=abcd;PASSWORD=\"correct horse battery\" next").0, "TOKEN=***\" next");
+        // Anywhere else a comma ends it: an argument list goes on.
+        assert_eq!(redact("f(password=hunter2xyz,user=bob)").0, "f(password=***,user=bob)");
+    }
+
+    #[test]
+    fn webhook_urls_are_masked() {
+        let body = "Zz9".repeat(8);
+        for (host, id) in [("hooks.slack.com/services/", "T0123ABCD/B0123ABCD/"), ("discord.com/api/webhooks/", "1234567890/"), ("discordapp.com/api/webhooks/", "1234567890/")] {
+            assert_eq!(redact(&format!("curl https://{host}{id}{body} -d x")), (format!("curl https://{host}*** -d x"), 1));
+        }
+        assert_untouched(&["see https://hooks.slack.com/services/T000/B000/XXX"]);
+    }
+
+    #[test]
+    fn a_search_for_key_headers_shows_every_file() {
+        let hdr = "-----BEGIN PRIVATE KEY-----";
+        let hits: String = (0..5).map(|i| format!("src/f{i}.pem:1:{hdr}\n")).collect();
+        let (s, n) = redact(&hits);
+        assert_eq!((s, n), ((0..5).map(|i| format!("src/f{i}.pem:1:[REDACTED PRIVATE KEY]\n")).collect(), 5));
+        // A quoted header inside an open block does not end the block.
+        let (s, _) = redact(&format!("{hdr}\nlet h = \"{hdr}\";\nshort\nlines\n"));
+        assert!(!s.contains("short") && !s.contains("lines"), "{s}");
+    }
+
+    /// `cat a.pem b.pem` where a.pem has no newline at its end, whole or cut short.
+    #[test]
+    fn a_key_that_starts_on_the_last_line_of_another_is_hidden() {
+        let json = r#"MIIElast{"cert":"-----END CERTIFICATE-----","key":""#;
+        for last in ["-----END PRIVATE KEY-----", "MIIElast", "     3\tMIIElast+/=", json] {
+            let (s, n) = redact(&format!(
+                "-----BEGIN PRIVATE KEY-----\nMIIEfirst\n{last}-----BEGIN PRIVATE KEY-----\nMIIEsecond\n-----END PRIVATE KEY-----\nafter\n"
+            ));
+            assert!(n == 2 && !s.contains("MIIE") && s.ends_with("after\n"), "{s}");
+        }
+    }
+
+    /// `cat key.pem next` where key.pem has no newline at its end.
+    #[test]
+    fn what_follows_the_end_of_a_key_on_its_line_hides_nothing() {
+        for (next, shown) in [
+            ("-----BEGIN CERTIFICATE-----\nMIICcert\n-----END CERTIFICATE-----", "\nMIICcert\n-----END CERTIFICATE-----"),
+            ("A -----BEGIN PRIVATE KEY----- line", "-----END PRIVATE KEY-----A [REDACTED PRIVATE KEY]"),
+        ] {
+            let (s, _) = redact(&format!("-----BEGIN PRIVATE KEY-----\nMIIEkey\n-----END PRIVATE KEY-----{next}\nafter\n"));
+            assert_eq!(s, format!("[REDACTED PRIVATE KEY]\n\n{shown}\nafter\n"));
+        }
+    }
+
+    #[test]
+    fn every_private_key_on_a_line_is_hidden() {
+        let block = |kind: &str| format!("-----BEGIN {kind}-----\\nMIIE\\n-----END {kind}-----");
+        let line = |key: &str, old: &str| format!(r#"{{"cert":"{}","key":"{key}","old":"{old}","n":1}}"#, block("CERTIFICATE"));
+        let hidden = "[REDACTED PRIVATE KEY]";
+        assert_eq!(redact(&line(&block("PRIVATE KEY"), &block("RSA PRIVATE KEY"))), (line(hidden, hidden), 2));
     }
 }
