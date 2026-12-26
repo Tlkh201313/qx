@@ -323,11 +323,14 @@ fn mv_refuses_one_file_under_two_names_as_gnu_does() {
     fs::write(d.join("a"), "A").unwrap();
     fs::hard_link(d.join("a"), d.join("b")).unwrap();
     fs::hard_link(d.join("a"), d.join("sub/a")).unwrap();
-    let links = symlink_file("a", d.join("fl")).is_ok() && symlink_file(r"..\a", d.join("sub/fl")).is_ok();
+    // `fwd` is written with a `/`: Windows cannot follow that target, Git's tools can.
+    let links = symlink_file("a", d.join("fl")).is_ok()
+        && symlink_file(r"..\a", d.join("sub/fl")).is_ok()
+        && symlink_file("../a", d.join("sub/fwd")).is_ok();
     let mut cases = Vec::new();
     // A link moved onto what it points to would point to itself, and the content would be gone.
     if links {
-        cases.extend([("fl", "a", "a"), ("fl", "A", "A"), ("sub/fl", "a", "a"), ("fl", ".", "./fl"), ("fl", "fl", "fl")]);
+        cases.extend([("sub/fwd", "a", "a"), ("fl", "a", "a"), ("fl", "A", "A"), ("sub/fl", "a", "a"), ("fl", ".", "./fl"), ("fl", "fl", "fl")]);
     }
     cases.extend([("a", "a", "a"), ("a", "./a", "./a"), ("a", ".", "./a"), ("a", "b", "b"), ("b", "a", "a"), ("a", "sub/", "sub/a")]);
     for (from, to, shown) in cases {

@@ -407,7 +407,15 @@ fn same_file(src: &Path, target: &Path) -> bool {
             && src.parent().and_then(real) == target.parent().and_then(real);
         return !new_case;
     }
-    src.is_symlink() && !target.is_symlink() && real(src).is_some_and(|s| real(target) == Some(s))
+    if !src.is_symlink() || target.is_symlink() {
+        return false;
+    }
+    // Windows cannot follow a target written with `/`; Git's tools can, and GNU's `mv` refuses that one too.
+    let leads_to = real(src).or_else(|| {
+        let to = fs::read_link(src).ok()?.to_str()?.replace('/', "\\");
+        real(&src.parent().unwrap_or(Path::new("")).join(to))
+    });
+    leads_to.is_some_and(|s| real(target) == Some(s))
 }
 
 pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
