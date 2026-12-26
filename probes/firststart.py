@@ -22,7 +22,7 @@ if sys.argv[3:] == ["ps"]:
         p = sp.Popen([exe, "mcp"], cwd=repo, env=env | extra, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL); dog = threading.Timer(400, p.kill); dog.start()
         def ask(i, method, params): p.stdin.write(json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params)).encode() + b"\n"); p.stdin.flush(); return p.stdout.readline()
         ask(1, "initialize", dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="claude-code", version="2")))
-        for i, (at, command, want) in enumerate([(s, "echo hi", b"hi") for s in (1, 5, 15, 30)] + [(60, "(Get-CimInstance Win32_OperatingSystem).Version", b"10.0.")]):
+        for i, (at, command, want) in enumerate([(s, "$x = 'h'; $x + 'i'", b"hi") for s in (1, 5, 15, 30)] + [(60, "(Get-CimInstance Win32_OperatingSystem).Version", b"10.0.")]):
             time.sleep(max(0, start + at - time.perf_counter())); t = time.perf_counter()
             reply = ask(i + 2, "tools/call", dict(name="run", arguments=dict(command=command, shell="powershell", cwd=repo, timeout_ms=100000)))
             got.append(f"at {t - start:3.0f} s {(time.perf_counter() - t) * 1000:6.0f} ms" + ("" if want in reply else f" WRONG {reply[:200]}") + (" (CimInstance)" if i == 4 else ""))
