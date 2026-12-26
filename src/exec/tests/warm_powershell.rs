@@ -41,6 +41,9 @@ fn a_parked_powershell_answers_like_a_cold_one() {
         "cmd /c exit 7",
         "throw 'boom'",
         "$x = 1\nif ($x) {\n  'multi'\n}",
+        // A parked host starts in the idle class and must have the cold one's by now, as must what it starts.
+        "(Get-Process -Id $PID).PriorityClass; $p = Start-Process cmd.exe '/c ping -n 2 127.0.0.1 >nul' -PassThru -NoNewWindow; $p.PriorityClass; $p.WaitForExit()",
+        "$Error.Count; [Console]::Error.Write('e2')",
     ];
     let cold: Vec<_> = cases.iter().map(|c| run(c).1).collect();
     // A parse error is refused unrun and answered by a cold start, word for word.
@@ -53,6 +56,9 @@ fn a_parked_powershell_answers_like_a_cold_one() {
     for (c, want) in cases.iter().zip(&cold) {
         assert_eq!(&parked(c, overall), want, "{c}");
     }
+    // A parked host has these two loaded before the script runs; a cold one loads them as it goes.
+    let loaded = parked("(Get-Module | ForEach-Object { \"$($_.Name) $($_.Version)\" }) -join ','", overall);
+    assert_eq!(loaded.1.trim_end(), "Microsoft.PowerShell.Management 3.1.0.0,Microsoft.PowerShell.Utility 3.1.0.0");
     wait_parked(overall);
     assert_eq!(raw("echo ("), cold_parse);
     let _ = std::fs::remove_dir_all(&dir);
