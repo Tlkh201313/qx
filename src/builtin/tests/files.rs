@@ -279,6 +279,12 @@ fn mv_of_two_files_with_one_name_keeps_both() {
     assert!(o.code == 1 && o.stderr.contains("will not overwrite just-created"), "{} {}", o.code, o.stderr);
     assert_eq!(fs::read_to_string(d.join("out/a")).unwrap(), "x/a");
     assert_eq!(fs::read_to_string(d.join("y/A")).unwrap(), "y/A");
+    // An empty folder that was just moved there holds nothing to lose.
+    fs::create_dir(d.join("x/d")).unwrap();
+    fs::create_dir(d.join("y/d")).unwrap();
+    fs::write(d.join("y/d/f"), "f").unwrap();
+    let o = run("mv", &["x/d", "y/d", "out"], &d).unwrap();
+    assert!(!o.stderr.contains("just-created") && (d.join("out/d/f").is_file() || d.join("y/d/f").is_file()), "{}", o.stderr);
     let _ = fs::remove_dir_all(&d);
 }
 

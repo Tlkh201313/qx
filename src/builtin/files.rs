@@ -494,9 +494,11 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
             err.push_str(&format!("mv: '{s}' and '{shown}' are the same file\n"));
             continue;
         }
-        // `mv x/a y/a d`: the second would replace the first, which has just left its place.
+        // `mv x/a y/a d`: the second would replace the first, which has just left its place. A folder may take the place
+        // of an empty one, and in a folder that tells `a` from `A` nothing is there yet.
         let key = target.to_string_lossy().to_lowercase();
-        if made.contains(&key) {
+        let there = || target.symlink_metadata().is_ok_and(|m| real_dir != Some(true) || !m.is_dir());
+        if real_dir.is_some() && made.contains(&key) && there() {
             err.push_str(&format!("mv: will not overwrite just-created '{}' with '{s}'\n", target.display()));
             continue;
         }
