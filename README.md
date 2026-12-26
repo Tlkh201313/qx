@@ -166,8 +166,8 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    truststore shim (`tls`, ~3x faster start). `QX_PYTHON_FAST=1` is fastest but
    disables that injection; `QX_PYTHON_FAST=off` runs the hooks untouched.
 3. **Shim bypass** — resolves the real binary behind Windows launchers:
-   - `Git\cmd\*.exe` → `Git\mingw64\bin\*.exe` (the child's PATH gets
-     `Git\usr\bin` and `Git\mingw64\bin` first, so hooks that need `sh` still run)
+   - `Git\cmd\*.exe` and `Git\bin\git.exe` → `Git\ucrt64\bin\*.exe`, `mingw64` before
+     Git 2.56.0 (the child's PATH gets that folder and `Git\usr\bin` first, so hooks that need `sh` still run)
    - `npm.cmd` / `npx.cmd` / `pnpm.cmd` / `yarn.cmd` → `node.exe` + JS entrypoint
    - **any** pip/distlib or uv console-script launcher (`pytest.exe`, `black.exe`,
      `hermes.exe`, …) → `python.exe <launcher.exe>`. Those launchers are a stub
@@ -545,7 +545,7 @@ have run as a plain native program: plain words and quoted strings (no `$VAR`, `
 is not a script or a builtin (`bash`, `find`, `sort`, `curl`, `echo` stay in the shell), and
 no POSIX path argument (`/c/x`) that Git Bash would rewrite. Each becomes
 `qx hook exec [--never-block] -- <program> ...`: qx starts the program without a shell, in the
-environment Git Bash would have given it (`PATH` with Git's `mingw64\bin` and `usr\bin` first,
+environment Git Bash would have given it (`PATH` with Git's `ucrt64\bin` or `mingw64\bin` and `usr\bin` first,
 `HOME`, `MSYSTEM`, ...), and exits with its code. A trailing `|| exit 0` or `|| true`
 becomes `--never-block`, which exits 0 whatever the program does. Every other byte of the
 file stays as it was. The file as it was before the conversion is kept as

@@ -1,6 +1,7 @@
 //! Process resolution: find the real executable and skip Windows shims.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -226,7 +227,80 @@ fn msys_exe(name: &str) -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-/// The program Git Bash starts for a bare `name` it ships itself: its PATH begins with `mingw64\bin`
+/// The folders Git for Windows has kept its Windows programs in: `ucrt64` since 2.56.0, `mingw64` before,
+/// `clangarm64` and `mingw32` on other processors. Upper case, the name is also the `MSYSTEM` of its Bash.
+pub const GIT_FLAVORS: [&str; 4] = ["ucrt64", "mingw64", "clangarm64", "mingw32"];
+
+/// Whether `root` is a Git for Windows that keeps its programs in `flavor`. MSYS2 has the same folders, and a `git.exe`
+/// in them with its own Git package, but no launcher in `cmd`.
+pub fn is_git_flavor(root: &Path, flavor: &str) -> bool {
+    root.join(flavor).join("bin").join("git.exe").is_file() && root.join("cmd").join("git.exe").is_file()
+}
+
+/// The one of `GIT_FLAVORS` that Git runs from. A new Git installed over an old one leaves both folders.
+fn flavor_with_git(root: &Path) -> Option<&'static str> {
+    GIT_FLAVORS.into_iter().find(|f| is_git_flavor(root, f))
+}
+
+pub fn git_flavor(root: &Path) -> &'static str {
+    flavor_with_git(root).unwrap_or("mingw64")
+}
+
+/// The folders Git for Windows puts first on PATH: its Windows programs, then its MSYS tools.
+pub fn git_dirs(root: &Path) -> [PathBuf; 2] {
+    [git_flavor(root), "usr"].map(|d| root.join(d).join("bin"))
+}
+
+/// The variables Git's launchers read or replace. One that a call sets itself is for the launcher to work on.
+/// `PLINK_PROTOCOL` is not one of them: a call's own value wins either way.
+pub const LAUNCHER_VARS: [&str; 8] = ["PATH", "HOME", "HOMEDRIVE", "HOMEPATH", "USERPROFILE", "MSYSTEM", "MSYS", "EXEPATH"];
+
+/// What the launcher `bin\bash.exe` of the Git for Windows at `git` sets for the Bash it starts, on top of the environment
+/// `env` reads. A variable the user has set is theirs.
+pub fn git_launcher_env(git: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
+    let set = |key: &str| env(key).filter(|v| !v.is_empty());
+    let home = bash_home(env);
+    // `<HOME>\bin` goes there whether or not the folder exists.
+    let folders = git_dirs(git).into_iter().chain(home.as_ref().map(|h| h.join("bin"))).map(PathBuf::into_os_string);
+    let path = folders.chain(set("PATH")).collect::<Vec<_>>().join(OsStr::new(";"));
+    let mut out = vec![
+        ("PATH", path),
+        ("MSYSTEM", git_flavor(git).to_ascii_uppercase().into()),
+        ("EXEPATH", git.join("bin").into_os_string()),
+    ];
+    if set("HOME").is_none() {
+        out.extend(home.map(|home| ("HOME", home.into_os_string())));
+    }
+    if set("PLINK_PROTOCOL").is_none() {
+        out.push(("PLINK_PROTOCOL", "ssh".into()));
+    }
+    // Options for the MSYS runtime, from Git's installer or the user: `MSYS=winsymlinks:nativestrict`.
+    let config = std::fs::read(git.join("etc").join("git-bash.config")).unwrap_or_default();
+    let config = String::from_utf8_lossy(&config);
+    let mut msys: Vec<OsString> = config.lines().filter_map(|line| line.strip_prefix("MSYS=")).map(OsString::from).collect();
+    if !msys.is_empty() {
+        // Each line goes in front of what is there.
+        msys.reverse();
+        msys.extend(set("MSYS"));
+        out.push(("MSYS", msys.join(OsStr::new(" "))));
+    }
+    out
+}
+
+/// The home Git's launcher gives Bash: `HOME`, else the folder of `HOMEDRIVE` and `HOMEPATH` (a server share on some
+/// company PCs, `system32` for a service), else `USERPROFILE`. An empty variable counts as none: the launcher would
+/// make the current folder of an empty `HOME`.
+pub fn bash_home(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |key: &str| env(key).filter(|v| !v.is_empty());
+    let drive_home = || {
+        let mut home = env("HOMEDRIVE").unwrap_or_default();
+        home.push(set("HOMEPATH")?);
+        Some(PathBuf::from(home)).filter(|h| h.is_dir() && !h.file_name().is_some_and(|n| n.eq_ignore_ascii_case("system32")))
+    };
+    set("HOME").map(PathBuf::from).or_else(drive_home).or_else(|| set("USERPROFILE").map(PathBuf::from))
+}
+
+/// The program Git Bash starts for a bare `name` it ships itself: its PATH begins with `ucrt64\bin` or `mingw64\bin`
 /// (Windows programs: `git`, `curl`) and `usr\bin` (MSYS programs: `tar`, `find`).
 pub fn git_tool(name: &str) -> Option<PathBuf> {
     if name.contains(['/', '\\', ':']) {
@@ -234,7 +308,7 @@ pub fn git_tool(name: &str) -> Option<PathBuf> {
     }
     let root = git_root_dir()?;
     let exts = pathext();
-    ["mingw64", "usr"].iter().find_map(|d| find_in_dir(&root.join(d).join("bin"), name, &exts))
+    git_dirs(&root).iter().find_map(|dir| find_in_dir(dir, name, &exts))
 }
 
 /// The Git for Windows root: the nearest ancestor (up to three levels) of the `git`
@@ -707,26 +781,16 @@ fn classify(p: PathBuf) -> Target {
     }
 }
 
-/// Git for Windows ships cmd\*.exe launchers that re-exec the real binaries in
-/// mingw64\bin. Going straight there removes one process creation.
+/// Git for Windows ships launchers in `cmd` and `bin` that start the real programs in `ucrt64\bin` or `mingw64\bin`.
+/// Going straight there saves a process. Told by the folders, not by the name `Git`: Scoop and a portable Git call theirs otherwise.
 fn de_trampoline(p: &Path) -> Option<Target> {
-    let s = p.to_string_lossy().to_ascii_lowercase();
-    if s.contains("\\git\\cmd\\") {
-        let name = p.file_name()?;
-        let real = p
-            .parent()?
-            .parent()?
-            .join("mingw64")
-            .join("bin")
-            .join(name);
-        if real.is_file() {
-            return Some(Target::Direct {
-                exe: real,
-                prefix: Vec::new(),
-            });
-        }
+    let dir = p.parent()?;
+    if !dir.file_name().is_some_and(|d| d.eq_ignore_ascii_case("cmd") || d.eq_ignore_ascii_case("bin")) {
+        return None;
     }
-    None
+    let root = dir.parent()?;
+    let exe = root.join(flavor_with_git(root)?).join("bin").join(p.file_name()?);
+    exe.is_file().then(|| Target::Direct { exe, prefix: Vec::new() })
 }
 
 /// npm/npx/pnpm/yarn are .cmd trampolines that spawn cmd.exe then node.exe.
@@ -1029,6 +1093,54 @@ mod tests {
                 assert_eq!(find_in_dir(dir, name, &exts), stat_dir(dir, name, &exts), "{name} in {}", dir.display());
             }
         }
+    }
+
+    #[test]
+    fn a_git_launcher_is_skipped_in_any_install_folder() {
+        let root = tmp("launcher").join("current");
+        let put = |file: &str| {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "x").unwrap();
+        };
+        ["bin/git.exe", "bin/bash.exe", "usr/bin/git.exe"].into_iter().for_each(put);
+        let real = |p: &str| match de_trampoline(&root.join(p)) {
+            Some(Target::Direct { exe, .. }) => Some(exe),
+            _ => None,
+        };
+        // A toolchain with two programs of one name and no Git: they are two programs.
+        ["bin/gdb.exe", "mingw64/bin/gdb.exe"].into_iter().for_each(put);
+        assert_eq!(real("bin/gdb.exe"), None);
+        // MSYS2 with its own Git package.
+        put("clangarm64/bin/git.exe");
+        assert_eq!(real("bin/git.exe"), None);
+        put("cmd/git.exe");
+        for flavor in ["mingw64", "ucrt64"] {
+            // The second time it is a new Git over the old one.
+            put(&format!("{flavor}/bin/git.exe"));
+            for launcher in ["cmd/git.exe", "bin/git.exe", "CMD/git.exe"] {
+                assert_eq!(real(launcher), Some(root.join(flavor).join("bin").join("git.exe")), "{launcher}");
+            }
+        }
+        for program in ["mingw64/bin/git.exe", "usr/bin/git.exe", "bin/bash.exe"] {
+            assert_eq!(real(program), None, "{program}");
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn the_launcher_adds_its_config_file_to_msys() {
+        let git = tmp("config");
+        let msys = |own: Option<&str>| {
+            let own = own.map(OsString::from);
+            let vars = git_launcher_env(&git, &|key| if key == "MSYS" { own.clone() } else { None });
+            vars.into_iter().find(|(key, _)| *key == "MSYS").map(|(_, v)| v)
+        };
+        assert_eq!(msys(Some("own")), None);
+        fs::create_dir_all(git.join("etc")).unwrap();
+        fs::write(git.join("etc/git-bash.config"), "# x\r\nMSYS=a\r\nMSYS=b:c\n").unwrap();
+        assert_eq!(msys(None), Some("b:c a".into()));
+        assert_eq!(msys(Some("own")), Some("b:c a own".into()));
+        let _ = fs::remove_dir_all(&git);
     }
 
     #[test]
