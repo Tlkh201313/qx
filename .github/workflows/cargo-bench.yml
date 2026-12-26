@@ -1,0 +1,17 @@
+name: cargo-bench
+on:
+  push:
+    branches: [ci/cargo-bench]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: clippy
+      - run: cargo fetch --locked
+      - run: python -X utf8 -u probes/cargo_bench.py .
