@@ -1,0 +1,33 @@
+name: probe-fast
+on:
+  push:
+    branches: [ci/probe-fast]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Defender on
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          Get-MpPreference | Select-Object DisableRealtimeMonitoring, ExclusionPath | Format-List
+          (Get-MpComputerStatus).RealTimeProtectionEnabled
+      - name: Parked interpreters
+        shell: bash
+        continue-on-error: true
+        run: cd probes && python parked.py && python parked_bash.py && python parked.py && python parked_bash.py
+      - name: Change journal on the system drive
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p /c/qxprobe && cp probes/probe*.py /c/qxprobe && cd /c/qxprobe
+          for p in "probe.py" "probe2.py C:/hostedtoolcache/windows/Python" "probe3.py"; do echo "== $p"; python $p || true; done
+      - name: Change journal on the work drive
+        shell: bash
+        continue-on-error: true
+        run: cd probes && pwd -W && python probe.py; python probe3.py
