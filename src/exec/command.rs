@@ -89,13 +89,14 @@ pub fn build_command_in(
             }
             // Anything else is one path. cmd takes a `/` inside it for a switch (`del work/q` empties
             // `work`) and, unless it is quoted, splits it at `,`, `;` and `=`.
-            let path = a.replace('/', "\\");
-            let quoted = cmd_quote(&path);
-            if path.contains([',', ';', '=']) && !quoted.starts_with('"') {
-                line.push_str(&format!("\"{path}\""));
-            } else {
-                line.push_str(&quoted);
+            let mut quoted = cmd_quote(&a.replace('/', "\\"));
+            // Only the separators are quoted, not the whole word: inside quotes a `%` cannot be escaped.
+            if !quoted.starts_with('"') {
+                for sep in [",", ";", "="] {
+                    quoted = quoted.replace(sep, &format!("\"{sep}\""));
+                }
             }
+            line.push_str(&quoted);
         }
         let mut c = cmd_exe(&line)?;
         prepare(&mut c);
