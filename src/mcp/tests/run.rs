@@ -180,7 +180,7 @@ fn a_del_handed_to_cmd_takes_only_the_files_it_names() {
         "in/work/q/rw", "in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f",
     ];
     // What each call removes: nothing but what it names.
-    let cases: [(Value, &[&str]); 8] = [
+    let cases: [(Value, &[&str]); 15] = [
         (json!({"program":"del","args":["-r","work/q"]}), &[]),
         (json!({"command":"del -r work/q"}), &[]),
         (json!({"program":"del","args":["ro","other/q"]}), &["in/other/q"]),
@@ -189,6 +189,15 @@ fn a_del_handed_to_cmd_takes_only_the_files_it_names() {
         (json!({"program":"del","args":["a;b"]}), &[]),
         (json!({"program":"del","args":["x,y","ro"]}), &["in/x,y"]),
         (json!({"program":"rmdir","args":["/s","/q","spare/q"]}), &["in/spare/q/f"]),
+        // A typed line keeps cmd's own separators.
+        (json!({"command":"del /q a, b"}), &["in/a", "in/b"]),
+        (json!({"command":"del a, b"}), &["in/a", "in/b"]),
+        (json!({"command":"del /q x,y"}), &["in/x", "in/y"]),
+        (json!({"command":"del /q \"x,y\""}), &["in/x,y"]),
+        (json!({"command":"del /q a, b && echo done"}), &["in/a", "in/b"]),
+        // PowerShell's line (the `;`): its `del` refuses `/q` and takes nothing.
+        (json!({"command":"del /q a, b; echo done"}), &[]),
+        (json!({"command":"rmdir /s /q spare, other"}), &["in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f"]),
     ];
     let mut wrong = Vec::new();
     for (i, (mut args, gone)) in cases.into_iter().enumerate() {

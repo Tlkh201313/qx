@@ -45,6 +45,8 @@ struct Word {
     text: String,
     has_unquoted_glob: bool,
     was_quoted: bool,
+    /// It holds an unquoted `,` or `=` at which the line's own shell would cut it.
+    cut: bool,
     /// True when this word expanded `~` or `HOME`/`TEMP`/`TMP` on Windows (MSYS2 rewrites those to
     /// POSIX paths like `/c/Users/...` or `/tmp`), so only file-path built-ins may consume it.
     used_msys_env: bool,
@@ -247,6 +249,8 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                 }
                 Some(Tok::Newline)
             }
+            // cmd does not end a command at `;`.
+            b';' if dialect == Dialect::Cmd => return None,
             b';' => {
                 i += 1;
                 Some(Tok::Op(OpKind::Seq))
@@ -306,6 +310,7 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
         let mut had_quote = false;
         let mut quoted_glob = false;
         let mut used_msys_env = false;
+        let mut cut = false;
         while i < n && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&') {
             match bytes[i] {
                 b'\'' => {
@@ -417,6 +422,8 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                 }
                 _ => {
                     let ch = line[i..].chars().next()?;
+                    // PowerShell makes a list at `,`; cmd cuts at `=` too.
+                    cut |= (ch == ',' && dialect != Dialect::Bash) || (ch == '=' && dialect == Dialect::Cmd);
                     text.push(ch);
                     i += ch.len_utf8();
                 }
@@ -431,7 +438,7 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                 (in_powershell, at_program) = (exec::is_powershell(&text), false);
             }
             in_powershell &= !exec::is_file_switch(&text);
-            toks.push(Tok::Word(Word { text, has_unquoted_glob, was_quoted: had_quote, used_msys_env }));
+            toks.push(Tok::Word(Word { text, has_unquoted_glob, was_quoted: had_quote, cut, used_msys_env }));
         }
     }
     // A heredoc whose line never ended has no body.
@@ -879,6 +886,10 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
                 return None;
             }
             let args: Vec<Word> = words[idx + 1..].to_vec();
+            // `del /q a, b`: the arguments here are not the files the shell would be given.
+            if exec::cmd_cuts_words(&program) && args.iter().any(|a| a.cut) {
+                return None;
+            }
             if prog_word.used_msys_env
                 || (args.iter().any(|a| a.used_msys_env) && !PATH_ONLY_ENV_BUILTINS.contains(&low.as_str()))
             {
@@ -1547,6 +1558,27 @@ mod tests {
             acquire_slot: None,
         };
         try_run(cmd, &ctx).map(|r| r.expect("plan run failed"))
+    }
+
+    #[test]
+    fn a_line_its_shell_would_cut_at_a_separator_is_not_planned() {
+        for decline in [
+            "del /q a.txt, b.txt",
+            "del /q a.txt,b.txt && echo done",
+            "echo x && dir /b sub=tests",
+            "type a.txt,b.txt | findstr x",
+            "rmdir /s /q sub, tests",
+            // PowerShell makes a list there.
+            "del /q a, b; echo done",
+            // cmd does not end a command at `;`.
+            "dir /b %QX_UNSET_VAR%;k",
+        ] {
+            assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
+        }
+        for ok in [r#"del /q "x,y" && echo done"#, "git log --format=x,y && echo done", "echo a,b=c && dir /b"] {
+            assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
+        }
+        assert!(parse_plan("dir a,b=c && echo ok", "bash").is_some(), "Bash does not cut there");
     }
 
     #[test]
