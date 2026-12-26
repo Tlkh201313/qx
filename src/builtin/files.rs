@@ -403,6 +403,11 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let mut err = String::new();
     for s in srcs {
         let src = path_of(cwd, s);
+        // `dlnk/` and `f/.` ask for a folder, which a link or a file is not. A rename would drop the ending and move it.
+        if asks_for_folder(s) && src.components().collect::<PathBuf>().symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+            err.push_str(&format!("mv: {}: not a directory\n", src.display()));
+            continue;
+        }
         // A link to a folder moves as the link, as a file does. `None`: nothing is there.
         let real_dir = src.symlink_metadata().ok().map(|m| m.is_dir());
         let target = if dst.is_dir() {
@@ -420,7 +425,8 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
             err.push_str(&format!("mv: cannot overwrite non-directory '{}' with directory '{}'\n", target.display(), src.display()));
             continue;
         }
-        if into_self(&src, &target, true) {
+        // A link moves as itself, so the folder it points to takes it like any other.
+        if real_dir == Some(true) && into_self(&src, &target, true) {
             err.push_str(&format!(
                 "mv: {} -> {}: cannot move a directory into itself\n",
                 src.display(),
