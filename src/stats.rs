@@ -165,7 +165,8 @@ fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
     let Some(mut f) = open_to_append(path) else { return };
     let Ok(len) = f.metadata().map(|m| m.len()) else { return };
     let counted = read_sidecar(path).and_then(|s| s.at);
-    if len < rotate_at && counted.is_some_and(|at| at <= len && len - at < TOTALS_EVERY) {
+    // Near the cut every row is counted at once: an older qx that makes it would take the others with it.
+    if len + TOTALS_EVERY < rotate_at && counted.is_some_and(|at| at <= len && len - at < TOTALS_EVERY) {
         let _ = f.write_all(text);
         return;
     }
@@ -471,8 +472,12 @@ struct Sidecar {
 }
 
 fn read_sidecar(ledger: &std::path::Path) -> Option<Sidecar> {
-    let text = std::fs::read(sidecar(ledger)).or_else(|_| std::fs::read(older_sidecar(ledger))).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&text).ok()?;
+    // One that is there and cannot be read is no reason to start from the older one again.
+    let text = match std::fs::read(sidecar(ledger)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::read(older_sidecar(ledger)),
+        read => read,
+    };
+    let v: serde_json::Value = serde_json::from_slice(&text.ok()?).ok()?;
     if v["v"] != TOTALS_V {
         return None;
     }
@@ -846,6 +851,16 @@ mod tests {
             }
             assert_eq!(read_totals(&p).unwrap().shown(true).calls, 5000 + 4 * round);
         }
+        // It cuts the ledger. All rows but its own last one were counted before.
+        let limit = std::fs::metadata(&p).unwrap().len() + TOTALS_EVERY / 2;
+        append_limited(&p, row.as_bytes(), limit);
+        std::fs::write(&p, row.repeat(5)).unwrap();
+        append_limited(&p, row.as_bytes(), limit);
+        assert_eq!(read_totals(&p).unwrap().shown(true).calls, 5000 + 4 * 5 + 2);
+        // Its totals are not taken up again when the newer ones cannot be read.
+        std::fs::remove_file(sidecar(&p)).unwrap();
+        std::fs::create_dir(sidecar(&p)).unwrap();
+        assert_eq!(read_totals(&p), None);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
