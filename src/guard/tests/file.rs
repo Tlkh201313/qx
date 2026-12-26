@@ -244,6 +244,36 @@ fn a_delete_alias_under_powershell_takes_a_comma_list() {
 }
 
 #[test]
+fn a_cmd_file_command_is_judged_at_its_own_separators() {
+    for bad in [
+        r"del /q x,C:\Windows\win.ini",
+        r"rmdir /s /q x,C:\Windows & echo ok",
+        r"rd /s /q x;C:\Windows",
+        r"erase x=C:\Windows\win.ini",
+        r"DEL,x,C:\Windows\win.ini",
+        r"rd/s/q x,C:\Windows",
+        r"echo a & @del x,C:\Windows\win.ini>nul",
+        r"if exist x d^el x,C:\Windows\win.ini",
+        r"cmd /c del x,C:\Windows\win.ini",
+        r#"cmd /c "rd /s /q x,C:\Windows""#,
+        r"copy a.txt,C:\Windows\x.dll",
+        r"move x,C:\Windows\win.ini out",
+        r"ren x,C:\Windows\win.ini y",
+    ] {
+        assert!(denied(bad), "expected Deny for: {bad}");
+    }
+    assert!(!check_shell(r"del /q x,C:\Windows\win.ini", "cmd", None).allowed());
+    // Names with a comma, parts inside the workspace, and other programs' words stay as they were.
+    all_allowed(&[
+        "del /q a.txt,b.txt",
+        r#"del "a, b.txt""#,
+        "copy a.txt,b.txt",
+        r"del x & git log --format=%H,C:\Windows",
+        r"echo del x,C:\Windows\win.ini.bak | findstr del",
+    ]);
+}
+
+#[test]
 fn ln_and_mklink_deny_protected_links_and_hardlink_sources_and_allow_safe_forms() {
     all_denied("refusing to write into", &[
         r"ln -s ./src C:\Windows\System32\x.dll",
