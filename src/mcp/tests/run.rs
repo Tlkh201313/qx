@@ -175,18 +175,20 @@ fn a_del_handed_to_cmd_takes_only_the_files_it_names() {
     // The call runs in `in`. Read by cmd's own rules, `work/q`, `./q` and `../q` empty the folder before
     // the `/q`, and the one file `a;b` or `x,y` is two other files.
     // A folder cmd's `del` is handed asks `Are you sure`, and nobody answers: `work/q/rw` stays.
-    const FILES: [&str; 18] = [
+    const FILES: [&str; 20] = [
         "keep", "q", "in/keep", "in/q", "in/ro", "in/a", "in/b", "in/a;b", "in/x", "in/y", "in/x,y", "in/work/keep", "in/work/q/ro",
-        "in/work/q/rw", "in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f",
+        "in/work/q/rw", "in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f", "in/p;%QZ%", "in/p;b",
     ];
     // What each call removes: nothing but what it names.
-    let cases: [(Value, &[&str]); 15] = [
+    let cases: [(Value, &[&str]); 16] = [
         (json!({"program":"del","args":["-r","work/q"]}), &[]),
         (json!({"command":"del -r work/q"}), &[]),
         (json!({"program":"del","args":["ro","other/q"]}), &["in/other/q"]),
         (json!({"program":"del","args":["./q"]}), &[]),
         (json!({"program":"del","args":["../q"]}), &[]),
         (json!({"program":"del","args":["a;b"]}), &[]),
+        // `%QZ%` is part of the name, whatever the call's environment holds.
+        (json!({"program":"del","args":["p;%QZ%"],"env":{"QZ":"b"}}), &["in/p;%QZ%"]),
         (json!({"program":"del","args":["x,y","ro"]}), &["in/x,y"]),
         (json!({"program":"rmdir","args":["/s","/q","spare/q"]}), &["in/spare/q/f"]),
         // A typed line keeps cmd's own separators.
