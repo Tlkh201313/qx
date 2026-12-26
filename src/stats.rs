@@ -83,8 +83,13 @@ pub fn first_word(line: &str) -> String {
         return "cd".to_string();
     }
     let word = match rest.chars().next() {
-        // A quoted program path may hold spaces: take it whole, up to the closing quote.
-        Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+        // A quoted program path may hold spaces: take it whole, up to the closing quote. Any other quoted text may be
+        // a secret on its way into a pipe (`'password' | gh auth login`).
+        Some(q @ ('"' | '\'')) => {
+            let quoted = rest[1..].split(q).next().unwrap_or("");
+            let program = quoted.to_ascii_lowercase();
+            if [".exe", ".cmd", ".bat"].iter().any(|ext| program.ends_with(ext)) { quoted } else { "?" }
+        }
         _ => rest.split_whitespace().next().unwrap_or("?"),
     };
     // `$env:NAME=value` is one word and no shell assignment: the value is not part of the name. After a path
@@ -758,6 +763,10 @@ mod tests {
         assert_eq!(first_word("git status --short"), "git");
         assert_eq!(first_word(r"C:\tools\rg.exe -n secret"), "rg");
         assert_eq!(first_word("   "), "?");
+        // Quoted text that names no program file is not recorded: it may be a secret, with a `/` in it or not.
+        for line in ["'hunter2pass' | gh auth login --with-token", r#""a/S3CRET" | findstr zz"#, r#"T=1 "S3CRET"#] {
+            assert_eq!(first_word(line), "?", "{line:?}");
+        }
         // A value assigned in front is never recorded, not even in part.
         assert_eq!(first_word("TOKEN=abc123 API_KEY=zzz ls -la"), "ls");
         assert_eq!(first_word("TOKEN=abc123"), "?");
