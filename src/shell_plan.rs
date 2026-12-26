@@ -1565,7 +1565,7 @@ mod tests {
         for dialect in [Dialect::Bash, Dialect::Cmd, Dialect::PowerShell] {
             let c = stage_command("git", &args, None, &[], dialect).unwrap();
             let given = c.get_envs().any(|(k, v)| k == "LC_CTYPE" && v.is_some_and(|v| v == "C.UTF-8"));
-            assert_eq!(given, resolve::locale_has_id(), "{:?}", c.get_envs());
+            assert_eq!(given, resolve::locale_folds_alike(), "{:?}", c.get_envs());
             let c = stage_command("git", &args, None, &[("LANG".into(), "C".into())], dialect).unwrap();
             assert!(!c.get_envs().any(|(k, _)| k == "LC_CTYPE"), "{:?}", c.get_envs());
         }

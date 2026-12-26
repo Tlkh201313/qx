@@ -225,7 +225,7 @@ fn git_is_handed_a_locale_only_where_no_pattern_reads_it() {
         let c = build_command_in("git", &args, None, envs, bash_line).unwrap();
         c.get_envs().find(|(k, _)| *k == "LC_CTYPE").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
     };
-    let want = resolve::locale_has_id().then(|| "C.UTF-8".to_string());
+    let want = resolve::locale_folds_alike().then(|| "C.UTF-8".to_string());
     for line in [
         "status --short", "-C x status --short", "--no-pager log --oneline -5", "-c core.quotepath=off ls-files",
         "diff --stat", "diff --cached --name-only HEAD~1", "log -n 5 --format=%h -- :/src", "show HEAD:src/main.rs",
@@ -240,7 +240,7 @@ fn git_is_handed_a_locale_only_where_no_pattern_reads_it() {
         "commit -m x", "push", "st", "grep -i x", "blame a.txt", "diff", "diff HEAD~1", "diff --stat -p", "show HEAD",
         "show HEAD:a.txt HEAD", "show C:/r/a.txt", "show :(top)a.txt", "log -p -1", "log --oneline -Gfix", "log --grep=fix", "log -L1,2:a.txt",
         "log --oneline :/fix", "log --oneline HEAD~3..:/fix",
-        "rev-list ^:/fix HEAD", "rev-parse HEAD^{/fix}", "for-each-ref --contains=:/fix", "cat-file --batch", "status -v", "status --verbose", "--version",
+        "rev-list ^:/fix HEAD", "rev-parse HEAD^{/fix}", "for-each-ref --contains=:/fix", "cat-file --batch", "cat-file -t -- HEAD^{/fix}", "status -v", "status --verbose", "--version",
     ] {
         assert_eq!(git(line, &[], false), None, "{line}");
     }
@@ -251,4 +251,41 @@ fn git_is_handed_a_locale_only_where_no_pattern_reads_it() {
     // An npm script's step is built before the call's own `LANG=C` is known.
     let step = command_for("git", resolve::resolve("git", None), &["status".to_string()], &[], false).unwrap();
     assert!(!step.get_envs().any(|(k, _)| k == "LC_CTYPE"));
+}
+
+/// Asks the installed Git: names that differ in one byte of 0x80 to 0xBF, the only ones two valid names of one
+/// length can pair without case.
+#[test]
+fn git_pairs_the_same_names_without_case_under_the_locale_it_is_handed() {
+    if resolve::git_root_dir().is_none() || !resolve::locale_folds_alike() {
+        return;
+    }
+    let d = scratch("git-fold");
+    let git = |args: &[String], locale: Option<&str>| {
+        let mut c = Command::new(resolve::git_exe());
+        c.arg("-C").arg(&d).args(args);
+        for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            c.env_remove(name);
+        }
+        c.envs(locale.map(|l| ("LC_CTYPE", l)));
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        o.stdout
+    };
+    let words = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+    let names: Vec<String> = (0x4E80..0x4EC0).map(|c| char::from_u32(c).unwrap().to_string()).collect();
+    git(&words("init -q"), None);
+    let mut add = words("update-index --add");
+    for n in &names {
+        add.extend(["--cacheinfo".to_string(), format!("100644,{},{n}", "1".repeat(40))]);
+    }
+    git(&add, None);
+    for sixteen in names.chunks(16) {
+        let mut ask = words("ls-files -z --");
+        ask.extend(sixteen.iter().map(|n| format!(":(icase){n}")));
+        let (own, given) = (git(&ask, None), git(&ask, Some("C.UTF-8")));
+        assert!(own.len() >= 16 * 4, "every name asked for is listed");
+        assert_eq!(own, given);
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

@@ -142,7 +142,9 @@ fn matches_no_text(args: &[String]) -> bool {
     ];
     const VALUED: [&str; 7] = ["--stat=", "--format=", "--pretty=", "--date=", "--since=", "--until=", "--max-count="];
     let Some(at) = sub_index(args) else { return false };
-    let words: Vec<&str> = args[at + 1..].iter().map(String::as_str).take_while(|a| *a != "--").collect();
+    // After `--` come paths, which these four do not take: they read a revision there.
+    let no_paths = matches!(args[at].as_str(), "cat-file" | "describe" | "ls-tree" | "merge-base");
+    let words: Vec<&str> = args[at + 1..].iter().map(String::as_str).take_while(|a| no_paths || *a != "--").collect();
     // `:/fix` and `HEAD^{/fix}` name a commit by a search of the messages, also as an end of a range or the value of an option.
     if words.iter().any(|a| a.contains("^{/") || a.contains("=:/") || a.split("..").any(|end| end.trim_start_matches(['.', '^']).starts_with(":/"))) {
         return false;
