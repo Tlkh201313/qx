@@ -132,7 +132,9 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    unknown flags, wildcards, `/x` arguments (cmd switches like `dir /b`, MSYS paths
    like `/tmp/x`), `tail -n +N`, `basename f .txt`, `echo -e`, `ls -lh`, `seq 1e3`,
    a `-c` window that is binary or not valid UTF-8, `sleep` over 10 s (a built-in
-   cannot be killed by the call's timeout), `touch` on a read-only file, and
+   cannot be killed by the call's timeout), `touch` on a read-only file, `del`,
+   `erase` or `Remove-Item` without `-Force` on a read-only file, `Move-Item` to a
+   name ending in a slash or `\.` that is no folder, and
    `cp -r` over a tree holding a symlink or junction. `head -c N`/`tail -c N` read
    one byte window from the file instead of starting a tool.
    `grep` answers `-i -n -l -r -v -q -c -A/-B/-C -F -e PATTERN --include=*.ext` with
@@ -142,13 +144,18 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    A recursive scan visits the whole tree the way GNU grep does, `.git` and
    `node_modules` included; `fs grep` is the call that skips them.
    `dir type del erase copy move` run through `cmd.exe` when no executable of that
-   name exists, or when a `/switch` is given. `where` is always the real
-   `where.exe`; `which` prints the first PATH hit.
+   name exists, or when a `/switch` is given. There, and for `rmdir /s`, any other
+   argument given in `args` is one path: its `/` becomes `\`, and `,`, `;` or `=`
+   inside it do not split it. One on its start or end parts it from the next, as in
+   cmd, unless something of that very name is there. A typed line that gives one of
+   these commands, `rmdir` or `rd` a `,`, `;` or `=`, quoted or not, goes to its
+   shell exactly as typed.
+   `where` is always the real `where.exe`; `which` prints the first PATH hit.
    `rm` refuses drive roots, your home directory, and the current directory.
    When a built-in declines and no `name.exe` is on PATH, qx resolves the name
    from Git for Windows' `usr\bin` (`wc`, `grep`, `sed`, `awk`, `find`, `sort`,
    `cp`, `mkdir`, …), so
-   `wc -l a.txt b.txt` or a POSIX line that reached `cmd` still answers instead of
+   `wc -L a.txt` or a POSIX line that reached `cmd` still answers instead of
    failing with "command not found"; only the coreutils Git actually ships are
    eligible, and the error message says when a declined built-in had nowhere to go.
    Two names need care: System32 ships a `find.exe` and a `sort.exe` that take
@@ -363,7 +370,9 @@ working directory even when no `cwd` is given. Any attempt to set `QX_GUARD`,
 
 **Built-in file tools refuse to nest a directory in itself** (`cp -r d d/sub`,
 `mv d d/sub`), and `mv` only falls back to copy+delete across volumes, so a
-locked or non-empty target errors instead of merging trees. A `cwd` that is not
+locked or non-empty target errors instead of merging trees. `mv` refuses two
+names of one file, and a link moved onto what it points to, as GNU's does.
+A `cwd` that is not
 a directory is an error rather than silently ignored. The MCP server answers
 malformed input (bad JSON, invalid UTF-8, batches) and survives a panicking
 handler.

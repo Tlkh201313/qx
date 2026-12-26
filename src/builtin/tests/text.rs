@@ -6,7 +6,7 @@ fn text_commands() {
     fs::write(d.join("f.txt"), "one\ntwo\nthree\nfour\n").unwrap();
     let arg = vec!["f.txt".to_string()];
 
-    assert_eq!(cmd_wc(&arg, Some(&d)).unwrap().stdout.trim(), "4 4 19 f.txt");
+    assert_eq!(cmd_wc(&arg, Some(&d)).unwrap().stdout, " 4  4 19 f.txt\n");
     assert_eq!(
         cmd_head(&arg, Some(&d), false).unwrap().stdout,
         "one\ntwo\nthree\nfour\n"
@@ -91,6 +91,10 @@ fn wc_words_split_on_vertical_tab_and_decline_non_ascii() {
     assert!(run("wc", &["-w", "nbsp.txt"], &d).is_none());
     assert!(run("wc", &["nbsp.txt"], &d).is_none());
     assert_eq!(run("wc", &["-l", "nbsp.txt"], &d).unwrap().stdout, "1 nbsp.txt\n");
+    // A run of control bytes is no word to GNU.
+    fs::write(d.join("ctl.txt"), "a \x1b b\n\x01\0\n").unwrap();
+    assert_eq!(run("wc", &["-w", "ctl.txt"], &d).unwrap().stdout, "2 ctl.txt\n");
+    same_as_real(&d, &[("wc", &["-w", "ctl.txt", "vt.txt"]), ("wc", &["ctl.txt"])]);
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -251,5 +255,49 @@ fn head_tail_shorthand_and_in_memory_pipe_filters_work() {
     .unwrap();
     assert_eq!(ms.code, 0);
     assert_eq!(fs::read_to_string(&sed_f).unwrap(), "top_y=0.44)\ntop_y=0.44, punch\n");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn wc_pads_and_totals_as_gnu_does() {
+    let d = scratch("wc-files");
+    fs::write(d.join("a.txt"), "x\ny\n").unwrap();
+    fs::write(d.join("b.txt"), "z\n".repeat(1200)).unwrap();
+    fs::write(d.join("c.txt"), "ab cd\n".repeat(40)).unwrap();
+    fs::write(d.join("e.txt"), "").unwrap();
+    fs::create_dir(d.join("sub")).unwrap();
+    for (args, want) in [
+        (&["-l", "a.txt", "b.txt"][..], "   2 a.txt\n1200 b.txt\n1202 total\n"),
+        (&["-l", "e.txt", "e.txt"], "0 e.txt\n0 e.txt\n0 total\n"),
+        (&["c.txt"], " 40  80 240 c.txt\n"),
+        (&["-w", "-l", "c.txt"], " 40  80 c.txt\n"),
+        (&["-c", "c.txt"], "240 c.txt\n"),
+    ] {
+        assert_eq!(run("wc", args, &d).expect("built-in declined").stdout, want, "{args:?}");
+    }
+    // The real tool words its own errors, and reads stdin for `-`.
+    for args in [&["-l", "a.txt", "nope"][..], &["sub"], &["-l", "a.txt", "sub"], &["-l", "a.txt", "-"]] {
+        assert!(run("wc", args, &d).is_none(), "{args:?}");
+    }
+    assert_eq!(run("wc", &["-l", "nope"], &d).unwrap().code, 1);
+    same_as_real(&d, &[
+        ("wc", &["c.txt"]),
+        ("wc", &["-lw", "c.txt"]),
+        ("wc", &["a.txt", "b.txt", "e.txt"]),
+        ("wc", &["-c", "a.txt", "b.txt"]),
+        ("wc", &["-l", "e.txt", "e.txt"]),
+    ]);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn reading_a_folder_says_it_is_one() {
+    let d = scratch("folder-read");
+    fs::create_dir(d.join("sub")).unwrap();
+    for (name, args) in [("cat", &["sub"][..]), ("head", &["sub"]), ("head", &["-c", "1", "sub"]), ("tail", &["-n", "1", "sub"])] {
+        let o = run(name, args, &d).unwrap();
+        assert_eq!(o.code, 1, "{name} {args:?}");
+        assert!(o.stderr.contains("sub: Is a directory"), "{name} {args:?}: {}", o.stderr);
+    }
     let _ = fs::remove_dir_all(&d);
 }

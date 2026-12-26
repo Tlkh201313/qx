@@ -32,6 +32,12 @@ fn scratch(tag: &str) -> PathBuf {
     d
 }
 
+fn set_readonly(p: &Path) {
+    let mut perms = fs::metadata(p).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(p, perms).unwrap();
+}
+
 fn run(name: &str, args: &[&str], cwd: &Path) -> Option<Outcome> {
     let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     try_exec(name, &a, Some(cwd), &[])
@@ -41,6 +47,16 @@ fn run(name: &str, args: &[&str], cwd: &Path) -> Option<Outcome> {
 fn oracle_missing(why: &str) {
     assert!(std::env::var("QX_REQUIRE_ORACLE").ok().as_deref() != Some("1"), "oracle required: {why}");
     eprintln!("skipped: {why}");
+}
+
+/// The built-in and Git's own tool print the same for each case.
+fn same_as_real(d: &Path, cases: &[(&str, &[&str])]) {
+    for (name, args) in cases {
+        let Some(exe) = crate::resolve::git_coreutil(name) else { return oracle_missing("no real tool") };
+        let mine = run(name, args, d).expect("built-in declined");
+        let Some((code, theirs, why)) = real_tool_run(&exe.to_string_lossy(), args, d) else { return };
+        assert_eq!((mine.code, mine.stdout), (code, theirs), "{name} {args:?} (real said {why:?})");
+    }
 }
 
 /// Git's grep is an msys binary, and under four real-time scanners it sometimes fails to

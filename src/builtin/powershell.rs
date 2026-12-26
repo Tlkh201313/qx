@@ -1,6 +1,6 @@
 //! The PowerShell cmdlets that run in-process: `Test-Path`, `Remove-Item`, `Copy-Item`, `Move-Item`, `Rename-Item`, `New-Item` and `Set-Content`.
 
-use super::files::{copy_rec, dangerous, has_link, into_self, move_across, remove_tree};
+use super::files::{asks_for_folder, copy_rec, dangerous, has_link, has_readonly, into_self, move_across, remove_tree};
 use super::{fail, ok, path_of, stopped, wildcard};
 use crate::exec::Outcome;
 use std::fs;
@@ -65,7 +65,8 @@ pub(super) fn cmd_test_path(args: &[String], cwd: Option<&Path>) -> Option<Outco
         }
     }
     let path = path?;
-    if wildcard(&path) || path.contains('[') {
+    // PowerShell refuses an empty path; joined to the folder it would name the folder.
+    if path.is_empty() || wildcard(&path) || path.contains('[') {
         return None;
     }
     let p = path_of(cwd, &path);
@@ -127,6 +128,10 @@ pub(super) fn cmd_remove_item(args: &[String], cwd: Option<&Path>) -> Option<Out
         }
         Err(e) => return Some(fail(format!("Remove-Item: {}: {e}", path.display()))),
     };
+    // PowerShell refuses a read-only file without -Force, and std would delete it.
+    if !force && has_readonly(&path) {
+        return None;
+    }
     let res = if md.file_type().is_symlink() {
         if fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
             fs::remove_dir(&path)
@@ -284,7 +289,7 @@ pub(super) fn cmd_copy_item(args: &[String], cwd: Option<&Path>) -> Option<Outco
             target.display()
         )));
     }
-    match copy_rec(&src, &target, 0, p.force) {
+    match copy_rec(&src, &target, 0, p.force, false) {
         Ok(()) => Some(ok(String::new())),
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Some(stopped()),
         Err(_) if p.ignore_missing => None,
@@ -299,6 +304,10 @@ pub(super) fn cmd_move_item(args: &[String], cwd: Option<&Path>) -> Option<Outco
     let p = parse_ps_src_dst(args, PsKind::Move)?;
     let src = path_of(cwd, &p.src);
     let dst = path_of(cwd, &p.dst);
+    // A rename would replace a file `b` named as `b\`, which PowerShell refuses even with -Force.
+    if asks_for_folder(&p.dst) && !dst.is_dir() {
+        return None;
+    }
     let md = match ps_src_metadata("Move-Item", &src, p.ignore_missing, || {
         format!("Move-Item: Cannot find path '{}' because it does not exist.", src.display())
     }) {
@@ -560,6 +569,14 @@ pub(super) fn cmd_write_content(args: &[String], cwd: Option<&Path>, append: boo
         Ok(md) => {
             if md.file_type().is_symlink() || md.is_dir() {
                 return None;
+            }
+            // PowerShell appends in the file's own encoding.
+            if append {
+                let mut bom = [0u8; 2];
+                let got = fs::File::open(&target).and_then(|mut f| std::io::Read::read(&mut f, &mut bom)).ok()?;
+                if crate::fsops::is_utf16(&bom[..got]) {
+                    return None;
+                }
             }
             let ro = md.permissions().readonly();
             if ro && force {

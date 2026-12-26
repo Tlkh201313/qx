@@ -33,7 +33,7 @@ pub(crate) use ls::format_time;
 pub use text::head_line_limit;
 
 /// A `NAME=value` prefix on the command line (`QX_LS_FULL=1 ls`) reaches built-ins like it reaches a child.
-fn env_of(envs: &[(String, String)], key: &str) -> Option<String> {
+pub(crate) fn env_of(envs: &[(String, String)], key: &str) -> Option<String> {
     let mine = envs.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key));
     mine.map(|(_, v)| v.clone()).or_else(|| std::env::var(key).ok())
 }
@@ -85,8 +85,8 @@ pub fn try_exec(program: &str, args: &[String], cwd: Option<&Path>, envs: &[(Str
         "grep" => cmd_grep(args, cwd),
         "sed" => cmd_sed(args, cwd),
         "mkdir" => cmd_mkdir(args, cwd),
-        "rm" | "del" | "erase" => cmd_rm(args, cwd),
-        "cp" | "copy" => cmd_cp(args, cwd),
+        "rm" | "del" | "erase" => cmd_rm(args, cwd, name != "rm"),
+        "cp" | "copy" => cmd_cp(args, cwd, name == "cp"),
         "mv" | "move" => cmd_mv(args, cwd),
         "touch" => cmd_touch(args, cwd),
         "which" => cmd_which(args),
@@ -242,18 +242,14 @@ fn cmd_which(args: &[String]) -> Option<Outcome> {
     if args.is_empty() || args.iter().any(|a| a.starts_with('-') || a.contains(['\\', '/'])) {
         return None;
     }
-    let mut out = String::new();
-    let mut code = 0;
+    let (mut out, mut err) = (String::new(), String::new());
     for name in args {
         match resolve::find_on_path(name) {
             Some(p) => out.push_str(&format!("{}\n", p.display())),
-            None => {
-                out.push_str(&format!("{name}: not found\n"));
-                code = 1;
-            }
+            None => err.push_str(&format!("{name}: not found\n")),
         }
     }
-    Some(Outcome { code, stdout: out, ..Outcome::default() })
+    Some(done(out, err))
 }
 
 fn cmd_basename(args: &[String]) -> Option<Outcome> {
@@ -262,7 +258,11 @@ fn cmd_basename(args: &[String]) -> Option<Outcome> {
     if a.starts_with('-') {
         return None;
     }
-    Some(ok(format!("{}\n", Path::new(a).file_name().unwrap_or_default().to_string_lossy())))
+    // For `.`, `..`, `/` and an empty name `file_name` gives nothing, or the part before: GNU does not.
+    if matches!(a.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next(), Some(".")) {
+        return None;
+    }
+    Some(ok(format!("{}\n", Path::new(a).file_name()?.to_string_lossy())))
 }
 
 fn cmd_dirname(args: &[String]) -> Option<Outcome> {
@@ -272,6 +272,10 @@ fn cmd_dirname(args: &[String]) -> Option<Outcome> {
     let mut out = String::new();
     for a in args {
         let p = Path::new(a);
+        // GNU's `dirname /` is `/`, where there is no parent to print.
+        if p.parent().is_none() && a.contains(['/', '\\']) {
+            return None;
+        }
         let parent = p.parent().filter(|x| !x.as_os_str().is_empty());
         out.push_str(&format!(
             "{}\n",
@@ -366,7 +370,8 @@ fn cmd_seq(args: &[String]) -> Option<Outcome> {
     if args.iter().any(|a| a.contains(['e', 'E'])) {
         return None;
     }
-    let places = args.iter().map(|a| a.split_once('.').map_or(0, |(_, f)| f.len())).max().unwrap_or(0);
+    // GNU takes the precision from the first number and the step, never from the last.
+    let places = args[..args.len() - 1].iter().map(|a| a.split_once('.').map_or(0, |(_, f)| f.len())).max().unwrap_or(0);
     let mut out = String::new();
     for i in 0..count as u64 {
         let _ = writeln!(out, "{:.*}", places, first + step * i as f64);

@@ -247,6 +247,8 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                 }
                 Some(Tok::Newline)
             }
+            // cmd does not end a command at `;`.
+            b';' if dialect == Dialect::Cmd => return None,
             b';' => {
                 i += 1;
                 Some(Tok::Op(OpKind::Seq))
@@ -879,6 +881,10 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
                 return None;
             }
             let args: Vec<Word> = words[idx + 1..].to_vec();
+            // `del /q a, b` or `del /q "a,"`: the arguments here are not the files cmd would be given.
+            if exec::cmd_cuts_words(&program) && args.iter().any(|a| a.text.contains(exec::CMD_SEPARATORS)) {
+                return None;
+            }
             if prog_word.used_msys_env
                 || (args.iter().any(|a| a.used_msys_env) && !PATH_ONLY_ENV_BUILTINS.contains(&low.as_str()))
             {
@@ -1550,6 +1556,34 @@ mod tests {
     }
 
     #[test]
+    fn a_line_its_shell_would_cut_at_a_separator_is_not_planned() {
+        for decline in [
+            "del /q a.txt, b.txt",
+            "del /q a.txt,b.txt && echo done",
+            "echo x && dir /b sub=tests",
+            "type a.txt,b.txt | findstr x",
+            "rmdir /s /q sub, tests",
+            // PowerShell makes a list there.
+            "del /q a, b; echo done",
+            // cmd does not end a command at `;`.
+            "dir /b %QX_UNSET_VAR%;k",
+            // Bash does not cut there, but cmd's `del` behind such a line would get `a.txt,` as one name.
+            "del /q a.txt, b.txt 2>/dev/null",
+            "ls -la | head -1 && del /q a.txt, b.txt",
+        ] {
+            assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
+        }
+        // Quoted or not: cmd reads its own quotes.
+        for quoted in [r#"del /q "x,y" && echo done"#, r#"rd /s /q "sub;" && echo done"#, r#"echo x && type "a=""#] {
+            assert!(parse_plan(quoted, "auto").is_none(), "expected None for: {quoted}");
+        }
+        for ok in ["git log --format=x,y && echo done", "echo a,b=c && dir /b"] {
+            assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
+        }
+        assert!(parse_plan("dir a,b=c && echo ok", "bash").is_none(), "Bash gets the line");
+    }
+
+    #[test]
     fn parser_accepts_common_agent_shapes_and_declines_shell_only_syntax() {
         for ok in [
             r#"sed -n '1,80p' src/main.rs"#,
@@ -1849,7 +1883,8 @@ mod tests {
             (r"stat -c %n ~/x/\[z\]*.md || echo none", "none"),
         ] {
             let (o, src) = run_with(&home, line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
-            assert_eq!((src, o.stdout.trim()), ("direct", want), "{line}: {}", o.stderr);
+            let how = if line.starts_with("wc") { "builtin" } else { "direct" };
+            assert_eq!((src, o.stdout.trim()), (how, want), "{line}: {}", o.stderr);
         }
         let _ = fs::remove_dir_all(&d);
     }

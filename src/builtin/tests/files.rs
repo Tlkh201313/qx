@@ -1,19 +1,22 @@
 use super::*;
 
 #[test]
-fn cp_stamps_the_copy_with_the_current_time() {
-    let root = std::env::temp_dir().join(format!("qx-cpmtime-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    let (a, b) = (root.join("a.txt"), root.join("b.txt"));
-    fs::write(&a, "x").unwrap();
-    let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
-    fs::OpenOptions::new().write(true).open(&a).unwrap().set_modified(old).unwrap();
-    let o = try_exec("cp", &["a.txt".into(), "b.txt".into()], Some(&root), &[]).unwrap();
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let age = std::time::SystemTime::now().duration_since(fs::metadata(&b).unwrap().modified().unwrap()).unwrap();
-    assert!(age < Duration::from_secs(3_600), "copy kept the source time: {age:?}");
-    let _ = fs::remove_dir_all(&root);
+fn only_cp_stamps_a_copy_with_the_current_time() {
+    let d = scratch("mtime");
+    fs::write(d.join("a"), "x").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(86_400);
+    fs::OpenOptions::new().write(true).open(d.join("a")).unwrap().set_modified(old).unwrap();
+    let time = |f: &str| fs::metadata(d.join(f)).unwrap().modified().unwrap();
+    assert_eq!(run("cp", &["a", "cp"], &d).unwrap().code, 0);
+    assert!(time("cp").duration_since(old).unwrap() > Duration::from_secs(82_800), "cp kept the source time");
+    // cmd's `copy`, Copy-Item and a move to another drive keep the file's own time.
+    assert_eq!(run("copy", &["a", "copy"], &d).unwrap().code, 0);
+    assert_eq!(run("copy-item", &["a", "item"], &d).unwrap().code, 0);
+    move_across(&d.join("a"), &d.join("moved")).unwrap();
+    for f in ["copy", "item", "moved"] {
+        assert_eq!(time(f), time("a"), "{f}");
+    }
+    let _ = fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -32,7 +35,7 @@ fn cp_and_mv_refuse_to_nest_a_dir_in_itself() {
     assert!(!into_self(&d, &root.join("d2"), false));
     assert!(!into_self(&root.join("missing"), &d, false));
 
-    let out = cmd_cp(&["-r".into(), s(d.clone()), s(d.join("sub"))], None).unwrap();
+    let out = cmd_cp(&["-r".into(), s(d.clone()), s(d.join("sub"))], None, true).unwrap();
     assert_eq!(out.code, 1);
     assert!(!d.join("sub/d").exists());
     let out = cmd_mv(&[s(d.clone()), s(d.join("sub"))], None).unwrap();
@@ -49,7 +52,7 @@ fn mkdir_cp_mv_rm_roundtrip() {
 
     fs::write(d.join("a/b/x.txt"), "x").unwrap();
     let cp = vec!["-r".to_string(), "a/b".to_string(), "c".to_string()];
-    assert_eq!(cmd_cp(&cp, Some(&d)).unwrap().code, 0);
+    assert_eq!(cmd_cp(&cp, Some(&d), true).unwrap().code, 0);
     assert!(d.join("c/x.txt").exists());
 
     let mv = vec!["c".to_string(), "moved".to_string()];
@@ -57,7 +60,7 @@ fn mkdir_cp_mv_rm_roundtrip() {
     assert!(d.join("moved/x.txt").exists());
 
     let rm = vec!["-rf".to_string(), "a".to_string(), "moved".to_string()];
-    assert_eq!(cmd_rm(&rm, Some(&d)).unwrap().code, 0);
+    assert_eq!(cmd_rm(&rm, Some(&d), false).unwrap().code, 0);
     assert!(!d.join("a").exists());
     let _ = fs::remove_dir_all(&d);
 }
@@ -135,7 +138,7 @@ fn rm_refuses_the_call_cwd_and_dot_operands() {
         "..\\".to_string(),
         "./".to_string(),
     ] {
-        let out = cmd_rm(&["-rf".into(), operand.clone()], Some(&sub)).unwrap();
+        let out = cmd_rm(&["-rf".into(), operand.clone()], Some(&sub), false).unwrap();
         assert_eq!(out.code, 1, "{operand}: {}", out.stderr);
         assert!(root.join("f").exists() && sub.join("g").exists(), "{operand} removed files");
     }
@@ -235,4 +238,197 @@ fn rm_f_removes_a_dangling_link_and_cp_r_leaves_linked_trees_alone() {
         assert!(has_link(&d.join("tree"), 0));
         assert!(run("cp", &["-r", "tree", "tree2"], &d).is_none());
     }
+}
+
+#[test]
+fn mv_changes_only_the_case_of_a_folder_or_a_junction() {
+    let d = scratch("mv-dircase");
+    let names = || fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+    fs::create_dir(d.join("sub")).unwrap();
+    fs::create_dir(d.join("fold")).unwrap();
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J", "dl", "sub"]).current_dir(&d).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    for (from, to) in [("dl", "DL"), ("fold", "Fold")] {
+        let o = run("mv", &[from, to], &d).unwrap();
+        assert!(o.code == 0 && names().iter().any(|n| n == to), "{from} {to}: {} {} {:?}", o.code, o.stderr, names());
+    }
+    // Written as a folder, it is a move into what the link points to, as with GNU's mv.
+    let o = run("mv", &["DL", "dl/"], &d).unwrap();
+    assert!(o.code == 0 && d.join("sub/DL").symlink_metadata().is_ok(), "{} {} {:?}", o.code, o.stderr, names());
+    // `mv * j`: the link goes into its own target, and the files after it do not become a file `j`, one over the other.
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J", "j", "sub"]).current_dir(&d).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    for f in ["a", "y", "z"] {
+        fs::write(d.join(f), f).unwrap();
+    }
+    let o = run("mv", &["a", "j", "y", "z", "j"], &d).unwrap();
+    let left = |f: &str| [d.join(f), d.join("sub").join(f)].iter().any(|p| fs::read_to_string(p).is_ok_and(|t| t == f));
+    assert!(o.code == 1 && ["a", "y", "z"].into_iter().all(left), "{} {} {:?}", o.code, o.stderr, names());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn mv_of_two_files_with_one_name_keeps_both() {
+    let d = scratch("mv-twins");
+    for f in ["x/a", "y/A"] {
+        fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        fs::write(d.join(f), f).unwrap();
+    }
+    fs::create_dir(d.join("out")).unwrap();
+    let o = run("mv", &["x/a", "y/A", "out"], &d).unwrap();
+    assert!(o.code == 1 && o.stderr.contains("will not overwrite just-created"), "{} {}", o.code, o.stderr);
+    assert_eq!(fs::read_to_string(d.join("out/a")).unwrap(), "x/a");
+    assert_eq!(fs::read_to_string(d.join("y/A")).unwrap(), "y/A");
+    // An empty folder that was just moved there holds nothing to lose.
+    fs::create_dir(d.join("x/d")).unwrap();
+    fs::create_dir(d.join("y/d")).unwrap();
+    fs::write(d.join("y/d/f"), "f").unwrap();
+    let o = run("mv", &["x/d", "y/d", "out"], &d).unwrap();
+    assert!(!o.stderr.contains("just-created") && (d.join("out/d/f").is_file() || d.join("y/d/f").is_file()), "{}", o.stderr);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_file_number_of_zero_is_no_file_id() {
+    let mut info = [0u32; 13];
+    info[7] = 7;
+    assert_eq!(id_of(&info), None);
+    info[12] = 5;
+    assert_eq!(id_of(&info), Some((7, 5)));
+}
+
+#[test]
+fn mv_moves_a_folder_link_as_the_link() {
+    let d = scratch("mv-dirlink");
+    fs::create_dir(d.join("real")).unwrap();
+    fs::write(d.join("b"), "B").unwrap();
+    if std::os::windows::fs::symlink_dir(d.join("real"), d.join("dlnk")).is_ok() {
+        // As GNU mv: a name that asks for a folder takes no link, a file's own name does.
+        for to in ["b/", "new/"] {
+            assert_eq!(run("mv", &["dlnk", to], &d).unwrap().code, 1, "{to}");
+            assert_eq!(fs::read_to_string(d.join("b")).unwrap(), "B", "{to}");
+            assert!(d.join("dlnk").is_symlink() && !d.join("new").exists(), "{to}");
+        }
+        // `dlnk/` asks for the folder behind the link: GNU moves neither.
+        for from in ["dlnk/", r"dlnk\", "dlnk/."] {
+            for to in ["b", "new", "real"] {
+                assert_eq!(run("mv", &[from, to], &d).unwrap().code, 1, "{from} {to}");
+                assert_eq!(fs::read_to_string(d.join("b")).unwrap(), "B", "{from} {to}");
+                assert!(d.join("dlnk").is_symlink() && !d.join("new").exists(), "{from} {to}");
+            }
+        }
+        // The folder the link points to takes the link.
+        std::os::windows::fs::symlink_dir(d.join("real"), d.join("second")).unwrap();
+        let o = run("mv", &["second", "real"], &d).unwrap();
+        assert!(o.code == 0 && d.join("real/second").is_symlink() && !d.join("second").is_symlink(), "{}", o.stderr);
+        let o = run("mv", &["dlnk", "b"], &d).unwrap();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(d.join("b").is_symlink() && d.join("real").is_dir());
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn mv_and_cp_refuse_what_would_lose_a_file() {
+    let d = scratch("mv-loses");
+    fs::write(d.join("a"), "A").unwrap();
+    fs::write(d.join("b"), "B").unwrap();
+    let both = || (fs::read_to_string(d.join("a")).unwrap(), fs::read_to_string(d.join("b")).unwrap());
+    // A name ending in a slash or `\.` is a folder. Renamed onto `out`, a later `mv b out/` would overwrite it.
+    for to in ["out/", r"out\", "out/.", "b/", r"b\", "b/.", r"b\."] {
+        for name in ["mv", "cp"] {
+            let o = run(name, &["a", to], &d).unwrap();
+            assert_eq!(o.code, 1, "{name} a {to}: {}", o.stderr);
+            assert_eq!(both(), ("A".into(), "B".into()), "{name} a {to}");
+            assert!(!d.join("out").exists(), "{name} a {to}");
+        }
+    }
+    // A source that is not there is reported as missing, whatever the target looks like.
+    for to in ["out/", "b/"] {
+        let o = run("mv", &["nosuch", to], &d).unwrap();
+        assert!(o.code == 1 && o.stderr.contains("(os error 2)"), "{to}: {}", o.stderr);
+        assert_eq!(both(), ("A".into(), "B".into()), "{to}");
+    }
+    // A link to nothing is neither file nor folder, and a rename would still put it on `b`.
+    if std::os::windows::fs::symlink_file(d.join("nothing"), d.join("dangling")).is_ok() {
+        assert_eq!(run("mv", &["dangling", "b/"], &d).unwrap().code, 1);
+        assert_eq!(both(), ("A".into(), "B".into()));
+    }
+    // Nor is a file written as a folder a source.
+    let o = run("mv", &["a/.", "out"], &d).unwrap();
+    assert!(o.code == 1 && !d.join("out").exists(), "{}", o.stderr);
+    assert_eq!(both(), ("A".into(), "B".into()));
+    // A folder takes the slash, as its new name and as a target.
+    fs::create_dir(d.join("dir")).unwrap();
+    assert_eq!(run("mv", &["dir", "new/"], &d).unwrap().code, 0);
+    for (name, to) in [("mv", "a"), ("mv", "a/"), ("mv", r"a\"), ("move", r"a\"), ("mv", r"a\.")] {
+        let o = run(name, &["new", to], &d).unwrap();
+        assert!(o.code == 1 && o.stderr.contains("cannot overwrite non-directory"), "{name} new {to}: {}", o.stderr);
+        assert!(d.join("new").is_dir(), "{name} new {to}");
+        assert_eq!(both(), ("A".into(), "B".into()), "{name} new {to}");
+    }
+    assert_eq!(run("mv", &["a", "new/"], &d).unwrap().code, 0);
+    assert_eq!(fs::read_to_string(d.join("new/a")).unwrap(), "A");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn mv_refuses_one_file_under_two_names_as_gnu_does() {
+    use std::os::windows::fs::symlink_file;
+    let d = scratch("mv-same");
+    fs::create_dir(d.join("sub")).unwrap();
+    fs::write(d.join("a"), "A").unwrap();
+    fs::hard_link(d.join("a"), d.join("b")).unwrap();
+    fs::hard_link(d.join("a"), d.join("sub/a")).unwrap();
+    // `fwd` is written with a `/`: Windows cannot follow that target, Git's tools can.
+    let links = symlink_file("a", d.join("fl")).is_ok()
+        && symlink_file(r"..\a", d.join("sub/fl")).is_ok()
+        && symlink_file("../a", d.join("sub/fwd")).is_ok();
+    let mut cases = Vec::new();
+    // A link moved onto what it points to would point to itself, and the content would be gone.
+    if links {
+        cases.extend([("sub/fwd", "a", "a"), ("fl", "a", "a"), ("fl", "A", "A"), ("sub/fl", "a", "a"), ("fl", ".", "./fl"), ("fl", "fl", "fl")]);
+    }
+    cases.extend([("a", "a", "a"), ("a", "./a", "./a"), ("a", ".", "./a"), ("a", "b", "b"), ("b", "a", "a"), ("a", "sub/", "sub/a")]);
+    for (from, to, shown) in cases {
+        for name in ["mv", "move"] {
+            let o = run(name, &[from, to], &d).unwrap();
+            let why = format!("mv: '{from}' and '{shown}' are the same file");
+            assert!(o.code == 1 && o.stderr.contains(&why), "{name} {from} {to}: {} {}", o.code, o.stderr);
+            for left in ["a", "b", "sub/a"] {
+                assert_eq!(fs::read_to_string(d.join(left)).unwrap(), "A", "{name} {from} {to}");
+            }
+            assert!(!links || d.join("fl").is_symlink() && d.join("sub/fl").is_symlink(), "{name} {from} {to}");
+        }
+    }
+    // One entry named twice, the source written with a folder: GNU's mv does nothing and says nothing.
+    for (from, to) in [("./a", "a"), ("./a", "./a"), ("./a", "."), (r".\a", "a"), ("sub/a", "sub"), ("sub/a", "sub/"), ("sub/a", "sub/a")] {
+        for name in ["mv", "move"] {
+            let o = run(name, &[from, to], &d).unwrap();
+            assert!(o.code == 0 && o.stderr.is_empty(), "{name} {from} {to}: {} {}", o.code, o.stderr);
+            assert!(d.join("a").is_file() && d.join("sub/a").is_file(), "{name} {from} {to}");
+        }
+    }
+    // Two names of one file stay an error however the source is written.
+    assert_eq!(run("mv", &["./a", "b"], &d).unwrap().code, 1);
+    // The paths as they read decide, case aside: one file by way of a junction and not is an error.
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J", "j", "sub"]).current_dir(&d).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    for (from, to, code) in [("Sub/a", "sub", 0), ("j/a", "j/a", 0), ("j/a", "j", 0), ("j/a", "sub/a", 1), ("sub/a", "j", 1)] {
+        let o = run("mv", &[from, to], &d).unwrap();
+        assert_eq!(o.code, code, "mv {from} {to}: {}", o.stderr);
+        assert!(d.join("sub/a").is_file(), "mv {from} {to}");
+    }
+    // A new case for the same name is a rename.
+    let o = run("mv", &["a", "A"], &d).unwrap();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let names: Vec<_> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(names.iter().any(|n| n == "A") && !names.iter().any(|n| n == "a"), "{names:?}");
+    // `b` is another name of what `fl` points to, and no link to it: the link replaces it, as with GNU's mv.
+    if links {
+        let o = run("mv", &["fl", "b"], &d).unwrap();
+        assert!(o.code == 0 && d.join("b").is_symlink(), "{}", o.stderr);
+        assert_eq!(fs::read_to_string(d.join("b")).unwrap(), "A");
+    }
+    let _ = fs::remove_dir_all(&d);
 }

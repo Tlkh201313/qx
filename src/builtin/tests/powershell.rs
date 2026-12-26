@@ -308,6 +308,16 @@ fn move_item_cmdlet_matches_powershell_semantics_in_process() {
     fs::write(d.join("keep.txt"), "k\n").unwrap();
     assert_eq!(run_mi("Move-Item", &["-Force", "keep.txt", "nodir/x.txt"]).unwrap().code, 1);
     assert!(d.join("keep.txt").exists());
+    // Onto a file named as a folder PowerShell answers: it refuses a name ending in a slash, -Force or not,
+    // and decides `\.` itself. A rename here would replace the file.
+    fs::write(d.join("under"), "u\n").unwrap();
+    fs::create_dir(d.join("folder")).unwrap();
+    for args in [&["keep.txt", r"under\"][..], &["-Force", "keep.txt", "under/"], &["-Force", "folder", r"under\"], &["-Force", "keep.txt", r"under\."]] {
+        assert!(run_mi("Move-Item", args).is_none(), "{args:?}");
+        assert_eq!(fs::read_to_string(d.join("under")).unwrap(), "u\n", "{args:?}");
+        assert!(d.join("folder").is_dir(), "{args:?}");
+        assert_eq!(fs::read_to_string(d.join("keep.txt")).unwrap(), "k\n", "{args:?}");
+    }
     let miss = run_mi("Move-Item", &["missing.txt", "out.txt"]).unwrap();
     assert_eq!(miss.code, 1);
     assert!(!miss.stderr.is_empty());
@@ -679,5 +689,54 @@ fn set_and_add_content_match_powershell_semantics_in_process() {
     }
 
     clear_readonly(&ro);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn add_content_leaves_a_utf16_file_to_powershell() {
+    let d = scratch("ps-add-utf16");
+    let f = d.join("u16.txt");
+    // What PowerShell 5.1 `>` writes: ASCII bytes appended to it read as nonsense.
+    let bytes = [0xFF, 0xFE, b'h', 0, b'i', 0];
+    fs::write(&f, bytes).unwrap();
+    assert!(run("add-content", &["u16.txt", "more"], &d).is_none());
+    assert_eq!(fs::read(&f).unwrap(), bytes);
+    set_readonly(&f);
+    assert!(run("ac", &["-Force", "u16.txt", "more"], &d).is_none());
+    assert!(fs::metadata(&f).unwrap().permissions().readonly(), "a declined call changes nothing");
+    assert_eq!(fs::read(&f).unwrap(), bytes);
+    clear_readonly(&f);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn only_force_and_rm_delete_a_read_only_file() {
+    let d = scratch("ps-keeps-readonly");
+    fs::create_dir_all(d.join("tree/sub")).unwrap();
+    let files = ["ro", "tree/sub/ro", "tree/rw"];
+    for f in files {
+        fs::write(d.join(f), "keep").unwrap();
+    }
+    set_readonly(&d.join("ro"));
+    set_readonly(&d.join("tree/sub/ro"));
+    for (name, args) in [
+        ("remove-item", &["ro"][..]),
+        ("ri", &["-ea", "SilentlyContinue", "ro"]),
+        ("remove-item", &["-Recurse", "tree"]),
+        ("del", &["ro"]),
+        ("erase", &["tree/rw", "ro"]),
+        ("del", &["-r", "tree"]),
+    ] {
+        assert!(run(name, args, &d).is_none(), "{name} {args:?}");
+        for f in files {
+            assert_eq!(fs::read_to_string(d.join(f)).ok().as_deref(), Some("keep"), "{name} {args:?}: {f}");
+        }
+    }
+    // A folder without `-r` is refused as before, not handed to cmd's `del`.
+    assert_eq!(run("del", &["tree"], &d).unwrap().code, 1);
+    // GNU `rm` deletes a read-only file.
+    assert_eq!(run("rm", &["ro"], &d).unwrap().code, 0);
+    assert!(!d.join("ro").exists());
+    clear_readonly(&d.join("tree/sub/ro"));
     let _ = fs::remove_dir_all(&d);
 }

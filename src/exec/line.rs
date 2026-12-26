@@ -151,14 +151,13 @@ pub fn split_simple(s: &str) -> Option<(String, Vec<String>)> {
     }
     let mut tokens = tokens.into_iter();
     let prog = tokens.next()?;
-    if prog.contains('=')
-        || prog.starts_with('~')
-        || prog.eq_ignore_ascii_case("cd")
-    {
+    if prog.contains('=') || prog.starts_with('~') || prog.eq_ignore_ascii_case("cd") {
         return None;
     }
     let args: Vec<String> = tokens.collect();
-    if args.iter().any(|a| a.starts_with('~')) {
+    // `del /q a, b` names two files and `del /q "a,"` none; split here, both would hand cmd the file `a`.
+    let to_cmd = super::cmd_cuts_words(&prog);
+    if args.iter().any(|a| a.starts_with('~') || (to_cmd && a.contains(super::CMD_SEPARATORS))) {
         return None;
     }
     Some((prog, args))

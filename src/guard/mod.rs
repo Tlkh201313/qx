@@ -31,7 +31,7 @@ use env::check_env_command;
 use file::file_rules;
 use fsutil::fsutil_rules;
 use launch::{after_start_switches, elevates, launch_rules, payloads};
-use lex::{QUOTED_DASH, without_redirects};
+use lex::{QUOTED_DASH, cmd_cut, without_redirects};
 use line::judge_text;
 use log::log_rules;
 use network::{is_network_program, network_rules, uploads_secret};
@@ -353,6 +353,20 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     // `%ComSpec% /c ..`, `& $env:ComSpec ..`: the program word is judged by what it names.
     let name = base_name(&expand_env(&expand_dollar_env(program)));
 
+    // These words may go to cmd's own `del`, `move`, .. (`exec::build_command`), where a separator on the end of
+    // one parts it from the next: `C:\Windows,` is `C:\Windows` there.
+    if crate::exec::cmd_cuts_words(&name) {
+        let parted: Vec<String> = args
+            .iter()
+            .map(|a| if a.starts_with('/') { a.clone() } else { crate::exec::cmd_arg_ends(&a.replace('/', "\\")).1.to_string() })
+            .filter(|a| !a.is_empty())
+            .collect();
+        if parted != args {
+            let _added = Added::enter(Reading::Added);
+            merge(&mut d, check_mode(m, program, &parted, cwd));
+        }
+    }
+
     check_env_command(&name, args, &mut d);
 
     if name == "wsl" && args.iter().any(|a| a == "--unregister") {
@@ -440,12 +454,16 @@ pub fn check_shell_mode(m: Mode, command: &str, cwd: Option<&Path>) -> Decision 
         return finalize(m, too_deep());
     };
     let mut d = judge_text(m, command, cwd);
-    let unrun = without_unrun_text(command);
+    let mut added = without_unrun_text(command);
+    // The line as written is judged above with each word whole; cmd's own commands also get its parts.
+    if shell() == Shell::Cmd {
+        added.extend(cmd_cut(command));
+    }
     // `rd /s /q C:\Windows>nul`: a redirect glued to a word hides it.
-    let mut plain: Vec<String> = std::iter::once(command).chain(unrun.iter().map(String::as_str)).flat_map(without_redirects).collect();
+    let mut plain: Vec<String> = std::iter::once(command).chain(added.iter().map(String::as_str)).flat_map(without_redirects).collect();
     plain.sort();
     plain.dedup();
-    for (reading, texts) in [(Reading::Added, unrun), (Reading::Plain, plain)] {
+    for (reading, texts) in [(Reading::Added, added), (Reading::Plain, plain)] {
         let _added = Added::enter(reading);
         for text in texts {
             merge(&mut d, judge_text(m, &text, cwd));

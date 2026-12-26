@@ -168,21 +168,94 @@ fn qx_npm_run_plain_script_end_to_end() {
 }
 
 #[test]
+fn a_del_handed_to_cmd_takes_only_the_files_it_names() {
+    // Runs real children, so it must not overlap a server test that sets `SHUTDOWN`.
+    let _server = server_lock();
+    let root = std::env::temp_dir().join(format!("qx-mcp-del-{}", std::process::id()));
+    // The call runs in `in`. Read by cmd's own rules, `work/q`, `./q` and `../q` empty the folder before
+    // the `/q`, and the one file `a;b` or `x,y` is two other files.
+    // A folder cmd's `del` is handed asks `Are you sure`, and nobody answers: `work/q/rw` stays.
+    const FILES: [&str; 22] = [
+        "keep", "q", "in/keep", "in/q", "in/ro", "in/a", "in/b", "in/a;b", "in/x", "in/y", "in/x,y", "in/work/keep", "in/work/q/ro",
+        "in/work/q/rw", "in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f", "in/p;%QZ%", "in/p;b", "in/k", "in/k,",
+    ];
+    // What each call removes: nothing but what it names.
+    let cases: [(Value, &[&str]); 28] = [
+        (json!({"program":"del","args":["-r","work/q"]}), &[]),
+        (json!({"command":"del -r work/q"}), &[]),
+        (json!({"program":"del","args":["ro","other/q"]}), &["in/other/q"]),
+        (json!({"program":"del","args":["./q"]}), &[]),
+        (json!({"program":"del","args":["../q"]}), &[]),
+        (json!({"program":"del","args":["a;b"]}), &[]),
+        // `%QZ%` is part of the name, whatever the call's environment holds.
+        (json!({"program":"del","args":["/q","p;%QZ%"],"env":{"QZ":"b"}}), &["in/p;%QZ%"]),
+        (json!({"program":"del","args":["x,y","ro"]}), &["in/x,y"]),
+        (json!({"program":"rmdir","args":["/s","/q","spare/q"]}), &["in/spare/q/f"]),
+        // A typed line keeps cmd's own separators.
+        (json!({"command":"del /q a, b"}), &["in/a", "in/b"]),
+        (json!({"command":"del a, b"}), &["in/a", "in/b"]),
+        (json!({"command":"del /q x,y"}), &["in/x", "in/y"]),
+        (json!({"command":"del /q \"x,y\""}), &["in/x,y"]),
+        (json!({"command":"del /q a, b && echo done"}), &["in/a", "in/b"]),
+        // PowerShell's line (the `;`): its `del` refuses `/q` and takes nothing.
+        (json!({"command":"del /q a, b; echo done"}), &[]),
+        (json!({"command":"rmdir /s /q spare, other"}), &["in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f"]),
+        // A list typed in a shell arrives as `a,` and `b`: a separator on the end of an argument is still cmd's,
+        // unless there is something of that very name.
+        (json!({"program":"del","args":["/q","a,","b"]}), &["in/a", "in/b"]),
+        (json!({"program":"del","args":["/q","a;","=b"]}), &["in/a", "in/b"]),
+        (json!({"program":"del","args":["/q","a",",","b"]}), &["in/a", "in/b"]),
+        (json!({"program":"del","args":["/q","k,"]}), &["in/k,"]),
+        (json!({"program":"rmdir","args":["/s","/q","spare,","other"]}), &["in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f"]),
+        (json!({"program":"move","args":["/y","a,","other"]}), &["in/a"]),
+        // Quoted in a typed line, a separator is what cmd makes of it: `"a,"` names no file, `"*,"` only `k,`.
+        (json!({"command":"del /q \"a,\""}), &[]),
+        (json!({"command":"del /q \"a=\""}), &[]),
+        (json!({"command":"del /q \"*,\""}), &["in/k,"]),
+        (json!({"command":"del /q \"a,\" && echo done"}), &[]),
+        (json!({"command":"rmdir /s /q \"spare,\""}), &[]),
+        (json!({"command":"move /y \"a,\" other"}), &[]),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (mut args, gone)) in cases.into_iter().enumerate() {
+        let d = root.join(i.to_string());
+        for f in FILES {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        for f in ["q", "in/q", "in/ro", "in/a;b", "in/work/q/ro"] {
+            let mut p = std::fs::metadata(d.join(f)).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(d.join(f), p).unwrap();
+        }
+        args["cwd"] = json!(d.join("in").to_string_lossy());
+        args["timeout_ms"] = json!(60_000);
+        args["kill_on_timeout"] = json!(true);
+        let r = client::scoped(Client::Dsh, || call(args));
+        let lost: Vec<&str> = FILES.into_iter().filter(|f| !d.join(f).exists()).collect();
+        if lost != gone {
+            wrong.push(format!("case {i} lost {lost:?}, not {gone:?}: {r}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
 fn a_declined_builtin_reaches_git_coreutils() {
     // Runs a real child, so it must not overlap a server test that sets `SHUTDOWN`.
     let _server = server_lock();
-    // `wc` with two files is what the built-in declines: the model must still get an answer.
+    // `wc -L` is a flag the built-in declines: the model must still get an answer.
     if crate::resolve::git_coreutil("wc").is_none() {
         println!("skip: Git for Windows coreutils are not installed here");
         return;
     }
     let d = std::env::temp_dir().join(format!("qx-mcp-coreutil-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("create_dir_all({}): {e}", d.display()));
-    std::fs::write(d.join("a.txt"), "1\n").unwrap();
-    std::fs::write(d.join("b.txt"), "1\n2\n").unwrap();
+    std::fs::write(d.join("a.txt"), "abc\n").unwrap();
     let cwd = d.to_string_lossy().to_string();
     let r = client::scoped(Client::Dsh, || {
-        call(json!({"program":"wc","args":["-l","a.txt","b.txt"],"cwd":cwd,"mode":"full"}))
+        call(json!({"program":"wc","args":["-L","a.txt"],"cwd":cwd,"mode":"full"}))
     });
     let stderr = r
         .pointer("/result/structuredContent/stderr")
@@ -206,6 +279,5 @@ fn a_declined_builtin_reaches_git_coreutils() {
         Some(&json!(0)),
         "reply: {r}"
     );
-    assert!(text.contains("total"), "{text}");
-    assert!(text.contains('3'), "{text}");
+    assert_eq!(text.trim(), "3 a.txt");
 }
