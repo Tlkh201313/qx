@@ -59,6 +59,36 @@ fn a_failed_command_naming_a_missing_path_gets_a_did_you_mean_line() {
 }
 
 #[test]
+fn a_long_log_with_little_to_drop_loses_no_line_without_a_word() {
+    let d = std::env::temp_dir();
+    // Twenty compiler errors, 160 lines, are all there: a digest or the whole text, never a plain cut.
+    let errors: String = (0..20)
+        .map(|i| format!("error[E0308]: mismatched types\n   --> src/m{i}.rs:{i}:18\n    |\n{i}  |     let n: i32 = value_{i};\n    |                  ^^^^^^^ expected `i32`\n    |\n    = note: {i} of 20\n\n"))
+        .collect();
+    let t = render_text("cargo build", &d, 101, "", &errors);
+    assert!((0..20).all(|i| t.contains(&format!("value_{i};"))) && !t.contains("full output:"), "{t}");
+    // Lines a green run calls routine, in a red log of 125 and 230 lines.
+    let lines = [
+        "=> ERROR [build 4/6] RUN make all",
+        "==> ERROR: A failure occurred in build().",
+        "Passed 30 of 31 checks, 1 failed: login",
+        "Duration limit exceeded: error 504 from db",
+        "coverage failed [ 12%]",
+        "ok but the login check failed",
+        "  Running migrations failed: table users missing",
+    ];
+    for (i, line) in lines.iter().enumerate() {
+        for (n, label) in [(125, "npm test"), (230, "npm run build")] {
+            let plain = |range: std::ops::Range<usize>| range.map(|k| format!("src/m{k}.ts: transformed {i} of {n} in {k} ms\n")).collect::<String>();
+            let log = format!("{}{line}\n{}FAILED x\nerror: script exited 1\n", plain(0..n / 2), plain(n / 2..n));
+            let t = render_text(label, &d, 1, &log, "");
+            // 230 lines of this length are past what is shown whole: then the cut says so and names the file.
+            assert!(t.contains(line) || (t.contains("omitted") && t.contains("full output:")), "{label} {n} {line}: {t}");
+        }
+    }
+}
+
+#[test]
 fn failing_stdout_only_has_no_stream_header() {
     let d = std::env::temp_dir();
     let t = render_text("somecmd --render-hdr-a", &d, 1, "only out a\n", "");

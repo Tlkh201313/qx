@@ -76,12 +76,3 @@ fn a_cut_stderr_marks_the_digest_lossy() {
     let d = digest("git status", "On branch main\nnothing to commit, working tree clean\n", &err, 0).unwrap();
     assert!(d.lossy(), "{}", d.stderr);
 }
-
-#[test]
-fn a_long_build_log_with_little_to_drop_is_not_left_to_a_plain_cut() {
-    let errors: String = (0..20)
-        .map(|i| format!("error[E0308]: mismatched types\n   --> src/m{i}.rs:{i}:18\n    |\n{i}  |     let n: i32 = value_{i};\n    |                  ^^^^^^^ expected `i32`\n    |\n    = note: {i} of 20\n\n"))
-        .collect();
-    let d = digest("cargo build", "", &errors, 101).unwrap();
-    assert!(!d.lossy() && (0..20).all(|i| d.stdout.contains(&format!("value_{i};"))), "{}", d.stdout);
-}
