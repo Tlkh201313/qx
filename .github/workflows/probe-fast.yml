@@ -25,6 +25,41 @@ jobs:
         with:
           name: new-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/qx.exe
+  first:
+    needs: build
+    name: first ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, target: x86_64-pc-windows-msvc }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@v4
+        with:
+          name: new-${{ matrix.target }}
+          path: new
+      - name: The public qx
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.0 -p 'qx-${{ matrix.target }}*' -D old
+          Expand-Archive old/qx-${{ matrix.target }}.zip old
+          "BOARD cores: $env:NUMBER_OF_PROCESSORS"
+      - run: pip install -q psutil
+      - name: First start
+        shell: pwsh
+        run: python -X utf8 -u probes/firststart.py old/qx.exe new/qx.exe
+      - name: First start, one core
+        shell: cmd
+        run: start "" /b /wait /affinity 1 python -X utf8 -u probes/firststart.py old/qx.exe new/qx.exe
   device:
     needs: build
     name: ${{ matrix.os }}
@@ -34,8 +69,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2022, target: x86_64-pc-windows-msvc }
-          - { os: windows-2025, target: x86_64-pc-windows-msvc }
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v4
@@ -57,12 +90,14 @@ jobs:
       - name: Defender off, as the runner has it
         shell: pwsh
         continue-on-error: true
+        timeout-minutes: 11
         run: |
           "BOARD Defender on: $((Get-MpComputerStatus).RealTimeProtectionEnabled)"
           python -X utf8 -u probes/board.py old/qx.exe new/qx.exe
       - name: Defender on, as on a home PC
         shell: pwsh
         continue-on-error: true
+        timeout-minutes: 11
         run: |
           $p = Get-MpPreference
           if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
@@ -74,6 +109,7 @@ jobs:
       - name: A weak PC, one core, Defender as before
         shell: cmd
         continue-on-error: true
+        timeout-minutes: 11
         run: |
           echo BOARD one core
           start "" /b /wait /affinity 1 python -X utf8 -u probes/board.py old/qx.exe new/qx.exe

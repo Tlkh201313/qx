@@ -2,7 +2,7 @@
 one (both as a warm `qx mcp`). A home folder of its own with a blank and an umlaut in its name, nothing in it, PATH with Windows, Git, Python, Node only.
 Contenders take turns, 40 ms apart, as an agent does not call back to back. Every answer must be Git Bash's. Microseconds, p50 and p99.
 Writes only inside its own new temp folder."""
-import json, os, shutil, statistics as st, subprocess as sp, sys, tempfile, time
+import json, os, shutil, threading, statistics as st, subprocess as sp, sys, tempfile, time
 OLD, NEW = map(os.path.abspath, sys.argv[1:3]); N = 41
 base = os.path.realpath(tempfile.mkdtemp(prefix="board_")); home = os.path.join(base, "Nëw Üser"); repo = os.path.join(base, "my repo"); os.makedirs(home); os.makedirs(repo)
 GIT = next(p for p in (r"C:\Program Files\Git", r"C:\Program Files (x86)\Git") if os.path.isdir(p)); BASH = GIT + r"\bin\bash.exe"
@@ -24,7 +24,7 @@ class Qx:
         s.ask("initialize", dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="claude-code", version="2")))
     def ask(s, method, params):
         s.n += 1; line = json.dumps(dict(jsonrpc="2.0", id=s.n, method=method, params=params)).encode() + b"\n"
-        a = time.perf_counter_ns(); s.p.stdin.write(line); s.p.stdin.flush(); r = s.p.stdout.readline(); t = (time.perf_counter_ns() - a) / 1000
+        dog = threading.Timer(60, lambda: (print(f'BOARD {s.name} gave no answer in 60 s to {params}', flush=True), os._exit(3))); dog.start(); a = time.perf_counter_ns(); s.p.stdin.write(line); s.p.stdin.flush(); r = s.p.stdout.readline(); t = (time.perf_counter_ns() - a) / 1000; dog.cancel()
         return t, json.loads(r).get("result") or {}
     def run(s, c): t, r = s.ask("tools/call", dict(name="run", arguments=dict(command=c, cwd=repo, mode="full"))); return t, "".join(x.get("text", "") for x in r.get("content", []))
 class Bash:
