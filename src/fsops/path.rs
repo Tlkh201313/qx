@@ -1,6 +1,7 @@
 //! Path resolution and workspace confinement.
 
 use super::*;
+use crate::resolve::plain_path;
 
 /// `%TEMP%\claude`: where Claude Code keeps a session's scratchpad. It is outside every project, yet
 /// writing there is the sanctioned place for temporary files, so mutations are allowed in it too.
@@ -20,6 +21,11 @@ pub(super) fn unquoted(raw: &str) -> &str {
     raw.strip_prefix('"').and_then(|r| r.strip_suffix('"'))
         .or_else(|| raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
         .unwrap_or(raw)
+}
+
+/// `path` for a message, as it is typed: `canonicalize` gives another form.
+pub(super) fn shown(path: &Path) -> String {
+    plain_path(&path.to_string_lossy()).into_owned()
 }
 
 // --------------------------------------------------------------------- root
@@ -87,7 +93,7 @@ impl Root {
         if !cwd.is_dir() {
             return Err(FsError::new(
                 "FS_BAD_CWD",
-                format!("cwd is not a directory: {}", cwd.display()),
+                format!("cwd is not a directory: {}", shown(&cwd)),
             ));
         }
         if matches!(args.get("cwd"), Some(Value::String(_))) {
@@ -120,8 +126,7 @@ impl Root {
 
     pub(super) fn display(&self, path: &Path) -> String {
         let rel = path.strip_prefix(&self.cwd).unwrap_or(path);
-        let s = rel.to_string_lossy().replace('\\', "/");
-        let s = s.strip_prefix("//?/").map(str::to_string).unwrap_or(s);
+        let s = plain_path(&rel.to_string_lossy()).replace('\\', "/");
         if s.is_empty() {
             ".".to_string()
         } else {
@@ -141,9 +146,7 @@ impl Root {
 
     /// Names the folder: without it the refusal does not say which one is the inside.
     fn outside(&self, what: String) -> FsError {
-        let w = self.cwd.to_string_lossy().replacen(r"\\?\UNC\", r"\\", 1);
-        let w = w.strip_prefix(r"\\?\").unwrap_or(&w);
-        FsError::new("FS_OUTSIDE_WORKSPACE", format!("{what} (workspace: {w})"))
+        FsError::new("FS_OUTSIDE_WORKSPACE", format!("{what} (workspace: {})", shown(&self.cwd)))
     }
 
     /// A path on another machine would be probed over the network (tens of seconds when it is down) just to be
@@ -183,13 +186,14 @@ impl Root {
     pub(super) fn resolve_for_write(&self, raw: &str) -> Result<(PathBuf, bool), FsError> {
         // Relative paths are joined onto a verbatim `\\?\` cwd, which skips Win32 name rules: `nul`
         // or `name.` would become real, undeletable files and `a.txt:x` an alternate data stream.
-        if let Some(bad) = Path::new(raw).components().find_map(|c| match c {
+        let named = unquoted(raw);
+        if let Some(bad) = Path::new(named).components().find_map(|c| match c {
             Component::Normal(s) => win_name_problem(&s.to_string_lossy()),
             _ => None,
         }) {
             return Err(FsError::arg(format!("\"{raw}\": {bad}")).fb("write"));
         }
-        if raw.ends_with(['/', '\\']) {
+        if named.ends_with(['/', '\\']) {
             return Err(FsError::arg(format!("\"{raw}\" ends with a separator: it names a directory, not a file")).fb("write"));
         }
         let candidate = self.candidate(raw);
@@ -199,7 +203,7 @@ impl Root {
             .ok_or_else(|| FsError::arg("path must name a file"))?;
 
         let nearest = nearest_existing(&candidate).ok_or_else(|| {
-            self.outside(format!("no existing ancestor for {}", candidate.display()))
+            self.outside(format!("no existing ancestor for {}", shown(&candidate)))
         })?;
         let exact = nearest == candidate;
         let nearest = fs::canonicalize(&nearest)
@@ -232,7 +236,7 @@ impl Root {
         // Before any directory is made: a refused `.git/x/y` must leave no `.git/x` behind.
         self.check_mutable(&candidate)?;
         fs::create_dir_all(parent)
-            .map_err(|e| FsError::io(format!("cannot create {}", parent.display()), e))?;
+            .map_err(|e| FsError::io(format!("cannot create {}", shown(parent)), e))?;
         let parent = fs::canonicalize(parent)
             .map_err(|e| FsError::io("cannot resolve parent directory", e))?;
         self.ensure_inside(&parent)?;
@@ -266,7 +270,7 @@ impl Root {
                 if [".git", ".hg", ".svn"].iter().any(|v| s.eq_ignore_ascii_case(v)) {
                     return Err(FsError::new(
                         "FS_PROTECTED",
-                        format!("refusing to modify VCS metadata: {}", path.display()),
+                        format!("refusing to modify VCS metadata: {}", shown(path)),
                     ));
                 }
             }
@@ -280,7 +284,7 @@ impl Root {
         if let Some(what) = crate::guard::write_protected(s.trim_end_matches('\\')) {
             return Err(FsError::new(
                 "FS_PROTECTED",
-                format!("refusing to modify {what}: {}", path.display()),
+                format!("refusing to modify {what}: {}", shown(path)),
             ));
         }
         Ok(())
@@ -393,16 +397,18 @@ mod tests {
     #[test]
     fn write_refuses_names_windows_cannot_handle() {
         let dir = tmp("win-names");
-        for bad in ["nul", "log-12:30.txt", "notes.md.", "x.txt ", "sub/aux.rs", "COM1.log"] {
+        for bad in ["nul", "log-12:30.txt", "notes.md.", "sub/aux.rs", "COM1.log", "\"nul\"", " \"nul\"", "'notes.md.'", "\"x.txt \"", "\"newdir/\""] {
             let r = invoke(&dir, "write", json!({"path":bad,"content":"x"}));
             assert!(r.is_error, "{bad:?} was written");
             assert_eq!(r.structured["code"], "FS_BAD_ARG", "{bad:?}");
         }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         // `a:b/...` is drive-relative on Windows (drive A:): refused, whatever the code.
         assert!(invoke(&dir, "write", json!({"path":"a:b/c.txt","content":"x"})).is_error);
         assert!(!dir.join("log-12").exists() && !dir.join("sub").exists() && !dir.join("a").exists());
         // (`NUL.txt` is NUL too, per Windows naming rules, but `null` and `con-notes` are not.)
-        for ok in ["con-notes.md", "console.log", "null/x.txt.bak"] {
+        // The space is outside the name, as in a read.
+        for ok in ["con-notes.md", "console.log", "null/x.txt.bak", "x.txt "] {
             let r = invoke(&dir, "write", json!({"path":ok,"content":"x"}));
             assert!(!r.is_error, "{ok:?}: {}", r.text);
         }
@@ -432,6 +438,24 @@ mod tests {
         assert_ne!(unc_share(Path::new(r"\\localhost\C$\ws")), unc_share(Path::new(r"\\other\C$\ws")));
         assert_eq!(unc_share(Path::new(r"C:\ws")), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_is_shown_as_it_can_be_sent_back() {
+        let root = Root::at(PathBuf::from(r"\\?\C:\ws"));
+        for (path, shown) in [
+            (r"\\?\C:\ws\src\a.txt", "src/a.txt"),
+            (r"\\?\C:\ws", "."),
+            (r"\\?\C:\other\a.txt", "C:/other/a.txt"),
+            (r"\\?\UNC\s\x\a.txt", "//s/x/a.txt"),
+        ] {
+            assert_eq!(root.display(Path::new(path)), shown);
+        }
+        let share = Root::at(PathBuf::from(r"\\?\UNC\s\x\ws"));
+        assert_eq!(share.display(Path::new(r"\\?\UNC\s\x\ws\a.txt")), "a.txt");
+        assert!(share.outside(String::new()).message.ends_with(r"(workspace: \\s\x\ws)"));
+        let e = root.check_mutable(Path::new(r"\\?\C:\ws\.git\config")).unwrap_err();
+        assert_eq!(e.message, r"refusing to modify VCS metadata: C:\ws\.git\config");
     }
 
     #[test]
