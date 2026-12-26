@@ -9,6 +9,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static FILLING: AtomicBool = AtomicBool::new(false);
@@ -57,6 +58,8 @@ const REFUSED: &str = "#qx-refused";
 /// so each of a new user's calls would search again (20 s of a core for 260 modules): one throwaway
 /// PowerShell per server searches and stays.
 const LEARN: &str = "$null=Get-Item -LiteralPath $PSHOME -ErrorAction Ignore|Out-String;Start-Sleep 15";
+/// A throwaway that ran longer than this had modules to search.
+const SEARCHED: Duration = Duration::from_secs(18);
 /// An error raised at the script's top level points at the bootstrap's last line; a cold
 /// `-Command` prints no position there.
 const BOOT_POSITION: &str = "At line:5 char:1\r\n+ . $qxb\r\n+ ~~~~~~\r\n";
@@ -85,7 +88,15 @@ fn learn_modules() {
         c.creation_flags(IDLE_PRIORITY_CLASS).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if let Ok(mut child) = c.spawn() {
             let _ends_with_qx = job::Job::assign(&child);
+            let begun = Instant::now();
             let _ = child.wait();
+            // The parked hosts read the saved modules before this one saved them: start fresh ones.
+            if begun.elapsed() > SEARCHED {
+                if let Ok(mut slot) = PARKED.lock() {
+                    slot.clear();
+                }
+                fill();
+            }
         }
     });
 }
