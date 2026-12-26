@@ -145,8 +145,10 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    `node_modules` included; `fs grep` is the call that skips them.
    `dir type del erase copy move` run through `cmd.exe` when no executable of that
    name exists, or when a `/switch` is given. There, and for `rmdir /s`, any other
-   argument is one path: its `/` becomes `\`, and `,`, `;` or `=` do not split it
-   (in a typed line they do, as in cmd, unless quoted).
+   argument is one path: its `/` becomes `\`, and `,`, `;` or `=` inside it do not
+   split it. One on its start or end parts it from the next, as in cmd, unless
+   something of that very name is there. In a typed line all of them split, unless
+   quoted.
    `where` is always the real `where.exe`; `which` prints the first PATH hit.
    `rm` refuses drive roots, your home directory, and the current directory.
    When a built-in declines and no `name.exe` is on PATH, qx resolves the name
@@ -367,7 +369,8 @@ working directory even when no `cwd` is given. Any attempt to set `QX_GUARD`,
 
 **Built-in file tools refuse to nest a directory in itself** (`cp -r d d/sub`,
 `mv d d/sub`), and `mv` only falls back to copy+delete across volumes, so a
-locked or non-empty target errors instead of merging trees. A `cwd` that is not
+locked or non-empty target errors instead of merging trees. `mv` refuses two
+names of one file, and a link moved onto what it points to, as GNU's does. A `cwd` that is not
 a directory is an error rather than silently ignored. The MCP server answers
 malformed input (bad JSON, invalid UTF-8, batches) and survives a panicking
 handler.

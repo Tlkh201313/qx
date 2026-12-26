@@ -422,8 +422,9 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                 }
                 _ => {
                     let ch = line[i..].chars().next()?;
-                    // PowerShell makes a list at `,`; cmd cuts at `=` too.
-                    cut |= (ch == ',' && dialect != Dialect::Bash) || (ch == '=' && dialect == Dialect::Cmd);
+                    // PowerShell makes a list at `,`; cmd cuts at `=` too. Bash cuts at neither, but a cmd command
+                    // behind such a line would get `a,` as one name, so Bash gets the line.
+                    cut |= ch == ',' || (ch == '=' && dialect != Dialect::PowerShell);
                     text.push(ch);
                     i += ch.len_utf8();
                 }
@@ -1572,13 +1573,16 @@ mod tests {
             "del /q a, b; echo done",
             // cmd does not end a command at `;`.
             "dir /b %QX_UNSET_VAR%;k",
+            // Bash does not cut there, but cmd's `del` behind such a line would get `a.txt,` as one name.
+            "del /q a.txt, b.txt 2>/dev/null",
+            "ls -la | head -1 && del /q a.txt, b.txt",
         ] {
             assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
         }
         for ok in [r#"del /q "x,y" && echo done"#, "git log --format=x,y && echo done", "echo a,b=c && dir /b"] {
             assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
         }
-        assert!(parse_plan("dir a,b=c && echo ok", "bash").is_some(), "Bash does not cut there");
+        assert!(parse_plan("dir a,b=c && echo ok", "bash").is_none(), "Bash gets the line");
     }
 
     #[test]

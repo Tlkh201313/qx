@@ -88,15 +88,23 @@ pub fn build_command_in(
                 continue;
             }
             // Anything else is one path. cmd takes a `/` inside it for a switch (`del work/q` empties
-            // `work`) and, unless it is quoted, splits it at `,`, `;` and `=`.
-            let mut quoted = cmd_quote(&a.replace('/', "\\"));
-            // Only the separators are quoted, not the whole word: inside quotes a `%` cannot be escaped.
-            if !quoted.starts_with('"') {
-                for sep in [",", ";", "="] {
-                    quoted = quoted.replace(sep, &format!("\"{sep}\""));
+            // `work`) and, unless it is quoted, splits it at `,`, `;` and `=`. Those on its ends stay unquoted,
+            // to part it from the next name as they did where it was typed, unless that very name is there.
+            let path = a.replace('/', "\\");
+            let exists = cwd.map_or_else(|| PathBuf::from(&path), |d| d.join(&path)).symlink_metadata().is_ok();
+            let (before, name, after) = if exists { ("", path.as_str(), "") } else { cmd_arg_ends(&path) };
+            line.push_str(before);
+            if !name.is_empty() || path.is_empty() {
+                let mut quoted = cmd_quote(name);
+                // Only the separators are quoted, not the whole word: inside quotes a `%` cannot be escaped.
+                if !quoted.starts_with('"') {
+                    for sep in CMD_SEPARATORS {
+                        quoted = quoted.replace(sep, &format!("\"{sep}\""));
+                    }
                 }
+                line.push_str(&quoted);
             }
-            line.push_str(&quoted);
+            line.push_str(after);
         }
         let mut c = cmd_exe(&line)?;
         prepare(&mut c);
@@ -281,6 +289,16 @@ pub(super) fn not_found(program: &str) -> String {
 
 pub(super) fn cmd_internal(program: &str) -> bool {
     ["dir", "type", "del", "erase", "copy", "move"].iter().any(|n| program.eq_ignore_ascii_case(n))
+}
+
+/// Where cmd parts words, beside blanks.
+const CMD_SEPARATORS: [char; 3] = [',', ';', '='];
+
+/// `arg` as (the separators in front, the name, the separators behind).
+pub(crate) fn cmd_arg_ends(arg: &str) -> (&str, &str, &str) {
+    let tail = arg.trim_start_matches(CMD_SEPARATORS);
+    let name = tail.trim_end_matches(CMD_SEPARATORS);
+    (&arg[..arg.len() - tail.len()], name, &tail[name.len()..])
 }
 
 /// The commands that may go to cmd with one path per argument. Typed into a line, an unquoted `,` or `=`
