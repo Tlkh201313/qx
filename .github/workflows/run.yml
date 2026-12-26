@@ -1,0 +1,24 @@
+name: git locale, C.UTF-8 in every Windows locale
+on: push
+permissions:
+  contents: read
+jobs:
+  cutf8:
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-latest, windows-2022] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare
+        shell: pwsh
+        env: { PYTHONIOENCODING: utf-8 }
+        run: |
+          $gits = @()
+          foreach ($f in 'ucrt64', 'mingw64') { $g = "C:\Program Files\Git\$f\bin\git.exe"; if (Test-Path $g) { $gits += $g; break } }
+          foreach ($v in '2.47.1', '2.35.1') {
+            curl.exe -sSfL -o "$v.zip" "https://github.com/git-for-windows/git/releases/download/v$v.windows.1/MinGit-$v-64-bit.zip"
+            Expand-Archive "$v.zip" "$env:RUNNER_TEMP\git-$v"; $gits += "$env:RUNNER_TEMP\git-$v\mingw64\bin\git.exe"
+          }
+          python -u scripts/cutf8.py @gits
