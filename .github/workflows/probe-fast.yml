@@ -1,33 +1,79 @@
-name: probe-fast
+name: new-device
+# The same lines on fresh machines that never saw qx: Git Bash, the public qx, this one. Measurement only.
 on:
   push:
     branches: [ci/probe-fast]
 permissions:
   contents: read
 jobs:
-  probe:
+  build:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
     steps:
       - uses: actions/checkout@v4
-      - name: Defender on
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: new-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/qx.exe
+  device:
+    needs: build
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, target: x86_64-pc-windows-msvc }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@v4
+        with:
+          name: new-${{ matrix.target }}
+          path: new
+      - name: The public qx
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.0 -p 'qx-${{ matrix.target }}*' -D old
+          Expand-Archive old/qx-${{ matrix.target }}.zip old
+          "BOARD cores: $env:NUMBER_OF_PROCESSORS"
+      - name: Defender off, as the runner has it
         shell: pwsh
         continue-on-error: true
         run: |
-          Set-MpPreference -DisableRealtimeMonitoring $false
-          Get-MpPreference | Select-Object DisableRealtimeMonitoring, ExclusionPath | Format-List
-          (Get-MpComputerStatus).RealTimeProtectionEnabled
-      - name: Parked interpreters
-        shell: bash
-        continue-on-error: true
-        run: cd probes && python parked.py && python parked_bash.py && python parked.py && python parked_bash.py
-      - name: Change journal on the system drive
-        shell: bash
+          "BOARD Defender on: $((Get-MpComputerStatus).RealTimeProtectionEnabled)"
+          python -X utf8 -u probes/board.py old/qx.exe new/qx.exe
+      - name: Defender on, as on a home PC
+        shell: pwsh
         continue-on-error: true
         run: |
-          mkdir -p /c/qxprobe && cp probes/probe*.py /c/qxprobe && cd /c/qxprobe
-          for p in "probe.py" "probe2.py C:/hostedtoolcache/windows/Python" "probe3.py"; do echo "== $p"; python $p || true; done
-      - name: Change journal on the work drive
-        shell: bash
+          $p = Get-MpPreference
+          if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          foreach ($o in @{ DisableBehaviorMonitoring = $false }, @{ DisableIOAVProtection = $false }) { try { Set-MpPreference @o -ErrorAction Stop } catch { "$($o.Keys): $_" } }
+          Start-Sleep 25
+          "BOARD Defender on: $((Get-MpComputerStatus).RealTimeProtectionEnabled)"
+          python -X utf8 -u probes/board.py old/qx.exe new/qx.exe
+      - name: A weak PC, one core, Defender as before
+        shell: cmd
         continue-on-error: true
-        run: cd probes && pwd -W && python probe.py; python probe3.py
+        run: |
+          echo BOARD one core
+          start "" /b /wait /affinity 1 python -X utf8 -u probes/board.py old/qx.exe new/qx.exe
