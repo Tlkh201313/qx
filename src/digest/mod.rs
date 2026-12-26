@@ -23,7 +23,7 @@ use diagnostic::diagnostic;
 use diff::{DIFF_WHOLE, git_diff, trim_diff_headers};
 use git::{git_log, git_stat, git_status, git_status_short};
 use json::json_min;
-use label::{core_label, git_sub, is_build, is_diff, is_git_log, is_git_stat, is_git_status, is_git_status_short, is_pathlist, is_runtime, is_search, is_test, words};
+use label::{core_label, git_sub, is_build, is_diff, is_git_log, is_git_stat, is_git_status, is_git_status_short, is_pathlist, is_runtime, is_search, is_test};
 use paths::paths;
 use search::{grep, search_names};
 use traceback::runtime_digest;
@@ -65,9 +65,15 @@ pub fn plain_budget(label: &str, usual: (usize, usize, usize)) -> (usize, usize,
     }
 }
 
-/// Git's Windows line-ending warnings are noise, not content: the callers drop them from a git command's
-/// stderr before it is digested or compacted, so each path keeps its own budget (the CLI's `--max-lines`,
-/// the MCP reply cap).
+/// What no reader needs, dropped before a digest or a cut looks at the text of an MCP reply. The CLI calls only
+/// the line-ending half, `drop_git_eol_warnings`.
+pub fn drop_noise(label: &str, stdout: &mut String, stderr: &mut String) {
+    compact::drop_build_noise(stdout);
+    compact::drop_build_noise(stderr);
+    drop_git_eol_warnings(label, stderr);
+}
+
+/// Git's Windows line-ending warnings are noise, not content.
 pub fn drop_git_eol_warnings(label: &str, stderr: &mut String) {
     if git_sub(&core_label(&label.to_ascii_lowercase())).is_some() && stderr.lines().any(eol_warning) {
         *stderr = stderr.lines().filter(|l| !eol_warning(l)).fold(String::new(), |mut s, l| {
@@ -113,9 +119,6 @@ pub fn run_label(program: Option<&str>, args: &[String], cmdline: Option<&str>) 
 }
 
 pub fn digest(label: &str, stdout: &str, stderr: &str, code: i32) -> Option<Digest> {
-    if std::env::var("QX_DIGEST").ok().as_deref() == Some("off") {
-        return None;
-    }
     let l = core_label(&label.to_ascii_lowercase());
     // Progress bars redrawn with `\r` (tqdm, curl, downloaders) reach the digests as their last frame.
     let ((so, sd), (se, ed)) = (compact::settle_frames(stdout), compact::settle_frames(stderr));
@@ -149,7 +152,7 @@ pub fn digest(label: &str, stdout: &str, stderr: &str, code: i32) -> Option<Dige
     } else if is_pathlist(&l) {
         // Searches and listings first: `rg -n jest` is a search, whatever word it searches for.
         // Sorted output (`rg --files --sort modified`, `dir /b /o:d`, a pipe into `sort`): the order is the answer.
-        let sorted = label.contains('|') || words(&l).any(|w| w.starts_with("--sort") || w.to_ascii_lowercase().starts_with("/o"));
+        let sorted = label.contains('|') || l.split_whitespace().any(|w| w.starts_with("--sort") || w.starts_with("/o"));
         let (o, n) = paths(stdout, !sorted)?;
         ("paths", o, None, n, false)
     } else if is_search(&l) {
@@ -191,6 +194,7 @@ pub fn digest(label: &str, stdout: &str, stderr: &str, code: i32) -> Option<Dige
 
     let before = stdout.len() + stderr.len();
     let after = out.len() + err.len();
+    // Little to drop: the output itself is shown, so no line goes without a word; a long one is cut, and says so.
     if before == 0 || after == 0 || after.saturating_mul(10) >= before.saturating_mul(9) {
         return None;
     }
@@ -231,7 +235,7 @@ fn verbatim(l: &str) -> bool {
                 && !matches!(w.as_bytes()[1], b'k' | b'm' | b'p' | b'r')
                 && w[1..].contains(['s', 'v']))
     };
-    let w: Vec<&str> = words(l).collect();
+    let w: Vec<&str> = l.split_whitespace().collect();
     // A failing run that asked for its output (`--nocapture`, `-v`) wants the prints most of all.
     w.iter().any(|x| machine(x))
         || w.iter().any(|x| shows(x))

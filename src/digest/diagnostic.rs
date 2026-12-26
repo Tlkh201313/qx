@@ -148,26 +148,39 @@ fn nonzero_tally(t: &str) -> bool {
         && t.split_whitespace().next().is_some_and(|n| n.parse::<u64>().is_ok_and(|n| n > 0))
 }
 
+/// Progress of a quiet run: pytest's and `cargo test -q`'s dots, the latter with ` 87/433` at the end of a row.
+fn progress_row(t: &str) -> bool {
+    let count = |n: &str| n.split_once('/').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok());
+    let row = t.rsplit_once(' ').filter(|(_, n)| count(n)).map_or(t, |(row, _)| row);
+    row.chars().all(|c| matches!(c, '.' | 's' | 'x' | 'S' | 'X')) || (row.contains('.') && row.chars().all(|c| matches!(c, '.' | 'i')))
+}
+
 /// Progress and bookkeeping a green test or build run prints: dropping it loses nothing.
-pub(crate) fn routine_line(t: &str) -> bool {
+pub(crate) fn routine_line(line: &str) -> bool {
+    // cargo right-aligns these; at the start of a line they are a script's own words.
+    const CARGO: &[&str] = &[
+        "Compiling ", "Checking ", "Finished ", "Running ", "Fresh ", "Downloaded ", "Updating ", "Locking ", "Adding ",
+        "Blocking ", "Installing ", "Installed ", "Replacing ", "Replaced ", "Doc-tests ",
+    ];
     const STARTS: &[&str] = &[
-        "Compiling ", "Checking ", "Finished ", "Running ", "Fresh ", "Downloaded ", "Downloading ", "Updating ",
-        "Locking ", "Adding ", "Blocking ", "Installing ", "Installed ", "Replacing ", "Replaced ", "Doc-tests ",
+        "Downloading ", "Installing collected packages",
         "running ", "collecting ", "collected ", "platform ", "rootdir:", "cachedir:", "plugins:", "configfile:", "asyncio: mode=",
         "Collecting ", "Using cached ", "Requirement already satisfied", "Building wheel", "Created wheel",
         "Stored in directory", "Preparing metadata", "Getting requirements", "Determining projects to restore",
-        "All projects are up-to-date", "Restored ", "Time Elapsed", "Ran all test suites", "Test Suites:", "Tests",
+        "All projects are up-to-date", "Restored ", "Time Elapsed", "Ran all test suites", "Test Suites:", "Tests:", "Tests  ",
         "Snapshots:", "Time:", "Duration", "Test Files", "Start at", "RUN ", "PASS ", "ok ", "--- PASS", "=== RUN",
         "=== PAUSE", "=== CONT", "npm warn deprecated", "up to date", "added ", "removed ", "changed ", "audited ",
         "found 0 vulnerabilities", "To address", "npm audit", "Run `npm audit", "npm fund", "run `npm fund`",
         "Build succeeded", "0 Warning(s)", "0 Error(s)", "\u{2713}", "\u{221a}", "\u{2714}", "\u{2139}", "Passed ",
     ];
+    let t = line.trim();
     t.is_empty()
         || (t.starts_with('_') && t.chars().all(|c| c == '_'))
-        // progress dots (`cargo test -q`, pytest) and pytest's `file.py .... [ 50%]`
-        || t.chars().all(|c| matches!(c, '.' | 's' | 'x' | 'S' | 'X'))
-        || t.ends_with("%]")
-        || t.ends_with(" ok")
+        || progress_row(t)
+        || t.ends_with("%]") // pytest's `file.py .... [ 50%]`
+        || (t.starts_with("test") && t.ends_with(" ok"))
+        // cargo counts these in its result line; one that names why (`ignored, needs network`) stays.
+        || (t.starts_with("test ") && t.ends_with(" ... ignored"))
         || t.ends_with(" PASSED")
         || t == "PASSED"
         || t.ends_with("packages are looking for funding")
@@ -176,6 +189,7 @@ pub(crate) fn routine_line(t: &str) -> bool {
         // `dotnet build`'s `App -> bin\App.dll`; any other arrow may be a result (`answer -> 42`).
         || t.split_once(" -> ").is_some_and(|(_, out)| out.ends_with(".dll") || out.ends_with(".exe"))
         || STARTS.iter().any(|p| t.starts_with(p))
+        || (line.starts_with(' ') && CARGO.iter().any(|p| t.starts_with(p)))
 }
 
 fn failure_word(t: &str) -> bool {
@@ -329,7 +343,7 @@ pub(super) fn diagnostic(text: &str, code: i32, build: bool) -> Option<(String, 
     }
 
     // A red run keeps what it cannot call routine and an agent may need: a line at column 0 (a package, a
-    // log line, a compiler note) or one that names a failure. Indented detail stays cut, and is spooled.
+    // log line, a compiler note) or one that names a failure. Much indented detail is cut, and spooled.
     // They only fill the room the recognised lines leave, failure words first, so they never push a
     // recognised failure out of the 240-line window.
     if code != 0 {
@@ -338,7 +352,7 @@ pub(super) fn diagnostic(text: &str, code: i32, build: bool) -> Option<(String, 
             for (i, l) in lines.iter().enumerate() {
                 let t = l.trim();
                 let want = if words { failure_word(t) } else { !l.starts_with(char::is_whitespace) };
-                if room > 0 && !keep[i] && !noise[i] && !routine_line(t) && want {
+                if room > 0 && !keep[i] && !noise[i] && !routine_line(l) && want {
                     keep[i] = true;
                     room -= 1;
                 }
@@ -346,17 +360,22 @@ pub(super) fn diagnostic(text: &str, code: i32, build: bool) -> Option<(String, 
         }
     }
 
-    let indices: Vec<usize> = (0..lines.len()).filter(|&i| keep[i]).collect();
-    if indices.is_empty() {
+    let kept = keep.iter().filter(|&&k| k).count();
+    if kept == 0 {
         return None;
     }
+    // A short cut costs more than it saves: its note, and the call that reads the lines back.
+    let cut: Vec<usize> = (0..lines.len()).filter(|&i| !keep[i] && !noise[i] && !routine_line(lines[i])).collect();
+    let bytes: usize = cut.iter().map(|&i| lines[i].len()).sum();
+    let mut clipped = cut.len() > 20 || bytes > 4_000 || (!cut.is_empty() && kept + cut.len() > 260);
+    if !clipped {
+        cut.iter().for_each(|&i| keep[i] = true);
+    }
+    let indices: Vec<usize> = (0..lines.len()).filter(|&i| keep[i]).collect();
 
     let mut out = String::new();
     // Lines the output shows, or repeats of ones it shows.
     let mut shown = vec![false; lines.len()];
-    // A green run that drops more than progress (prints, console.log, unknown notes) keeps the
-    // full text on disk: the caller sees it was cut and where it went.
-    let mut clipped = lines.iter().zip(keep.iter().zip(&noise)).any(|(l, (k, n))| !k && !n && !routine_line(l.trim()));
     // msbuild/tsc print each located error again in their summary; the location
     // makes an exact repeat a true duplicate (rustc headers repeat without one).
     let mut seen = std::collections::HashSet::new();
@@ -383,7 +402,7 @@ pub(super) fn diagnostic(text: &str, code: i32, build: bool) -> Option<(String, 
         out.push('\n');
     }
     // Only lines that carry content count as omitted: blank, decoration and folded lines do not.
-    let omitted = (0..lines.len()).filter(|&i| !shown[i] && !noise[i] && !routine_line(lines[i].trim())).count();
+    let omitted = (0..lines.len()).filter(|&i| !shown[i] && !noise[i] && !routine_line(lines[i])).count();
     if clipped {
         out.push_str(&format!("[qx] {omitted} diagnostic lines omitted\n"));
     }

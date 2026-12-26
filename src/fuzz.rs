@@ -64,8 +64,7 @@ fn text_pipeline_never_panics() {
         let _ = crate::exec::peel_env(&out);
         for l in out.lines().take(20) {
             let _ = crate::exec::peel_env(l);
-            let mut t = out.clone();
-            compact::relative_paths(&mut t, l);
+            let _ = compact::shorten(&out, l);
         }
         for l in out.lines() {
             let _ = compact::interesting(l);
@@ -220,7 +219,7 @@ fn digest_never_grows_the_output_or_drops_a_buried_failure() {
         }
         for label in LABELS {
             if let Some(d) = digest::digest(label, &out, "", 1) {
-                assert!(d.stdout.len() + d.stderr.len() < out.len(), "{label}: digest grew the output");
+                assert!(d.stdout.len() + d.stderr.len() <= out.len(), "{label}: digest grew the output");
                 assert!(
                     d.stdout.contains(&format!("zz-failure-{round}")) || d.stderr.contains(&format!("zz-failure-{round}")),
                     "{label}: digest lost the failure line"
@@ -245,7 +244,7 @@ fn digest_keeps_every_error_line_or_says_it_cut() {
         for i in 0..total {
             let hit = r.below(total) < 5;
             let line = match r.below(3) {
-                _ if !hit => format!("progress line {i} ok ok ok ok"),
+                _ if !hit => format!("test progress::line_{i} ... ok"),
                 0 => format!("error: zz-{round}-{i} broke"),
                 1 => format!("FAIL\tzz/{round}/{i}\t0.1s"),
                 _ => format!("thread 'zz-{round}-{i}' panicked at src/x.rs:1:1"),

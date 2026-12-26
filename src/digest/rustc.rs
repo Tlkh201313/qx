@@ -29,16 +29,20 @@ fn span_label(u: &str) -> bool {
     text.len() < r.len() && !text.trim().is_empty() && !text.trim_start().starts_with("help: ")
 }
 
-/// `4 |   source` row: the line number and ` |` start it.
+/// What follows the line number of a row. rustc pads the numbers of a block to the widest: `9  |` beside `10 |`.
+fn after_number(u: &str) -> Option<&str> {
+    let rest = u.trim_start_matches(|c: char| c.is_ascii_digit());
+    (rest.len() < u.len() && rest.starts_with(' ')).then(|| rest.trim_start())
+}
+
+/// `4 |   source` row.
 fn source_line(u: &str) -> bool {
-    let n = u.bytes().take_while(u8::is_ascii_digit).count();
-    n > 0 && u[n..].starts_with(" |")
+    after_number(u).is_some_and(|r| r.starts_with('|'))
 }
 
 /// `5 +     v[0]` or `5 ~     v[0]` line of a rustc suggestion: added or changed.
-fn plus_line(t: &str) -> bool {
-    let n = t.bytes().take_while(u8::is_ascii_digit).count();
-    n > 0 && (t[n..].starts_with(" + ") || t[n..].starts_with(" ~ "))
+fn plus_line(u: &str) -> bool {
+    after_number(u).is_some_and(|r| r.starts_with("+ ") || r.starts_with("~ "))
 }
 
 /// `|     ^^^^^` row: it marks the source line above without a word about it.
@@ -84,7 +88,7 @@ pub(super) fn fold_rustc(lines: &[&str], keep: &mut [bool], noise: &mut [bool], 
                     last_src = Some(j);
                 } else if bare_carets(u) {
                     marked.extend(last_src);
-                } else if u.starts_with("--> ") || u.starts_with("= note:") || u.starts_with("= help:") || lines[j].starts_with("note: ") {
+                } else if ["--> ", "::: ", "= note:", "= help:"].iter().any(|p| u.starts_with(p)) || lines[j].starts_with("note: ") {
                     pin(j, keep, noise);
                 } else if let Some(h) = inline_help(u) {
                     over[j] = Some(format!("help: {h}"));

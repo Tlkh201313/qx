@@ -48,9 +48,7 @@ pub(super) fn render(outcome: exec::Outcome, source: &str, ctx: &RunCtx, prefix:
     if !full {
         // The text before compaction, kept only so a cut can be spooled to disk.
         let original: (String, String);
-        compact::drop_build_noise(&mut se);
-        compact::drop_build_noise(&mut so);
-        digest::drop_git_eol_warnings(label, &mut se);
+        digest::drop_noise(label, &mut so, &mut se);
         if let Some(d) = digest::digest(label, &so, &se, outcome.code) {
             lossy = d.lossy();
             original = (std::mem::replace(&mut so, d.stdout), std::mem::replace(&mut se, d.stderr));
@@ -58,9 +56,14 @@ pub(super) fn render(outcome: exec::Outcome, source: &str, ctx: &RunCtx, prefix:
             omitted = d.omitted;
             truncated |= d.clipped;
         } else {
-            let (max, head, tail) = digest::plain_budget(label, (200, 80, 60));
-            let (a, cut) = compact::compact(&so, max, head, tail);
-            let (b, cut_err) = compact::compact(&se, 120, 50, 40);
+            // Many short lines: the ones a cut leaves out cost less than the call that reads them back.
+            let small = so.len() + se.len() <= 8_000;
+            let fit = |text: &str, usual| {
+                let (max, head, tail) = if small { (usize::MAX, 0, 0) } else { usual };
+                compact::compact(text, max, head, tail)
+            };
+            let (a, cut) = fit(&so, digest::plain_budget(label, (200, 80, 60)));
+            let (b, cut_err) = fit(&se, (120, 50, 40));
             original = (std::mem::replace(&mut so, a), std::mem::replace(&mut se, b));
             truncated |= cut | cut_err;
         }
