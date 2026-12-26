@@ -247,6 +247,9 @@ fn notifications_are_never_answered_or_run() {
 fn malformed_requests_get_json_rpc_errors() {
     let code = |line: &str| respond(line).unwrap()["error"]["code"].clone();
     assert_eq!(code("{bad"), json!(-32700));
+    // Any line that is no JSON gets this text, so it says that first and the emoji as one way there.
+    let why = r"parse error: not valid JSON (a string may hold half an emoji, a lone \ud83d); nothing ran";
+    assert_eq!(respond("hello").unwrap()["error"]["message"], json!(why));
     assert_eq!(code("[]"), json!(-32600));
     assert_eq!(code("5"), json!(-32600));
     let batch = respond("[1]").unwrap();

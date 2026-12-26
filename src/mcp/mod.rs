@@ -376,7 +376,8 @@ fn parse_error(line: &str) -> Value {
     let id = serde_json::from_str::<HashMap<String, Box<RawValue>>>(line)
         .ok()
         .and_then(|call| serde_json::from_str(call.get("id")?.get()).ok());
-    rpc_error(id.unwrap_or_default(), -32700, r"parse error: a string may hold half an emoji (a lone \ud83d); nothing ran")
+    let why = r"parse error: not valid JSON (a string may hold half an emoji, a lone \ud83d); nothing ran";
+    rpc_error(id.unwrap_or_default(), -32700, why)
 }
 
 /// Filesystem calls still running after their caller was cancelled and stopped waiting. Capped so

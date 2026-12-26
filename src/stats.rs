@@ -95,13 +95,28 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
 }
 
 /// Byte length of a leading `cd [/d] <dir> &&` when a command follows it; `&`, `;` and a new line count too. The
-/// folder is read as one word, quotes and all, so no part of a path is ever taken for the command.
+/// folder must plainly end, at its closing quote or as a bare word: else a part of a path or of an argument could
+/// be taken for the command, and `cd` stays the key.
 fn leading_cd_len(s: &str) -> Option<usize> {
+    let ends = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|');
     let dir = s.strip_prefix("cd ")?.trim_start();
     let dir = dir.strip_prefix("/d ").or_else(|| dir.strip_prefix("/D ")).unwrap_or(dir).trim_start();
-    let after = dir[word_len(dir)..].trim_start_matches([' ', '\t']);
+    let len = match dir.chars().next()? {
+        // The next quote closes it, also after a `\`: `"C:\my app\"`.
+        q @ ('"' | '\'') => {
+            let len = dir[1..].find(q)? + 2;
+            dir[len..].starts_with(ends).then_some(len)?
+        }
+        // `\;`, `^&` and a backtick before `;` make the character a part of the folder in one shell or another.
+        _ => {
+            let len = dir.find(ends)?;
+            let escaped = dir[..len].ends_with(['\\', '^', '`']) && !dir[len..].starts_with([' ', '\t']);
+            (!escaped && !dir[..len].contains(['"', '\''])).then_some(len)?
+        }
+    };
+    let after = dir[len..].trim_start_matches([' ', '\t']);
     let next = after.trim_start_matches(['&', ';', '\r', '\n', ' ', '\t']);
-    (next.len() < after.len() && !next.is_empty()).then(|| s.len() - next.len())
+    (next.len() < after.len() && !next.is_empty() && !next.starts_with('#')).then(|| s.len() - next.len())
 }
 
 /// Byte length of the shell word `s` starts with: up to whitespace or a separator outside quotes. An unclosed quote
@@ -743,7 +758,14 @@ mod tests {
         assert_eq!(first_word("cd . && echo hi"), "echo");
         assert_eq!(first_word(r#"cd /d "C:\R&D\x" && cargo test"#), "cargo");
         assert_eq!(first_word("cd a;cd b\ngit status"), "git");
-        assert_eq!(first_word(r#"cd ~/"R&D"; make"#), "make");
+        // A folder in double quotes ends at the next quote, also after a `\`.
+        for line in ["cd \"C:\\my app\\\" && echo \"; S3CRET\"", "cd \"C:\\my app\\\" && echo \"\nS3CRET\""] {
+            assert_eq!(first_word(line), "echo", "{line:?}");
+        }
+        // Where the folder ends is not plain: a part of it, or of an argument, would become the key.
+        for line in [r"cd C:\R^&D\plans && echo a", r"cd R\&D/plans && echo a", r"cd C:\O'Brien && echo 'it; S3CRET'", r#"cd ~/"R&D"; make"#, "cd x;#S3CRET", "cd a`;S3CRET; echo a"] {
+            assert_eq!(first_word(line), "cd", "{line:?}");
+        }
         // PowerShell writes a value into the word itself, and behind a `cd` that word is now read.
         assert_eq!(first_word(r#"cd x; $env:TOKEN="abc123"; gh pr list"#), "envTOKEN");
         assert_eq!(first_word("(TOKEN=abc123 make)"), "TOKEN");
