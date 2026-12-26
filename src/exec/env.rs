@@ -1,5 +1,6 @@
 //! What every child process starts with: environment variables, PATH additions and the working directory.
 
+use crate::guard::sub_index;
 use crate::resolve;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -128,6 +129,53 @@ pub(super) fn add_git_tools_last(cmd: &mut Command) {
         if let Ok(path) = std::env::join_paths(dirs.iter().chain([&tools])) {
             cmd.env("PATH", path);
         }
+    }
+}
+
+/// Whether these words of `git` read without matching a regular expression against text or comparing it without case:
+/// no search, no `:(icase)` path, and no patch, whose hunk headers come from an expression. An option of `log`, `diff` or `show` that is not listed counts as one that does.
+fn matches_no_text(args: &[String]) -> bool {
+    const STATS: [&str; 5] = ["--stat", "--shortstat", "--numstat", "--name-only", "--name-status"];
+    const PLAIN: [&str; 17] = [
+        "--oneline", "--graph", "--all", "--decorate", "--no-decorate", "--abbrev-commit", "--no-merges", "--first-parent",
+        "--reverse", "--follow", "--count", "--cached", "--staged", "--no-color", "--no-patch", "-s", "-n",
+    ];
+    const VALUED: [&str; 7] = ["--stat=", "--format=", "--pretty=", "--date=", "--since=", "--until=", "--max-count="];
+    let Some(at) = sub_index(args) else { return false };
+    if args.iter().any(|a| a.contains("icase")) {
+        return false;
+    }
+    // After `--` come paths, which these four do not take: they read a revision there.
+    let no_paths = matches!(args[at].as_str(), "cat-file" | "describe" | "ls-tree" | "merge-base");
+    let words: Vec<&str> = args[at + 1..].iter().map(String::as_str).take_while(|a| no_paths || *a != "--").collect();
+    // `:/fix` and `HEAD^{/fix}` name a commit by a search of the messages, also as an end of a range or the value of an option.
+    if words.iter().any(|a| a.contains("^{/") || a.contains("=:/") || a.split("..").any(|end| end.trim_start_matches(['.', '^']).starts_with(":/"))) {
+        return false;
+    }
+    let (options, names): (Vec<&str>, Vec<&str>) = words.iter().partition(|a| a.starts_with('-'));
+    let count = |a: &str| a.strip_prefix("-n").or_else(|| a.strip_prefix('-')).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    let plain = || options.iter().all(|a| STATS.contains(a) || PLAIN.contains(a) || VALUED.iter().any(|p| a.starts_with(p)) || count(a));
+    let stats = || options.iter().any(|a| STATS.contains(a) || a.starts_with("--stat="));
+    match args[at].as_str() {
+        "rev-parse" | "merge-base" | "ls-files" | "ls-tree" | "show-ref" | "describe" => true,
+        "for-each-ref" => !options.iter().any(|a| a.starts_with("--i")), // --ignore-case
+        // `--batch` reads its names from stdin, where one can be a search.
+        "cat-file" => !options.iter().any(|a| a.starts_with("--b")),
+        // `status -v` prints the patch.
+        "status" => !options.iter().any(|a| a.starts_with("--v") || !a.starts_with("--") && a.contains('v')),
+        "log" | "rev-list" => plain(),
+        "diff" => plain() && stats(),
+        // Without a patch: the stat forms, `-s`, or a blob (`REV:path`). `:(top)a` and `C:/a` are paths, and print one.
+        "show" => plain() && (stats() || options.iter().any(|a| matches!(*a, "-s" | "--no-patch")) || !names.is_empty() && names.iter().all(|n| n.find(':').is_some_and(|i| i > 1))),
+        _ => false,
+    }
+}
+
+/// Git for Windows' own `git.exe`, about to read: spare it the search for the user's locale.
+pub(super) fn apply_git_locale(cmd: &mut Command, args: &[String], envs: &[(String, String)]) {
+    let git = Path::new(cmd.get_program()).file_name().is_some_and(|n| n.eq_ignore_ascii_case("git.exe"));
+    if git && matches_no_text(args) && git_dirs_of(cmd).is_some() {
+        resolve::git_locale(cmd, envs);
     }
 }
 
