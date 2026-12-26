@@ -1849,7 +1849,8 @@ mod tests {
             (r"stat -c %n ~/x/\[z\]*.md || echo none", "none"),
         ] {
             let (o, src) = run_with(&home, line, &d).unwrap_or_else(|| panic!("not planned: {line}"));
-            assert_eq!((src, o.stdout.trim()), ("direct", want), "{line}: {}", o.stderr);
+            let how = if line.starts_with("wc") { "builtin" } else { "direct" };
+            assert_eq!((src, o.stdout.trim()), (how, want), "{line}: {}", o.stderr);
         }
         let _ = fs::remove_dir_all(&d);
     }
