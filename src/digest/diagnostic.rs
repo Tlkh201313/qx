@@ -179,6 +179,8 @@ pub(crate) fn routine_line(line: &str) -> bool {
         || progress_row(t)
         || t.ends_with("%]") // pytest's `file.py .... [ 50%]`
         || (t.starts_with("test") && t.ends_with(" ok"))
+        // cargo counts these in its result line; one that names why (`ignored, needs network`) stays.
+        || (t.starts_with("test ") && t.ends_with(" ... ignored"))
         || t.ends_with(" PASSED")
         || t == "PASSED"
         || t.ends_with("packages are looking for funding")
