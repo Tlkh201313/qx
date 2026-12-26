@@ -58,12 +58,13 @@ pub fn first_word(line: &str) -> String {
     // `NAME=value` words in front hold values (a token, a password) and are never the key,
     // including quoted values (`f="/c/Program Files/a.txt"; cmd`) and `&&`/`||`/`|` separators.
     // A `cd <dir> &&` in front would hide which program ran.
-    let mut behind_cd = false;
+    let mut unknown = "?";
     loop {
         if let Some(len) = leading_assignment_len(rest) {
-            // Where a value holding `$(`, `${` or a backtick ends is not known: behind a `cd`, stop at it.
-            if behind_cd && rest[..len].contains(['(', '{', '`']) {
-                return "cd".to_string();
+            // Where a value like `$(cat key)`, `${A:-b c}` or `(a b)` ends is not known, so what follows may be part of it.
+            let value = &rest[..len];
+            if ["$(", "${", "$'", "`", "=("].iter().any(|open| value.contains(open)) {
+                return unknown.to_string();
             }
             rest = rest[len..].trim_start();
             for sep in ["&&", "||", ";", "|", "&"] {
@@ -73,32 +74,27 @@ pub fn first_word(line: &str) -> String {
                 }
             }
         } else if let Some(len) = leading_cd_len(rest) {
-            (rest, behind_cd) = (&rest[len..], true);
+            (rest, unknown) = (&rest[len..], "cd");
         } else {
             break;
         }
     }
-    // Read past a `cd`, only a plain word is taken for the program; anything else keeps `cd`.
-    if behind_cd && !rest.split_whitespace().next().is_some_and(|w| w.chars().all(plain)) {
-        return "cd".to_string();
-    }
+    // Only a plain word is taken for the program: any other may hold a value or a part of an argument.
     let word = match rest.chars().next() {
         // A quoted program path may hold spaces: take it whole, up to the closing quote. Any other quoted text may be
         // a secret on its way into a pipe (`'password' | gh auth login`).
         Some(q @ ('"' | '\'')) => {
             let quoted = rest[1..].split(q).next().unwrap_or("");
             let program = quoted.to_ascii_lowercase();
-            if [".exe", ".cmd", ".bat"].iter().any(|ext| program.ends_with(ext)) { quoted } else { "?" }
+            Some(quoted).filter(|_| unknown == "?" && [".exe", ".cmd", ".bat"].iter().any(|ext| program.ends_with(ext)))
         }
-        _ => rest.split_whitespace().next().unwrap_or("?"),
+        _ => rest.split(|c: char| c.is_whitespace() || ";&|<>".contains(c)).next().filter(|w| w.chars().all(plain)),
     };
-    // `$env:NAME=value` is one word and no shell assignment: the value is not part of the name. After a path
-    // separator the `=` is the program's own.
-    let word = word.split_once('=').map(|(name, _)| name).filter(|name| !name.contains(['\\', '/'])).unwrap_or(word);
+    let Some(word) = word else { return unknown.to_string() };
     let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
     let name = name.strip_suffix(".exe").unwrap_or(name);
     let key: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(32).collect();
-    if key.is_empty() { "?".to_string() } else { key }
+    if key.is_empty() { unknown.to_string() } else { key }
 }
 
 /// Byte length of a leading shell assignment (`NAME=val`, `NAME="a b"`, `NAME='a b'`).
@@ -116,7 +112,7 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
 
 /// A character of a path or a program name that no shell reads as more than itself.
 fn plain(c: char) -> bool {
-    c.is_alphanumeric() || "_-./\\:".contains(c)
+    c.is_alphanumeric() || "_-./\\:~+@".contains(c)
 }
 
 /// Byte length of a leading `cd [/d] <dir> &&`. Only a plain folder, bare or wholly in quotes, is stepped over:
@@ -127,9 +123,9 @@ fn leading_cd_len(s: &str) -> Option<usize> {
     let after = match dir.chars().next()? {
         q @ ('"' | '\'') => {
             let (folder, after) = dir[1..].split_once(q)?;
-            folder.chars().all(|c| plain(c) || matches!(c, '~' | ' ' | '\t')).then_some(after)?
+            folder.chars().all(|c| plain(c) || matches!(c, ' ' | '\t')).then_some(after)?
         }
-        _ => dir.trim_start_matches(|c| plain(c) || c == '~'),
+        _ => dir.trim_start_matches(plain),
     };
     let command = after.trim_start_matches([' ', '\t']).strip_prefix("&&")?.trim_start();
     Some(s.len() - command.len())
@@ -763,6 +759,15 @@ mod tests {
         assert_eq!(first_word("git status --short"), "git");
         assert_eq!(first_word(r"C:\tools\rg.exe -n secret"), "rg");
         assert_eq!(first_word("   "), "?");
+        assert_eq!(first_word("ls;pwd"), "ls");
+        assert_eq!(first_word("echo>S3CRET.txt"), "echo");
+        for line in [
+            "V=$(echo S3CRET | base64)", "T=$(cat S3CRET.txt)", "V=(a S3CRET)", "V=${U:-a S3CRET}", "V=`cat S3CRET x` echo",
+            r#"$env:T="S3CRET"; gh pr list"#, "$'S3CRET' | cat", "#S3CRET", "<<<S3CRET cat", "(T=S3CRET make)",
+            "@('S3CRET','b') | ForEach-Object { $_ }", r#"[IO.Path]::GetFileName("C:\w\S3CRET")"#,
+        ] {
+            assert_eq!(first_word(line), "?", "{line:?}");
+        }
         // Quoted text that names no program file is not recorded: it may be a secret, with a `/` in it or not.
         for line in ["'hunter2pass' | gh auth login --with-token", r#""a/S3CRET" | findstr zz"#, r#"T=1 "S3CRET"#] {
             assert_eq!(first_word(line), "?", "{line:?}");
@@ -832,7 +837,6 @@ mod tests {
             assert_eq!(first_word(line), "cd", "{line:?}");
         }
         assert_eq!(first_word(r#"cd x && $env:TOKEN="abc123"; gh pr list"#), "cd");
-        assert_eq!(first_word("(TOKEN=abc123 make)"), "TOKEN");
         for alone in ["cd x", "cd \"C:\\a b\"\n", "cd x;", "cd x || echo no", "cd \"R&D && x"] {
             assert_eq!(first_word(alone), "cd", "{alone:?}");
         }
