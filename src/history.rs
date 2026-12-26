@@ -333,10 +333,12 @@ fn fingerprint(root: &Path, env: impl IntoIterator<Item = (OsString, OsString)>)
         }
     }
     // A variable can change what a test does (`UPDATE_SNAPSHOTS=1`). The shell's own bookkeeping is left out;
-    // anything else that differs from call to call only means that nothing is replayed.
+    // anything else that differs from call to call only means that nothing is replayed. A name that starts with
+    // `=` is one of cmd's hidden ones (`=ExitCode`, `=C:`).
     let mut env: Vec<_> = env
         .into_iter()
         .filter(|(name, _)| !matches!(name.to_str(), Some("_" | "PWD" | "OLDPWD" | "SHLVL" | "QX_FRESH")))
+        .filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"="))
         .collect();
     env.sort_unstable();
     for (name, value) in env {
@@ -810,7 +812,8 @@ mod tests {
         let fp = || with(&[("A", "1"), ("B", "2")]);
         let base = fp();
         assert_eq!(fp(), base);
-        let shells_own = [("B", "2"), ("_", "x"), ("PWD", "x"), ("OLDPWD", "x"), ("SHLVL", "3"), ("QX_FRESH", "1"), ("A", "1")];
+        // `=ExitCode` and `=C:` are cmd's own hidden variables.
+        let shells_own = [("B", "2"), ("_", "x"), ("PWD", "x"), ("OLDPWD", "x"), ("SHLVL", "3"), ("QX_FRESH", "1"), ("=ExitCode", "00000001"), ("=C:", r"C:\x"), ("A", "1")];
         assert_eq!(with(&shells_own), base);
         assert_ne!(with(&[("A", "1"), ("B", "2"), ("UPDATE_SNAPSHOTS", "1")]), base);
         assert_ne!(with(&[("A", "1"), ("B", "3")]), base);
