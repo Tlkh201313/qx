@@ -379,6 +379,37 @@ pub(super) fn move_across(src: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(&temp, target).inspect_err(|_| cleanup(&temp))
 }
 
+/// Volume and file number, which every name of one file shares. Of a link itself, not of what it points to.
+fn file_id(p: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle, io::RawHandle};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, info: *mut [u32; 13]) -> i32;
+    }
+    // FILE_FLAG_BACKUP_SEMANTICS opens a folder, FILE_FLAG_OPEN_REPARSE_POINT the link.
+    let file = fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000 | 0x0020_0000).open(p).ok()?;
+    // BY_HANDLE_FILE_INFORMATION: 13 words, the volume in [7] and the file number in [11] and [12].
+    let mut info = [0u32; 13];
+    // SAFETY: the handle is open for the whole call, and `info` has the size the call writes.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (ok != 0).then(|| (info[7], u64::from(info[11]) << 32 | u64::from(info[12])))
+}
+
+/// What GNU's `mv` calls the same file: one file under both names, or a link moved onto what it points to, which
+/// would be left pointing to itself. A new case for the same name is a rename.
+fn same_file(src: &Path, target: &Path) -> bool {
+    // On the command line there is no `cwd`, and the parent of a bare name is empty.
+    let real = |p: &Path| fs::canonicalize(if p.as_os_str().is_empty() { Path::new(".") } else { p }).ok();
+    if file_id(src).is_some_and(|id| file_id(target) == Some(id)) {
+        let (a, b) = (src.file_name().unwrap_or_default(), target.file_name().unwrap_or_default());
+        let new_case = a != b
+            && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            && src.parent().and_then(real) == target.parent().and_then(real);
+        return !new_case;
+    }
+    src.is_symlink() && !target.is_symlink() && real(src).is_some_and(|s| real(target) == Some(s))
+}
+
 pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     let mut paths: Vec<&str> = Vec::new();
     for a in args {
@@ -423,6 +454,12 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
         }
         if real_dir == Some(true) && target.is_file() {
             err.push_str(&format!("mv: cannot overwrite non-directory '{}' with directory '{}'\n", target.display(), src.display()));
+            continue;
+        }
+        if same_file(&src, &target) {
+            let name = target.file_name().unwrap_or_default().to_string_lossy();
+            let shown = if dst.is_dir() { format!("{}/{name}", last.trim_end_matches(['/', '\\'])) } else { last.to_string() };
+            err.push_str(&format!("mv: '{s}' and '{shown}' are the same file\n"));
             continue;
         }
         // A link moves as itself, so the folder it points to takes it like any other.
