@@ -174,8 +174,8 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    disables that injection; `QX_PYTHON_FAST=off` runs the hooks untouched.
    With no locale named, Git looks through every Windows locale each time it starts. For reads that search no
    text (`status`, `rev-parse`, `ls-files`, `log --oneline`, `diff --stat`) qx sets `LC_CTYPE=C.UTF-8`, what Git
-   hands its own helpers then: `git status --short` over MCP went from 30.6 to 19.3 ms on a GitHub
-   `windows-latest` runner. A `LANG`, `LC_ALL` or `LC_CTYPE` of yours, or `QX_GIT_LOCALE=off`, leaves Git as it was.
+   hands its own helpers then. Such a call is 6 to 12 ms faster on GitHub's Windows runners (`git status --short`
+   over MCP: 25.1 to 15.9 ms). A `LANG`, `LC_ALL` or `LC_CTYPE` of yours, or `QX_GIT_LOCALE=off`, leaves Git as it was.
 3. **Shim bypass** — resolves the real binary behind Windows launchers:
    - `Git\cmd\*.exe` and `Git\bin\git.exe` → `Git\ucrt64\bin\*.exe`, `mingw64` before
      Git 2.56.0 (the child's PATH gets that folder and `Git\usr\bin` first, so hooks that need `sh` still run)
