@@ -404,6 +404,16 @@ fn the_progress_rows_of_a_quiet_cargo_test_are_routine() {
 }
 
 #[test]
+fn ignored_tests_of_a_green_run_are_routine_unless_they_say_why() {
+    let raw = "running 3 tests\ntest a ... ok\ntest slow ... ignored\ntest net ... ignored, needs network\n\ntest result: ok. 1 passed; 0 failed; 2 ignored; 0 measured\n";
+    let (out, omitted, clipped) = diagnostic(raw, 0, false).unwrap();
+    assert!(out.contains("test net ... ignored, needs network") && !out.contains("test slow"), "{out}");
+    assert!(out.contains("2 ignored") && omitted == 0 && !clipped, "{omitted} {out}");
+    // A result line can end in `ignored` too: it is no row of a test.
+    assert!(!routine_line("test result: ok. 2 passed; 1 ignored"));
+}
+
+#[test]
 fn unknown_lines_of_a_red_run_never_push_out_the_failure() {
     let log = |a: usize, b: usize| (a..b).map(|i| format!("log {i}\n")).collect::<String>();
     let raw = format!("{}thread 't1' panicked at src/lib.rs:9:5\n{}", log(0, 300), log(300, 330));

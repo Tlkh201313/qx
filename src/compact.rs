@@ -714,6 +714,14 @@ mod tests {
     }
 
     #[test]
+    fn short_repeats_are_folded_when_that_spares_a_cut() {
+        // 280 lines, over the 200 shown: folded, all 70 definitions fit.
+        let text: String = (0..70).map(|i| format!("fn a{i}() body\n\n\n\n")).collect();
+        let (out, cut) = compact(&text, 200, 80, 60);
+        assert!(!cut && (0..70).all(|i| out.contains(&format!("fn a{i}() "))), "{out}");
+    }
+
+    #[test]
     fn rescue_budget_is_bounded() {
         let mut text = String::new();
         for i in 0..500 {
