@@ -1,24 +1,51 @@
 name: new-device
-# Why a parked PowerShell is busy in a home nobody has used. Measurement only.
+# The first 30 seconds of a qx server in a home nobody has used: master's exe against the branch's. Measurement only.
 on:
   push:
     branches: [ci/probe-fast]
 permissions:
   contents: read
 jobs:
-  cause:
-    name: cause ${{ matrix.os }}
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { name: old, ref: 7a77f891f5be57bd702535ee0c71d965d948c9f2 }
+          - { name: new, ref: qx/quiet-start }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - run: git log --oneline -1 && cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: target/release/qx.exe
+  first:
+    needs: build
+    name: ${{ matrix.mode }} ${{ matrix.cores }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+        cores: [all, one]
+        mode: [echo, ps]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - uses: actions/download-artifact@v4
       - run: pip install -q psutil
-      - name: Which copy of a module each way takes
-        run: python -X utf8 -u probes/pick.py
+      - name: First start
+        shell: cmd
+        run: start "" /b /wait ${{ matrix.cores == 'one' && '/affinity 1' || '' }} python -X utf8 -u probes/firststart.py old/qx.exe new/qx.exe ${{ matrix.mode == 'ps' && 'ps' || '' }}
