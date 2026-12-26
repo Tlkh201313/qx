@@ -180,7 +180,7 @@ fn a_del_handed_to_cmd_takes_only_the_files_it_names() {
         "in/work/q/rw", "in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f", "in/p;%QZ%", "in/p;b", "in/k", "in/k,",
     ];
     // What each call removes: nothing but what it names.
-    let cases: [(Value, &[&str]); 22] = [
+    let cases: [(Value, &[&str]); 28] = [
         (json!({"program":"del","args":["-r","work/q"]}), &[]),
         (json!({"command":"del -r work/q"}), &[]),
         (json!({"program":"del","args":["ro","other/q"]}), &["in/other/q"]),
@@ -208,6 +208,13 @@ fn a_del_handed_to_cmd_takes_only_the_files_it_names() {
         (json!({"program":"del","args":["/q","k,"]}), &["in/k,"]),
         (json!({"program":"rmdir","args":["/s","/q","spare,","other"]}), &["in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f"]),
         (json!({"program":"move","args":["/y","a,","other"]}), &["in/a"]),
+        // Quoted in a typed line, a separator is what cmd makes of it: `"a,"` names no file, `"*,"` only `k,`.
+        (json!({"command":"del /q \"a,\""}), &[]),
+        (json!({"command":"del /q \"a=\""}), &[]),
+        (json!({"command":"del /q \"*,\""}), &["in/k,"]),
+        (json!({"command":"del /q \"a,\" && echo done"}), &[]),
+        (json!({"command":"rmdir /s /q \"spare,\""}), &[]),
+        (json!({"command":"move /y \"a,\" other"}), &[]),
     ];
     let mut wrong = Vec::new();
     for (i, (mut args, gone)) in cases.into_iter().enumerate() {

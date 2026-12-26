@@ -121,8 +121,6 @@ pub fn split_simple(s: &str) -> Option<(String, Vec<String>)> {
     let mut quoted = false;
     // `""` is an empty argument (`git config user.name ""`), not nothing.
     let mut had_quote = false;
-    // An unquoted `,` or `=` (`;` is refused above).
-    let mut cut = false;
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -142,10 +140,7 @@ pub fn split_simple(s: &str) -> Option<(String, Vec<String>)> {
                 }
                 had_quote = false;
             }
-            c => {
-                cut |= !quoted && matches!(c, ',' | '=');
-                cur.push(c);
-            }
+            c => cur.push(c),
         }
     }
     if quoted {
@@ -156,16 +151,13 @@ pub fn split_simple(s: &str) -> Option<(String, Vec<String>)> {
     }
     let mut tokens = tokens.into_iter();
     let prog = tokens.next()?;
-    if prog.contains('=')
-        || prog.starts_with('~')
-        || prog.eq_ignore_ascii_case("cd")
-        // `del /q a, b` names two files; split here, `a,` would be one path.
-        || (cut && super::cmd_cuts_words(&prog))
-    {
+    if prog.contains('=') || prog.starts_with('~') || prog.eq_ignore_ascii_case("cd") {
         return None;
     }
     let args: Vec<String> = tokens.collect();
-    if args.iter().any(|a| a.starts_with('~')) {
+    // `del /q a, b` names two files and `del /q "a,"` none; split here, both would hand cmd the file `a`.
+    let to_cmd = super::cmd_cuts_words(&prog);
+    if args.iter().any(|a| a.starts_with('~') || (to_cmd && a.contains(super::CMD_SEPARATORS))) {
         return None;
     }
     Some((prog, args))
