@@ -112,10 +112,10 @@ fn push_capped(out: &mut String, line: &str) -> bool {
     cut
 }
 
-/// Collapse runs of three or more identical lines into `line  (xN)`, when that saves more than the marker and
-/// the note about it cost: three blank lines or closing braces stay as they were.
-/// Returns the new lines and how many source lines were removed.
-fn collapse<'a>(lines: &[&'a str]) -> (Vec<Cow<'a, str>>, usize) {
+/// Collapse runs of three or more identical lines into `line  (xN)`. In a text that fits its limit only when that
+/// saves more than the marker and the note about it cost: three blank lines or closing braces stay as they were.
+/// Over the limit every run is folded, to spare a cut. Returns the new lines and how many source lines were removed.
+fn collapse<'a>(lines: &[&'a str], fits: bool) -> (Vec<Cow<'a, str>>, usize) {
     let mut out = Vec::with_capacity(lines.len());
     let mut collapsed = 0usize;
     let mut i = 0usize;
@@ -125,7 +125,7 @@ fn collapse<'a>(lines: &[&'a str]) -> (Vec<Cow<'a, str>>, usize) {
             j += 1;
         }
         let run = j - i;
-        if run >= 3 && (run - 1) * (lines[i].len() + 1) > 60 {
+        if run >= 3 && (!fits || (run - 1) * (lines[i].len() + 1) > 60) {
             out.push(Cow::Owned(format!("{}  (x{})", lines[i], run)));
             collapsed += run - 1;
         } else {
@@ -387,7 +387,7 @@ pub fn compact(text: &str, max_lines: usize, head: usize, tail: usize) -> (Strin
         lines.pop();
     }
 
-    let (lines, collapsed) = collapse(&lines);
+    let (lines, collapsed) = collapse(&lines, lines.len() <= max_lines);
     let (lines, similar) = if lines.len() > max_lines {
         collapse_similar(lines)
     } else {
@@ -711,6 +711,14 @@ mod tests {
     fn keeps_repeats_that_cost_less_than_the_marker() {
         let text = "a\na\n\n\n\nb\n    }\n    }\n    }\nc\n";
         assert_eq!(compact(text, 10, 3, 3), (text.to_string(), false));
+    }
+
+    #[test]
+    fn short_repeats_are_folded_when_that_spares_a_cut() {
+        // 280 lines, over the 200 shown: folded, all 70 definitions fit.
+        let text: String = (0..70).map(|i| format!("fn a{i}() body\n\n\n\n")).collect();
+        let (out, cut) = compact(&text, 200, 80, 60);
+        assert!(!cut && (0..70).all(|i| out.contains(&format!("fn a{i}() "))), "{out}");
     }
 
     #[test]
