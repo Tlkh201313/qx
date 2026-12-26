@@ -66,34 +66,27 @@ pub fn git_cmd(cwd: &Path) -> std::process::Command {
 
 /// With no locale named, Git looks through every Windows locale for the user's (about 10 ms a start). `C.UTF-8`
 /// ends the search, and is what Git hands its own helpers then, so they see no change. Git's regular expressions
-/// do read the difference: only a call that matches none against text may be given it. So does its compare of names
-/// without case, which every call may use: only a PC where that gives the same answer (`locale_folds_alike`) gets it.
+/// and its compare of text without case do read the difference: only a call that needs neither may be given it.
+/// (Ignore patterns and paths on disk are no such case: Git for Windows has a compare of its own for them.)
 pub fn git_locale(cmd: &mut std::process::Command, envs: &[(String, String)]) {
     // The user's own, from the environment or from a `NAME=value` of the call.
     let named = |name: &str| envs.iter().rfind(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| OsString::from(v)).or_else(|| std::env::var_os(name));
-    let theirs = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|n| named(n).is_some());
+    // The last one asks for paths compared without case.
+    let theirs = ["LC_ALL", "LC_CTYPE", "LANG", "GIT_ICASE_PATHSPECS"].iter().any(|n| named(n).is_some());
     let off = named("QX_GIT_LOCALE").is_some_and(|v| v.eq_ignore_ascii_case("off"));
-    if !theirs && !off && locale_folds_alike() {
+    if !theirs && !off && locale_has_id() {
         cmd.env("LC_CTYPE", "C.UTF-8");
     }
 }
 
-/// Whether Git finds the same letters equal without case in the user's locale as in `C.UTF-8`: those of code page 1252
-/// (English, western Europe). A Japanese or Russian PC pairs other bytes, so `:(icase)` paths match other files there.
-/// A locale without an id of its own (en-150, en-DE) is plain C to Git, found with no search.
-pub fn locale_folds_alike() -> bool {
+/// Whether the user's locale has an id of its own. One without (en-150, en-DE) is plain C to Git, which finds that
+/// with no search: naming a locale there adds one.
+pub fn locale_has_id() -> bool {
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetACP() -> u32;
         fn GetThreadLocale() -> u32;
-        fn GetLocaleInfoW(locale: u32, kind: u32, data: *mut u32, chars: i32) -> i32;
     }
-    const ANSI_CODE_PAGE_AS_NUMBER: u32 = 0x2000_1004;
-    let mut page = 0u32;
-    unsafe {
-        let locale = GetThreadLocale();
-        !matches!(locale, 0x0C00 | 0x1000) && GetACP() == 1252 && GetLocaleInfoW(locale, ANSI_CODE_PAGE_AS_NUMBER, &mut page, 2) != 0 && page == 1252
-    }
+    !matches!(unsafe { GetThreadLocale() }, 0x0C00 | 0x1000)
 }
 
 pub fn resolve(program: &str, cwd: Option<&Path>) -> Target {

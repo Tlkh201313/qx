@@ -132,8 +132,8 @@ pub(super) fn add_git_tools_last(cmd: &mut Command) {
     }
 }
 
-/// Whether these words of `git` read without matching a regular expression against text: no search, and no patch,
-/// whose hunk headers come from one. An option of `log`, `diff` or `show` that is not listed counts as one that does.
+/// Whether these words of `git` read without matching a regular expression against text or comparing it without case:
+/// no search, no `:(icase)` path, and no patch, whose hunk headers come from an expression. An option of `log`, `diff` or `show` that is not listed counts as one that does.
 fn matches_no_text(args: &[String]) -> bool {
     const STATS: [&str; 5] = ["--stat", "--shortstat", "--numstat", "--name-only", "--name-status"];
     const PLAIN: [&str; 17] = [
@@ -142,6 +142,9 @@ fn matches_no_text(args: &[String]) -> bool {
     ];
     const VALUED: [&str; 7] = ["--stat=", "--format=", "--pretty=", "--date=", "--since=", "--until=", "--max-count="];
     let Some(at) = sub_index(args) else { return false };
+    if args.iter().any(|a| a.contains("icase")) {
+        return false;
+    }
     // After `--` come paths, which these four do not take: they read a revision there.
     let no_paths = matches!(args[at].as_str(), "cat-file" | "describe" | "ls-tree" | "merge-base");
     let words: Vec<&str> = args[at + 1..].iter().map(String::as_str).take_while(|a| no_paths || *a != "--").collect();
@@ -154,7 +157,8 @@ fn matches_no_text(args: &[String]) -> bool {
     let plain = || options.iter().all(|a| STATS.contains(a) || PLAIN.contains(a) || VALUED.iter().any(|p| a.starts_with(p)) || count(a));
     let stats = || options.iter().any(|a| STATS.contains(a) || a.starts_with("--stat="));
     match args[at].as_str() {
-        "rev-parse" | "merge-base" | "ls-files" | "ls-tree" | "for-each-ref" | "show-ref" | "describe" => true,
+        "rev-parse" | "merge-base" | "ls-files" | "ls-tree" | "show-ref" | "describe" => true,
+        "for-each-ref" => !options.iter().any(|a| a.starts_with("--i")), // --ignore-case
         // `--batch` reads its names from stdin, where one can be a search.
         "cat-file" => !options.iter().any(|a| a.starts_with("--b")),
         // `status -v` prints the patch.
