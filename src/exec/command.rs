@@ -1,6 +1,6 @@
 //! Building the `Command` for a program or a shell line.
 
-use super::env::{add_git_tools_last, apply_child_defaults, apply_node_cache, git_dirs_of, prepare, prepend_paths};
+use super::env::{add_git_tools_last, apply_child_defaults, apply_git_locale, apply_node_cache, git_dirs_of, prepare, prepend_paths};
 use super::pick::{Scan, segments, shell_for, verb_noun};
 use super::python_stub::{apply_python_fast, is_python};
 use super::quote::{cmd_c_line, cmd_fits, cmd_quote, msys_quote, msys_runtime, powershell_call, quote_carets, slash_windows_paths};
@@ -230,6 +230,7 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
             if let Some(dirs) = git_dirs_of(&c) {
                 // The program was reached past the launcher in Git\cmd, which would have set this PATH.
                 prepend_paths(&mut c, &dirs);
+                apply_git_locale(&mut c, args, envs);
             }
             apply_child_defaults(&mut c, npmish);
             Ok(c)
