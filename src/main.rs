@@ -1806,9 +1806,10 @@ mod tests {
 
     #[test]
     fn squeeze_passes_the_exit_code_to_the_digest() {
-        // A column-0 line that is neither a failure nor progress: a red run keeps it, a green run drops it.
+        // Many column-0 lines that are neither a failure nor progress: a red run keeps them, a green run drops them.
         let mut text: String = (0..60).map(|i| format!("test case_{i} ... ok\n")).collect();
         text.push_str("\nfailures:\n\n---- case_bad stdout ----\nthread 'case_bad' panicked at src/lib.rs:9:5:\nboom\n\nfailures:\n    case_bad\n\nharness note: seed_marker_7\ntest result: FAILED. 60 passed; 1 failed; 0 filtered out\n");
+        text.extend((0..30).map(|i| format!("harness note: seed_{i}\n")));
         let red = squeeze("cargo test", &text, 100, 101).expect("a failed test run shrinks");
         let green = squeeze("cargo test", &text, 100, 0).expect("the same text still shrinks");
         assert!(red.contains("panicked at") && green.contains("panicked at"), "{red}\n{green}");
