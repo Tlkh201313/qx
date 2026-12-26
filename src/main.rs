@@ -1576,7 +1576,7 @@ USAGE
     println!(
         r#"  qx gain [--since 7d] [--line|--json] [--all] [--by client]  calls, timings and output savings per tool; --line: one-line summary; --by client: one row per agent CLI; --all: count qx's own benchmark rows (QX_CLIENT=bench) too (QX_STATS=off stops recording)
   qx history [-n 20] [--grep TEXT] [--searches] [--show KEY] [--brief]
-                                     commands already run in this repo, with exit code and age (a repeat of a passing test/lint run on an unchanged tree is answered from memory, reply included; QX_FRESH=1 reruns; QX_HISTORY=off keeps and replays nothing)
+                                     commands already run in this repo, with exit code and age (a repeat of a passing test/lint run with the tree and environment unchanged is answered from memory, reply included; QX_FRESH=1 reruns; QX_HISTORY=off keeps and replays nothing)
   qx check <program|command>         dry-run the safety gate
   qx audit [N]                       review recent warnings/blocks
 

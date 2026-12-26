@@ -1,7 +1,7 @@
 //! The call ledger: one JSON line per `run`/`fs` call in `%LOCALAPPDATA%\qx\stats.jsonl`, read back by
 //! `qx gain`. It exists so decisions about speed and tokens come from real calls, not guesses.
 //!
-//! Private by construction: a line holds the tool, the op or the command's first word, timings and sizes,
+//! Private by construction: a line holds the tool, the op or the name of the program, timings and sizes,
 //! and the name of the client that called (`c`, absent when unknown). Never arguments, paths or output.
 //! In the server a thread of its own writes the lines (see `writer`), so a call never waits for the disk.
 //! `QX_STATS=off` turns it off; the file is cut to its newest half past 8 MiB.
@@ -23,7 +23,7 @@ static LEDGER: Writer<String> = Writer::new("qx-stats", |lines| {
 pub struct Entry {
     /// `run` or `fs` for the server, `cli` for `qx <cmd>`.
     pub tool: &'static str,
-    /// The `fs` op, or the first word of the command. Nothing after it.
+    /// The `fs` op, or the program the command ran (`first_word`). Nothing after it.
     pub key: String,
     pub ms: u64,
     pub code: i32,
@@ -45,45 +45,69 @@ pub fn enabled() -> bool {
 }
 
 pub(crate) fn data_dir() -> Option<PathBuf> {
-    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(base).join("qx"));
-    }
-    None
+    std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()).map(|base| PathBuf::from(base).join("qx"))
 }
 
 pub fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(base).join("qx").join("stats.jsonl"))
+    data_dir().map(|d| d.join("stats.jsonl"))
 }
 
-/// The first word of a command line, cut to a bare program name: no path, no `.exe`, no arguments.
+/// The program a command line runs, as a bare name: no path, no `.exe`, no arguments.
 pub fn first_word(line: &str) -> String {
     let mut rest = line.trim_start();
     // `NAME=value` words in front hold values (a token, a password) and are never the key,
     // including quoted values (`f="/c/Program Files/a.txt"; cmd`) and `&&`/`||`/`|` separators.
-    while let Some(len) = leading_assignment_len(rest) {
-        rest = rest[len..].trim_start();
-        for sep in ["&&", "||", ";", "|", "&"] {
-            if let Some(after) = rest.strip_prefix(sep) {
-                rest = after.trim_start();
-                break;
+    // A `cd <dir> &&` in front would hide which program ran.
+    let mut unknown = "?";
+    loop {
+        if let Some(len) = leading_assignment_len(rest) {
+            // Where a value like `$(cat key)`, `${A:-b c}` or `(a b)` ends is not known, so what follows may be part of it.
+            let value = &rest[..len];
+            if ["$(", "${", "$'", "`", "=(", "<("].iter().any(|open| value.contains(open)) {
+                return unknown.to_string();
             }
+            rest = rest[len..].trim_start();
+            for sep in ["&&", "||", ";", "|", "&"] {
+                if let Some(after) = rest.strip_prefix(sep) {
+                    rest = after.trim_start();
+                    break;
+                }
+            }
+        } else if let Some(len) = leading_cd_len(rest) {
+            (rest, unknown) = (&rest[len..], "cd");
+        } else {
+            break;
         }
     }
+    // Only a plain word is taken for the program: any other may hold a value or a part of an argument.
+    let rest = rest.trim_start_matches('('); // `(Get-Content a).Count`, `(cd a && b)`
     let word = match rest.chars().next() {
-        // A quoted program path may hold spaces: take it whole, up to the closing quote.
-        Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
-        _ => rest.split_whitespace().next().unwrap_or("?"),
+        // A quoted program path may hold spaces: take it whole, up to the closing quote. Any other quoted text may be
+        // a secret on its way into a pipe (`'password' | gh auth login`).
+        Some(q @ ('"' | '\'')) => {
+            let quoted = rest[1..].split(q).next().unwrap_or("");
+            let program = quoted.to_ascii_lowercase();
+            Some(quoted).filter(|_| unknown == "?" && [".exe", ".cmd", ".bat"].iter().any(|ext| program.ends_with(ext)))
+        }
+        _ => rest.split(|c: char| c.is_whitespace() || ";&|<>".contains(c)).next().filter(|w| w.chars().all(plain)),
     };
+    let Some(word) = word else { return unknown.to_string() };
+    // cmd takes `cd\work`, `cd..`, `dir/b` and `echo.text` for its own command and an argument.
+    let glued = |own: &&&str| {
+        let end = word.as_bytes().get(own.len());
+        let ends = matches!(end, Some(b'\\' | b'/')) || matches!(**own, "cd" | "echo") && matches!(end, Some(b'.' | b':'));
+        ends && word[..own.len()].eq_ignore_ascii_case(own)
+    };
+    if let Some(own) = ["cd", "dir", "echo", "type", "del", "rd", "md", "copy", "move"].iter().find(glued) {
+        return own.to_string();
+    }
     let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
     let name = name.strip_suffix(".exe").unwrap_or(name);
     let key: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(32).collect();
-    if key.is_empty() { "?".to_string() } else { key }
+    if key.is_empty() { unknown.to_string() } else { key }
 }
 
-/// Byte length of a leading shell assignment (`NAME=val`, `NAME="a b"`, `NAME='a b'`), stopping
-/// before whitespace or shell separators outside quotes. An unclosed quote consumes the rest of
-/// the line so a secret value is never logged as a command key.
+/// Byte length of a leading shell assignment (`NAME=val`, `NAME="a b"`, `NAME='a b'`).
 fn leading_assignment_len(s: &str) -> Option<usize> {
     let eq = s.find('=')?;
     let name = &s[..eq];
@@ -93,7 +117,34 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
     {
         return None;
     }
-    let mut i = eq + 1;
+    Some(eq + 1 + word_len(&s[eq + 1..]))
+}
+
+/// A character of a path or a program name that no shell reads as more than itself.
+fn plain(c: char) -> bool {
+    c.is_alphanumeric() || "_-./\\:~+@".contains(c)
+}
+
+/// Byte length of a leading `cd [/d] <dir> &&`. Only a plain folder, bare or wholly in quotes, is stepped over:
+/// after any other, a part of a path or of an argument could be taken for the program.
+fn leading_cd_len(s: &str) -> Option<usize> {
+    let dir = s.strip_prefix("cd ")?.trim_start_matches([' ', '\t']);
+    let dir = dir.strip_prefix("/d ").or_else(|| dir.strip_prefix("/D ")).unwrap_or(dir).trim_start_matches([' ', '\t']);
+    let after = match dir.chars().next()? {
+        q @ ('"' | '\'') => {
+            let (folder, after) = dir[1..].split_once(q)?;
+            folder.chars().all(|c| plain(c) || matches!(c, ' ' | '\t')).then_some(after)?
+        }
+        _ => dir.trim_start_matches(plain),
+    };
+    let command = after.trim_start_matches([' ', '\t']).strip_prefix("&&")?.trim_start();
+    Some(s.len() - command.len())
+}
+
+/// Byte length of the shell word `s` starts with: up to whitespace or a separator outside quotes. An unclosed quote
+/// takes the rest of the line, so a secret value is never logged as a command key.
+fn word_len(s: &str) -> usize {
+    let mut i = 0;
     let bytes = s.as_bytes();
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
@@ -114,11 +165,13 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
                 quote = Some(b);
                 i += 1;
             }
+            // `a\ b` is one word: the second half of the value must not pass for the program.
+            b'\\' if i + 1 < bytes.len() => i += 2,
             b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' => break,
             _ => i += 1,
         }
     }
-    Some(i)
+    i
 }
 
 /// Open for read+write, denying other writers, so one process never compacts a stale copy over a line
@@ -201,12 +254,8 @@ fn append_limited(path: &std::path::Path, text: &[u8], rotate_at: u64) {
 }
 
 fn line(e: &Entry) -> String {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let mut v = serde_json::json!({
-        "ts": ts, "tool": e.tool, "cmd": e.key, "ms": e.ms, "code": e.code, "in": e.raw, "out": e.reply,
+        "ts": now_secs(), "tool": e.tool, "cmd": e.key, "ms": e.ms, "code": e.code, "in": e.raw, "out": e.reply,
     });
     if !e.flags.is_empty() {
         v["flags"] = serde_json::json!(e.flags);
@@ -539,7 +588,7 @@ pub enum Format {
     Clients,
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -708,10 +757,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn since_overflow_is_none_and_path_with_equals_is_program() {
+    fn since_overflow_is_none() {
         assert_eq!(parse_since("18446744073709551615d"), None);
-        // The program is kept as the key (not `--version`); the key filter drops `=`.
-        assert_eq!(first_word(r"C:\tools\a=b.exe --version"), "ab");
     }
 
     #[test]
@@ -720,6 +767,25 @@ mod tests {
         assert_eq!(first_word("git status --short"), "git");
         assert_eq!(first_word(r"C:\tools\rg.exe -n secret"), "rg");
         assert_eq!(first_word("   "), "?");
+        assert_eq!(first_word("ls;pwd"), "ls");
+        assert_eq!(first_word("echo>S3CRET.txt"), "echo");
+        assert_eq!(first_word("(Get-Content S3CRET).Count"), "Get-Content");
+        // An argument glued to one of cmd's own commands.
+        for (line, key) in [(r"cd\S3CRET", "cd"), ("CD..", "cd"), ("dir/b", "dir"), ("echo.S3CRET", "echo"), ("echo/S3CRET", "echo"), ("type.exe", "type")] {
+            assert_eq!(first_word(line), key, "{line:?}");
+        }
+        for line in [
+            r"C:\tools\a=b.exe --version", "T=<(cat S3CRET | x)", "('S3CRET')",
+            "V=$(echo S3CRET | base64)", "T=$(cat S3CRET.txt)", "V=(a S3CRET)", "V=${U:-a S3CRET}", "V=`cat S3CRET x` echo",
+            r#"$env:T="S3CRET"; gh pr list"#, "$'S3CRET' | cat", "#S3CRET", "<<<S3CRET cat", "(T=S3CRET make)",
+            "@('S3CRET','b') | ForEach-Object { $_ }", r#"[IO.Path]::GetFileName("C:\w\S3CRET")"#,
+        ] {
+            assert_eq!(first_word(line), "?", "{line:?}");
+        }
+        // Quoted text that names no program file is not recorded: it may be a secret, with a `/` in it or not.
+        for line in ["'hunter2pass' | gh auth login --with-token", r#""a/S3CRET" | findstr zz"#, r#"T=1 "S3CRET"#] {
+            assert_eq!(first_word(line), "?", "{line:?}");
+        }
         // A value assigned in front is never recorded, not even in part.
         assert_eq!(first_word("TOKEN=abc123 API_KEY=zzz ls -la"), "ls");
         assert_eq!(first_word("TOKEN=abc123"), "?");
@@ -729,6 +795,65 @@ mod tests {
         assert_eq!(first_word("FOO=a|cat"), "cat");
         assert_eq!(first_word(r#"f="/c/Program Files/LibreOffice/share/registry/main.xcd"; grep foo "$f""#), "grep");
         assert_eq!(first_word(r"sw=[System.Diagnostics.Stopwatch]::StartNew(); git status"), "git");
+        // `cd <dir> && x` ran x. Only a plain folder and a plain word after `&&` are read; else the key is `cd`.
+        assert_eq!(first_word("cd . && echo hi"), "echo");
+        assert_eq!(first_word(r#"cd /d "C:\a b\x" && cargo test"#), "cargo");
+        assert_eq!(first_word("cd ~/r\u{e9}pos && cd 'my app' && ./gradlew build"), "gradlew");
+        assert_eq!(first_word("cd x && T=1 git status"), "git");
+        // An escaped blank keeps one value in one word, with a `cd` or without.
+        for line in [r"cd x && T=a\ S3CRET echo a", r"T=a\ S3CRET echo a"] {
+            assert_eq!(first_word(line), "echo", "{line:?}");
+        }
+        // Each of these once gave a part of a folder, of an argument or of a value as the key.
+        for line in [
+            r"cd C:\work;S3CRET && echo a",
+            "cd x;S3CRET && echo a",
+            "cd ${D:-/c/my;S3CRET} && echo a",
+            r#"cd "$(echo ";S3CRET")" && echo a"#,
+            r#"cd "$(echo "&S3CRET")"; echo a"#,
+            "cd '/c/my';S3CRET",
+            r#"cd x; "S3CRET" | echo"#,
+            "cd x; (#S3CRET",
+            "cd x && ^S3CRET",
+            "cd {a;S3CRET}",
+            "cd (a;S3CRET)",
+            "cd `a;S3CRET`",
+            "cd a<b;S3CRET",
+            "cd x && T=$(cat S3CRET) echo a",
+            "cd x && T=$(echo S3CRET | base64) echo a",
+            "cd x && T=`echo S3CRET x` echo a",
+            "cd x && T=${U:-a S3CRET b} echo a",
+            r#"cd x && T="$(cat "S3CRET k")" echo a"#,
+            "cd x<<E\nS3CRET\nE",
+            r"cd x;\;S3CRET",
+            "cd x &&& S3CRET",
+            "cd x,y;S3CRET",
+            r#"cd "a`";S3CRET" && echo a"#,
+            r#"cd "a\";S3CRET" && echo a"#,
+            "cd 'my app;S3CRET' && echo a",
+            "cd 'a';S3CRET && echo a",
+            "cd app; 'hunter2pass' | gh auth login --with-token",
+            r#"cd app; "hunter2pass" | findstr zz"#,
+            "cd work;sub && cd",
+            "cd work;sub & findstr /c:x nofile",
+            "cd x<<E\n",
+            "cd a;cd b\ngit status",
+            r#"cd /d "C:\R&D\x" && cargo test"#,
+        ] {
+            assert_eq!(first_word(line), "cd", "{line:?}");
+        }
+        // A folder in double quotes ends at the next quote, also after a `\`.
+        for line in ["cd \"C:\\my app\\\" && echo \"; S3CRET\"", "cd \"C:\\my app\\\" && echo \"\nS3CRET\""] {
+            assert_eq!(first_word(line), "echo", "{line:?}");
+        }
+        // Where the folder ends is not plain: a part of it, or of an argument, would become the key.
+        for line in [r"cd C:\R^&D\plans && echo a", r"cd R\&D/plans && echo a", r"cd C:\O'Brien && echo 'it; S3CRET'", r#"cd ~/"R&D"; make"#, "cd x;#S3CRET", "cd a`;S3CRET; echo a"] {
+            assert_eq!(first_word(line), "cd", "{line:?}");
+        }
+        assert_eq!(first_word(r#"cd x && $env:TOKEN="abc123"; gh pr list"#), "cd");
+        for alone in ["cd x", "cd \"C:\\a b\"\n", "cd x;", "cd x || echo no", "cd \"R&D && x"] {
+            assert_eq!(first_word(alone), "cd", "{alone:?}");
+        }
     }
 
     #[test]
