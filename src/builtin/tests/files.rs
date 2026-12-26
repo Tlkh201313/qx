@@ -252,6 +252,18 @@ fn mv_moves_a_folder_link_as_the_link() {
             assert_eq!(fs::read_to_string(d.join("b")).unwrap(), "B", "{to}");
             assert!(d.join("dlnk").is_symlink() && !d.join("new").exists(), "{to}");
         }
+        // `dlnk/` asks for the folder behind the link: GNU moves neither.
+        for from in ["dlnk/", r"dlnk\", "dlnk/."] {
+            for to in ["b", "new", "real"] {
+                assert_eq!(run("mv", &[from, to], &d).unwrap().code, 1, "{from} {to}");
+                assert_eq!(fs::read_to_string(d.join("b")).unwrap(), "B", "{from} {to}");
+                assert!(d.join("dlnk").is_symlink() && !d.join("new").exists(), "{from} {to}");
+            }
+        }
+        // The folder the link points to takes the link.
+        std::os::windows::fs::symlink_dir(d.join("real"), d.join("second")).unwrap();
+        let o = run("mv", &["second", "real"], &d).unwrap();
+        assert!(o.code == 0 && d.join("real/second").is_symlink() && !d.join("second").is_symlink(), "{}", o.stderr);
         let o = run("mv", &["dlnk", "b"], &d).unwrap();
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert!(d.join("b").is_symlink() && d.join("real").is_dir());
@@ -285,6 +297,10 @@ fn mv_and_cp_refuse_what_would_lose_a_file() {
         assert_eq!(run("mv", &["dangling", "b/"], &d).unwrap().code, 1);
         assert_eq!(both(), ("A".into(), "B".into()));
     }
+    // Nor is a file written as a folder a source.
+    let o = run("mv", &["a/.", "out"], &d).unwrap();
+    assert!(o.code == 1 && !d.join("out").exists(), "{}", o.stderr);
+    assert_eq!(both(), ("A".into(), "B".into()));
     // A folder takes the slash, as its new name and as a target.
     fs::create_dir(d.join("dir")).unwrap();
     assert_eq!(run("mv", &["dir", "new/"], &d).unwrap().code, 0);
