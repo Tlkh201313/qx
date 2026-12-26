@@ -175,12 +175,12 @@ fn a_del_handed_to_cmd_takes_only_the_files_it_names() {
     // The call runs in `in`. Read by cmd's own rules, `work/q`, `./q` and `../q` empty the folder before
     // the `/q`, and the one file `a;b` or `x,y` is two other files.
     // A folder cmd's `del` is handed asks `Are you sure`, and nobody answers: `work/q/rw` stays.
-    const FILES: [&str; 20] = [
+    const FILES: [&str; 22] = [
         "keep", "q", "in/keep", "in/q", "in/ro", "in/a", "in/b", "in/a;b", "in/x", "in/y", "in/x,y", "in/work/keep", "in/work/q/ro",
-        "in/work/q/rw", "in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f", "in/p;%QZ%", "in/p;b",
+        "in/work/q/rw", "in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f", "in/p;%QZ%", "in/p;b", "in/k", "in/k,",
     ];
     // What each call removes: nothing but what it names.
-    let cases: [(Value, &[&str]); 16] = [
+    let cases: [(Value, &[&str]); 22] = [
         (json!({"program":"del","args":["-r","work/q"]}), &[]),
         (json!({"command":"del -r work/q"}), &[]),
         (json!({"program":"del","args":["ro","other/q"]}), &["in/other/q"]),
@@ -200,6 +200,14 @@ fn a_del_handed_to_cmd_takes_only_the_files_it_names() {
         // PowerShell's line (the `;`): its `del` refuses `/q` and takes nothing.
         (json!({"command":"del /q a, b; echo done"}), &[]),
         (json!({"command":"rmdir /s /q spare, other"}), &["in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f"]),
+        // A list typed in a shell arrives as `a,` and `b`: a separator on the end of an argument is still cmd's,
+        // unless there is something of that very name.
+        (json!({"program":"del","args":["/q","a,","b"]}), &["in/a", "in/b"]),
+        (json!({"program":"del","args":["/q","a;","=b"]}), &["in/a", "in/b"]),
+        (json!({"program":"del","args":["/q","a",",","b"]}), &["in/a", "in/b"]),
+        (json!({"program":"del","args":["/q","k,"]}), &["in/k,"]),
+        (json!({"program":"rmdir","args":["/s","/q","spare,","other"]}), &["in/other/keep", "in/other/q", "in/spare/keep", "in/spare/q/f"]),
+        (json!({"program":"move","args":["/y","a,","other"]}), &["in/a"]),
     ];
     let mut wrong = Vec::new();
     for (i, (mut args, gone)) in cases.into_iter().enumerate() {
