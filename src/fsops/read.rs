@@ -520,7 +520,7 @@ fn read_symbol(
             if let Some(line) = lines.get(n - 1) {
                 let line = line.strip_suffix('\r').unwrap_or(line);
                 push_usize(&mut body, n);
-                body.push_str(": ");
+                body.push_str(after_number());
                 push_clipped(&mut body, line, max_line_chars);
                 body.push('\n');
                 shown_lines += 1;
@@ -591,7 +591,7 @@ fn read_large(root: &Root, path: &Path, raw: &str, offset: usize, limit: usize, 
         let line = line.trim_end_matches(['\n', '\r']);
         let mut one = String::new();
         push_usize(&mut one, n);
-        one.push_str(": ");
+        one.push_str(after_number());
         push_clipped(&mut one, line, max_line_chars);
         if body.len() + one.len() + 1 > DEFAULT_READ_BYTES {
             more = true;
@@ -627,6 +627,12 @@ fn read_large(root: &Root, path: &Path, raw: &str, offset: usize, limit: usize, 
 /// not the whole file from line 1. Other clients keep the OpenCode-shaped frame.
 pub(super) fn lean() -> bool {
     crate::client::current().spec().lean_reads
+}
+
+/// Between a line's number and its text: a tab, as Claude Code's own `Read` writes it, which costs about 6.5% fewer
+/// tokens over a source file than `: `.
+pub(super) fn after_number() -> &'static str {
+    if lean() { "\t" } else { ": " }
 }
 
 fn lean_read(body: &str, offset: usize, end: usize, total: Option<usize>, more: bool) -> String {
@@ -694,7 +700,7 @@ fn render_read(
         }
         linebuf.clear();
         push_usize(&mut linebuf, n);
-        linebuf.push_str(": ");
+        linebuf.push_str(after_number());
         push_clipped(
             &mut linebuf,
             line.strip_suffix('\r').unwrap_or(line),
@@ -1042,10 +1048,10 @@ mod tests {
                 scoped(c, || invoke(&dir, "read", args)).text
             };
             // Whole file from line 1: the lines and nothing else.
-            assert_eq!(t(json!({"path": "a.txt"})), "1: one\n2: two\n3: three");
+            assert_eq!(t(json!({"path": "a.txt"})), "1\tone\n2\ttwo\n3\tthree");
             // A window says where it is and how to go on; the end of a later window says it is the end.
-            assert_eq!(t(json!({"path": "a.txt", "limit": 1})), "1: one\n[lines 1-1 of 3; offset=2 for more]");
-            assert_eq!(t(json!({"path": "a.txt", "offset": 2})), "2: two\n3: three\n[end, 3 lines]");
+            assert_eq!(t(json!({"path": "a.txt", "limit": 1})), "1\tone\n[lines 1-1 of 3; offset=2 for more]");
+            assert_eq!(t(json!({"path": "a.txt", "offset": 2})), "2\ttwo\n3\tthree\n[end, 3 lines]");
             assert_eq!(t(json!({"path": "a.txt", "offset": 9})), "(offset 9 is past the end: the file has 3 lines)");
             assert_eq!(t(json!({"path": "empty.txt"})), "(empty file)");
             assert_eq!(
@@ -1053,9 +1059,16 @@ mod tests {
                 "Created file (+1 -0 lines)"
             );
             fs::remove_file(dir.join("w.txt")).unwrap();
+            // A name that stands for several symbols, and the source in a context bundle.
+            fs::write(dir.join("two.rs"), "impl A {\n    fn new() {}\n}\nimpl B {\n    fn new() {}\n}\n").unwrap();
+            let two = t(json!({"path": "two.rs", "symbol": "new"}));
+            assert!(two.contains("2\t    fn new() {}") && two.contains("5\t    fn new() {}"), "{two}");
+            let bundle = scoped(c, || invoke(&dir, "context", json!({"path": "two.rs"}))).text;
+            assert!(bundle.contains("2\t    fn new() {}"), "{bundle}");
+            fs::remove_file(dir.join("two.rs")).unwrap();
             // A batch keeps one header per item and no tags inside it.
             let b = scoped(c, || invoke(&dir, "read", json!({"paths": ["a.txt", "empty.txt"], "fresh": true}))).text;
-            assert_eq!(b, "== 1/2 read a.txt ==\n1: one\n2: two\n3: three\n\n== 2/2 read empty.txt ==\n(empty file)");
+            assert_eq!(b, "== 1/2 read a.txt ==\n1\tone\n2\ttwo\n3\tthree\n\n== 2/2 read empty.txt ==\n(empty file)");
         }
         // Everyone else keeps the tag frame.
         let r = scoped(Client::OpenCode, || invoke(&dir, "read", json!({"path": "a.txt", "fresh": true})));
@@ -1070,7 +1083,7 @@ mod tests {
         fs::write(dir.join("long.txt"), (1..=100).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
         crate::client::scoped(crate::client::Client::ClaudeCode, || {
             let cwd = dir.to_string_lossy().to_string();
-            let want = "2: two\n3: three\n[lines 2-3 of 5; offset=4 for more]";
+            let want = "2\ttwo\n3\tthree\n[lines 2-3 of 5; offset=4 for more]";
             let absolute = format!("{}:2-3", dir.join("a.txt").display());
             for path in ["a.txt:2-3", "a.txt#L2-L3", "a.txt#L2-3", absolute.as_str()] {
                 assert_eq!(invoke(&dir, "read", json!({"path": path})).text, want, "{path}");
@@ -1079,13 +1092,13 @@ mod tests {
             // An empty `symbol` is an option left out.
             assert_eq!(invoke(&dir, "read", json!({"path": "a.txt:2-3", "symbol": ""})).text, want);
             let b = call(&json!({"cwd": cwd, "paths": ["a.txt:2-3", "a.txt#L5"]}));
-            assert!(b.text.contains(want) && b.text.contains("5: five"), "{}", b.text);
+            assert!(b.text.contains(want) && b.text.contains("5\tfive"), "{}", b.text);
             let b = call(&json!({"cwd": cwd, "ops": [{"path": "a.txt:2-3"}]}));
             assert!(b.text.contains(want), "{}", b.text);
             // One line number reads around it.
             for (path, first, last) in [("long.txt:50", 30, 70), ("long.txt#L50", 30, 70), ("long.txt:3", 1, 23)] {
                 let r = invoke(&dir, "read", json!({"path": path}));
-                assert!(r.text.starts_with(&format!("{first}: line {first}\n")), "{path}: {}", r.text);
+                assert!(r.text.starts_with(&format!("{first}\tline {first}\n")), "{path}: {}", r.text);
                 assert_eq!((&r.structured["end_line"], &r.structured["lines"]), (&json!(last), &json!(last - first + 1)), "{path}");
             }
         });
@@ -1099,7 +1112,7 @@ mod tests {
         fs::write(dir.join("C#Lib/x.txt"), "one\ntwo\nthree\nfour\n").unwrap();
         crate::client::scoped(crate::client::Client::ClaudeCode, || for path in ["C#Lib/x.txt:3-4", "C#Lib/x.txt:3-4 ", "\"C#Lib/x.txt:3-4\"", "'C#Lib/x.txt:3-4'", "\"C#Lib/x.txt\":3-4", "C#Lib/x.txt#L3-L4 "] {
             let r = invoke(&dir, "read", json!({"path": path}));
-            assert!(!r.is_error && r.text.starts_with("3: three\n4: four"), "{path}: {}", r.text);
+            assert!(!r.is_error && r.text.starts_with("3\tthree\n4\tfour"), "{path}: {}", r.text);
         });
         let _ = fs::remove_dir_all(&dir);
     }

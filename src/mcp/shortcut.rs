@@ -200,7 +200,7 @@ pub(super) fn list_macros_reply(dir: &Path) -> Reply {
         out.push_str("saved macros: (none; pass `save: \"name\"` on any `run` call)\n");
     } else {
         let do_redact = redact::mode() != redact::Mode::Off;
-        out.push_str("saved macros:\n");
+        out.push_str("saved macros (`@drop:<name>` removes one):\n");
         for e in saved {
             let raw_desc = saved_cmd_desc(&e.cmd);
             let desc = if do_redact { redact::redact(&raw_desc).0 } else { raw_desc };
