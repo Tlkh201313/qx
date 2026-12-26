@@ -143,8 +143,8 @@ fn matches_no_text(args: &[String]) -> bool {
     const VALUED: [&str; 7] = ["--stat=", "--format=", "--pretty=", "--date=", "--since=", "--until=", "--max-count="];
     let Some(at) = sub_index(args) else { return false };
     let words: Vec<&str> = args[at + 1..].iter().map(String::as_str).take_while(|a| *a != "--").collect();
-    // `:/fix` and `HEAD^{/fix}` name a commit by a search of the messages, also as an end of a range.
-    if words.iter().any(|a| a.contains("^{/") || a.split("..").any(|end| end.trim_start_matches(['.', '^']).starts_with(":/"))) {
+    // `:/fix` and `HEAD^{/fix}` name a commit by a search of the messages, also as an end of a range or the value of an option.
+    if words.iter().any(|a| a.contains("^{/") || a.contains("=:/") || a.split("..").any(|end| end.trim_start_matches(['.', '^']).starts_with(":/"))) {
         return false;
     }
     let (options, names): (Vec<&str>, Vec<&str>) = words.iter().partition(|a| a.starts_with('-'));
@@ -152,13 +152,15 @@ fn matches_no_text(args: &[String]) -> bool {
     let plain = || options.iter().all(|a| STATS.contains(a) || PLAIN.contains(a) || VALUED.iter().any(|p| a.starts_with(p)) || count(a));
     let stats = || options.iter().any(|a| STATS.contains(a) || a.starts_with("--stat="));
     match args[at].as_str() {
-        "rev-parse" | "merge-base" | "ls-files" | "ls-tree" | "cat-file" | "for-each-ref" | "show-ref" | "describe" => true,
+        "rev-parse" | "merge-base" | "ls-files" | "ls-tree" | "for-each-ref" | "show-ref" | "describe" => true,
+        // `--batch` reads its names from stdin, where one can be a search.
+        "cat-file" => !options.iter().any(|a| a.starts_with("--b")),
         // `status -v` prints the patch.
         "status" => !options.iter().any(|a| a.starts_with("--v") || !a.starts_with("--") && a.contains('v')),
         "log" | "rev-list" => plain(),
         "diff" => plain() && stats(),
-        // Without a patch: the stat forms, `-s`, or a blob (`REV:path`).
-        "show" => plain() && (stats() || options.iter().any(|a| matches!(*a, "-s" | "--no-patch")) || !names.is_empty() && names.iter().all(|n| n.contains(':'))),
+        // Without a patch: the stat forms, `-s`, or a blob (`REV:path`). `:(top)a` and `C:/a` are paths, and print one.
+        "show" => plain() && (stats() || options.iter().any(|a| matches!(*a, "-s" | "--no-patch")) || !names.is_empty() && names.iter().all(|n| n.find(':').is_some_and(|i| i > 1))),
         _ => false,
     }
 }
@@ -166,7 +168,7 @@ fn matches_no_text(args: &[String]) -> bool {
 /// Git for Windows' own `git.exe`, about to read: spare it the search for the user's locale.
 pub(super) fn apply_git_locale(cmd: &mut Command, args: &[String], envs: &[(String, String)]) {
     let git = Path::new(cmd.get_program()).file_name().is_some_and(|n| n.eq_ignore_ascii_case("git.exe"));
-    if git && matches_no_text(args) {
+    if git && matches_no_text(args) && git_dirs_of(cmd).is_some() {
         resolve::git_locale(cmd, envs);
     }
 }

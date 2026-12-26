@@ -52,7 +52,7 @@ pub fn git_exe() -> PathBuf {
 }
 
 /// Build a silent, non-locking internal `git -C <cwd>` command using the cached direct binary.
-/// For calls that match no pattern against text: see `git_locale`.
+/// For calls whose answer holds no text a pattern picked: see `git_locale`.
 pub fn git_cmd(cwd: &Path) -> std::process::Command {
     let mut c = std::process::Command::new(git_exe());
     c.arg("-C")

@@ -130,7 +130,10 @@ pub fn build_command_in(
             target = Target::Direct { exe, prefix: Vec::new() };
         }
     }
-    command_for(program, target, args, envs, bash_line)
+    let mut c = command_for(program, target, args, envs, bash_line)?;
+    // Not in `command_for`: a step of an npm script does not know the call's `LANG=C` there.
+    apply_git_locale(&mut c, args, envs);
+    Ok(c)
 }
 
 pub(super) fn system32() -> Option<PathBuf> {
@@ -230,7 +233,6 @@ pub fn command_for(program: &str, target: Target, args: &[String], envs: &[(Stri
             if let Some(dirs) = git_dirs_of(&c) {
                 // The program was reached past the launcher in Git\cmd, which would have set this PATH.
                 prepend_paths(&mut c, &dirs);
-                apply_git_locale(&mut c, args, envs);
             }
             apply_child_defaults(&mut c, npmish);
             Ok(c)

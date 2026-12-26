@@ -238,9 +238,9 @@ fn git_is_handed_a_locale_only_where_no_pattern_reads_it() {
     // A commit, an alias, and whatever searches text or prints a patch, whose hunk headers come from a pattern.
     for line in [
         "commit -m x", "push", "st", "grep -i x", "blame a.txt", "diff", "diff HEAD~1", "diff --stat -p", "show HEAD",
-        "show HEAD:a.txt HEAD", "log -p -1", "log --oneline -Gfix", "log --grep=fix", "log -L1,2:a.txt",
+        "show HEAD:a.txt HEAD", "show C:/r/a.txt", "show :(top)a.txt", "log -p -1", "log --oneline -Gfix", "log --grep=fix", "log -L1,2:a.txt",
         "log --oneline :/fix", "log --oneline HEAD~3..:/fix",
-        "rev-list ^:/fix HEAD", "rev-parse HEAD^{/fix}", "status -v", "status --verbose", "--version",
+        "rev-list ^:/fix HEAD", "rev-parse HEAD^{/fix}", "for-each-ref --contains=:/fix", "cat-file --batch", "status -v", "status --verbose", "--version",
     ] {
         assert_eq!(git(line, &[], false), None, "{line}");
     }
@@ -248,4 +248,7 @@ fn git_is_handed_a_locale_only_where_no_pattern_reads_it() {
     for (name, value) in [("LANG", "C"), ("Lc_All", "C"), ("LC_CTYPE", "C"), ("QX_GIT_LOCALE", "off")] {
         assert_eq!(git("status", &[(name.into(), value.into())], false), None, "{name}={value}");
     }
+    // An npm script's step is built before the call's own `LANG=C` is known.
+    let step = command_for("git", resolve::resolve("git", None), &["status".to_string()], &[], false).unwrap();
+    assert!(!step.get_envs().any(|(k, _)| k == "LC_CTYPE"));
 }
