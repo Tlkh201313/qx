@@ -282,6 +282,12 @@ pub(super) fn cmd_internal(program: &str) -> bool {
     ["dir", "type", "del", "erase", "copy", "move"].iter().any(|n| program.eq_ignore_ascii_case(n))
 }
 
+/// The commands that may go to cmd with one path per argument. Typed into a line, an unquoted `,` or `=`
+/// cuts their words there, so such a line is not split here: its shell gets it as typed.
+pub(crate) fn cmd_cuts_words(program: &str) -> bool {
+    cmd_internal(program) || program.eq_ignore_ascii_case("rmdir")
+}
+
 /// Git Bash with `args`, for a call that will also get `envs`. `bin\bash.exe` is a launcher that sets a few variables
 /// and starts `usr\bin\bash.exe`; doing that here saves a process. The launcher's own options (`--cd=`, `--no-cd`, ..), made
 /// for shortcuts on the desktop, are not read here: Bash refuses them. `exact`: see `msys_quote`.
