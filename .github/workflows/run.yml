@@ -1,0 +1,41 @@
+name: git locale, same answers
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: This qx, and the one it started from, both from source
+        shell: pwsh
+        env: { RUSTFLAGS: -C target-feature=+crt-static }
+        run: |
+          git worktree add ../base 84dd9ea80e9dbc6bc0feeea1fe366c96fb82e178
+          New-Item -ItemType Directory out | Out-Null
+          cargo build --release --locked --manifest-path ../base/Cargo.toml --target-dir ../base/target
+          Copy-Item ../base/target/release/qx.exe out/base.exe
+          cargo build --release --locked
+          Copy-Item target/release/qx.exe out/new.exe
+          Get-FileHash out/* | Format-Table Hash, Path
+          if ((Get-FileHash out/base.exe).Hash -eq (Get-FileHash out/new.exe).Hash) { throw "one build, not two" }
+      - uses: actions/upload-artifact@v4
+        with: { name: exes, path: out, retention-days: 3 }
+  same:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-latest, windows-2022] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: exes, path: exes }
+      - name: The same answers in eight user locales
+        shell: pwsh
+        env: { PYTHONIOENCODING: utf-8 }
+        run: python -u scripts/race_locale.py same "$PWD\exes\base.exe" "$PWD\exes\new.exe" en-US tr-TR ja-JP de-DE hi-IN ru-RU en-150 zh-TW

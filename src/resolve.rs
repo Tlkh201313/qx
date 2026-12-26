@@ -52,6 +52,7 @@ pub fn git_exe() -> PathBuf {
 }
 
 /// Build a silent, non-locking internal `git -C <cwd>` command using the cached direct binary.
+/// For calls that match no pattern against text: see `git_locale`.
 pub fn git_cmd(cwd: &Path) -> std::process::Command {
     let mut c = std::process::Command::new(git_exe());
     c.arg("-C")
@@ -59,7 +60,26 @@ pub fn git_cmd(cwd: &Path) -> std::process::Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null());
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    git_locale(&mut c, &[]);
     c
+}
+
+/// With no locale named, Git looks through every Windows locale for the user's (about 10 ms a start). `C.UTF-8`
+/// ends the search, and is what Git hands its own helpers then, so they see no change. Git's regular expressions
+/// do read the difference: only a call that matches none against text may be given it.
+pub fn git_locale(cmd: &mut std::process::Command, envs: &[(String, String)]) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetThreadLocale() -> u32;
+    }
+    // The user's own, from the environment or from a `NAME=value` of the call.
+    let named = |name: &str| envs.iter().rfind(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| OsString::from(v)).or_else(|| std::env::var_os(name));
+    let theirs = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|n| named(n).is_some());
+    let off = named("QX_GIT_LOCALE").is_some_and(|v| v.eq_ignore_ascii_case("off"));
+    // A locale with no id of its own (en-150, en-DE) is plain C to Git, which needs no search; naming one adds one.
+    if !theirs && !off && !matches!(unsafe { GetThreadLocale() }, 0x0C00 | 0x1000) {
+        cmd.env("LC_CTYPE", "C.UTF-8");
+    }
 }
 
 pub fn resolve(program: &str, cwd: Option<&Path>) -> Target {
