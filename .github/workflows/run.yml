@@ -1,0 +1,26 @@
+name: git locale, the two tests in a user locale without an id
+on: push
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  QX_STATS: "off"
+jobs:
+  custom:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: test, save-if: "false" }
+      - name: tests as en-150, then as de-DE
+        shell: pwsh
+        run: |
+          foreach ($name in 'en-150', 'de-DE') {
+            Set-Culture $name
+            python -c "import ctypes;k=ctypes.windll.kernel32;print('a new process: LCID', hex(k.GetThreadLocale()))"
+            cargo test --locked -- git_is_handed a_git_stage_of_a_line
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          Set-Culture en-US
