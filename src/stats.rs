@@ -58,14 +58,29 @@ pub fn first_word(line: &str) -> String {
     // `NAME=value` words in front hold values (a token, a password) and are never the key,
     // including quoted values (`f="/c/Program Files/a.txt"; cmd`) and `&&`/`||`/`|` separators.
     // A `cd <dir> &&` in front would hide which program ran.
-    while let Some(len) = leading_assignment_len(rest).or_else(|| leading_cd_len(rest)) {
-        rest = rest[len..].trim_start();
-        for sep in ["&&", "||", ";", "|", "&"] {
-            if let Some(after) = rest.strip_prefix(sep) {
-                rest = after.trim_start();
-                break;
+    let mut behind_cd = false;
+    loop {
+        if let Some(len) = leading_assignment_len(rest) {
+            // Where a value holding `$(`, `${` or a backtick ends is not known: behind a `cd`, stop at it.
+            if behind_cd && rest[..len].contains(['(', '{', '`']) {
+                return "cd".to_string();
             }
+            rest = rest[len..].trim_start();
+            for sep in ["&&", "||", ";", "|", "&"] {
+                if let Some(after) = rest.strip_prefix(sep) {
+                    rest = after.trim_start();
+                    break;
+                }
+            }
+        } else if let Some(len) = leading_cd_len(rest) {
+            (rest, behind_cd) = (&rest[len..], true);
+        } else {
+            break;
         }
+    }
+    // Read past a `cd`, only a plain word is taken for the program; anything else keeps `cd`.
+    if behind_cd && !rest.split_whitespace().next().is_some_and(|w| w.chars().all(plain)) {
+        return "cd".to_string();
     }
     let word = match rest.chars().next() {
         // A quoted program path may hold spaces: take it whole, up to the closing quote.
@@ -94,29 +109,25 @@ fn leading_assignment_len(s: &str) -> Option<usize> {
     Some(eq + 1 + word_len(&s[eq + 1..]))
 }
 
-/// Byte length of a leading `cd [/d] <dir> &&` when a command follows it; `&`, `;` and a new line count too. The
-/// folder must plainly end, at its closing quote or as a bare word: else a part of a path or of an argument could
-/// be taken for the command, and `cd` stays the key.
+/// A character of a path or a program name that no shell reads as more than itself.
+fn plain(c: char) -> bool {
+    c.is_alphanumeric() || "_-./\\:".contains(c)
+}
+
+/// Byte length of a leading `cd [/d] <dir> &&`. Only a plain folder, bare or wholly in quotes, is stepped over:
+/// after any other, a part of a path or of an argument could be taken for the program.
 fn leading_cd_len(s: &str) -> Option<usize> {
-    let ends = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|');
-    let dir = s.strip_prefix("cd ")?.trim_start();
-    let dir = dir.strip_prefix("/d ").or_else(|| dir.strip_prefix("/D ")).unwrap_or(dir).trim_start();
-    let len = match dir.chars().next()? {
-        // The next quote closes it, also after a `\`: `"C:\my app\"`.
+    let dir = s.strip_prefix("cd ")?.trim_start_matches([' ', '\t']);
+    let dir = dir.strip_prefix("/d ").or_else(|| dir.strip_prefix("/D ")).unwrap_or(dir).trim_start_matches([' ', '\t']);
+    let after = match dir.chars().next()? {
         q @ ('"' | '\'') => {
-            let len = dir[1..].find(q)? + 2;
-            dir[len..].starts_with(ends).then_some(len)?
+            let (folder, after) = dir[1..].split_once(q)?;
+            folder.chars().all(|c| plain(c) || matches!(c, '~' | ' ' | '\t')).then_some(after)?
         }
-        // `\;`, `^&` and a backtick before `;` make the character a part of the folder in one shell or another.
-        _ => {
-            let len = dir.find(ends)?;
-            let escaped = dir[..len].ends_with(['\\', '^', '`']) && !dir[len..].starts_with([' ', '\t']);
-            (!escaped && !dir[..len].contains(['"', '\''])).then_some(len)?
-        }
+        _ => dir.trim_start_matches(|c| plain(c) || c == '~'),
     };
-    let after = dir[len..].trim_start_matches([' ', '\t']);
-    let next = after.trim_start_matches(['&', ';', '\r', '\n', ' ', '\t']);
-    (next.len() < after.len() && !next.is_empty() && !next.starts_with('#')).then(|| s.len() - next.len())
+    let command = after.trim_start_matches([' ', '\t']).strip_prefix("&&")?.trim_start();
+    Some(s.len() - command.len())
 }
 
 /// Byte length of the shell word `s` starts with: up to whitespace or a separator outside quotes. An unclosed quote
@@ -143,6 +154,8 @@ fn word_len(s: &str) -> usize {
                 quote = Some(b);
                 i += 1;
             }
+            // `a\ b` is one word: the second half of the value must not pass for the program.
+            b'\\' if i + 1 < bytes.len() => i += 2,
             b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' => break,
             _ => i += 1,
         }
@@ -754,10 +767,53 @@ mod tests {
         assert_eq!(first_word("FOO=a|cat"), "cat");
         assert_eq!(first_word(r#"f="/c/Program Files/LibreOffice/share/registry/main.xcd"; grep foo "$f""#), "grep");
         assert_eq!(first_word(r"sw=[System.Diagnostics.Stopwatch]::StartNew(); git status"), "git");
-        // `cd <dir> && x` ran x. The folder is one word: nothing of a path, quoted or not, becomes the key.
+        // `cd <dir> && x` ran x. Only a plain folder and a plain word after `&&` are read; else the key is `cd`.
         assert_eq!(first_word("cd . && echo hi"), "echo");
-        assert_eq!(first_word(r#"cd /d "C:\R&D\x" && cargo test"#), "cargo");
-        assert_eq!(first_word("cd a;cd b\ngit status"), "git");
+        assert_eq!(first_word(r#"cd /d "C:\a b\x" && cargo test"#), "cargo");
+        assert_eq!(first_word("cd ~/r\u{e9}pos && cd 'my app' && ./gradlew build"), "gradlew");
+        assert_eq!(first_word("cd x && T=1 git status"), "git");
+        // An escaped blank keeps one value in one word, with a `cd` or without.
+        for line in [r"cd x && T=a\ S3CRET echo a", r"T=a\ S3CRET echo a"] {
+            assert_eq!(first_word(line), "echo", "{line:?}");
+        }
+        // Each of these once gave a part of a folder, of an argument or of a value as the key.
+        for line in [
+            r"cd C:\work;S3CRET && echo a",
+            "cd x;S3CRET && echo a",
+            "cd ${D:-/c/my;S3CRET} && echo a",
+            r#"cd "$(echo ";S3CRET")" && echo a"#,
+            r#"cd "$(echo "&S3CRET")"; echo a"#,
+            "cd '/c/my';S3CRET",
+            r#"cd x; "S3CRET" | echo"#,
+            "cd x; (#S3CRET",
+            "cd x && ^S3CRET",
+            "cd {a;S3CRET}",
+            "cd (a;S3CRET)",
+            "cd `a;S3CRET`",
+            "cd a<b;S3CRET",
+            "cd x && T=$(cat S3CRET) echo a",
+            "cd x && T=$(echo S3CRET | base64) echo a",
+            "cd x && T=`echo S3CRET x` echo a",
+            "cd x && T=${U:-a S3CRET b} echo a",
+            r#"cd x && T="$(cat "S3CRET k")" echo a"#,
+            "cd x<<E\nS3CRET\nE",
+            r"cd x;\;S3CRET",
+            "cd x &&& S3CRET",
+            "cd x,y;S3CRET",
+            r#"cd "a`";S3CRET" && echo a"#,
+            r#"cd "a\";S3CRET" && echo a"#,
+            "cd 'my app;S3CRET' && echo a",
+            "cd 'a';S3CRET && echo a",
+            "cd app; 'hunter2pass' | gh auth login --with-token",
+            r#"cd app; "hunter2pass" | findstr zz"#,
+            "cd work;sub && cd",
+            "cd work;sub & findstr /c:x nofile",
+            "cd x<<E\n",
+            "cd a;cd b\ngit status",
+            r#"cd /d "C:\R&D\x" && cargo test"#,
+        ] {
+            assert_eq!(first_word(line), "cd", "{line:?}");
+        }
         // A folder in double quotes ends at the next quote, also after a `\`.
         for line in ["cd \"C:\\my app\\\" && echo \"; S3CRET\"", "cd \"C:\\my app\\\" && echo \"\nS3CRET\""] {
             assert_eq!(first_word(line), "echo", "{line:?}");
@@ -766,8 +822,7 @@ mod tests {
         for line in [r"cd C:\R^&D\plans && echo a", r"cd R\&D/plans && echo a", r"cd C:\O'Brien && echo 'it; S3CRET'", r#"cd ~/"R&D"; make"#, "cd x;#S3CRET", "cd a`;S3CRET; echo a"] {
             assert_eq!(first_word(line), "cd", "{line:?}");
         }
-        // PowerShell writes a value into the word itself, and behind a `cd` that word is now read.
-        assert_eq!(first_word(r#"cd x; $env:TOKEN="abc123"; gh pr list"#), "envTOKEN");
+        assert_eq!(first_word(r#"cd x && $env:TOKEN="abc123"; gh pr list"#), "cd");
         assert_eq!(first_word("(TOKEN=abc123 make)"), "TOKEN");
         for alone in ["cd x", "cd \"C:\\a b\"\n", "cd x;", "cd x || echo no", "cd \"R&D && x"] {
             assert_eq!(first_word(alone), "cd", "{alone:?}");
