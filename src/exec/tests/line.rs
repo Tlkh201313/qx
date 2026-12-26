@@ -44,11 +44,13 @@ fn rejects_shell_syntax() {
 }
 
 #[test]
-fn a_cmd_command_with_an_unquoted_separator_is_not_split_here() {
-    for line in ["del /q a.txt, b.txt", "type a,b", "DIR /b sub=tests", "rmdir /s /q sub,tests", "copy /b a+,,"] {
+fn a_cmd_command_with_a_separator_is_not_split_here() {
+    // Quoted or not: cmd reads its own quotes, and `del /q "a,"` is not `del a,`.
+    let quoted = [r#"del /q "x,y""#, r#"rd /s /q "sub,""#, r#"move /y "a=" b"#];
+    for line in ["del /q a.txt, b.txt", "type a,b", "DIR /b sub=tests", "rmdir /s /q sub,tests", "copy /b a+,,"].into_iter().chain(quoted) {
         assert!(split_simple(line).is_none(), "{line}");
     }
-    assert_eq!(split_simple(r#"del /q "x,y""#).unwrap().1, ["/q", "x,y"]);
+    assert_eq!(split_simple(r#"del /q "x y""#).unwrap().1, ["/q", "x y"]);
     assert_eq!(split_simple("git log --format=x,y").unwrap().1, ["log", "--format=x,y"]);
 }
 

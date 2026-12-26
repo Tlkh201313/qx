@@ -45,8 +45,6 @@ struct Word {
     text: String,
     has_unquoted_glob: bool,
     was_quoted: bool,
-    /// It holds an unquoted `,` or `=` at which the line's own shell would cut it.
-    cut: bool,
     /// True when this word expanded `~` or `HOME`/`TEMP`/`TMP` on Windows (MSYS2 rewrites those to
     /// POSIX paths like `/c/Users/...` or `/tmp`), so only file-path built-ins may consume it.
     used_msys_env: bool,
@@ -310,7 +308,6 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
         let mut had_quote = false;
         let mut quoted_glob = false;
         let mut used_msys_env = false;
-        let mut cut = false;
         while i < n && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&') {
             match bytes[i] {
                 b'\'' => {
@@ -422,9 +419,6 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                 }
                 _ => {
                     let ch = line[i..].chars().next()?;
-                    // PowerShell makes a list at `,`; cmd cuts at `=` too. Bash cuts at neither, but a cmd command
-                    // behind such a line would get `a,` as one name, so Bash gets the line.
-                    cut |= ch == ',' || (ch == '=' && dialect != Dialect::PowerShell);
                     text.push(ch);
                     i += ch.len_utf8();
                 }
@@ -439,7 +433,7 @@ fn tokenize(line: &str, auto_shell: bool, dialect: Dialect, base_envs: &[(String
                 (in_powershell, at_program) = (exec::is_powershell(&text), false);
             }
             in_powershell &= !exec::is_file_switch(&text);
-            toks.push(Tok::Word(Word { text, has_unquoted_glob, was_quoted: had_quote, cut, used_msys_env }));
+            toks.push(Tok::Word(Word { text, has_unquoted_glob, was_quoted: had_quote, used_msys_env }));
         }
     }
     // A heredoc whose line never ended has no body.
@@ -887,8 +881,8 @@ pub(crate) fn parse_plan_env(line: &str, shell: &str, base_envs: &[(String, Stri
                 return None;
             }
             let args: Vec<Word> = words[idx + 1..].to_vec();
-            // `del /q a, b`: the arguments here are not the files the shell would be given.
-            if exec::cmd_cuts_words(&program) && args.iter().any(|a| a.cut) {
+            // `del /q a, b` or `del /q "a,"`: the arguments here are not the files cmd would be given.
+            if exec::cmd_cuts_words(&program) && args.iter().any(|a| a.text.contains(exec::CMD_SEPARATORS)) {
                 return None;
             }
             if prog_word.used_msys_env
@@ -1579,7 +1573,11 @@ mod tests {
         ] {
             assert!(parse_plan(decline, "auto").is_none(), "expected None for: {decline}");
         }
-        for ok in [r#"del /q "x,y" && echo done"#, "git log --format=x,y && echo done", "echo a,b=c && dir /b"] {
+        // Quoted or not: cmd reads its own quotes.
+        for quoted in [r#"del /q "x,y" && echo done"#, r#"rd /s /q "sub;" && echo done"#, r#"echo x && type "a=""#] {
+            assert!(parse_plan(quoted, "auto").is_none(), "expected None for: {quoted}");
+        }
+        for ok in ["git log --format=x,y && echo done", "echo a,b=c && dir /b"] {
             assert!(parse_plan(ok, "auto").is_some(), "expected plan for: {ok}");
         }
         assert!(parse_plan("dir a,b=c && echo ok", "bash").is_none(), "Bash gets the line");

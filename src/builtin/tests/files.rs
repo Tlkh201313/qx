@@ -241,6 +241,33 @@ fn rm_f_removes_a_dangling_link_and_cp_r_leaves_linked_trees_alone() {
 }
 
 #[test]
+fn mv_changes_only_the_case_of_a_folder_or_a_junction() {
+    let d = scratch("mv-dircase");
+    let names = || fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+    fs::create_dir(d.join("sub")).unwrap();
+    fs::create_dir(d.join("fold")).unwrap();
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J", "dl", "sub"]).current_dir(&d).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    for (from, to) in [("dl", "DL"), ("fold", "Fold")] {
+        let o = run("mv", &[from, to], &d).unwrap();
+        assert!(o.code == 0 && names().iter().any(|n| n == to), "{from} {to}: {} {} {:?}", o.code, o.stderr, names());
+    }
+    // Written as a folder, it is a move into what the link points to, as with GNU's mv.
+    let o = run("mv", &["DL", "dl/"], &d).unwrap();
+    assert!(o.code == 0 && d.join("sub/DL").symlink_metadata().is_ok(), "{} {} {:?}", o.code, o.stderr, names());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_file_number_of_zero_is_no_file_id() {
+    let mut info = [0u32; 13];
+    info[7] = 7;
+    assert_eq!(id_of(&info), None);
+    info[12] = 5;
+    assert_eq!(id_of(&info), Some((7, 5)));
+}
+
+#[test]
 fn mv_moves_a_folder_link_as_the_link() {
     let d = scratch("mv-dirlink");
     fs::create_dir(d.join("real")).unwrap();
@@ -343,6 +370,24 @@ fn mv_refuses_one_file_under_two_names_as_gnu_does() {
             }
             assert!(!links || d.join("fl").is_symlink() && d.join("sub/fl").is_symlink(), "{name} {from} {to}");
         }
+    }
+    // One entry named twice, the source written with a folder: GNU's mv does nothing and says nothing.
+    for (from, to) in [("./a", "a"), ("./a", "./a"), ("./a", "."), (r".\a", "a"), ("sub/a", "sub"), ("sub/a", "sub/"), ("sub/a", "sub/a")] {
+        for name in ["mv", "move"] {
+            let o = run(name, &[from, to], &d).unwrap();
+            assert!(o.code == 0 && o.stderr.is_empty(), "{name} {from} {to}: {} {}", o.code, o.stderr);
+            assert!(d.join("a").is_file() && d.join("sub/a").is_file(), "{name} {from} {to}");
+        }
+    }
+    // Two names of one file stay an error however the source is written.
+    assert_eq!(run("mv", &["./a", "b"], &d).unwrap().code, 1);
+    // The paths as they read decide, case aside: one file by way of a junction and not is an error.
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J", "j", "sub"]).current_dir(&d).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    for (from, to, code) in [("Sub/a", "sub", 0), ("j/a", "j/a", 0), ("j/a", "j", 0), ("j/a", "sub/a", 1), ("sub/a", "j", 1)] {
+        let o = run("mv", &[from, to], &d).unwrap();
+        assert_eq!(o.code, code, "mv {from} {to}: {}", o.stderr);
+        assert!(d.join("sub/a").is_file(), "mv {from} {to}");
     }
     // A new case for the same name is a rename.
     let o = run("mv", &["a", "A"], &d).unwrap();
