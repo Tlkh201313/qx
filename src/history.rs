@@ -810,7 +810,8 @@ mod tests {
         let fp = || with(&[("A", "1"), ("B", "2")]);
         let base = fp();
         assert_eq!(fp(), base);
-        let shells_own = [("B", "2"), ("_", "x"), ("PWD", "x"), ("OLDPWD", "x"), ("SHLVL", "3"), ("QX_FRESH", "1"), ("A", "1")];
+        // `=ExitCode` and `=C:` are cmd's own hidden variables.
+        let shells_own = [("B", "2"), ("_", "x"), ("PWD", "x"), ("OLDPWD", "x"), ("SHLVL", "3"), ("QX_FRESH", "1"), ("=ExitCode", "00000001"), ("=C:", r"C:\x"), ("A", "1")];
         assert_eq!(with(&shells_own), base);
         assert_ne!(with(&[("A", "1"), ("B", "2"), ("UPDATE_SNAPSHOTS", "1")]), base);
         assert_ne!(with(&[("A", "1"), ("B", "3")]), base);

@@ -743,7 +743,14 @@ mod tests {
         assert_eq!(first_word("cd . && echo hi"), "echo");
         assert_eq!(first_word(r#"cd /d "C:\R&D\x" && cargo test"#), "cargo");
         assert_eq!(first_word("cd a;cd b\ngit status"), "git");
-        assert_eq!(first_word(r#"cd ~/"R&D"; make"#), "make");
+        // A folder in double quotes ends at the next quote, also after a `\`.
+        for line in ["cd \"C:\\my app\\\" && echo \"; S3CRET\"", "cd \"C:\\my app\\\" && echo \"\nS3CRET\""] {
+            assert_eq!(first_word(line), "echo", "{line:?}");
+        }
+        // Where the folder ends is not plain: a part of it, or of an argument, would become the key.
+        for line in [r"cd C:\R^&D\plans && echo a", r"cd R\&D/plans && echo a", r"cd C:\O'Brien && echo 'it; S3CRET'", r#"cd ~/"R&D"; make"#, "cd x;#S3CRET", "cd a`;S3CRET; echo a"] {
+            assert_eq!(first_word(line), "cd", "{line:?}");
+        }
         // PowerShell writes a value into the word itself, and behind a `cd` that word is now read.
         assert_eq!(first_word(r#"cd x; $env:TOKEN="abc123"; gh pr list"#), "envTOKEN");
         assert_eq!(first_word("(TOKEN=abc123 make)"), "TOKEN");
