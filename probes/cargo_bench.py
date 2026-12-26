@@ -13,15 +13,16 @@ def touch():
     edit[0] += 1; m = re.search(r"fn plain\([^{]*\{", text); at = m.end()
     open(src, "w", encoding="utf-8", newline="").write(text[:at] + f"\n    if p_edit() == {edit[0]} {{ eprintln!(\"{edit[0]}\"); }}\n" + text[at:] + "\nfn p_edit() -> u32 { std::process::id() }\n")
 lld = {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": "rust-lld.exe", "CARGO_PROFILE_DEV_DEBUG": "line-tables-only"}
-V = [("test --no-run, as the repo has it", ["test", "--no-run"], {}), ("+ rust-lld, line tables", ["test", "--no-run"], lld), ("+ opt-level 1", ["test", "--no-run"], lld | {"CARGO_PROFILE_DEV_OPT_LEVEL": "1"}), ("+ opt-level 0", ["test", "--no-run"], lld | {"CARGO_PROFILE_DEV_OPT_LEVEL": "0"}),
-     ("opt 2 + parallel front end (unstable)", ["test", "--no-run"], lld | {"RUSTC_BOOTSTRAP": "1", "CARGO_ENCODED_RUSTFLAGS": "-Ctarget-feature=+crt-static\x1f-Zthreads=8"}), ("opt 0 + parallel front end (unstable)", ["test", "--no-run"], lld | {"CARGO_PROFILE_DEV_OPT_LEVEL": "0", "RUSTC_BOOTSTRAP": "1", "CARGO_ENCODED_RUSTFLAGS": "-Ctarget-feature=+crt-static\x1f-Zthreads=8"}),
-     ("check", ["check"], {}), ("clippy --all-targets", ["clippy", "--all-targets"], {}), ("build --release (thin LTO, 1 unit)", ["build", "--release"], lld), ("release, 16 units, no LTO, incremental", ["build", "--release"], lld | {"CARGO_PROFILE_RELEASE_LTO": "false", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16", "CARGO_PROFILE_RELEASE_INCREMENTAL": "true"})]
-print(f"BOARD {cores} cores; wall seconds and busy cores"); print(f"BOARD {'':42}{'from nothing':>18}{'after one edit':>18}{'nothing changed':>18}")
+deps2 = ["--config", "profile.dev.package.'*'.opt-level=2"]; O = "CARGO_PROFILE_DEV_OPT_LEVEL"
+V = [("opt 2, as the repo has it", [], {}), ("opt 2, lld", [], lld), ("opt 1, lld", [], lld | {O: "1"}), ("opt 0, lld, libraries at 2", deps2, lld | {O: "0"}), ("opt 0, lld", [], lld | {O: "0"}), ("opt 1, lld, libraries at 2, no overflow checks", deps2 + ["--config", "profile.dev.overflow-checks=false"], lld | {O: "1"})]
+print(f"BOARD {cores} cores; one edit, then the whole suite (middle of 3 builds, better of 2 suite runs)")
 try:
-    for n, (name, args, env) in enumerate(V):
-        env = env | {"CARGO_TARGET_DIR": rf"C:\ct\{n}"}; open(src, "w", encoding="utf-8", newline="").write(text)
-        a = run(args, env); e = []
-        for _ in range(3): touch(); e.append(run(args, env))
-        e.sort(); z = sorted(run(args, env) for _ in range(5))[2]
-        print(f"BOARD {name:42}" + "".join(f"{w:10.2f} s {c:4.1f} c" for w, c in (a, e[1], z)), flush=True)
+    for n, (name, conf, env) in enumerate(V):
+        env = env | {"CARGO_TARGET_DIR": rf"C:\ct\{n}"}; open(src, "w", encoding="utf-8", newline="").write(text); full = run([*conf, "test", "--no-run"], env); e = []
+        for _ in range(3): touch(); e.append(run([*conf, "test", "--no-run"], env))
+        open(src, "w", encoding="utf-8", newline="").write(text); run([*conf, "test", "--no-run"], env); suite = []; bad = ""
+        for _ in range(2):
+            b, t = busy(), time.perf_counter(); r = sp.run(["cargo", *conf, "test"], cwd=repo, env=os.environ | env, capture_output=True, text=True, encoding="utf-8", errors="replace"); w = time.perf_counter() - t; suite.append((w, (busy() - b) / w))
+            bad = " ".join(re.findall(r"^test (\S+) \.\.\. FAILED", r.stdout, re.M)[:5]) or bad; ok = sum(map(int, re.findall(r"(\d+) passed", r.stdout)))
+        b = sorted(e)[1]; q = min(suite); print(f"BOARD {name:48} from nothing {full[0]:6.1f} s | edit {b[0]:6.1f} s {b[1]:.1f} c + suite {q[0]:6.1f} s {q[1]:.1f} c = {b[0] + q[0]:6.1f} s | {ok} passed {('FAILED ' + bad) if bad else ''}", flush=True)
 finally: open(src, "w", encoding="utf-8", newline="").write(text)
