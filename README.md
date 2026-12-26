@@ -369,7 +369,9 @@ working directory even when no `cwd` is given. Any attempt to set `QX_GUARD`,
 
 **Built-in file tools refuse to nest a directory in itself** (`cp -r d d/sub`,
 `mv d d/sub`), and `mv` only falls back to copy+delete across volumes, so a
-locked or non-empty target errors instead of merging trees. A `cwd` that is not
+locked or non-empty target errors instead of merging trees. `mv` refuses two
+names of one file, and a link moved onto what it points to, as GNU's does.
+A `cwd` that is not
 a directory is an error rather than silently ignored. The MCP server answers
 malformed input (bad JSON, invalid UTF-8, batches) and survives a panicking
 handler.

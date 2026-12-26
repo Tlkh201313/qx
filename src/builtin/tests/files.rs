@@ -314,3 +314,46 @@ fn mv_and_cp_refuse_what_would_lose_a_file() {
     assert_eq!(fs::read_to_string(d.join("new/a")).unwrap(), "A");
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn mv_refuses_one_file_under_two_names_as_gnu_does() {
+    use std::os::windows::fs::symlink_file;
+    let d = scratch("mv-same");
+    fs::create_dir(d.join("sub")).unwrap();
+    fs::write(d.join("a"), "A").unwrap();
+    fs::hard_link(d.join("a"), d.join("b")).unwrap();
+    fs::hard_link(d.join("a"), d.join("sub/a")).unwrap();
+    // `fwd` is written with a `/`: Windows cannot follow that target, Git's tools can.
+    let links = symlink_file("a", d.join("fl")).is_ok()
+        && symlink_file(r"..\a", d.join("sub/fl")).is_ok()
+        && symlink_file("../a", d.join("sub/fwd")).is_ok();
+    let mut cases = Vec::new();
+    // A link moved onto what it points to would point to itself, and the content would be gone.
+    if links {
+        cases.extend([("sub/fwd", "a", "a"), ("fl", "a", "a"), ("fl", "A", "A"), ("sub/fl", "a", "a"), ("fl", ".", "./fl"), ("fl", "fl", "fl")]);
+    }
+    cases.extend([("a", "a", "a"), ("a", "./a", "./a"), ("a", ".", "./a"), ("a", "b", "b"), ("b", "a", "a"), ("a", "sub/", "sub/a")]);
+    for (from, to, shown) in cases {
+        for name in ["mv", "move"] {
+            let o = run(name, &[from, to], &d).unwrap();
+            let why = format!("mv: '{from}' and '{shown}' are the same file");
+            assert!(o.code == 1 && o.stderr.contains(&why), "{name} {from} {to}: {} {}", o.code, o.stderr);
+            for left in ["a", "b", "sub/a"] {
+                assert_eq!(fs::read_to_string(d.join(left)).unwrap(), "A", "{name} {from} {to}");
+            }
+            assert!(!links || d.join("fl").is_symlink() && d.join("sub/fl").is_symlink(), "{name} {from} {to}");
+        }
+    }
+    // A new case for the same name is a rename.
+    let o = run("mv", &["a", "A"], &d).unwrap();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let names: Vec<_> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(names.iter().any(|n| n == "A") && !names.iter().any(|n| n == "a"), "{names:?}");
+    // `b` is another name of what `fl` points to, and no link to it: the link replaces it, as with GNU's mv.
+    if links {
+        let o = run("mv", &["fl", "b"], &d).unwrap();
+        assert!(o.code == 0 && d.join("b").is_symlink(), "{}", o.stderr);
+        assert_eq!(fs::read_to_string(d.join("b")).unwrap(), "A");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
