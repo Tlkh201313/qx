@@ -517,6 +517,12 @@ fn run_stats_key_reads_a_null_or_blank_field_as_absent() {
     ] {
         assert_eq!(run_stats_key(&args), key, "{args}");
     }
+    // A blank in the path of a program that is there does not end its name.
+    let dir = std::env::temp_dir().join(format!("qx key {}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("node.exe"), "").unwrap();
+    assert_eq!(run_stats_key(&json!({"program": dir.join("node.exe"), "args": ["x"]})), "node");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

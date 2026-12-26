@@ -63,7 +63,7 @@ pub fn first_word(line: &str) -> String {
         if let Some(len) = leading_assignment_len(rest) {
             // Where a value like `$(cat key)`, `${A:-b c}` or `(a b)` ends is not known, so what follows may be part of it.
             let value = &rest[..len];
-            if ["$(", "${", "$'", "`", "=("].iter().any(|open| value.contains(open)) {
+            if ["$(", "${", "$'", "`", "=(", "<("].iter().any(|open| value.contains(open)) {
                 return unknown.to_string();
             }
             rest = rest[len..].trim_start();
@@ -80,6 +80,7 @@ pub fn first_word(line: &str) -> String {
         }
     }
     // Only a plain word is taken for the program: any other may hold a value or a part of an argument.
+    let rest = rest.trim_start_matches('('); // `(Get-Content a).Count`, `(cd a && b)`
     let word = match rest.chars().next() {
         // A quoted program path may hold spaces: take it whole, up to the closing quote. Any other quoted text may be
         // a secret on its way into a pipe (`'password' | gh auth login`).
@@ -91,6 +92,15 @@ pub fn first_word(line: &str) -> String {
         _ => rest.split(|c: char| c.is_whitespace() || ";&|<>".contains(c)).next().filter(|w| w.chars().all(plain)),
     };
     let Some(word) = word else { return unknown.to_string() };
+    // cmd takes `cd\work`, `cd..`, `dir/b` and `echo.text` for its own command and an argument.
+    let glued = |own: &&&str| {
+        let end = word.as_bytes().get(own.len());
+        let ends = matches!(end, Some(b'\\' | b'/')) || matches!(**own, "cd" | "echo") && matches!(end, Some(b'.' | b':'));
+        ends && word[..own.len()].eq_ignore_ascii_case(own)
+    };
+    if let Some(own) = ["cd", "dir", "echo", "type", "del", "rd", "md", "copy", "move"].iter().find(glued) {
+        return own.to_string();
+    }
     let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
     let name = name.strip_suffix(".exe").unwrap_or(name);
     let key: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(32).collect();
@@ -747,10 +757,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn since_overflow_is_none_and_path_with_equals_is_program() {
+    fn since_overflow_is_none() {
         assert_eq!(parse_since("18446744073709551615d"), None);
-        // The program is kept as the key (not `--version`); the key filter drops `=`.
-        assert_eq!(first_word(r"C:\tools\a=b.exe --version"), "ab");
     }
 
     #[test]
@@ -761,7 +769,13 @@ mod tests {
         assert_eq!(first_word("   "), "?");
         assert_eq!(first_word("ls;pwd"), "ls");
         assert_eq!(first_word("echo>S3CRET.txt"), "echo");
+        assert_eq!(first_word("(Get-Content S3CRET).Count"), "Get-Content");
+        // An argument glued to one of cmd's own commands.
+        for (line, key) in [(r"cd\S3CRET", "cd"), ("CD..", "cd"), ("dir/b", "dir"), ("echo.S3CRET", "echo"), ("echo/S3CRET", "echo"), ("type.exe", "type")] {
+            assert_eq!(first_word(line), key, "{line:?}");
+        }
         for line in [
+            r"C:\tools\a=b.exe --version", "T=<(cat S3CRET | x)", "('S3CRET')",
             "V=$(echo S3CRET | base64)", "T=$(cat S3CRET.txt)", "V=(a S3CRET)", "V=${U:-a S3CRET}", "V=`cat S3CRET x` echo",
             r#"$env:T="S3CRET"; gh pr list"#, "$'S3CRET' | cat", "#S3CRET", "<<<S3CRET cat", "(T=S3CRET make)",
             "@('S3CRET','b') | ForEach-Object { $_ }", r#"[IO.Path]::GetFileName("C:\w\S3CRET")"#,

@@ -325,6 +325,9 @@ fn run_stats_key(args: &Value) -> String {
         "job".to_string()
     } else if args.get("cmds").is_some_and(|v| !v.is_null()) {
         "batch".to_string()
+    } else if let Some(file) = text("program").filter(|p| p.contains(' ')).map(std::path::Path::new).filter(|p| p.is_file()) {
+        // `C:\Program Files\..\node.exe` is one path here, not a line with words.
+        file.file_stem().and_then(|name| name.to_str()).map_or("?".to_string(), stats::first_word)
     } else {
         stats::first_word(text("program").or_else(|| text("command")).unwrap_or("?"))
     }
