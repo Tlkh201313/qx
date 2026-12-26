@@ -268,6 +268,21 @@ fn mv_changes_only_the_case_of_a_folder_or_a_junction() {
 }
 
 #[test]
+fn mv_of_two_files_with_one_name_keeps_both() {
+    let d = scratch("mv-twins");
+    for f in ["x/a", "y/A"] {
+        fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        fs::write(d.join(f), f).unwrap();
+    }
+    fs::create_dir(d.join("out")).unwrap();
+    let o = run("mv", &["x/a", "y/A", "out"], &d).unwrap();
+    assert!(o.code == 1 && o.stderr.contains("will not overwrite just-created"), "{} {}", o.code, o.stderr);
+    assert_eq!(fs::read_to_string(d.join("out/a")).unwrap(), "x/a");
+    assert_eq!(fs::read_to_string(d.join("y/A")).unwrap(), "y/A");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_file_number_of_zero_is_no_file_id() {
     let mut info = [0u32; 13];
     info[7] = 7;

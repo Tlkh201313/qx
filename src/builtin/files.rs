@@ -454,6 +454,7 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
     }
 
     let mut err = String::new();
+    let mut made: Vec<String> = Vec::new();
     for s in srcs {
         let src = path_of(cwd, s);
         // `dlnk/` and `f/.` ask for a folder, which a link or a file is not. A rename would drop the ending and move it.
@@ -493,6 +494,12 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
             err.push_str(&format!("mv: '{s}' and '{shown}' are the same file\n"));
             continue;
         }
+        // `mv x/a y/a d`: the second would replace the first, which has just left its place.
+        let key = target.to_string_lossy().to_lowercase();
+        if made.contains(&key) {
+            err.push_str(&format!("mv: will not overwrite just-created '{}' with '{s}'\n", target.display()));
+            continue;
+        }
         // A link moves as itself, so the folder it points to takes it like any other.
         if real_dir == Some(true) && into_self(&src, &target, true) {
             err.push_str(&format!(
@@ -526,6 +533,7 @@ pub(super) fn cmd_mv(args: &[String], cwd: Option<&Path>) -> Option<Outcome> {
                 err.push_str(&format!("mv: {}: copied, but removing the source failed: {e}\n", src.display()));
             }
         }
+        made.push(key);
     }
     Some(done(String::new(), err))
 }
