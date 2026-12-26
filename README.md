@@ -145,8 +145,10 @@ routed through `cmd.exe`, PowerShell or Git Bash, and the agent configs live und
    `node_modules` included; `fs grep` is the call that skips them.
    `dir type del erase copy move` run through `cmd.exe` when no executable of that
    name exists, or when a `/switch` is given. There, and for `rmdir /s`, any other
-   argument is one path: its `/` becomes `\`, and `,`, `;` or `=` do not split it
-   (in a typed line they do, as in cmd, unless quoted).
+   argument is one path: its `/` becomes `\`, and `,`, `;` or `=` inside it do not
+   split it. One on its start or end parts it from the next, as in cmd, unless
+   something of that very name is there. In a typed line all of them split, unless
+   quoted.
    `where` is always the real `where.exe`; `which` prints the first PATH hit.
    `rm` refuses drive roots, your home directory, and the current directory.
    When a built-in declines and no `name.exe` is on PATH, qx resolves the name

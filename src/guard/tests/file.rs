@@ -274,6 +274,25 @@ fn a_cmd_file_command_is_judged_at_its_own_separators() {
 }
 
 #[test]
+fn a_cmd_file_command_given_as_arguments_is_judged_without_the_separators_on_their_ends() {
+    // `program` + `args` reaches cmd's own command, which takes `C:\Windows,` for `C:\Windows`.
+    let judged = |program: &str, args: &[&str]| check_mode(Mode::Safe, program, &c(args), Some(Path::new(r"C:\work\proj")));
+    for (program, args) in [
+        ("rmdir", &["/s", "/q", r"C:\Windows,"][..]),
+        ("del", &["/q", ".,"]),
+        ("del", &["/q", r",C:\Windows\win.ini"]),
+        ("DEL", &["/q", ";C:/Windows/win.ini"]),
+        ("copy", &["a.txt", r"C:\Windows,"]),
+        ("move", &["a.txt", r"C:\Windows;"]),
+    ] {
+        assert!(!judged(program, args).allowed(), "{program} {args:?}");
+    }
+    for (program, args) in [("del", &["/q", "a.txt,", "b.txt"][..]), ("del", &["/q", "a.txt", ",", "b.txt"]), ("move", &["a.txt,", "out"])] {
+        assert_eq!(judged(program, args).level, Level::Allow, "{program} {args:?}");
+    }
+}
+
+#[test]
 fn ln_and_mklink_deny_protected_links_and_hardlink_sources_and_allow_safe_forms() {
     all_denied("refusing to write into", &[
         r"ln -s ./src C:\Windows\System32\x.dll",

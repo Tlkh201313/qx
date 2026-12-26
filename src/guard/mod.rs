@@ -353,6 +353,20 @@ pub fn check_mode(m: Mode, program: &str, args: &[String], cwd: Option<&Path>) -
     // `%ComSpec% /c ..`, `& $env:ComSpec ..`: the program word is judged by what it names.
     let name = base_name(&expand_env(&expand_dollar_env(program)));
 
+    // These words may go to cmd's own `del`, `move`, .. (`exec::build_command`), where a separator on the end of
+    // one parts it from the next: `C:\Windows,` is `C:\Windows` there.
+    if crate::exec::cmd_cuts_words(&name) {
+        let parted: Vec<String> = args
+            .iter()
+            .map(|a| if a.starts_with('/') { a.clone() } else { crate::exec::cmd_arg_ends(&a.replace('/', "\\")).1.to_string() })
+            .filter(|a| !a.is_empty())
+            .collect();
+        if parted != args {
+            let _added = Added::enter(Reading::Added);
+            merge(&mut d, check_mode(m, program, &parted, cwd));
+        }
+    }
+
     check_env_command(&name, args, &mut d);
 
     if name == "wsl" && args.iter().any(|a| a == "--unregister") {
